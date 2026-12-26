@@ -186,18 +186,20 @@ ApplicationWindow {
 
                     RowLayout {
                         Layout.fillWidth: true
+                        Layout.fillHeight: false
+                        Layout.preferredHeight: 68
+                        Layout.maximumHeight: 68
                         ScrollView {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 68
+                            Layout.fillHeight: true
                             TextArea {
                                 id: composer
                                 wrapMode: TextEdit.Wrap
-                                color: "#e2e8f0"
                                 placeholderText: "输入中文拼音: Enter 发送 / Shift+Enter 换行 / 拼音组合态 Enter 不误发"
                                 Keys.onReturnPressed: (event) => {
                                     // Native Qt 6 Wayland zwp-text-input-v3 preedit guard:
                                     // Never submit while IME is actively composing Pinyin!
-                                    if (Qt.inputMethod.composing || preeditText.length > 0) {
+                                    if (preeditText.length > 0) {
                                         wireloom.logImeEvent("BLOCKED Enter during Qt preedit: " + preeditText, false)
                                         event.accepted = false
                                         return
@@ -214,6 +216,7 @@ ApplicationWindow {
                         }
                         Button {
                             text: "Send"
+                            Layout.preferredWidth: 84
                             Layout.fillHeight: true
                             onClicked: {
                                 wireloom.sendMessage(composer.text)
@@ -241,7 +244,7 @@ ApplicationWindow {
                     Label {
                         color: "#a5f3fc"
                         font.pixelSize: 11
-                        text: "composing=" + Qt.inputMethod.composing
+                        text: "preedit=" + (composer.preeditText.length > 0 ? composer.preeditText : "<empty>")
                             + " | cursor=(" + Math.round(Qt.inputMethod.cursorRectangle.x) + ","
                             + Math.round(Qt.inputMethod.cursorRectangle.y) + ")"
                     }
