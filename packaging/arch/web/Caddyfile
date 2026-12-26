@@ -1,0 +1,36 @@
+# WireLoom Private WireGuard-Only Arch Linux Pacman Repository — System Caddyfile
+# Install to: /etc/caddy/Caddyfile
+# Enable via: sudo systemctl enable --now caddy.service
+#
+# Security design:
+# - Strictly binds ONLY to the private WireGuard interface IP (never 0.0.0.0).
+# - Transport encryption is handled by WireGuard; package & DB authenticity is
+#   enforced end-to-end by Pacman GPG signatures (SigLevel = Required DatabaseRequired).
+# - auto_https off prevents any unsolicited public ACME/internet requests.
+{
+	auto_https off
+	admin off
+}
+
+http://10.240.0.2:8088 {
+	bind 10.240.0.2
+	root * /srv/wireloom-repo
+
+	# Always serve fresh repository databases and GPG key metadata without stale caches
+	@mutable path *.db *.db.* *.files *.files.* *.asc *.snippet
+	header @mutable Cache-Control "no-cache, must-revalidate"
+
+	# Immutable versioned packages & detached signatures
+	@packages path *.pkg.tar.zst *.pkg.tar.zst.sig
+	header @packages Cache-Control "public, max-age=31536000, immutable"
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	file_server {
+		browse
+	}
+}

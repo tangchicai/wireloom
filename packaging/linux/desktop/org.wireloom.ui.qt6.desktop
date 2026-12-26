@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=WireLoom (Qt6)
+GenericName=WireGuard Mesh Chat & Voice
+Comment=Private WireGuard-mesh messaging, low-latency Opus voice, and 50Mbps screen sharing (Qt 6 QML Wayland head)
+Exec=env QT_QPA_PLATFORM=wayland wireloom-ui-qt6
+Icon=wireloom
+Terminal=false
+Categories=Network;Chat;InstantMessaging;AudioVideo;
+StartupWMClass=wireloom-ui-qt6
+StartupNotify=true
+Keywords=wireguard;chat;voice;screenshare;p2p;local-first;qt6;

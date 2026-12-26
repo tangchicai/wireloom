@@ -159,7 +159,8 @@ fi
 cat > "${OUT_DIR}/pacman.conf.snippet" <<EOF
 # ==============================================================================
 # WireLoom Private WireGuard-Only Arch Linux Pacman Repository Snippets
-# Serve ${OUT_DIR} over WireGuard-bound HTTP (e.g. caddy / nginx / python -m http.server --bind 10.240.0.2 8088)
+# Served by system Caddy (packaging/arch/web/Caddyfile) or Nginx (packaging/arch/web/nginx-wireloom-repo.conf)
+# bound strictly to the private WireGuard address ${WG_HOST}.
 # ==============================================================================
 #
 # Step 1 (once per Arch client, if signed):
@@ -179,8 +180,8 @@ Server = http://${WG_HOST}/wireloom-v3/\$arch
 # Server = http://${WG_HOST}/wireloom-v2/\$arch
 #
 # Step 3:
-#   sudo pacman -Syu wireloom-core wireloom-ui-iced wireloom-viewer
-#   # Optional GNOME native head: sudo pacman -S wireloom-ui-gtk4
+#   sudo pacman -Syu wireloom-core wireloom-viewer wireloom-ui-iced
+#   # Optional additional desktop heads: wireloom-ui-gtk4 wireloom-ui-gpui wireloom-ui-qt6
 #   systemctl --user enable --now wireloomd.service
 EOF
 

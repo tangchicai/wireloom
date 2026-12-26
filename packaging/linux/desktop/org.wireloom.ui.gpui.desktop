@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=WireLoom (GPUI)
+GenericName=WireGuard Mesh Chat & Voice
+Comment=Private WireGuard-mesh messaging, low-latency Opus voice, and 50Mbps screen sharing (GPUI 0.3 Wayland head)
+Exec=wireloom-ui-gpui
+Icon=wireloom
+Terminal=false
+Categories=Network;Chat;InstantMessaging;AudioVideo;
+StartupWMClass=org.wireloom.gpui
+StartupNotify=true
+Keywords=wireguard;chat;voice;screenshare;p2p;local-first;gpui;
