@@ -48,7 +48,9 @@ void WireLoomBridge::reconnect() {
     hello->add_subscriptions("all");
 
     std::string out;
-    env.SerializeToString(&out);
+    if (!env.SerializeToString(&out)) {
+        return;
+    }
     m_channel.sendRawPayload(QByteArray(out.data(), static_cast<qsizetype>(out.size())));
 }
 
@@ -57,7 +59,9 @@ void WireLoomBridge::sendRequest(const Request& req) {
     env.set_correlation_id(m_nextCorrId++);
     *env.mutable_request() = req;
     std::string out;
-    env.SerializeToString(&out);
+    if (!env.SerializeToString(&out)) {
+        return;
+    }
     m_channel.sendRawPayload(QByteArray(out.data(), static_cast<qsizetype>(out.size())));
 }
 

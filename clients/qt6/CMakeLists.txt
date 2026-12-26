@@ -6,7 +6,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick QuickControls2)
-find_package(Protobuf REQUIRED)
+qt_standard_project_setup(REQUIRES 6.5)
+
+find_package(Protobuf CONFIG QUIET)
+if(NOT Protobuf_FOUND)
+    find_package(Protobuf REQUIRED)
+endif()
+
+if(TARGET protobuf::protoc)
+    set(WIRELOOM_PROTOC "$<TARGET_FILE:protobuf::protoc>")
+else()
+    set(WIRELOOM_PROTOC "${Protobuf_PROTOC_EXECUTABLE}")
+endif()
 
 set(WIRELOOM_PROTO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../proto")
 set(WIRELOOM_PROTO_OUT "${CMAKE_CURRENT_BINARY_DIR}/generated_proto")
@@ -31,7 +42,7 @@ foreach(REL_PROTO ${IPC_PROTOS})
     list(APPEND GENERATED_PROTO_HDRS "${OUT_H}")
     add_custom_command(
         OUTPUT "${OUT_CC}" "${OUT_H}"
-        COMMAND "${Protobuf_PROTOC_EXECUTABLE}"
+        COMMAND "${WIRELOOM_PROTOC}"
             --cpp_out="${WIRELOOM_PROTO_OUT}"
             -I "${WIRELOOM_PROTO_ROOT}"
             "${WIRELOOM_PROTO_ROOT}/${REL_PROTO}"
