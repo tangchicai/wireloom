@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use gpui::{
-    App, Bounds, Context, Entity, KeyBinding, Render, SharedString, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, Entity, KeyBinding, Render, SharedString, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use ime_input::{
@@ -691,14 +691,22 @@ fn main() {
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("WireLoom — GPUI 0.3 Thin Head (M3 Shootout)".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             move |window, cx| {
                 cx.new(|cx| WireLoomGpuiView::new(cmd_tx.clone(), upd_rx.clone(), window, cx))
             },
         );
-        cx.spawn(async move |_| {
-            let _ = opening.await;
+        cx.activate(true);
+        cx.spawn(async move |cx| {
+            if let Err(err) = opening.await {
+                eprintln!("[wireloom-ui-gpui] failed to open window: {err:#}");
+                let _ = cx.update(|cx| cx.quit());
+            }
         })
         .detach();
     });
