@@ -2,9 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
-use iced::widget::{
-    button, column, container, row, rule, scrollable, text, text_editor, text_input,
-};
+use iced::widget::{button, column, container, row, rule, scrollable, text, text_input};
 use iced::{
     Color, Element, Event as IcedEvent, Fill, Length, Size, Subscription, Task, Theme, window,
 };
@@ -12,9 +10,12 @@ use tokio::sync::mpsc;
 use wireloom_crypto::encode_hex;
 use wireloom_daemon::{IpcClient, default_socket_path};
 use wireloom_proto::ipc::v1::{
-    self as ipc, GetStatusRequest, InitClusterRequest, JoinClusterRequest, ListMessagesRequest,
-    ListPeersRequest, NodeRole, Request, ScreenShareActionRequest, SendMessageRequest,
-    VoiceActionRequest, event as ipc_event, request, response,
+    self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteMessageRequest,
+    EditMessageRequest, FetchFileRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
+    ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
+    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, Request,
+    ScreenShareActionRequest, SendMessageRequest, VoiceActionRequest, event as ipc_event, request,
+    response,
 };
 
 #[derive(Debug, Parser)]
@@ -34,7 +35,7 @@ fn main() -> iced::Result {
 
     #[allow(unused_mut)]
     let mut win_settings = window::Settings {
-        size: Size::new(1260.0, 820.0),
+        size: Size::new(1340.0, 860.0),
         ..window::Settings::default()
     };
     #[cfg(target_os = "linux")]
@@ -47,16 +48,28 @@ fn main() -> iced::Result {
         App::update,
         App::view,
     )
-    .title("WireLoom — iced 0.14 Thin Head")
+    .title("WireLoom — iced 0.14")
     .theme(Theme::Dark)
     .subscription(App::subscription)
     .window(win_settings)
     .run()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RightTab {
+    Files,
+    Media,
+    Network,
+}
+
+#[derive(Clone, Debug)]
+struct ChannelView {
+    id: String,
+    name: String,
+}
+
 #[derive(Clone, Debug)]
 struct PeerView {
-    fingerprint: String,
     name: String,
     role: String,
     online: bool,
@@ -66,10 +79,32 @@ struct PeerView {
 
 #[derive(Clone, Debug)]
 struct MessageView {
+    event_id: Vec<u8>,
     short_id: String,
+    channel_id: String,
     sender: String,
     body: String,
     tag: String,
+    is_deleted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct FileView {
+    file_id: Vec<u8>,
+    short_id: String,
+    filename: String,
+    size_label: String,
+    chunks_label: String,
+    replicas: u32,
+}
+
+#[derive(Clone, Debug)]
+struct AdapterView {
+    name: String,
+    kind: String,
+    ip_mtu: String,
+    is_selected: bool,
+    is_proxy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -81,43 +116,111 @@ enum DaemonUpdate {
     Disconnected(String),
     Snapshot {
         node_summary: String,
+        channels: Vec<ChannelView>,
         peers: Vec<PeerView>,
         messages: Vec<MessageView>,
+        files: Vec<FileView>,
+        adapters: Vec<AdapterView>,
     },
     ChatReceived(MessageView),
+    ChunkProgress(String),
+    VoiceState {
+        active: bool,
+        muted: bool,
+    },
+    ScreenState {
+        sharing: bool,
+        watching: bool,
+        codec: String,
+        mtu: u32,
+        zero_copy: bool,
+    },
     Telemetry(String),
     Banner(String),
     InviteGenerated(String),
 }
 
 enum DaemonCmd {
-    Refresh { search_query: String },
-    SendMessage { body: String },
+    Refresh {
+        channel_id: String,
+        search_query: String,
+        refresh_adapters: bool,
+    },
+    CreateChannel {
+        channel_id: String,
+    },
+    SendMessage {
+        channel_id: String,
+        body: String,
+    },
+    EditMessage {
+        event_id: Vec<u8>,
+        new_body: String,
+    },
+    DeleteMessage {
+        event_id: Vec<u8>,
+    },
+    PutFile {
+        channel_id: String,
+        local_path: String,
+    },
+    FetchFile {
+        file_id: Vec<u8>,
+        filename: String,
+    },
     InitCluster,
-    JoinCluster { invite: String },
-    VoiceAction { action: String },
-    ScreenShareAction { action: String },
+    CreateInvite,
+    JoinCluster {
+        invite: String,
+    },
+    ReconnectPeers,
+    VoiceAction {
+        action: String,
+        room_id: String,
+    },
+    ScreenShareAction {
+        action: String,
+        bitrate_mbps: u32,
+        fps: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Daemon(DaemonUpdate),
-    Reconnect,
+    ReconnectIpc,
     Refresh,
+    SelectChannel(String),
+    NewChannelChanged(String),
+    CreateChannel,
     SearchChanged(String),
     SearchSubmit,
     ComposerChanged(String),
     SubmitChat,
+    StartEdit {
+        event_id: Vec<u8>,
+        short_id: String,
+        body: String,
+    },
+    CancelEdit,
+    DeleteChat(Vec<u8>),
     InitCluster,
+    CreateInvite,
     InviteInputChanged(String),
     JoinCluster,
+    ReconnectPeers,
+    SelectTab(RightTab),
+    UploadPathChanged(String),
+    UploadFile,
+    FetchFile {
+        file_id: Vec<u8>,
+        filename: String,
+    },
+    SetBitrate(u32),
+    SetFps(u32),
     VoiceAction(String),
     ScreenShareAction(String),
-    // IME stress lab
-    ImeSingleChanged(String),
-    ImeMultiAction(text_editor::Action),
-    ImeCornerChanged(String),
-    // Runtime window & IME events
+    RefreshAdapters,
     RuntimeEvent(IcedEvent),
 }
 
@@ -129,23 +232,31 @@ struct App {
     node_summary: String,
     scale_factor: f32,
     logical_size: Size,
+    active_channel: String,
+    channels: Vec<ChannelView>,
+    new_channel_input: String,
     peers: Vec<PeerView>,
     messages: Vec<MessageView>,
+    files: Vec<FileView>,
+    adapters: Vec<AdapterView>,
+    right_tab: RightTab,
     search_query: String,
     composer_text: String,
+    editing_target: Option<(Vec<u8>, String)>,
+    upload_path_input: String,
+    chunk_progress: String,
     invite_input: String,
     last_invite: String,
+    voice_active: bool,
+    voice_muted: bool,
+    screen_sharing: bool,
+    screen_watching: bool,
+    screen_info: String,
+    share_bitrate_mbps: u32,
+    share_fps: u32,
     telemetry_summary: String,
     action_banner: String,
-    // Simplified Chinese IME lab state
-    ime_single: String,
-    ime_multi: text_editor::Content,
-    ime_corner: String,
     ime_preedit_active: bool,
-    ime_preedit_text: String,
-    enter_send_count: u32,
-    ime_commit_count: u32,
-    ime_log: Vec<String>,
 }
 
 impl App {
@@ -157,30 +268,37 @@ impl App {
             connection_status: "Connecting to wireloomd...".into(),
             node_summary: "Not connected".into(),
             scale_factor: 1.0,
-            logical_size: Size::new(1260.0, 820.0),
+            logical_size: Size::new(1340.0, 860.0),
+            active_channel: "general".into(),
+            channels: vec![ChannelView {
+                id: "general".into(),
+                name: "general".into(),
+            }],
+            new_channel_input: String::new(),
             peers: Vec::new(),
             messages: Vec::new(),
+            files: Vec::new(),
+            adapters: Vec::new(),
+            right_tab: RightTab::Files,
             search_query: String::new(),
             composer_text: String::new(),
+            editing_target: None,
+            upload_path_input: String::new(),
+            chunk_progress: String::new(),
             invite_input: String::new(),
             last_invite: String::new(),
-            telemetry_summary: "Telemetry: Idle (M4/M5 ready)".into(),
+            voice_active: false,
+            voice_muted: false,
+            screen_sharing: false,
+            screen_watching: false,
+            screen_info: "Idle".into(),
+            share_bitrate_mbps: 50,
+            share_fps: 60,
+            telemetry_summary: "Telemetry: Idle".into(),
             action_banner: String::new(),
-            ime_single: String::new(),
-            ime_multi: text_editor::Content::new(),
-            ime_corner: String::new(),
             ime_preedit_active: false,
-            ime_preedit_text: String::new(),
-            enter_send_count: 0,
-            ime_commit_count: 0,
-            ime_log: Vec::new(),
         };
         (app, Task::none())
-    }
-
-    fn push_ime_log(&mut self, line: String) {
-        self.ime_log.insert(0, line);
-        self.ime_log.truncate(30);
     }
 
     fn send_cmd(&self, cmd: DaemonCmd) {
@@ -189,19 +307,24 @@ impl App {
         }
     }
 
+    fn refresh_now(&self, refresh_adapters: bool) {
+        self.send_cmd(DaemonCmd::Refresh {
+            channel_id: self.active_channel.clone(),
+            search_query: self.search_query.clone(),
+            refresh_adapters,
+        });
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Daemon(upd) => match upd {
                 DaemonUpdate::Connected {
                     daemon_version,
                     cmd_tx,
-                    ..
                 } => {
                     self.connection_status = format!("Connected (v{daemon_version})");
                     self.cmd_tx = Some(cmd_tx);
-                    self.send_cmd(DaemonCmd::Refresh {
-                        search_query: self.search_query.clone(),
-                    });
+                    self.refresh_now(true);
                 }
                 DaemonUpdate::Disconnected(reason) => {
                     self.connection_status = format!("Offline: {reason}");
@@ -209,66 +332,131 @@ impl App {
                 }
                 DaemonUpdate::Snapshot {
                     node_summary,
+                    channels,
                     peers,
                     messages,
+                    files,
+                    adapters,
                 } => {
                     self.node_summary = node_summary;
+                    if !channels.is_empty() {
+                        self.channels = channels;
+                    }
                     self.peers = peers;
                     self.messages = messages;
+                    self.files = files;
+                    self.adapters = adapters;
                 }
                 DaemonUpdate::ChatReceived(m) => {
-                    if self.search_query.trim().is_empty() {
+                    if m.channel_id == self.active_channel && self.search_query.trim().is_empty() {
                         if let Some(existing) =
-                            self.messages.iter_mut().find(|x| x.short_id == m.short_id)
+                            self.messages.iter_mut().find(|x| x.event_id == m.event_id)
                         {
                             *existing = m;
                         } else {
                             self.messages.push(m);
                         }
-                    } else {
-                        self.send_cmd(DaemonCmd::Refresh {
-                            search_query: self.search_query.clone(),
-                        });
+                    } else if m.channel_id == self.active_channel {
+                        self.refresh_now(false);
                     }
+                }
+                DaemonUpdate::ChunkProgress(p) => self.chunk_progress = p,
+                DaemonUpdate::VoiceState { active, muted } => {
+                    self.voice_active = active;
+                    self.voice_muted = muted;
+                }
+                DaemonUpdate::ScreenState {
+                    sharing,
+                    watching,
+                    codec,
+                    mtu,
+                    zero_copy,
+                } => {
+                    self.screen_sharing = sharing;
+                    self.screen_watching = watching;
+                    self.screen_info = format!(
+                        "{} | {} | MTU {} | ZC:{}",
+                        if sharing {
+                            "SHARING"
+                        } else if watching {
+                            "WATCHING"
+                        } else {
+                            "IDLE"
+                        },
+                        codec,
+                        mtu,
+                        if zero_copy { "ON" } else { "OFF" }
+                    );
                 }
                 DaemonUpdate::Telemetry(t) => self.telemetry_summary = t,
                 DaemonUpdate::Banner(b) => self.action_banner = b,
                 DaemonUpdate::InviteGenerated(inv) => {
                     self.last_invite = inv;
-                    self.send_cmd(DaemonCmd::Refresh {
-                        search_query: self.search_query.clone(),
-                    });
+                    self.refresh_now(false);
                 }
             },
-            Message::Reconnect => {
+            Message::ReconnectIpc => {
                 self.conn_epoch = self.conn_epoch.wrapping_add(1);
                 self.connection_status = "Reconnecting...".into();
                 self.cmd_tx = None;
             }
-            Message::Refresh | Message::SearchSubmit => {
-                self.send_cmd(DaemonCmd::Refresh {
-                    search_query: self.search_query.clone(),
-                });
+            Message::Refresh | Message::SearchSubmit => self.refresh_now(false),
+            Message::RefreshAdapters => self.refresh_now(true),
+            Message::SelectChannel(ch) => {
+                self.active_channel = ch;
+                self.editing_target = None;
+                self.refresh_now(false);
+            }
+            Message::NewChannelChanged(s) => self.new_channel_input = s,
+            Message::CreateChannel => {
+                let raw = self.new_channel_input.trim().trim_start_matches('#');
+                if !raw.is_empty() {
+                    let id = raw.to_ascii_lowercase().replace(' ', "-");
+                    self.active_channel = id.clone();
+                    self.new_channel_input.clear();
+                    self.send_cmd(DaemonCmd::CreateChannel { channel_id: id });
+                }
             }
             Message::SearchChanged(q) => self.search_query = q,
             Message::ComposerChanged(s) => self.composer_text = s,
             Message::SubmitChat => {
-                // Guard against premature Enter submit during active IME preedit composition!
                 if self.ime_preedit_active {
-                    self.push_ime_log("BLOCKED premature Enter during IME preedit".into());
                     return Task::none();
                 }
                 let trimmed = self.composer_text.trim().to_string();
-                if !trimmed.is_empty() {
-                    self.send_cmd(DaemonCmd::SendMessage {
-                        body: trimmed.clone(),
-                    });
-                    self.composer_text.clear();
-                    self.enter_send_count += 1;
-                    self.push_ime_log(format!("SEND #{}: \"{}\"", self.enter_send_count, trimmed));
+                if trimmed.is_empty() {
+                    return Task::none();
                 }
+                if let Some((target_id, _)) = self.editing_target.take() {
+                    self.send_cmd(DaemonCmd::EditMessage {
+                        event_id: target_id,
+                        new_body: trimmed,
+                    });
+                } else {
+                    self.send_cmd(DaemonCmd::SendMessage {
+                        channel_id: self.active_channel.clone(),
+                        body: trimmed,
+                    });
+                }
+                self.composer_text.clear();
+            }
+            Message::StartEdit {
+                event_id,
+                short_id,
+                body,
+            } => {
+                self.editing_target = Some((event_id, short_id));
+                self.composer_text = body;
+            }
+            Message::CancelEdit => {
+                self.editing_target = None;
+                self.composer_text.clear();
+            }
+            Message::DeleteChat(event_id) => {
+                self.send_cmd(DaemonCmd::DeleteMessage { event_id });
             }
             Message::InitCluster => self.send_cmd(DaemonCmd::InitCluster),
+            Message::CreateInvite => self.send_cmd(DaemonCmd::CreateInvite),
             Message::InviteInputChanged(v) => self.invite_input = v,
             Message::JoinCluster => {
                 let code = self.invite_input.trim().to_string();
@@ -277,28 +465,49 @@ impl App {
                     self.invite_input.clear();
                 }
             }
-            Message::VoiceAction(action) => self.send_cmd(DaemonCmd::VoiceAction { action }),
-            Message::ScreenShareAction(action) => {
-                self.send_cmd(DaemonCmd::ScreenShareAction { action })
+            Message::ReconnectPeers => self.send_cmd(DaemonCmd::ReconnectPeers),
+            Message::SelectTab(tab) => {
+                self.right_tab = tab;
+                if tab == RightTab::Network {
+                    self.refresh_now(true);
+                } else {
+                    self.refresh_now(false);
+                }
             }
-            Message::ImeSingleChanged(s) => self.ime_single = s,
-            Message::ImeMultiAction(action) => self.ime_multi.perform(action),
-            Message::ImeCornerChanged(s) => self.ime_corner = s,
+            Message::UploadPathChanged(p) => self.upload_path_input = p,
+            Message::UploadFile => {
+                let path = self.upload_path_input.trim().trim_matches('"').to_string();
+                if !path.is_empty() {
+                    self.send_cmd(DaemonCmd::PutFile {
+                        channel_id: self.active_channel.clone(),
+                        local_path: path,
+                    });
+                    self.upload_path_input.clear();
+                }
+            }
+            Message::FetchFile { file_id, filename } => {
+                self.send_cmd(DaemonCmd::FetchFile { file_id, filename });
+            }
+            Message::SetBitrate(mbps) => self.share_bitrate_mbps = mbps,
+            Message::SetFps(fps) => self.share_fps = fps,
+            Message::VoiceAction(action) => self.send_cmd(DaemonCmd::VoiceAction {
+                action,
+                room_id: self.active_channel.clone(),
+            }),
+            Message::ScreenShareAction(action) => self.send_cmd(DaemonCmd::ScreenShareAction {
+                action,
+                bitrate_mbps: self.share_bitrate_mbps,
+                fps: self.share_fps,
+            }),
             Message::RuntimeEvent(ev) => match ev {
                 IcedEvent::Window(window::Event::Resized(sz)) => self.logical_size = sz,
                 IcedEvent::Window(window::Event::Rescaled(scale)) => self.scale_factor = scale,
                 IcedEvent::InputMethod(ime) => {
                     let dbg = format!("{ime:?}");
                     if dbg.starts_with("Preedit(") {
-                        let empty = dbg.contains("Preedit(\"\"");
-                        self.ime_preedit_active = !empty;
-                        self.ime_preedit_text = dbg.clone();
-                        self.push_ime_log(format!("IME {dbg}"));
+                        self.ime_preedit_active = !dbg.contains("Preedit(\"\"");
                     } else if dbg.starts_with("Commit(") {
                         self.ime_preedit_active = false;
-                        self.ime_preedit_text.clear();
-                        self.ime_commit_count += 1;
-                        self.push_ime_log(format!("IME {dbg}"));
                     }
                 }
                 _ => {}
@@ -318,23 +527,8 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let platform = if cfg!(target_os = "linux") {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                "Linux Wayland"
-            } else {
-                "Linux X11"
-            }
-        } else if cfg!(windows) {
-            "Windows Win32"
-        } else {
-            "Desktop"
-        };
         let phys_w = (self.logical_size.width * self.scale_factor).round() as u32;
         let phys_h = (self.logical_size.height * self.scale_factor).round() as u32;
-        let scale_diag = format!(
-            "iced 0.14 (crisp) | {platform} | Scale {:.2}x | Logical {:.0}x{:.0} -> Physical {}x{} px",
-            self.scale_factor, self.logical_size.width, self.logical_size.height, phys_w, phys_h
-        );
 
         let top_bar = container(
             column![
@@ -344,24 +538,37 @@ impl App {
                         .color(Color::from_rgb(0.22, 0.74, 0.97)),
                     text(&self.node_summary).size(13),
                     iced::widget::space::horizontal(),
-                    button("Reconnect").on_press(Message::Reconnect),
+                    text(format!(
+                        "iced 0.14 | {:.2}x ({}x{})",
+                        self.scale_factor, phys_w, phys_h
+                    ))
+                    .size(11)
+                    .color(Color::from_rgb(0.60, 0.72, 0.85)),
+                    button("Reconnect").on_press(Message::ReconnectIpc),
                     button("Refresh").on_press(Message::Refresh),
                 ]
                 .spacing(10),
-                row![
-                    text(scale_diag)
-                        .size(12)
-                        .color(Color::from_rgb(0.65, 0.95, 0.99)),
-                    iced::widget::space::horizontal(),
-                    text("清晰度基准 12px/14px 超高清投屏 1408 MTU — 1px 细线零模糊检测").size(12),
-                ],
                 rule::horizontal(1),
             ]
             .spacing(4),
         )
         .padding(8);
 
-        // Left: Online Peers
+        // Left Pane: Channels + Online Peers + Cluster Invites
+        let mut ch_list = column![].spacing(4);
+        for ch in &self.channels {
+            let label = if ch.id == self.active_channel {
+                format!("▸ #{}", ch.name)
+            } else {
+                format!("  #{}", ch.name)
+            };
+            ch_list = ch_list.push(
+                button(text(label).size(13))
+                    .width(Fill)
+                    .on_press(Message::SelectChannel(ch.id.clone())),
+            );
+        }
+
         let mut peer_list = column![].spacing(6);
         for p in &self.peers {
             let dot = if p.online { "●" } else { "○" };
@@ -375,11 +582,8 @@ impl App {
                     row![
                         text(dot).color(dot_col),
                         text(&p.name).size(13),
-                        text(&p.fingerprint)
-                            .size(10)
-                            .color(Color::from_rgb(0.55, 0.62, 0.72)),
                         text(&p.role)
-                            .size(11)
+                            .size(10)
                             .color(Color::from_rgb(0.58, 0.77, 0.99)),
                     ]
                     .spacing(6),
@@ -396,121 +600,351 @@ impl App {
 
         let left_pane = container(
             column![
-                text("Online Peers (WireGuard / PEX)").size(14),
+                text("Channels").size(14),
+                scrollable(ch_list).height(Length::Fixed(130.0)),
+                row![
+                    text_input("new-channel", &self.new_channel_input)
+                        .on_input(Message::NewChannelChanged)
+                        .on_submit(Message::CreateChannel)
+                        .size(12),
+                    button("+").on_press(Message::CreateChannel),
+                ]
+                .spacing(4),
+                rule::horizontal(1),
+                row![
+                    text("Peers (WireGuard / PEX)").size(14),
+                    iced::widget::space::horizontal(),
+                    button(text("Dial").size(11)).on_press(Message::ReconnectPeers),
+                ]
+                .spacing(4),
                 scrollable(peer_list).height(Fill),
-                button("Init Cluster & Generate Invite")
-                    .width(Fill)
-                    .on_press(Message::InitCluster),
-                text_input("Generated wl1:... invite", &self.last_invite).size(11),
+                rule::horizontal(1),
+                row![
+                    button(text("Init Cluster").size(12))
+                        .width(Fill)
+                        .on_press(Message::InitCluster),
+                    button(text("New Invite").size(12))
+                        .width(Fill)
+                        .on_press(Message::CreateInvite),
+                ]
+                .spacing(6),
+                text_input("wl1:... invite code", &self.last_invite).size(11),
                 row![
                     text_input("Paste wl1:... invite", &self.invite_input)
                         .on_input(Message::InviteInputChanged)
+                        .on_submit(Message::JoinCluster)
                         .size(11),
                     button("Join").on_press(Message::JoinCluster),
                 ]
                 .spacing(6),
             ]
-            .spacing(8),
+            .spacing(6),
         )
-        .width(Length::Fixed(275.0))
+        .width(Length::Fixed(280.0))
         .padding(8);
 
-        // Center: Chat + FTS5 Search + Composer
+        // Center Pane: OpLog Chat + FTS5 Search + Edit/Delete + Composer
         let mut msg_list = column![].spacing(6);
         for m in &self.messages {
-            msg_list = msg_list.push(
-                column![
-                    row![
-                        text(&m.sender)
-                            .size(13)
-                            .color(Color::from_rgb(0.38, 0.65, 0.98)),
-                        text(&m.tag)
-                            .size(11)
-                            .color(Color::from_rgb(0.98, 0.75, 0.14)),
-                    ]
-                    .spacing(8),
-                    text(&m.body).size(14),
+            let mut header = row![
+                text(&m.sender)
+                    .size(13)
+                    .color(Color::from_rgb(0.38, 0.65, 0.98)),
+                text(&m.tag)
+                    .size(11)
+                    .color(Color::from_rgb(0.98, 0.75, 0.14)),
+                iced::widget::space::horizontal(),
+            ]
+            .spacing(6);
+            if !m.is_deleted {
+                header = header
+                    .push(button(text("Edit").size(10)).on_press(Message::StartEdit {
+                        event_id: m.event_id.clone(),
+                        short_id: m.short_id.clone(),
+                        body: m.body.clone(),
+                    }))
+                    .push(
+                        button(text("Del").size(10))
+                            .on_press(Message::DeleteChat(m.event_id.clone())),
+                    );
+            }
+            msg_list = msg_list.push(column![header, text(&m.body).size(14)].spacing(2));
+        }
+
+        let mut center_col = column![
+            row![
+                text(format!("#{} — Local-First OpLog Chat", self.active_channel)).size(14),
+                iced::widget::space::horizontal(),
+                text_input("CJK FTS5 搜索...", &self.search_query)
+                    .on_input(Message::SearchChanged)
+                    .on_submit(Message::SearchSubmit)
+                    .width(Length::Fixed(210.0)),
+                button("Search").on_press(Message::SearchSubmit),
+            ]
+            .spacing(6),
+            scrollable(msg_list).height(Fill),
+        ]
+        .spacing(8);
+
+        if let Some((_, short_id)) = &self.editing_target {
+            center_col = center_col.push(
+                row![
+                    text(format!("Editing message {short_id}"))
+                        .size(12)
+                        .color(Color::from_rgb(0.98, 0.75, 0.14)),
+                    iced::widget::space::horizontal(),
+                    button(text("Cancel Edit").size(11)).on_press(Message::CancelEdit),
                 ]
-                .spacing(2),
+                .spacing(6),
             );
         }
 
-        let center_pane = container(
-            column![
-                row![
-                    text("#general — Local-First OpLog Chat").size(14),
-                    iced::widget::space::horizontal(),
-                    text_input("CJK FTS5 搜索 (如: 投屏)", &self.search_query)
-                        .on_input(Message::SearchChanged)
-                        .on_submit(Message::SearchSubmit)
-                        .width(Length::Fixed(210.0)),
-                    button("Search").on_press(Message::SearchSubmit),
-                ]
-                .spacing(6),
-                scrollable(msg_list).height(Fill),
-                row![
-                    text_input(
-                        "输入中文拼音: Enter 发送 (拼音组合态自动拦截防误发)",
-                        &self.composer_text
-                    )
-                    .on_input(Message::ComposerChanged)
-                    .on_submit(Message::SubmitChat),
-                    button("Send").on_press(Message::SubmitChat),
-                ]
-                .spacing(6),
-            ]
-            .spacing(8),
-        )
-        .width(Fill)
-        .padding(8);
-
-        // Right: Simplified Chinese IME Stress Lab
-        let mut log_col = column![].spacing(2);
-        for line in &self.ime_log {
-            log_col = log_col.push(text(line).size(11));
-        }
-
-        let preedit_badge = if self.ime_preedit_active {
-            format!("Preedit ACTIVE: {}", self.ime_preedit_text)
+        let submit_label = if self.editing_target.is_some() {
+            "Save"
         } else {
-            "Preedit: idle".to_string()
+            "Send"
         };
-
-        let right_pane = container(
-            column![
-                text("简中输入法专项压测 (Fcitx5 / IBus)").size(14),
-                text("1. 单行拼音 Preedit & 候选框跟随:").size(12),
-                text_input("在此连续输入中文拼音并退格/选词...", &self.ime_single)
-                    .on_input(Message::ImeSingleChanged),
-                text("2. 多行编辑 & 150% 缩放光标锚点:").size(12),
-                text_editor(&self.ime_multi)
-                    .on_action(Message::ImeMultiAction)
-                    .height(Length::Fixed(95.0)),
-                text(format!(
-                    "Send: {} | Commit: {} | {}",
-                    self.enter_send_count, self.ime_commit_count, preedit_badge
-                ))
-                .size(11)
-                .color(Color::from_rgb(0.65, 0.95, 0.99)),
-                scrollable(log_col).height(Fill),
-                text("3. 窗口右下边缘候选框防漂移:").size(12),
-                text_input("验证候选框贴紧右下角光标...", &self.ime_corner)
-                    .on_input(Message::ImeCornerChanged),
+        center_col = center_col.push(
+            row![
+                text_input(
+                    "输入消息（Enter 发送，拼音组合态自动拦截防误发）...",
+                    &self.composer_text
+                )
+                .on_input(Message::ComposerChanged)
+                .on_submit(Message::SubmitChat),
+                button(submit_label).on_press(Message::SubmitChat),
             ]
             .spacing(6),
-        )
-        .width(Length::Fixed(335.0))
-        .padding(8);
+        );
 
-        // Bottom Voice / 50Mbps Screen Share Bar
+        let center_pane = container(center_col).width(Fill).padding(8);
+
+        // Right Pane: Production 3-Tab Utility Panel (Files / Media / Network)
+        let tab_bar = row![
+            button(
+                text(if self.right_tab == RightTab::Files {
+                    "[Files]"
+                } else {
+                    "Files"
+                })
+                .size(12)
+            )
+            .width(Fill)
+            .on_press(Message::SelectTab(RightTab::Files)),
+            button(
+                text(if self.right_tab == RightTab::Media {
+                    "[Media]"
+                } else {
+                    "Media"
+                })
+                .size(12)
+            )
+            .width(Fill)
+            .on_press(Message::SelectTab(RightTab::Media)),
+            button(
+                text(if self.right_tab == RightTab::Network {
+                    "[Network]"
+                } else {
+                    "Network"
+                })
+                .size(12)
+            )
+            .width(Fill)
+            .on_press(Message::SelectTab(RightTab::Network)),
+        ]
+        .spacing(4);
+
+        let right_body: Element<'_, Message> = match self.right_tab {
+            RightTab::Files => {
+                let mut file_col = column![].spacing(6);
+                for f in &self.files {
+                    file_col = file_col.push(
+                        column![
+                            row![
+                                text(&f.filename).size(13),
+                                iced::widget::space::horizontal(),
+                                button(text("Fetch").size(11)).on_press(Message::FetchFile {
+                                    file_id: f.file_id.clone(),
+                                    filename: f.filename.clone(),
+                                }),
+                            ]
+                            .spacing(4),
+                            text(format!(
+                                "{} | {} | {} | RF={} replicas",
+                                f.short_id, f.size_label, f.chunks_label, f.replicas
+                            ))
+                            .size(11)
+                            .color(Color::from_rgb(0.65, 0.72, 0.80)),
+                        ]
+                        .spacing(2),
+                    );
+                }
+                if self.files.is_empty() {
+                    file_col = file_col.push(
+                        text("No files yet. Paste a local file path above to chunk & share.")
+                            .size(12)
+                            .color(Color::from_rgb(0.55, 0.62, 0.72)),
+                    );
+                }
+                column![
+                    text("Mini ChunkStore (BLAKE3 / RF=2)").size(14),
+                    row![
+                        text_input("Local file path to upload...", &self.upload_path_input)
+                            .on_input(Message::UploadPathChanged)
+                            .on_submit(Message::UploadFile)
+                            .size(12),
+                        button("Upload").on_press(Message::UploadFile),
+                    ]
+                    .spacing(4),
+                    text(&self.chunk_progress)
+                        .size(11)
+                        .color(Color::from_rgb(0.53, 0.94, 0.67)),
+                    scrollable(file_col).height(Fill),
+                ]
+                .spacing(6)
+                .into()
+            }
+            RightTab::Media => {
+                let br_row = row![
+                    text("Bitrate:").size(12),
+                    button(text(if self.share_bitrate_mbps == 10 { "[10M]" } else { "10M" }).size(11))
+                        .on_press(Message::SetBitrate(10)),
+                    button(text(if self.share_bitrate_mbps == 25 { "[25M]" } else { "25M" }).size(11))
+                        .on_press(Message::SetBitrate(25)),
+                    button(text(if self.share_bitrate_mbps == 50 { "[50M]" } else { "50M" }).size(11))
+                        .on_press(Message::SetBitrate(50)),
+                    button(text(if self.share_bitrate_mbps == 80 { "[80M]" } else { "80M" }).size(11))
+                        .on_press(Message::SetBitrate(80)),
+                ]
+                .spacing(4);
+
+                let fps_row = row![
+                    text("FPS:").size(12),
+                    button(text(if self.share_fps == 60 { "[60fps]" } else { "60fps" }).size(11))
+                        .on_press(Message::SetFps(60)),
+                    button(text(if self.share_fps == 120 { "[120fps]" } else { "120fps" }).size(11))
+                        .on_press(Message::SetFps(120)),
+                ]
+                .spacing(6);
+
+                column![
+                    text("Opus Voice (P0 DSCP EF)").size(14),
+                    text(format!(
+                        "State: {} | Mic: {}",
+                        if self.voice_active { "IN ROOM" } else { "OFF" },
+                        if self.voice_muted { "MUTED" } else { "LIVE" }
+                    ))
+                    .size(12)
+                    .color(Color::from_rgb(0.53, 0.94, 0.67)),
+                    row![
+                        button(if self.voice_active {
+                            "Leave Voice"
+                        } else {
+                            "Join Voice"
+                        })
+                        .width(Fill)
+                        .on_press(Message::VoiceAction("toggle_join".into())),
+                        button(if self.voice_muted { "Unmute" } else { "Mute" })
+                            .width(Fill)
+                            .on_press(Message::VoiceAction("toggle_mute".into())),
+                    ]
+                    .spacing(6),
+                    rule::horizontal(1),
+                    text("50Mbps Screen Share (1408 MTU + RS-FEC)").size(14),
+                    text(&self.screen_info)
+                        .size(12)
+                        .color(Color::from_rgb(0.65, 0.95, 0.99)),
+                    br_row,
+                    fps_row,
+                    button(if self.screen_sharing {
+                        "Stop Screen Share"
+                    } else {
+                        "Start Screen Share"
+                    })
+                    .width(Fill)
+                    .on_press(Message::ScreenShareAction("toggle_share".into())),
+                    row![
+                        button("Watch (Viewer)")
+                            .width(Fill)
+                            .on_press(Message::ScreenShareAction("watch".into())),
+                        button("Request PLI")
+                            .width(Fill)
+                            .on_press(Message::ScreenShareAction("pli".into())),
+                    ]
+                    .spacing(6),
+                    rule::horizontal(1),
+                    text(&self.telemetry_summary)
+                        .size(12)
+                        .color(Color::from_rgb(0.53, 0.94, 0.67)),
+                ]
+                .spacing(8)
+                .into()
+            }
+            RightTab::Network => {
+                let mut ad_col = column![].spacing(6);
+                for a in &self.adapters {
+                    let badge_col = if a.is_selected {
+                        Color::from_rgb(0.13, 0.77, 0.37)
+                    } else if a.is_proxy {
+                        Color::from_rgb(0.97, 0.44, 0.44)
+                    } else {
+                        Color::from_rgb(0.65, 0.72, 0.80)
+                    };
+                    ad_col = ad_col.push(
+                        column![
+                            row![
+                                text(&a.name).size(13),
+                                iced::widget::space::horizontal(),
+                                text(&a.kind).size(11).color(badge_col),
+                            ]
+                            .spacing(4),
+                            text(&a.ip_mtu)
+                                .size(11)
+                                .color(Color::from_rgb(0.58, 0.66, 0.76)),
+                        ]
+                        .spacing(2),
+                    );
+                }
+                column![
+                    text("WireGuard & Adapter Classifier").size(14),
+                    row![
+                        button("Refresh Adapters")
+                            .width(Fill)
+                            .on_press(Message::RefreshAdapters),
+                        button("Reconnect Peers")
+                            .width(Fill)
+                            .on_press(Message::ReconnectPeers),
+                    ]
+                    .spacing(6),
+                    scrollable(ad_col).height(Fill),
+                ]
+                .spacing(6)
+                .into()
+            }
+        };
+
+        let right_pane = container(column![tab_bar, rule::horizontal(1), right_body].spacing(8))
+            .width(Length::Fixed(345.0))
+            .padding(8);
+
+        // Bottom Stateful Media & Telemetry Bar
         let bottom_bar = container(
             row![
-                button("Join / Leave Voice").on_press(Message::VoiceAction("toggle_join".into())),
-                button("Mute / Unmute").on_press(Message::VoiceAction("toggle_mute".into())),
-                button("Start / Stop 50Mbps Share")
-                    .on_press(Message::ScreenShareAction("toggle_share".into())),
-                button("Watch Remote (Viewer)")
-                    .on_press(Message::ScreenShareAction("watch".into())),
+                button(if self.voice_active {
+                    "● Leave Voice"
+                } else {
+                    "Join Voice"
+                })
+                .on_press(Message::VoiceAction("toggle_join".into())),
+                button(if self.voice_muted { "🔇 Unmute" } else { "Mute" })
+                    .on_press(Message::VoiceAction("toggle_mute".into())),
+                button(if self.screen_sharing {
+                    "■ Stop Share"
+                } else {
+                    "Start Share"
+                })
+                .on_press(Message::ScreenShareAction("toggle_share".into())),
+                button("Watch (Viewer)").on_press(Message::ScreenShareAction("watch".into())),
                 iced::widget::space::horizontal(),
                 text(&self.telemetry_summary)
                     .size(12)
@@ -565,6 +999,7 @@ fn daemon_worker_stream(
             let mut events_rx = client.take_event_receiver();
             let client = Arc::new(client);
             let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<DaemonCmd>();
+            let mut current_channel = "general".to_string();
 
             let _ = output
                 .send(DaemonUpdate::Connected {
@@ -577,22 +1012,113 @@ fn daemon_worker_stream(
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
-                            DaemonCmd::Refresh { search_query } => {
-                                if let Some(snap) = fetch_snapshot(&client, &search_query).await {
+                            DaemonCmd::Refresh { channel_id, search_query, refresh_adapters } => {
+                                current_channel = channel_id.clone();
+                                if let Some(snap) = fetch_snapshot(&client, &channel_id, &search_query, refresh_adapters).await {
                                     let _ = output.send(snap).await;
                                 }
                             }
-                            DaemonCmd::SendMessage { body } => {
-                                let res = client.request(Request {
+                            DaemonCmd::CreateChannel { channel_id } => {
+                                current_channel = channel_id.clone();
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::CreateChannel(CreateChannelRequest {
+                                        channel_id: channel_id.clone(),
+                                        name: channel_id.clone(),
+                                        topic: String::new(),
+                                    })),
+                                }).await {
+                                    if r.ok {
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Channel #{channel_id} ready"))).await;
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
+                            DaemonCmd::SendMessage { channel_id, body } => {
+                                if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::SendMessage(SendMessageRequest {
-                                        channel_id: "general".into(),
+                                        channel_id,
                                         body_text: body,
                                         attachment_file_id: vec![],
                                     })),
-                                }).await;
-                                if let Ok(r) = res && !r.ok {
+                                }).await && !r.ok {
                                     let msg = r.error.map(|e| e.message).unwrap_or_default();
                                     let _ = output.send(DaemonUpdate::Banner(format!("Send failed: {msg}"))).await;
+                                }
+                            }
+                            DaemonCmd::EditMessage { event_id, new_body } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::EditMessage(EditMessageRequest {
+                                        target_event_id: event_id,
+                                        new_body_text: new_body,
+                                    })),
+                                }).await {
+                                    if !r.ok {
+                                        let msg = r.error.map(|e| e.message).unwrap_or_default();
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Edit failed: {msg}"))).await;
+                                    } else if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
+                            DaemonCmd::DeleteMessage { event_id } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::DeleteMessage(DeleteMessageRequest {
+                                        target_event_id: event_id,
+                                    })),
+                                }).await {
+                                    if !r.ok {
+                                        let msg = r.error.map(|e| e.message).unwrap_or_default();
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Delete failed: {msg}"))).await;
+                                    } else if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
+                            DaemonCmd::PutFile { channel_id, local_path } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::PutFile(PutFileRequest {
+                                        local_path,
+                                        channel_id: channel_id.clone(),
+                                        mime_type: String::new(),
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::PutFile(pf)) = r.payload {
+                                        let fname = pf.manifest.map(|m| m.filename).unwrap_or_else(|| "file".into());
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Uploaded {fname} to ChunkStore"))).await;
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Upload failed: {}", err.message))).await;
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
+                            DaemonCmd::FetchFile { file_id, filename } => {
+                                let export_dir = default_export_dir();
+                                let _ = std::fs::create_dir_all(&export_dir);
+                                let export_path = export_dir.join(&filename).to_string_lossy().to_string();
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::FetchFile(FetchFileRequest {
+                                        file_id,
+                                        export_path: export_path.clone(),
+                                        pin: true,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::FetchFile(ff)) = r.payload {
+                                        let out = if ff.exported_path.is_empty() { export_path } else { ff.exported_path };
+                                        let _ = output.send(DaemonUpdate::Banner(format!(
+                                            "Fetched {} chunks -> {}", ff.chunks_fetched, out
+                                        ))).await;
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Fetch failed: {}", err.message))).await;
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
                                 }
                             }
                             DaemonCmd::InitCluster => {
@@ -614,6 +1140,21 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
+                            DaemonCmd::CreateInvite => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::CreateInvite(CreateInviteRequest {
+                                        ttl_seconds: 0,
+                                        override_endpoints: vec![],
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::CreateInvite(ci)) = r.payload {
+                                        let _ = output.send(DaemonUpdate::InviteGenerated(ci.invite_code)).await;
+                                        let _ = output.send(DaemonUpdate::Banner("Generated new wl1: invite".into())).await;
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                }
+                            }
                             DaemonCmd::JoinCluster { invite } => {
                                 let host = std::env::var("COMPUTERNAME")
                                     .or_else(|_| std::env::var("HOSTNAME"))
@@ -628,73 +1169,73 @@ fn daemon_worker_stream(
                                 }).await {
                                     if r.ok && let Some(response::Payload::JoinCluster(jc)) = r.payload {
                                         let _ = output.send(DaemonUpdate::Banner(format!("Joined {}", jc.cluster_id_hex))).await;
+                                        if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                            let _ = output.send(snap).await;
+                                        }
                                     } else if let Some(err) = r.error {
                                         let _ = output.send(DaemonUpdate::Banner(err.message)).await;
                                     }
                                 }
                             }
-                            DaemonCmd::VoiceAction { action } => {
+                            DaemonCmd::ReconnectPeers => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::ReconnectPeers(ReconnectPeersRequest {})),
+                                }).await
+                                    && r.ok
+                                    && let Some(response::Payload::ReconnectPeers(rp)) = r.payload
+                                {
+                                    let _ = output.send(DaemonUpdate::Banner(format!("Dialed {} peers", rp.triggered_peers))).await;
+                                }
+                            }
+                            DaemonCmd::VoiceAction { action, room_id } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
                                         action: action.clone(),
-                                        room_id: "general".into(),
+                                        room_id,
                                     })),
                                 }).await {
-                                    let msg = if r.ok {
-                                        match r.payload {
-                                            Some(response::Payload::VoiceAction(v)) => format!(
-                                                "Voice: {} | {}",
-                                                if v.active { "ACTIVE" } else { "OFF" },
-                                                if v.muted { "MUTED" } else { "LIVE" }
-                                            ),
-                                            _ => format!("Voice {action}: OK"),
-                                        }
-                                    } else {
-                                        let e = r.error.unwrap_or_default();
-                                        format!("Voice [{}]: {}", e.code, e.message)
-                                    };
-                                    let _ = output.send(DaemonUpdate::Banner(msg)).await;
+                                    if r.ok && let Some(response::Payload::VoiceAction(v)) = r.payload {
+                                        let _ = output.send(DaemonUpdate::VoiceState { active: v.active, muted: v.muted }).await;
+                                        let _ = output.send(DaemonUpdate::Banner(format!(
+                                            "Voice: {} | {}",
+                                            if v.active { "ACTIVE" } else { "OFF" },
+                                            if v.muted { "MUTED" } else { "LIVE" }
+                                        ))).await;
+                                    } else if let Some(e) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Voice [{}]: {}", e.code, e.message))).await;
+                                    }
                                 }
                             }
-                            DaemonCmd::ScreenShareAction { action } => {
+                            DaemonCmd::ScreenShareAction { action, bitrate_mbps, fps } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::ScreenShareAction(ScreenShareActionRequest {
                                         action: action.clone(),
                                         target_node_id: vec![],
-                                        target_bitrate_mbps: 50,
-                                        target_fps: 60,
+                                        target_bitrate_mbps: bitrate_mbps,
+                                        target_fps: fps,
                                         mtu_override: 0,
                                     })),
                                 }).await {
-                                    let msg = if r.ok {
-                                        match r.payload {
-                                            Some(response::Payload::ScreenShareAction(s)) => {
-                                                let mut viewer_note = "";
-                                                if action == "watch" && try_spawn_viewer(&sock) {
-                                                    viewer_note = " (Viewer launched)";
-                                                }
-                                                format!(
-                                                    "Screen: {}{} | MTU {} | {} | ZC:{}",
-                                                    if s.sharing {
-                                                        "SHARING"
-                                                    } else if s.watching {
-                                                        "WATCHING"
-                                                    } else {
-                                                        "IDLE"
-                                                    },
-                                                    viewer_note,
-                                                    s.negotiated_mtu,
-                                                    s.codec,
-                                                    if s.zero_copy_active { "ON" } else { "OFF" }
-                                                )
-                                            }
-                                            _ => format!("ScreenShare {action}: OK"),
+                                    if r.ok && let Some(response::Payload::ScreenShareAction(s)) = r.payload {
+                                        let mut viewer_note = "";
+                                        if action == "watch" && try_spawn_viewer(&sock) {
+                                            viewer_note = " (Viewer launched)";
                                         }
-                                    } else {
-                                        let e = r.error.unwrap_or_default();
-                                        format!("ScreenShare [{}]: {}", e.code, e.message)
-                                    };
-                                    let _ = output.send(DaemonUpdate::Banner(msg)).await;
+                                        let _ = output.send(DaemonUpdate::ScreenState {
+                                            sharing: s.sharing,
+                                            watching: s.watching,
+                                            codec: s.codec.clone(),
+                                            mtu: s.negotiated_mtu,
+                                            zero_copy: s.zero_copy_active,
+                                        }).await;
+                                        let _ = output.send(DaemonUpdate::Banner(format!(
+                                            "Screen: {}{} | {}Mbps@{}fps | MTU {} | {}",
+                                            if s.sharing { "SHARING" } else if s.watching { "WATCHING" } else { "IDLE" },
+                                            viewer_note, bitrate_mbps, fps, s.negotiated_mtu, s.codec
+                                        ))).await;
+                                    } else if let Some(e) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Screen [{}]: {}", e.code, e.message))).await;
+                                    }
                                 }
                             }
                         }
@@ -712,8 +1253,9 @@ fn daemon_worker_stream(
                         match ev.payload {
                             Some(ipc_event::Payload::PeerPresenceChanged(_))
                             | Some(ipc_event::Payload::PeerBookUpdated(_))
-                            | Some(ipc_event::Payload::ClusterStateChanged(_)) => {
-                                if let Some(snap) = fetch_snapshot(&client, "").await {
+                            | Some(ipc_event::Payload::ClusterStateChanged(_))
+                            | Some(ipc_event::Payload::AdaptersChanged(_)) => {
+                                if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                     let _ = output.send(snap).await;
                                 }
                             }
@@ -721,6 +1263,14 @@ fn daemon_worker_stream(
                                 if let Some(m) = c.message {
                                     let _ = output.send(DaemonUpdate::ChatReceived(to_msg_view(&m))).await;
                                 }
+                            }
+                            Some(ipc_event::Payload::ChunkTransferProgress(p)) => {
+                                let fid = encode_hex(&p.file_id);
+                                let short = &fid[..fid.len().min(8)];
+                                let _ = output.send(DaemonUpdate::ChunkProgress(format!(
+                                    "Transfer {short}: {}/{} chunks ({} KB/s, {} src)",
+                                    p.completed_chunks, p.total_chunks, p.bytes_per_sec / 1024, p.active_sources
+                                ))).await;
                             }
                             Some(ipc_event::Payload::MediaTelemetry(t)) => {
                                 let s = format!(
@@ -745,7 +1295,12 @@ fn daemon_worker_stream(
     ))
 }
 
-async fn fetch_snapshot(client: &IpcClient, search_query: &str) -> Option<DaemonUpdate> {
+async fn fetch_snapshot(
+    client: &IpcClient,
+    channel_id: &str,
+    search_query: &str,
+    refresh_adapters: bool,
+) -> Option<DaemonUpdate> {
     let status = client
         .request(Request {
             payload: Some(request::Payload::GetStatus(GetStatusRequest {})),
@@ -773,6 +1328,24 @@ async fn fetch_snapshot(client: &IpcClient, search_query: &str) -> Option<Daemon
         status.connected_ipc_clients
     );
 
+    let channels = client
+        .request(Request {
+            payload: Some(request::Payload::ListChannels(ListChannelsRequest {})),
+        })
+        .await
+        .ok()
+        .and_then(|r| match r.payload {
+            Some(response::Payload::ListChannels(lc)) => Some(lc.channels),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| ChannelView {
+            id: c.channel_id,
+            name: c.name,
+        })
+        .collect();
+
     let peers = client
         .request(Request {
             payload: Some(request::Payload::ListPeers(ListPeersRequest {})),
@@ -793,7 +1366,6 @@ async fn fetch_snapshot(client: &IpcClient, search_query: &str) -> Option<Daemon
                 _ => "OTHER",
             };
             PeerView {
-                fingerprint: p.fingerprint,
                 name: if p.is_self {
                     format!("{} (self)", p.display_name)
                 } else {
@@ -814,7 +1386,7 @@ async fn fetch_snapshot(client: &IpcClient, search_query: &str) -> Option<Daemon
     let messages = client
         .request(Request {
             payload: Some(request::Payload::ListMessages(ListMessagesRequest {
-                channel_id: "general".into(),
+                channel_id: channel_id.to_string(),
                 limit: 200,
                 search_query: search_query.to_string(),
             })),
@@ -830,10 +1402,84 @@ async fn fetch_snapshot(client: &IpcClient, search_query: &str) -> Option<Daemon
         .map(to_msg_view)
         .collect();
 
+    let files = client
+        .request(Request {
+            payload: Some(request::Payload::ListFiles(ListFilesRequest {
+                channel_id: String::new(),
+            })),
+        })
+        .await
+        .ok()
+        .and_then(|r| match r.payload {
+            Some(response::Payload::ListFiles(lf)) => Some(lf.files),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| {
+            let hex = encode_hex(&f.file_id);
+            FileView {
+                file_id: f.file_id,
+                short_id: hex.chars().take(8).collect(),
+                filename: f.filename,
+                size_label: format_bytes(f.total_bytes),
+                chunks_label: format!("{}/{} chunks", f.chunks_present_locally, f.total_chunks),
+                replicas: f.complete_cluster_replicas,
+            }
+        })
+        .collect();
+
+    let adapters = client
+        .request(Request {
+            payload: Some(request::Payload::ListAdapters(ListAdaptersRequest {
+                refresh: refresh_adapters,
+            })),
+        })
+        .await
+        .ok()
+        .and_then(|r| match r.payload {
+            Some(response::Payload::ListAdapters(la)) => Some(la.adapters),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| {
+            let kind_enum = ipc::AdapterKind::try_from(a.kind).unwrap_or(ipc::AdapterKind::Other);
+            let kind_str = match kind_enum {
+                ipc::AdapterKind::WireguardTun => "WireGuardTun",
+                ipc::AdapterKind::PhysicalLan => "PhysicalLan",
+                ipc::AdapterKind::ProxyTun => "ProxyTun (EXCLUDED)",
+                ipc::AdapterKind::VirtualBridge => "VirtualBridge",
+                ipc::AdapterKind::Loopback => "Loopback",
+                _ => "Other",
+            };
+            AdapterView {
+                name: if a.is_selected_bind {
+                    format!("★ {} [BIND]", a.name)
+                } else {
+                    a.name
+                },
+                kind: kind_str.into(),
+                ip_mtu: format!(
+                    "{}/{} | MTU {} | {}",
+                    a.ipv4_address,
+                    a.prefix_len,
+                    a.mtu,
+                    if a.is_up { "UP" } else { "DOWN" }
+                ),
+                is_selected: a.is_selected_bind,
+                is_proxy: kind_enum == ipc::AdapterKind::ProxyTun,
+            }
+        })
+        .collect();
+
     Some(DaemonUpdate::Snapshot {
         node_summary,
+        channels,
         peers,
         messages,
+        files,
+        adapters,
     })
 }
 
@@ -862,10 +1508,31 @@ fn to_msg_view(m: &ipc::ChatMessage) -> MessageView {
         }
     }
     MessageView {
+        event_id: m.event_id.clone(),
         short_id,
+        channel_id: m.channel_id.clone(),
         sender: m.sender_name.clone(),
         body,
         tag,
+        is_deleted: m.is_deleted,
+    }
+}
+
+fn format_bytes(b: u64) -> String {
+    if b >= 1024 * 1024 {
+        format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0))
+    } else if b >= 1024 {
+        format!("{:.1} KiB", b as f64 / 1024.0)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn default_export_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        PathBuf::from(home).join("Downloads").join("WireLoom")
+    } else {
+        std::env::temp_dir().join("wireloom-exports")
     }
 }
 

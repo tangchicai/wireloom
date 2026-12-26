@@ -3,38 +3,32 @@
         xmlns:vm="using:WireLoom.Avalonia.ViewModels"
         x:Class="WireLoom.Avalonia.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
-        Title="WireLoom — Avalonia Thin Head (M3 Shootout)"
-        Width="1260" Height="820">
+        Title="WireLoom — Avalonia 12"
+        Width="1340" Height="860">
   <DockPanel Margin="10">
-    <!-- Top Status & Fractional Scaling Diagnostics Strip -->
+    <!-- Top Bar -->
     <Border DockPanel.Dock="Top" Padding="10,8" Margin="0,0,0,8" CornerRadius="6" Background="#1E2430" BorderBrush="#334155" BorderThickness="1">
-      <StackPanel Spacing="4">
-        <DockPanel>
-          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8">
-            <Button Content="Reconnect" Command="{Binding ReconnectCommand}" />
-            <Button Content="Refresh" Command="{Binding RefreshAllCommand}" />
-          </StackPanel>
-          <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-            <TextBlock Text="{Binding ConnectionStatus}" FontWeight="Bold" Foreground="#38BDF8" />
-            <TextBlock Text="{Binding NodeSummary}" Foreground="#E2E8F0" />
-          </StackPanel>
-        </DockPanel>
-        <DockPanel>
-          <TextBlock DockPanel.Dock="Left" Text="{Binding ScalingDiagnostics}" FontSize="12" Foreground="#A5F3FC" />
-          <TextBlock DockPanel.Dock="Right" Text="清晰度基准 12px/14px 超高清投屏 1408 MTU — 1px 细线零模糊检测" FontSize="12" Foreground="#CBD5E1" />
-        </DockPanel>
-        <Border Height="1" Background="#64748B" />
-      </StackPanel>
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <TextBlock Text="{Binding ScalingDiagnostics}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
+          <Button Content="Reconnect" Command="{Binding ReconnectCommand}" />
+          <Button Content="Refresh" Command="{Binding RefreshAllCommand}" />
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+          <TextBlock Text="{Binding ConnectionStatus}" FontWeight="Bold" Foreground="#38BDF8" />
+          <TextBlock Text="{Binding NodeSummary}" Foreground="#E2E8F0" />
+        </StackPanel>
+      </DockPanel>
     </Border>
 
-    <!-- Bottom Voice / 50Mbps Screen Share Triggers & Telemetry -->
+    <!-- Bottom Stateful Media Bar -->
     <Border DockPanel.Dock="Bottom" Padding="10,8" Margin="0,8,0,0" CornerRadius="6" Background="#1E2430" BorderBrush="#334155" BorderThickness="1">
       <DockPanel>
         <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="8">
-          <Button Content="Join / Leave Voice" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_join" />
-          <Button Content="Mute / Unmute" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_mute" />
-          <Button Content="Start / Stop 50Mbps Share" Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_share" />
-          <Button Content="Watch Remote (Native Viewer)" Command="{Binding TriggerScreenShareCommand}" CommandParameter="watch" />
+          <Button Content="{Binding VoiceJoinLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_join" />
+          <Button Content="{Binding VoiceMuteLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_mute" />
+          <Button Content="{Binding ScreenShareLabel}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_share" />
+          <Button Content="Watch (Viewer)" Command="{Binding TriggerScreenShareCommand}" CommandParameter="watch" />
         </StackPanel>
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
           <TextBlock Text="{Binding TelemetrySummary}" FontSize="12" Foreground="#86EFAC" />
@@ -43,20 +37,48 @@
       </DockPanel>
     </Border>
 
-    <!-- Main 3-Column Shootout Layout -->
-    <Grid ColumnDefinitions="280,*,340" ColumnSpacing="10">
-      <!-- Left: Online Peers + Cluster Invite -->
+    <!-- Main 3-Column Layout -->
+    <Grid ColumnDefinitions="280,*,345" ColumnSpacing="10">
+      <!-- Left: Channels + Peers + Cluster Invites -->
       <Border Grid.Column="0" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
         <DockPanel>
-          <TextBlock DockPanel.Dock="Top" Text="Online Peers (WireGuard / PEX)" FontWeight="SemiBold" Margin="0,0,0,8" />
+          <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,8">
+            <TextBlock Text="Channels" FontWeight="SemiBold" />
+            <ListBox ItemsSource="{Binding Channels}" MaxHeight="115">
+              <ListBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:ChannelRow">
+                  <Button Content="{Binding DisplayLabel}"
+                          HorizontalAlignment="Stretch"
+                          HorizontalContentAlignment="Left"
+                          Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectChannelCommand}"
+                          CommandParameter="{Binding Id}" />
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+            <DockPanel>
+              <Button DockPanel.Dock="Right" Content="+" Command="{Binding CreateChannelCommand}" Margin="4,0,0,0" />
+              <TextBox Text="{Binding NewChannelInput}" PlaceholderText="new-channel" FontSize="12" />
+            </DockPanel>
+            <Border Height="1" Background="#30363D" />
+            <DockPanel>
+              <Button DockPanel.Dock="Right" Content="Dial" FontSize="11" Command="{Binding ReconnectPeersCommand}" />
+              <TextBlock Text="Peers (WG / PEX)" FontWeight="SemiBold" VerticalAlignment="Center" />
+            </DockPanel>
+          </StackPanel>
+
           <StackPanel DockPanel.Dock="Bottom" Spacing="6" Margin="0,8,0,0">
-            <Button Content="Init Cluster &amp; Generate Invite" Command="{Binding InitClusterCommand}" HorizontalAlignment="Stretch" />
+            <Border Height="1" Background="#30363D" />
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
+              <Button Grid.Column="0" Content="Init Cluster" Command="{Binding InitClusterCommand}" HorizontalAlignment="Stretch" />
+              <Button Grid.Column="1" Content="New Invite" Command="{Binding CreateInviteCommand}" HorizontalAlignment="Stretch" />
+            </Grid>
             <TextBox Text="{Binding LastInviteOutput}" IsReadOnly="True" PlaceholderText="Generated wl1:... invite" FontSize="11" />
             <DockPanel>
               <Button DockPanel.Dock="Right" Content="Join" Command="{Binding JoinClusterCommand}" Margin="6,0,0,0" />
               <TextBox Text="{Binding InviteInput}" PlaceholderText="Paste wl1:... invite code" FontSize="11" />
             </DockPanel>
           </StackPanel>
+
           <ListBox ItemsSource="{Binding Peers}">
             <ListBox.ItemTemplate>
               <DataTemplate x:DataType="vm:PeerRow">
@@ -76,37 +98,53 @@
         </DockPanel>
       </Border>
 
-      <!-- Center: Live Chat Timeline + FTS5 Search + IME-Safe Composer -->
+      <!-- Center: Chat + FTS5 Search + Edit/Delete + Composer -->
       <Border Grid.Column="1" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
         <DockPanel>
           <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-            <TextBlock DockPanel.Dock="Left" Text="#general — Local-First OpLog Chat" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <TextBlock DockPanel.Dock="Left" Text="{Binding ActiveChannelTitle}" FontWeight="SemiBold" VerticalAlignment="Center" />
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
-              <TextBox Width="220" Text="{Binding SearchQuery}" PlaceholderText="CJK FTS5 搜索 (如: 投屏)" />
+              <TextBox Width="210" Text="{Binding SearchQuery}" PlaceholderText="CJK FTS5 搜索..." />
               <Button Content="Search" Command="{Binding RefreshMessagesCommand}" />
             </StackPanel>
           </DockPanel>
 
-          <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
-            <Button DockPanel.Dock="Right" Content="Send (Enter)" Command="{Binding SendMessageCommand}" Margin="6,0,0,0" VerticalAlignment="Stretch" />
-            <TextBox x:Name="ComposerBox"
-                     Text="{Binding ComposerText}"
-                     AcceptsReturn="True"
-                     TextWrapping="Wrap"
-                     MinHeight="56"
-                     MaxHeight="120"
-                     PlaceholderText="输入中文拼音测试: Enter 发送 / Shift+Enter 换行 / 拼音组合态 Enter 不应误发" />
-          </DockPanel>
+          <StackPanel DockPanel.Dock="Bottom" Spacing="6" Margin="0,8,0,0">
+            <DockPanel IsVisible="{Binding IsEditing}">
+              <Button DockPanel.Dock="Right" Content="Cancel Edit" FontSize="11" Command="{Binding CancelEditCommand}" />
+              <TextBlock Text="{Binding EditingBanner}" Foreground="#FBBF24" FontSize="12" VerticalAlignment="Center" />
+            </DockPanel>
+            <DockPanel>
+              <Button DockPanel.Dock="Right" Content="{Binding SubmitButtonLabel}" Command="{Binding SendMessageCommand}" Margin="6,0,0,0" VerticalAlignment="Stretch" />
+              <TextBox x:Name="ComposerBox"
+                       Text="{Binding ComposerText}"
+                       AcceptsReturn="True"
+                       TextWrapping="Wrap"
+                       MinHeight="52"
+                       MaxHeight="110"
+                       PlaceholderText="输入消息（Enter 发送 / Shift+Enter 换行）..." />
+            </DockPanel>
+          </StackPanel>
 
           <ListBox ItemsSource="{Binding Messages}">
             <ListBox.ItemTemplate>
               <DataTemplate x:DataType="vm:MessageRow">
                 <StackPanel Spacing="2" Margin="0,3">
-                  <StackPanel Orientation="Horizontal" Spacing="8">
-                    <TextBlock Text="{Binding Sender}" FontWeight="Bold" Foreground="#60A5FA" />
-                    <TextBlock Text="{Binding TimestampText}" FontSize="11" Foreground="#64748B" />
-                    <TextBlock Text="{Binding TagText}" FontSize="11" Foreground="#FBBF24" />
-                  </StackPanel>
+                  <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4" IsVisible="{Binding CanMutate}">
+                      <Button Content="Edit" FontSize="10"
+                              Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).StartEditMessageCommand}"
+                              CommandParameter="{Binding}" />
+                      <Button Content="Del" FontSize="10"
+                              Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).DeleteMessageCommand}"
+                              CommandParameter="{Binding}" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding Sender}" FontWeight="Bold" Foreground="#60A5FA" />
+                      <TextBlock Text="{Binding TimestampText}" FontSize="11" Foreground="#64748B" />
+                      <TextBlock Text="{Binding TagText}" FontSize="11" Foreground="#FBBF24" />
+                    </StackPanel>
+                  </DockPanel>
                   <TextBlock Text="{Binding Body}" TextWrapping="Wrap" FontSize="14" />
                 </StackPanel>
               </DataTemplate>
@@ -115,29 +153,93 @@
         </DockPanel>
       </Border>
 
-      <!-- Right: Dedicated Simplified Chinese IME Stress Lab (Fcitx5 & IBus) -->
+      <!-- Right: Production 3-Tab Utility Panel (Files / Media / Network) -->
       <Border Grid.Column="2" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
-        <DockPanel>
-          <TextBlock DockPanel.Dock="Top" Text="简中输入法专项压测 (Fcitx5 / IBus)" FontWeight="SemiBold" Margin="0,0,0,6" />
-          <StackPanel DockPanel.Dock="Top" Spacing="6">
-            <TextBlock Text="1. 单行拼音 Preedit &amp; 候选框跟随测试：" FontSize="12" Foreground="#94A3B8" />
-            <TextBox x:Name="ImeSingleBox" Text="{Binding ImeSingleLineText}" PlaceholderText="在此连续输入中文拼音并退格/选词..." />
-            <TextBlock Text="2. 多行编辑 &amp; 150% 缩放光标锚点测试：" FontSize="12" Foreground="#94A3B8" />
-            <TextBox x:Name="ImeMultiBox" Text="{Binding ImeMultiLineText}" AcceptsReturn="True" TextWrapping="Wrap" Height="88" PlaceholderText="测试 Shift+Enter、选区替换、Ctrl+V..." />
-            <TextBlock FontSize="12" Foreground="#A5F3FC">
-              <Run Text="Send 触发: " /><Run Text="{Binding EnterSendCount}" />
-              <Run Text=" | TextInput 提交: " /><Run Text="{Binding ImeCommitCount}" />
-            </TextBlock>
-          </StackPanel>
+        <TabControl>
+          <TabItem Header="Files">
+            <DockPanel Margin="0,6,0,0">
+              <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,6">
+                <TextBlock Text="Mini ChunkStore (BLAKE3 / RF=2)" FontWeight="SemiBold" />
+                <DockPanel>
+                  <Button DockPanel.Dock="Right" Content="Upload" Command="{Binding PutFileCommand}" Margin="4,0,0,0" />
+                  <TextBox Text="{Binding UploadPathInput}" PlaceholderText="Local file path to upload..." FontSize="12" />
+                </DockPanel>
+                <TextBlock Text="{Binding ChunkProgress}" FontSize="11" Foreground="#86EFAC" TextWrapping="Wrap" />
+              </StackPanel>
+              <ListBox ItemsSource="{Binding Files}">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:FileRow">
+                    <StackPanel Spacing="2" Margin="0,2">
+                      <DockPanel>
+                        <Button DockPanel.Dock="Right" Content="Fetch" FontSize="11"
+                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).FetchFileCommand}"
+                                CommandParameter="{Binding}" />
+                        <TextBlock Text="{Binding Filename}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                      </DockPanel>
+                      <TextBlock Text="{Binding MetaText}" FontSize="11" Foreground="#94A3B8" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+            </DockPanel>
+          </TabItem>
 
-          <!-- Bottom-right edge caret anchor test -->
-          <StackPanel DockPanel.Dock="Bottom" Spacing="4" Margin="0,8,0,0">
-            <TextBlock Text="3. 窗口右下边缘候选框防漂移测试：" FontSize="12" Foreground="#94A3B8" />
-            <TextBox Text="{Binding ImeCornerText}" PlaceholderText="验证候选框贴紧右下角光标..." />
-          </StackPanel>
+          <TabItem Header="Media">
+            <StackPanel Spacing="8" Margin="0,6,0,0">
+              <TextBlock Text="Opus Voice (P0 DSCP EF)" FontWeight="SemiBold" />
+              <TextBlock Text="{Binding VoiceStateText}" FontSize="12" Foreground="#86EFAC" />
+              <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
+                <Button Grid.Column="0" Content="{Binding VoiceJoinLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_join" HorizontalAlignment="Stretch" />
+                <Button Grid.Column="1" Content="{Binding VoiceMuteLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_mute" HorizontalAlignment="Stretch" />
+              </Grid>
+              <Border Height="1" Background="#30363D" />
+              <TextBlock Text="50Mbps Screen Share (1408 MTU + RS-FEC)" FontWeight="SemiBold" />
+              <TextBlock Text="{Binding ScreenInfo}" FontSize="12" Foreground="#A5F3FC" />
+              <StackPanel Orientation="Horizontal" Spacing="4">
+                <TextBlock Text="Bitrate:" FontSize="12" VerticalAlignment="Center" />
+                <Button Content="{Binding Bitrate10Label}" Command="{Binding SetBitrateCommand}" CommandParameter="10" />
+                <Button Content="{Binding Bitrate25Label}" Command="{Binding SetBitrateCommand}" CommandParameter="25" />
+                <Button Content="{Binding Bitrate50Label}" Command="{Binding SetBitrateCommand}" CommandParameter="50" />
+                <Button Content="{Binding Bitrate80Label}" Command="{Binding SetBitrateCommand}" CommandParameter="80" />
+              </StackPanel>
+              <StackPanel Orientation="Horizontal" Spacing="6">
+                <TextBlock Text="FPS:" FontSize="12" VerticalAlignment="Center" />
+                <Button Content="{Binding Fps60Label}" Command="{Binding SetFpsCommand}" CommandParameter="60" />
+                <Button Content="{Binding Fps120Label}" Command="{Binding SetFpsCommand}" CommandParameter="120" />
+              </StackPanel>
+              <Button Content="{Binding ScreenShareLabel}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_share" HorizontalAlignment="Stretch" />
+              <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
+                <Button Grid.Column="0" Content="Watch (Viewer)" Command="{Binding TriggerScreenShareCommand}" CommandParameter="watch" HorizontalAlignment="Stretch" />
+                <Button Grid.Column="1" Content="Request PLI" Command="{Binding TriggerScreenShareCommand}" CommandParameter="pli" HorizontalAlignment="Stretch" />
+              </Grid>
+            </StackPanel>
+          </TabItem>
 
-          <ListBox Margin="0,8,0,0" ItemsSource="{Binding ImeEventLog}" FontSize="11" />
-        </DockPanel>
+          <TabItem Header="Network">
+            <DockPanel Margin="0,6,0,0">
+              <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,6">
+                <TextBlock Text="WireGuard &amp; Adapter Classifier" FontWeight="SemiBold" />
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
+                  <Button Grid.Column="0" Content="Refresh Adapters" Command="{Binding RefreshAdaptersCommand}" HorizontalAlignment="Stretch" />
+                  <Button Grid.Column="1" Content="Reconnect Peers" Command="{Binding ReconnectPeersCommand}" HorizontalAlignment="Stretch" />
+                </Grid>
+              </StackPanel>
+              <ListBox ItemsSource="{Binding Adapters}">
+                <ListBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:AdapterRow">
+                    <StackPanel Spacing="1" Margin="0,2">
+                      <DockPanel>
+                        <TextBlock DockPanel.Dock="Right" Text="{Binding KindText}" FontSize="11" Foreground="#93C5FD" />
+                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                      </DockPanel>
+                      <TextBlock Text="{Binding IpMtuText}" FontSize="11" Foreground="#94A3B8" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+            </DockPanel>
+          </TabItem>
+        </TabControl>
       </Border>
     </Grid>
   </DockPanel>

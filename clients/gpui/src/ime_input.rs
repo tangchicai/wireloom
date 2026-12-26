@@ -28,6 +28,7 @@ actions!(
     ]
 );
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum ImeInputEvent {
     Submit(String),
@@ -72,6 +73,17 @@ impl ImeInput {
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.content = "".into();
         self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn set_text(&mut self, text: impl Into<SharedString>, window: &Window, cx: &mut Context<Self>) {
+        let s: SharedString = text.into();
+        let end = s.len();
+        self.content = s;
+        self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);

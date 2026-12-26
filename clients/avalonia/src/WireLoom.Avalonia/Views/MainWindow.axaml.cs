@@ -15,11 +15,8 @@ public partial class MainWindow : Window
         ScalingChanged += (_, _) => UpdateDiagnostics();
         SizeChanged += (_, _) => UpdateDiagnostics();
 
-        // Tunnel KeyDown on composer: Enter sends ONLY when Shift is not pressed and text is not composing.
+        // Tunnel KeyDown on composer: Enter sends ONLY when Shift is not pressed.
         ComposerBox.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
-        ComposerBox.AddHandler(TextInputEvent, OnTextInputLogged, RoutingStrategies.Tunnel);
-        ImeSingleBox.AddHandler(TextInputEvent, OnTextInputLogged, RoutingStrategies.Tunnel);
-        ImeMultiBox.AddHandler(TextInputEvent, OnTextInputLogged, RoutingStrategies.Tunnel);
     }
 
     private void UpdateDiagnostics()
@@ -44,24 +41,11 @@ public partial class MainWindow : Window
 
         if (e.Key == Key.Enter && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
         {
-            // When IME composition is active in Avalonia, TextInputMethodClient owns Enter;
-            // we only intercept bare Enter to send when not composing.
             if (ComposerBox.Text is { Length: > 0 })
             {
                 e.Handled = true;
                 _ = vm.SendMessageCommand.ExecuteAsync(null);
             }
         }
-    }
-
-    private void OnTextInputLogged(object? sender, TextInputEventArgs e)
-    {
-        if (DataContext is not MainWindowViewModel vm || string.IsNullOrEmpty(e.Text))
-        {
-            return;
-        }
-
-        vm.ImeCommitCount++;
-        vm.LogImeEvent($"COMMIT: \"{e.Text}\"");
     }
 }

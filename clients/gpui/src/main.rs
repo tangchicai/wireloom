@@ -19,20 +19,36 @@ use tokio::sync::mpsc;
 use wireloom_crypto::encode_hex;
 use wireloom_daemon::{IpcClient, default_socket_path};
 use wireloom_proto::ipc::v1::{
-    self as ipc, GetStatusRequest, InitClusterRequest, JoinClusterRequest, ListMessagesRequest,
-    ListPeersRequest, NodeRole, Request, ScreenShareActionRequest, SendMessageRequest,
-    VoiceActionRequest, event as ipc_event, request, response,
+    self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteMessageRequest,
+    EditMessageRequest, FetchFileRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
+    ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
+    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, Request,
+    ScreenShareActionRequest, SendMessageRequest, VoiceActionRequest, event as ipc_event, request,
+    response,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "wireloom-ui-gpui",
     version,
-    about = "WireLoom GPUI 0.3 thin GUI head (M3 shootout)"
+    about = "WireLoom GPUI 0.3 thin GUI head"
 )]
 struct Args {
     #[arg(long, env = "WIRELOOM_SOCKET")]
     socket: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RightTab {
+    Files,
+    Media,
+    Network,
+}
+
+#[derive(Clone, Debug)]
+struct ChannelView {
+    id: String,
+    name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -46,20 +62,78 @@ struct PeerView {
 
 #[derive(Clone, Debug)]
 struct MessageView {
+    event_id: Vec<u8>,
     short_id: String,
+    channel_id: String,
     sender: String,
     body: String,
     tag: String,
+    is_deleted: bool,
+}
+
+#[derive(Clone, Debug)]
+struct FileView {
+    file_id: Vec<u8>,
+    short_id: String,
+    filename: String,
+    size_label: String,
+    chunks_label: String,
+    replicas: u32,
+}
+
+#[derive(Clone, Debug)]
+struct AdapterView {
+    name: String,
+    kind: String,
+    ip_mtu: String,
+    is_selected: bool,
+    is_proxy: bool,
 }
 
 enum DaemonCmd {
     Reconnect,
-    Refresh { search_query: String },
-    SendMessage { body: String },
+    Refresh {
+        channel_id: String,
+        search_query: String,
+        refresh_adapters: bool,
+    },
+    CreateChannel {
+        channel_id: String,
+    },
+    SendMessage {
+        channel_id: String,
+        body: String,
+    },
+    EditMessage {
+        event_id: Vec<u8>,
+        new_body: String,
+    },
+    DeleteMessage {
+        event_id: Vec<u8>,
+    },
+    PutFile {
+        channel_id: String,
+        local_path: String,
+    },
+    FetchFile {
+        file_id: Vec<u8>,
+        filename: String,
+    },
     InitCluster,
-    JoinCluster { invite: String },
-    VoiceAction { action: String },
-    ScreenShareAction { action: String },
+    CreateInvite,
+    JoinCluster {
+        invite: String,
+    },
+    ReconnectPeers,
+    VoiceAction {
+        action: String,
+        room_id: String,
+    },
+    ScreenShareAction {
+        action: String,
+        bitrate_mbps: u32,
+        fps: u32,
+    },
 }
 
 enum DaemonUpdate {
@@ -67,10 +141,25 @@ enum DaemonUpdate {
     Disconnected(String),
     Snapshot {
         node_summary: String,
+        channels: Vec<ChannelView>,
         peers: Vec<PeerView>,
         messages: Vec<MessageView>,
+        files: Vec<FileView>,
+        adapters: Vec<AdapterView>,
     },
     ChatReceived(MessageView),
+    ChunkProgress(String),
+    VoiceState {
+        active: bool,
+        muted: bool,
+    },
+    ScreenState {
+        sharing: bool,
+        watching: bool,
+        codec: String,
+        mtu: u32,
+        zero_copy: bool,
+    },
     Telemetry(String),
     Banner(String),
     InviteGenerated(String),
@@ -82,18 +171,28 @@ struct WireLoomGpuiView {
     node_summary: SharedString,
     telemetry_summary: SharedString,
     action_banner: SharedString,
+    chunk_progress: SharedString,
     last_invite: SharedString,
+    active_channel: String,
+    channels: Vec<ChannelView>,
     peers: Vec<PeerView>,
     messages: Vec<MessageView>,
+    files: Vec<FileView>,
+    adapters: Vec<AdapterView>,
+    right_tab: RightTab,
+    editing_target: Option<(Vec<u8>, String)>,
+    voice_active: bool,
+    voice_muted: bool,
+    screen_sharing: bool,
+    screen_info: SharedString,
+    share_bitrate_mbps: u32,
+    share_fps: u32,
     // Native EntityInputHandler inputs
     search_input: Entity<ImeInput>,
     composer_input: Entity<ImeInput>,
     invite_input: Entity<ImeInput>,
-    ime_single_input: Entity<ImeInput>,
-    ime_corner_input: Entity<ImeInput>,
-    enter_send_count: u32,
-    ime_commit_count: u32,
-    ime_log: Vec<String>,
+    new_channel_input: Entity<ImeInput>,
+    upload_path_input: Entity<ImeInput>,
 }
 
 impl WireLoomGpuiView {
@@ -106,44 +205,37 @@ impl WireLoomGpuiView {
         let search_input = cx.new(|cx| ImeInput::new("CJK FTS5 搜索 (Enter 检索)...", cx));
         let composer_input = cx.new(|cx| {
             ImeInput::new(
-                "输入中文拼音: Enter 发送 (EntityInputHandler 组合态自动拦截防误发)",
+                "输入消息（Enter 发送，拼音组合态自动拦截防误发）...",
                 cx,
             )
         });
         let invite_input = cx.new(|cx| ImeInput::new("Paste wl1:... invite + Enter", cx));
-        let ime_single_input =
-            cx.new(|cx| ImeInput::new("单行拼音 Preedit & 候选框跟随压测...", cx));
-        let ime_corner_input = cx.new(|cx| ImeInput::new("窗口右下角候选框防漂移压测...", cx));
+        let new_channel_input = cx.new(|cx| ImeInput::new("+ new-channel + Enter", cx));
+        let upload_path_input =
+            cx.new(|cx| ImeInput::new("Local file path + Enter to upload...", cx));
 
         cx.subscribe_in(
             &composer_input,
             window,
             |this, input, ev: &ImeInputEvent, window, cx| {
-                match ev {
-                    ImeInputEvent::Submit(text) => {
-                        let trimmed = text.trim().to_string();
-                        if !trimmed.is_empty() {
-                            let _ = this.cmd_tx.send(DaemonCmd::SendMessage {
-                                body: trimmed.clone(),
+                if let ImeInputEvent::Submit(text) = ev {
+                    let trimmed = text.trim().to_string();
+                    if !trimmed.is_empty() {
+                        if let Some((eid, _)) = this.editing_target.take() {
+                            let _ = this.cmd_tx.send(DaemonCmd::EditMessage {
+                                event_id: eid,
+                                new_body: trimmed,
                             });
-                            input.update(cx, |i, cx| i.clear(window, cx));
-                            this.enter_send_count += 1;
-                            this.push_ime_log(format!(
-                                "SEND #{}: \"{}\"",
-                                this.enter_send_count, trimmed
-                            ));
+                        } else {
+                            let _ = this.cmd_tx.send(DaemonCmd::SendMessage {
+                                channel_id: this.active_channel.clone(),
+                                body: trimmed,
+                            });
                         }
+                        input.update(cx, |i, cx| i.clear(window, cx));
                     }
-                    ImeInputEvent::BlockedSubmitDuringPreedit => {
-                        this.push_ime_log("BLOCKED Enter during GPUI marked_range preedit".into());
-                    }
-                    ImeInputEvent::Preedit(p) => this.push_ime_log(format!("PREEDIT: \"{p}\"")),
-                    ImeInputEvent::Commit(c) => {
-                        this.ime_commit_count += 1;
-                        this.push_ime_log(format!("COMMIT: \"{c}\""));
-                    }
+                    cx.notify();
                 }
-                cx.notify();
             },
         )
         .detach();
@@ -151,7 +243,9 @@ impl WireLoomGpuiView {
         cx.subscribe(&search_input, |this, _, ev: &ImeInputEvent, cx| {
             if let ImeInputEvent::Submit(q) = ev {
                 let _ = this.cmd_tx.send(DaemonCmd::Refresh {
+                    channel_id: this.active_channel.clone(),
                     search_query: q.clone(),
+                    refresh_adapters: false,
                 });
                 cx.notify();
             }
@@ -174,20 +268,41 @@ impl WireLoomGpuiView {
         )
         .detach();
 
-        cx.subscribe(&ime_single_input, |this, _, ev: &ImeInputEvent, cx| {
-            match ev {
-                ImeInputEvent::Preedit(p) => this.push_ime_log(format!("LAB PREEDIT: \"{p}\"")),
-                ImeInputEvent::Commit(c) => {
-                    this.ime_commit_count += 1;
-                    this.push_ime_log(format!("LAB COMMIT: \"{c}\""));
+        cx.subscribe_in(
+            &new_channel_input,
+            window,
+            |this, input, ev: &ImeInputEvent, window, cx| {
+                if let ImeInputEvent::Submit(name) = ev {
+                    let raw = name.trim().trim_start_matches('#');
+                    if !raw.is_empty() {
+                        let id = raw.to_ascii_lowercase().replace(' ', "-");
+                        this.active_channel = id.clone();
+                        let _ = this.cmd_tx.send(DaemonCmd::CreateChannel { channel_id: id });
+                        input.update(cx, |i, cx| i.clear(window, cx));
+                        cx.notify();
+                    }
                 }
-                ImeInputEvent::BlockedSubmitDuringPreedit => {
-                    this.push_ime_log("LAB BLOCKED Enter during preedit".into());
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &upload_path_input,
+            window,
+            |this, input, ev: &ImeInputEvent, window, cx| {
+                if let ImeInputEvent::Submit(path) = ev {
+                    let trimmed = path.trim().trim_matches('"').to_string();
+                    if !trimmed.is_empty() {
+                        let _ = this.cmd_tx.send(DaemonCmd::PutFile {
+                            channel_id: this.active_channel.clone(),
+                            local_path: trimmed,
+                        });
+                        input.update(cx, |i, cx| i.clear(window, cx));
+                        cx.notify();
+                    }
                 }
-                ImeInputEvent::Submit(s) => this.push_ime_log(format!("LAB ENTER: \"{s}\"")),
-            }
-            cx.notify();
-        })
+            },
+        )
         .detach();
 
         // Poll daemon updates on GPUI's foreground executor
@@ -224,25 +339,33 @@ impl WireLoomGpuiView {
             cmd_tx,
             connection_status: "Connecting to wireloomd...".into(),
             node_summary: "Not connected".into(),
-            telemetry_summary: "Telemetry: Idle (M4/M5 ready)".into(),
+            telemetry_summary: "Telemetry: Idle".into(),
             action_banner: "".into(),
+            chunk_progress: "".into(),
             last_invite: "".into(),
+            active_channel: "general".into(),
+            channels: vec![ChannelView {
+                id: "general".into(),
+                name: "general".into(),
+            }],
             peers: Vec::new(),
             messages: Vec::new(),
+            files: Vec::new(),
+            adapters: Vec::new(),
+            right_tab: RightTab::Files,
+            editing_target: None,
+            voice_active: false,
+            voice_muted: false,
+            screen_sharing: false,
+            screen_info: "IDLE".into(),
+            share_bitrate_mbps: 50,
+            share_fps: 60,
             search_input,
             composer_input,
             invite_input,
-            ime_single_input,
-            ime_corner_input,
-            enter_send_count: 0,
-            ime_commit_count: 0,
-            ime_log: Vec::new(),
+            new_channel_input,
+            upload_path_input,
         }
-    }
-
-    fn push_ime_log(&mut self, line: String) {
-        self.ime_log.insert(0, line);
-        self.ime_log.truncate(24);
     }
 
     fn apply_daemon_update(&mut self, upd: DaemonUpdate, cx: &mut Context<Self>) {
@@ -250,7 +373,9 @@ impl WireLoomGpuiView {
             DaemonUpdate::Connected(ver) => {
                 self.connection_status = format!("Connected (v{ver})").into();
                 let _ = self.cmd_tx.send(DaemonCmd::Refresh {
+                    channel_id: self.active_channel.clone(),
                     search_query: self.search_input.read(cx).text().to_string(),
+                    refresh_adapters: true,
                 });
             }
             DaemonUpdate::Disconnected(reason) => {
@@ -258,42 +383,84 @@ impl WireLoomGpuiView {
             }
             DaemonUpdate::Snapshot {
                 node_summary,
+                channels,
                 peers,
                 messages,
+                files,
+                adapters,
             } => {
                 self.node_summary = node_summary.into();
+                if !channels.is_empty() {
+                    self.channels = channels;
+                }
                 self.peers = peers;
                 self.messages = messages;
+                self.files = files;
+                self.adapters = adapters;
             }
             DaemonUpdate::ChatReceived(m) => {
-                if self.search_input.read(cx).text().trim().is_empty() {
-                    if let Some(ex) = self.messages.iter_mut().find(|x| x.short_id == m.short_id) {
+                if m.channel_id == self.active_channel
+                    && self.search_input.read(cx).text().trim().is_empty()
+                {
+                    if let Some(ex) = self.messages.iter_mut().find(|x| x.event_id == m.event_id) {
                         *ex = m;
                     } else {
                         self.messages.push(m);
                     }
-                } else {
+                } else if m.channel_id == self.active_channel {
                     let _ = self.cmd_tx.send(DaemonCmd::Refresh {
+                        channel_id: self.active_channel.clone(),
                         search_query: self.search_input.read(cx).text().to_string(),
+                        refresh_adapters: false,
                     });
                 }
+            }
+            DaemonUpdate::ChunkProgress(p) => self.chunk_progress = p.into(),
+            DaemonUpdate::VoiceState { active, muted } => {
+                self.voice_active = active;
+                self.voice_muted = muted;
+            }
+            DaemonUpdate::ScreenState {
+                sharing,
+                watching,
+                codec,
+                mtu,
+                zero_copy,
+            } => {
+                self.screen_sharing = sharing;
+                self.screen_info = format!(
+                    "{} | {} | MTU {} | ZC:{}",
+                    if sharing {
+                        "SHARING"
+                    } else if watching {
+                        "WATCHING"
+                    } else {
+                        "IDLE"
+                    },
+                    codec,
+                    mtu,
+                    if zero_copy { "ON" } else { "OFF" }
+                )
+                .into();
             }
             DaemonUpdate::Telemetry(t) => self.telemetry_summary = t.into(),
             DaemonUpdate::Banner(b) => self.action_banner = b.into(),
             DaemonUpdate::InviteGenerated(inv) => {
                 self.last_invite = inv.into();
                 let _ = self.cmd_tx.send(DaemonCmd::Refresh {
+                    channel_id: self.active_channel.clone(),
                     search_query: self.search_input.read(cx).text().to_string(),
+                    refresh_adapters: false,
                 });
             }
         }
     }
 }
 
-fn btn(label: &'static str, id: &'static str) -> gpui::Stateful<gpui::Div> {
+fn btn(label: impl Into<SharedString>, id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .px(px(10.0))
+        .px(px(8.0))
         .py(px(4.0))
         .rounded(px(4.0))
         .bg(rgb(0x1f2937))
@@ -303,7 +470,7 @@ fn btn(label: &'static str, id: &'static str) -> gpui::Stateful<gpui::Div> {
         .text_color(rgb(0xf1f5f9))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x334155)))
-        .child(label)
+        .child(label.into())
 }
 
 fn csd_btn(
@@ -324,7 +491,6 @@ fn csd_btn(
         .text_color(rgb(0xe2e8f0))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            // Prevent titlebar drag handler from stealing button clicks.
             cx.stop_propagation();
         })
         .hover(move |s| {
@@ -360,20 +526,6 @@ impl Render for WireLoomGpuiView {
         let log_h: f32 = vp.height.into();
         let phys_w = (log_w * scale).round() as u32;
         let phys_h = (log_h * scale).round() as u32;
-        let platform = if cfg!(target_os = "linux") {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                "Linux Wayland"
-            } else {
-                "Linux X11"
-            }
-        } else if cfg!(windows) {
-            "Windows Win32"
-        } else {
-            "Desktop"
-        };
-        let scale_diag = format!(
-            "GPUI 0.3 | {platform} | Scale {scale:.2}x | Logical {log_w:.0}x{log_h:.0} -> Physical {phys_w}x{phys_h} px"
-        );
 
         let decorations = window.window_decorations();
         let is_csd = matches!(decorations, Decorations::Client { .. });
@@ -381,14 +533,10 @@ impl Render for WireLoomGpuiView {
         let controls = window.window_controls();
         let show_resize_handles = is_csd && !is_maximized;
 
-        let cmd_reconn = self.cmd_tx.clone();
-        let cmd_ref = self.cmd_tx.clone();
         let search_q = self.search_input.read(cx).text().to_string();
-        let cmd_init = self.cmd_tx.clone();
-        let cmd_voice_j = self.cmd_tx.clone();
-        let cmd_voice_m = self.cmd_tx.clone();
-        let cmd_share = self.cmd_tx.clone();
-        let cmd_watch = self.cmd_tx.clone();
+        let cur_ch = self.active_channel.clone();
+        let cur_br = self.share_bitrate_mbps;
+        let cur_fps = self.share_fps;
 
         let mut root = div()
             .relative()
@@ -409,9 +557,7 @@ impl Render for WireLoomGpuiView {
                 win_buttons = win_buttons.child(
                     csd_btn("−", "csd-min", false)
                         .window_control_area(WindowControlArea::Min)
-                        .on_click(|_, window, _| {
-                            window.minimize_window();
-                        }),
+                        .on_click(|_, window, _| window.minimize_window()),
                 );
             }
             if controls.maximize {
@@ -419,17 +565,13 @@ impl Render for WireLoomGpuiView {
                 win_buttons = win_buttons.child(
                     csd_btn(max_glyph, "csd-max", false)
                         .window_control_area(WindowControlArea::Max)
-                        .on_click(|_, window, _| {
-                            window.zoom_window();
-                        }),
+                        .on_click(|_, window, _| window.zoom_window()),
                 );
             }
             win_buttons = win_buttons.child(
                 csd_btn("✕", "csd-close", true)
                     .window_control_area(WindowControlArea::Close)
-                    .on_click(|_, window, _| {
-                        window.remove_window();
-                    }),
+                    .on_click(|_, window, _| window.remove_window()),
             );
 
             root = root.child(
@@ -439,7 +581,7 @@ impl Render for WireLoomGpuiView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .h(px(38.0))
+                    .h(px(36.0))
                     .px(px(12.0))
                     .bg(rgb(0x111723))
                     .border_b_1()
@@ -466,26 +608,452 @@ impl Render for WireLoomGpuiView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(rgb(0xe2e8f0))
-                                    .child("WireLoom — GPUI 0.3 Thin Head (Wayland CSD)"),
+                                    .child("WireLoom — GPUI 0.3"),
                             ),
                     )
                     .child(win_buttons),
             );
         }
 
+        // Right tab body
+        let right_body = match self.right_tab {
+            RightTab::Files => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .gap(px(6.0))
+                .child(div().text_size(px(13.0)).child("Mini ChunkStore (BLAKE3 / RF=2)"))
+                .child(self.upload_path_input.clone())
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0x86efac))
+                        .child(self.chunk_progress.clone()),
+                )
+                .child(
+                    div()
+                        .id("files-scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .gap(px(6.0))
+                        .children(self.files.iter().enumerate().map(|(idx, f)| {
+                            let fid = f.file_id.clone();
+                            let fname = f.filename.clone();
+                            let tx = self.cmd_tx.clone();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(div().text_size(px(12.0)).child(f.filename.clone()))
+                                        .child(
+                                            btn("Fetch", ("btn-fetch", idx)).on_click(
+                                                move |_, _, _| {
+                                                    let _ = tx.send(DaemonCmd::FetchFile {
+                                                        file_id: fid.clone(),
+                                                        filename: fname.clone(),
+                                                    });
+                                                },
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(0x94a3b8))
+                                        .child(format!(
+                                            "{} | {} | {} | RF={}",
+                                            f.short_id, f.size_label, f.chunks_label, f.replicas
+                                        )),
+                                )
+                        })),
+                ),
+            RightTab::Media => {
+                let tx_vj = self.cmd_tx.clone();
+                let tx_vm = self.cmd_tx.clone();
+                let tx_ss = self.cmd_tx.clone();
+                let tx_sw = self.cmd_tx.clone();
+                let tx_pli = self.cmd_tx.clone();
+                let room1 = cur_ch.clone();
+                let room2 = cur_ch.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(8.0))
+                    .child(div().text_size(px(13.0)).child("Opus Voice (P0 DSCP EF)"))
+                    .child(div().text_size(px(12.0)).text_color(rgb(0x86efac)).child(
+                        format!(
+                            "State: {} | Mic: {}",
+                            if self.voice_active { "IN ROOM" } else { "OFF" },
+                            if self.voice_muted { "MUTED" } else { "LIVE" }
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(
+                                btn(
+                                    if self.voice_active {
+                                        "Leave Voice"
+                                    } else {
+                                        "Join Voice"
+                                    },
+                                    "pm-vj",
+                                )
+                                .on_click(move |_, _, _| {
+                                    let _ = tx_vj.send(DaemonCmd::VoiceAction {
+                                        action: "toggle_join".into(),
+                                        room_id: room1.clone(),
+                                    });
+                                }),
+                            )
+                            .child(
+                                btn(if self.voice_muted { "Unmute" } else { "Mute" }, "pm-vm")
+                                    .on_click(move |_, _, _| {
+                                        let _ = tx_vm.send(DaemonCmd::VoiceAction {
+                                            action: "toggle_mute".into(),
+                                            room_id: room2.clone(),
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                    .child(div().text_size(px(13.0)).child("50Mbps Screen Share (1408 MTU)"))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xa5f3fc))
+                            .child(self.screen_info.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .child(
+                                btn(if cur_br == 10 { "[10M]" } else { "10M" }, "br-10")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.share_bitrate_mbps = 10;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                btn(if cur_br == 25 { "[25M]" } else { "25M" }, "br-25")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.share_bitrate_mbps = 25;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                btn(if cur_br == 50 { "[50M]" } else { "50M" }, "br-50")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.share_bitrate_mbps = 50;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                btn(if cur_br == 80 { "[80M]" } else { "80M" }, "br-80")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.share_bitrate_mbps = 80;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(
+                                btn(if cur_fps == 60 { "[60fps]" } else { "60fps" }, "fps-60")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.share_fps = 60;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                btn(if cur_fps == 120 { "[120fps]" } else { "120fps" }, "fps-120")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.share_fps = 120;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        btn(
+                            if self.screen_sharing {
+                                "Stop Screen Share"
+                            } else {
+                                "Start Screen Share"
+                            },
+                            "pm-ss",
+                        )
+                        .on_click(move |_, _, _| {
+                            let _ = tx_ss.send(DaemonCmd::ScreenShareAction {
+                                action: "toggle_share".into(),
+                                bitrate_mbps: cur_br,
+                                fps: cur_fps,
+                            });
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(btn("Watch (Viewer)", "pm-sw").on_click(move |_, _, _| {
+                                let _ = tx_sw.send(DaemonCmd::ScreenShareAction {
+                                    action: "watch".into(),
+                                    bitrate_mbps: cur_br,
+                                    fps: cur_fps,
+                                });
+                            }))
+                            .child(btn("Request PLI", "pm-pli").on_click(move |_, _, _| {
+                                let _ = tx_pli.send(DaemonCmd::ScreenShareAction {
+                                    action: "pli".into(),
+                                    bitrate_mbps: cur_br,
+                                    fps: cur_fps,
+                                });
+                            })),
+                    )
+            }
+            RightTab::Network => {
+                let tx_ad = self.cmd_tx.clone();
+                let tx_dial = self.cmd_tx.clone();
+                let ch_ad = cur_ch.clone();
+                let sq_ad = search_q.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(6.0))
+                    .child(div().text_size(px(13.0)).child("WireGuard & Adapter Classifier"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(btn("Refresh Adapters", "btn-ref-ad").on_click(
+                                move |_, _, _| {
+                                    let _ = tx_ad.send(DaemonCmd::Refresh {
+                                        channel_id: ch_ad.clone(),
+                                        search_query: sq_ad.clone(),
+                                        refresh_adapters: true,
+                                    });
+                                },
+                            ))
+                            .child(btn("Reconnect Peers", "btn-dial-net").on_click(
+                                move |_, _, _| {
+                                    let _ = tx_dial.send(DaemonCmd::ReconnectPeers);
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("adapters-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap(px(6.0))
+                            .children(self.adapters.iter().map(|a| {
+                                let badge_col = if a.is_selected {
+                                    rgb(0x22c55e)
+                                } else if a.is_proxy {
+                                    rgb(0xf87171)
+                                } else {
+                                    rgb(0x94a3b8)
+                                };
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .child(div().text_size(px(12.0)).child(a.name.clone()))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(badge_col)
+                                                    .child(a.kind.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0x94a3b8))
+                                            .child(a.ip_mtu.clone()),
+                                    )
+                            })),
+                    )
+            }
+        };
+
+        let cmd_reconn = self.cmd_tx.clone();
+        let cmd_ref = self.cmd_tx.clone();
+        let cmd_init = self.cmd_tx.clone();
+        let cmd_inv = self.cmd_tx.clone();
+        let cmd_dial = self.cmd_tx.clone();
+        let cmd_vj = self.cmd_tx.clone();
+        let cmd_vm = self.cmd_tx.clone();
+        let cmd_ss = self.cmd_tx.clone();
+        let cmd_sw = self.cmd_tx.clone();
+        let ch_ref = cur_ch.clone();
+        let sq_ref = search_q.clone();
+        let ch_vj = cur_ch.clone();
+        let ch_vm = cur_ch.clone();
+
+        let mut center_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .p(px(8.0))
+            .gap(px(8.0))
+            .rounded(px(6.0))
+            .bg(rgb(0x131720))
+            .border_1()
+            .border_color(rgb(0x283140))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .child(format!("#{cur_ch} — Local-First OpLog Chat")),
+                    )
+                    .child(div().w(px(230.0)).child(self.search_input.clone())),
+            )
+            .child(
+                div()
+                    .id("chat-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(6.0))
+                    .children(self.messages.iter().enumerate().map(|(idx, m)| {
+                        let mut hdr = div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(0x60a5fa))
+                                            .child(m.sender.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0xfbbf24))
+                                            .child(m.tag.clone()),
+                                    ),
+                            );
+                        if !m.is_deleted {
+                            let eid = m.event_id.clone();
+                            let short = m.short_id.clone();
+                            let body_str = m.body.clone();
+                            let del_id = m.event_id.clone();
+                            let tx_del = self.cmd_tx.clone();
+                            hdr = hdr.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.0))
+                                    .child(btn("Edit", ("msg-ed", idx)).on_click(cx.listener(
+                                        move |v, _, win, cx| {
+                                            v.editing_target = Some((eid.clone(), short.clone()));
+                                            v.composer_input.update(cx, |i, cx| {
+                                                i.set_text(body_str.clone(), win, cx);
+                                            });
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(btn("Del", ("msg-dl", idx)).on_click(move |_, _, _| {
+                                        let _ = tx_del.send(DaemonCmd::DeleteMessage {
+                                            event_id: del_id.clone(),
+                                        });
+                                    })),
+                            );
+                        }
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(hdr)
+                            .child(div().text_size(px(14.0)).child(m.body.clone()))
+                    })),
+            );
+
+        if let Some((_, short_id)) = &self.editing_target {
+            center_col = center_col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xfbbf24))
+                            .child(format!("Editing message {short_id} (Enter to save)")),
+                    )
+                    .child(btn("Cancel Edit", "btn-cancel-edit").on_click(cx.listener(
+                        |v, _, win, cx| {
+                            v.editing_target = None;
+                            v.composer_input.update(cx, |i, cx| i.clear(win, cx));
+                            cx.notify();
+                        },
+                    ))),
+            );
+        }
+        center_col = center_col.child(self.composer_input.clone());
+
         let content = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .p(px(10.0))
+            .p(px(8.0))
             .gap(px(8.0))
             // Top bar
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0))
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
                     .p(px(8.0))
                     .rounded(px(6.0))
                     .bg(rgb(0x161b26))
@@ -495,58 +1063,38 @@ impl Render for WireLoomGpuiView {
                         div()
                             .flex()
                             .flex_row()
-                            .justify_between()
-                            .items_center()
+                            .gap(px(12.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(rgb(0x38bdf8))
-                                            .child(self.connection_status.clone()),
-                                    )
-                                    .child(
-                                        div().text_size(px(12.0)).child(self.node_summary.clone()),
-                                    ),
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(0x38bdf8))
+                                    .child(self.connection_status.clone()),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(btn("Reconnect", "btn-reconn").on_click(
-                                        move |_, _, _| {
-                                            let _ = cmd_reconn.send(DaemonCmd::Reconnect);
-                                        },
-                                    ))
-                                    .child(btn("Refresh", "btn-refresh").on_click(
-                                        move |_, _, _| {
-                                            let _ = cmd_ref.send(DaemonCmd::Refresh {
-                                                search_query: search_q.clone(),
-                                            });
-                                        },
-                                    )),
-                            ),
+                            .child(div().text_size(px(12.0)).child(self.node_summary.clone())),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .justify_between()
+                            .items_center()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0xa5f3fc))
-                                    .child(scale_diag),
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(format!("GPUI 0.3 | {scale:.2}x ({phys_w}x{phys_h})")),
                             )
-                            .child(div().text_size(px(12.0)).text_color(rgb(0xcbd5e1)).child(
-                                "清晰度基准 12px/14px 超高清投屏 1408 MTU — 1px 细线零模糊检测",
-                            )),
-                    )
-                    .child(div().h(px(1.0)).w_full().bg(rgb(0x64748b))),
+                            .child(btn("Reconnect", "btn-reconn").on_click(move |_, _, _| {
+                                let _ = cmd_reconn.send(DaemonCmd::Reconnect);
+                            }))
+                            .child(btn("Refresh", "btn-refresh").on_click(move |_, _, _| {
+                                let _ = cmd_ref.send(DaemonCmd::Refresh {
+                                    channel_id: ch_ref.clone(),
+                                    search_query: sq_ref.clone(),
+                                    refresh_adapters: false,
+                                });
+                            })),
+                    ),
             )
             // Main 3-column layout
             .child(
@@ -556,12 +1104,12 @@ impl Render for WireLoomGpuiView {
                     .flex_1()
                     .min_h_0()
                     .gap(px(8.0))
-                    // Left: Peers
+                    // Left: Channels + Peers + Invites
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(270.0))
+                            .w(px(275.0))
                             .flex_shrink_0()
                             .overflow_hidden()
                             .p(px(8.0))
@@ -570,10 +1118,52 @@ impl Render for WireLoomGpuiView {
                             .bg(rgb(0x131720))
                             .border_1()
                             .border_color(rgb(0x283140))
+                            .child(div().text_size(px(13.0)).child("Channels"))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .child("Online Peers (WireGuard / PEX)"),
+                                    .id("ch-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .h(px(110.0))
+                                    .overflow_y_scroll()
+                                    .gap(px(4.0))
+                                    .children(self.channels.iter().enumerate().map(|(idx, c)| {
+                                        let label = if c.id == self.active_channel {
+                                            format!("▸ #{}", c.name)
+                                        } else {
+                                            format!("  #{}", c.name)
+                                        };
+                                        let cid = c.id.clone();
+                                        btn(label, ("ch-btn", idx)).on_click(cx.listener(
+                                            move |v, _, _, cx| {
+                                                v.active_channel = cid.clone();
+                                                v.editing_target = None;
+                                                let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                                    channel_id: cid.clone(),
+                                                    search_query: v
+                                                        .search_input
+                                                        .read(cx)
+                                                        .text()
+                                                        .to_string(),
+                                                    refresh_adapters: false,
+                                                });
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })),
+                            )
+                            .child(self.new_channel_input.clone())
+                            .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(div().text_size(px(13.0)).child("Peers (WG / PEX)"))
+                                    .child(btn("Dial", "btn-dial-left").on_click(move |_, _, _| {
+                                        let _ = cmd_dial.send(DaemonCmd::ReconnectPeers);
+                                    })),
                             )
                             .child(
                                 div()
@@ -633,11 +1223,22 @@ impl Render for WireLoomGpuiView {
                                             )
                                     })),
                             )
-                            .child(btn("Init Cluster & Generate Invite", "btn-init").on_click(
-                                move |_, _, _| {
-                                    let _ = cmd_init.send(DaemonCmd::InitCluster);
-                                },
-                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(btn("Init Cluster", "btn-init").on_click(
+                                        move |_, _, _| {
+                                            let _ = cmd_init.send(DaemonCmd::InitCluster);
+                                        },
+                                    ))
+                                    .child(btn("New Invite", "btn-new-inv").on_click(
+                                        move |_, _, _| {
+                                            let _ = cmd_inv.send(DaemonCmd::CreateInvite);
+                                        },
+                                    )),
+                            )
                             .child(div().text_size(px(10.0)).text_color(rgb(0x94a3b8)).child(
                                 if self.last_invite.is_empty() {
                                     SharedString::from("Invite: (none)")
@@ -647,13 +1248,15 @@ impl Render for WireLoomGpuiView {
                             ))
                             .child(self.invite_input.clone()),
                     )
-                    // Center: Chat + FTS5 + Composer
+                    // Center: Chat + Edit/Delete + Composer
+                    .child(center_col)
+                    // Right: 3-Tab Utility Panel
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .flex_1()
-                            .min_w_0()
+                            .w(px(345.0))
+                            .flex_shrink_0()
                             .overflow_hidden()
                             .p(px(8.0))
                             .gap(px(8.0))
@@ -665,100 +1268,64 @@ impl Render for WireLoomGpuiView {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(4.0))
                                     .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .child("#general — Local-First OpLog Chat"),
+                                        btn(
+                                            if self.right_tab == RightTab::Files {
+                                                "[Files]"
+                                            } else {
+                                                "Files"
+                                            },
+                                            "tab-files",
+                                        )
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.right_tab = RightTab::Files;
+                                            cx.notify();
+                                        })),
                                     )
-                                    .child(div().w(px(240.0)).child(self.search_input.clone())),
+                                    .child(
+                                        btn(
+                                            if self.right_tab == RightTab::Media {
+                                                "[Media]"
+                                            } else {
+                                                "Media"
+                                            },
+                                            "tab-media",
+                                        )
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.right_tab = RightTab::Media;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        btn(
+                                            if self.right_tab == RightTab::Network {
+                                                "[Network]"
+                                            } else {
+                                                "Network"
+                                            },
+                                            "tab-net",
+                                        )
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.right_tab = RightTab::Network;
+                                            let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                                channel_id: v.active_channel.clone(),
+                                                search_query: v
+                                                    .search_input
+                                                    .read(cx)
+                                                    .text()
+                                                    .to_string(),
+                                                refresh_adapters: true,
+                                            });
+                                            cx.notify();
+                                        })),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .id("chat-scroll")
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .gap(px(6.0))
-                                    .children(self.messages.iter().map(|m| {
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.0))
-                                                            .text_color(rgb(0x60a5fa))
-                                                            .child(m.sender.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.0))
-                                                            .text_color(rgb(0xfbbf24))
-                                                            .child(m.tag.clone()),
-                                                    ),
-                                            )
-                                            .child(div().text_size(px(14.0)).child(m.body.clone()))
-                                    })),
-                            )
-                            .child(self.composer_input.clone()),
-                    )
-                    // Right: IME Stress Lab
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w(px(330.0))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .p(px(8.0))
-                            .gap(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x131720))
-                            .border_1()
-                            .border_color(rgb(0x283140))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .child("简中输入法专项压测 (EntityInputHandler)"),
-                            )
-                            .child(self.ime_single_input.clone())
-                            .child(div().text_size(px(11.0)).text_color(rgb(0xa5f3fc)).child(
-                                format!(
-                                    "Send: {} | Commit: {}",
-                                    self.enter_send_count, self.ime_commit_count
-                                ),
-                            ))
-                            .child(
-                                div()
-                                    .id("ime-log-scroll")
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .gap(px(2.0))
-                                    .children(self.ime_log.iter().map(|line| {
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(0x94a3b8))
-                                            .child(line.clone())
-                                    })),
-                            )
-                            .child(div().text_size(px(11.0)).child("右下角候选框防漂移压测:"))
-                            .child(self.ime_corner_input.clone()),
+                            .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                            .child(right_body),
                     ),
             )
-            // Bottom telemetry bar
+            // Bottom stateful bar
             .child(
                 div()
                     .flex()
@@ -775,30 +1342,55 @@ impl Render for WireLoomGpuiView {
                             .flex()
                             .flex_row()
                             .gap(px(8.0))
-                            .child(btn("Join / Leave Voice", "btn-vj").on_click(move |_, _, _| {
-                                let _ = cmd_voice_j.send(DaemonCmd::VoiceAction {
-                                    action: "toggle_join".into(),
-                                });
-                            }))
-                            .child(btn("Mute / Unmute", "btn-vm").on_click(move |_, _, _| {
-                                let _ = cmd_voice_m.send(DaemonCmd::VoiceAction {
-                                    action: "toggle_mute".into(),
-                                });
-                            }))
                             .child(
-                                btn("Start / Stop 50Mbps Share", "btn-ss").on_click(move |_, _, _| {
-                                    let _ = cmd_share.send(DaemonCmd::ScreenShareAction {
-                                        action: "toggle_share".into(),
+                                btn(
+                                    if self.voice_active {
+                                        "● Leave Voice"
+                                    } else {
+                                        "Join Voice"
+                                    },
+                                    "btn-vj",
+                                )
+                                .on_click(move |_, _, _| {
+                                    let _ = cmd_vj.send(DaemonCmd::VoiceAction {
+                                        action: "toggle_join".into(),
+                                        room_id: ch_vj.clone(),
                                     });
                                 }),
                             )
-                            .child(btn("Watch Remote (Viewer)", "btn-sw").on_click(
-                                move |_, _, _| {
-                                    let _ = cmd_watch.send(DaemonCmd::ScreenShareAction {
-                                        action: "watch".into(),
+                            .child(
+                                btn(if self.voice_muted { "🔇 Unmute" } else { "Mute" }, "btn-vm")
+                                    .on_click(move |_, _, _| {
+                                        let _ = cmd_vm.send(DaemonCmd::VoiceAction {
+                                            action: "toggle_mute".into(),
+                                            room_id: ch_vm.clone(),
+                                        });
+                                    }),
+                            )
+                            .child(
+                                btn(
+                                    if self.screen_sharing {
+                                        "■ Stop Share"
+                                    } else {
+                                        "Start Share"
+                                    },
+                                    "btn-ss",
+                                )
+                                .on_click(move |_, _, _| {
+                                    let _ = cmd_ss.send(DaemonCmd::ScreenShareAction {
+                                        action: "toggle_share".into(),
+                                        bitrate_mbps: cur_br,
+                                        fps: cur_fps,
                                     });
-                                },
-                            )),
+                                }),
+                            )
+                            .child(btn("Watch (Viewer)", "btn-sw").on_click(move |_, _, _| {
+                                let _ = cmd_sw.send(DaemonCmd::ScreenShareAction {
+                                    action: "watch".into(),
+                                    bitrate_mbps: cur_br,
+                                    fps: cur_fps,
+                                });
+                            })),
                     )
                     .child(
                         div()
@@ -824,7 +1416,6 @@ impl Render for WireLoomGpuiView {
 
         if show_resize_handles {
             root = root
-                // 4 edges
                 .child(
                     resize_handle("rz-top", ResizeEdge::Top, CursorStyle::ResizeUpDown)
                         .top_0()
@@ -853,7 +1444,6 @@ impl Render for WireLoomGpuiView {
                         .bottom(px(10.0))
                         .w(px(5.0)),
                 )
-                // 4 corners
                 .child(
                     resize_handle(
                         "rz-tl",
@@ -914,11 +1504,9 @@ fn main() {
 
     let args = Args::parse();
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
-    eprintln!("[wireloom-ui-gpui] starting (socket={})", socket_path.display());
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DaemonCmd>();
     let (upd_tx, upd_rx) = mpsc::unbounded_channel::<DaemonUpdate>();
 
-    // Dedicated background Tokio runtime driving AF_UNIX Protobuf IPC
     std::thread::Builder::new()
         .name("wireloom-gpui-ipc".into())
         .spawn(move || {
@@ -929,7 +1517,6 @@ fn main() {
 
     let upd_rx = Arc::new(Mutex::new(upd_rx));
     application().run(move |cx: &mut App| {
-        eprintln!("[wireloom-ui-gpui] gpui app ready, displays={}", cx.displays().len());
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -952,7 +1539,7 @@ fn main() {
             KeyBinding::new("enter", Submit, Some("WlInput")),
         ]);
 
-        let bounds = Bounds::centered(None, size(px(1260.0), px(820.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1340.0), px(860.0)), cx);
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -960,24 +1547,20 @@ fn main() {
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(gpui::WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("WireLoom — GPUI 0.3 Thin Head (M3 Shootout)".into()),
+                    title: Some("WireLoom — GPUI 0.3".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
             move |window, cx| {
-                eprintln!("[wireloom-ui-gpui] building root view (scale={:.2}x)", window.scale_factor());
                 cx.new(|cx| WireLoomGpuiView::new(cmd_tx.clone(), upd_rx.clone(), window, cx))
             },
         );
         cx.activate(true);
         cx.spawn(async move |cx| {
-            match opening.await {
-                Ok(_) => eprintln!("[wireloom-ui-gpui] window opened successfully"),
-                Err(err) => {
-                    eprintln!("[wireloom-ui-gpui] failed to open window: {err:#}");
-                    let _ = cx.update(|cx| cx.quit());
-                }
+            if let Err(err) = opening.await {
+                eprintln!("[wireloom-ui-gpui] failed to open window: {err:#}");
+                let _ = cx.update(|cx| cx.quit());
             }
         })
         .detach();
@@ -989,6 +1572,7 @@ async fn ipc_worker_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<DaemonCmd>,
     upd_tx: mpsc::UnboundedSender<DaemonUpdate>,
 ) {
+    let mut current_channel = "general".to_string();
     loop {
         let mut client = match IpcClient::connect(
             &socket_path,
@@ -1001,7 +1585,6 @@ async fn ipc_worker_loop(
             Ok(c) => c,
             Err(e) => {
                 let _ = upd_tx.send(DaemonUpdate::Disconnected(e.to_string()));
-                // Wait for explicit Reconnect or retry after 3s
                 tokio::select! {
                     maybe_cmd = cmd_rx.recv() => {
                         if maybe_cmd.is_none() { return; }
@@ -1023,19 +1606,102 @@ async fn ipc_worker_loop(
                     let Some(cmd) = cmd_opt else { return; };
                     match cmd {
                         DaemonCmd::Reconnect => break,
-                        DaemonCmd::Refresh { search_query } => {
-                            if let Some(snap) = fetch_snapshot(&client, &search_query).await {
+                        DaemonCmd::Refresh { channel_id, search_query, refresh_adapters } => {
+                            current_channel = channel_id.clone();
+                            if let Some(snap) = fetch_snapshot(&client, &channel_id, &search_query, refresh_adapters).await {
                                 let _ = upd_tx.send(snap);
                             }
                         }
-                        DaemonCmd::SendMessage { body } => {
+                        DaemonCmd::CreateChannel { channel_id } => {
+                            current_channel = channel_id.clone();
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::CreateChannel(CreateChannelRequest {
+                                    channel_id: channel_id.clone(),
+                                    name: channel_id.clone(),
+                                    topic: String::new(),
+                                })),
+                            }).await {
+                                if r.ok {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Channel #{channel_id} ready")));
+                                } else if let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
+                                    let _ = upd_tx.send(snap);
+                                }
+                            }
+                        }
+                        DaemonCmd::SendMessage { channel_id, body } => {
                             let _ = client.request(Request {
                                 payload: Some(request::Payload::SendMessage(SendMessageRequest {
-                                    channel_id: "general".into(),
+                                    channel_id,
                                     body_text: body,
                                     attachment_file_id: vec![],
                                 })),
                             }).await;
+                        }
+                        DaemonCmd::EditMessage { event_id, new_body } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::EditMessage(EditMessageRequest {
+                                    target_event_id: event_id,
+                                    new_body_text: new_body,
+                                })),
+                            }).await && r.ok
+                                && let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await
+                            {
+                                let _ = upd_tx.send(snap);
+                            }
+                        }
+                        DaemonCmd::DeleteMessage { event_id } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::DeleteMessage(DeleteMessageRequest {
+                                    target_event_id: event_id,
+                                })),
+                            }).await && r.ok
+                                && let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await
+                            {
+                                let _ = upd_tx.send(snap);
+                            }
+                        }
+                        DaemonCmd::PutFile { channel_id, local_path } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::PutFile(PutFileRequest {
+                                    local_path,
+                                    channel_id: channel_id.clone(),
+                                    mime_type: String::new(),
+                                })),
+                            }).await {
+                                if r.ok {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner("Uploaded to ChunkStore".into()));
+                                } else if let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Upload failed: {}", err.message)));
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
+                                    let _ = upd_tx.send(snap);
+                                }
+                            }
+                        }
+                        DaemonCmd::FetchFile { file_id, filename } => {
+                            let dir = default_export_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let export_path = dir.join(&filename).to_string_lossy().to_string();
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::FetchFile(FetchFileRequest {
+                                    file_id,
+                                    export_path: export_path.clone(),
+                                    pin: true,
+                                })),
+                            }).await {
+                                if r.ok && let Some(response::Payload::FetchFile(ff)) = r.payload {
+                                    let out = if ff.exported_path.is_empty() { export_path } else { ff.exported_path };
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Fetched {} chunks -> {out}", ff.chunks_fetched)));
+                                } else if let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Fetch failed: {}", err.message)));
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                    let _ = upd_tx.send(snap);
+                                }
+                            }
                         }
                         DaemonCmd::InitCluster => {
                             let host = std::env::var("COMPUTERNAME")
@@ -1053,6 +1719,20 @@ async fn ipc_worker_loop(
                             {
                                 let _ = upd_tx.send(DaemonUpdate::InviteGenerated(ic.invite_code));
                                 let _ = upd_tx.send(DaemonUpdate::Banner(format!("Cluster {}", ic.cluster_id_hex)));
+                            }
+                        }
+                        DaemonCmd::CreateInvite => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::CreateInvite(CreateInviteRequest {
+                                    ttl_seconds: 0,
+                                    override_endpoints: vec![],
+                                })),
+                            }).await
+                                && r.ok
+                                && let Some(response::Payload::CreateInvite(ci)) = r.payload
+                            {
+                                let _ = upd_tx.send(DaemonUpdate::InviteGenerated(ci.invite_code));
+                                let _ = upd_tx.send(DaemonUpdate::Banner("Generated new wl1: invite".into()));
                             }
                         }
                         DaemonCmd::JoinCluster { invite } => {
@@ -1075,68 +1755,62 @@ async fn ipc_worker_loop(
                                 let _ = upd_tx.send(DaemonUpdate::Banner(msg));
                             }
                         }
-                        DaemonCmd::VoiceAction { action } => {
+                        DaemonCmd::ReconnectPeers => {
                             if let Ok(r) = client.request(Request {
-                                payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
-                                    action: action.clone(),
-                                    room_id: "general".into(),
-                                })),
-                            }).await {
-                                let msg = if r.ok {
-                                    match r.payload {
-                                        Some(response::Payload::VoiceAction(v)) => format!(
-                                            "Voice: {} | {}",
-                                            if v.active { "ACTIVE" } else { "OFF" },
-                                            if v.muted { "MUTED" } else { "LIVE" }
-                                        ),
-                                        _ => format!("Voice {action}: OK"),
-                                    }
-                                } else {
-                                    let e = r.error.unwrap_or_default();
-                                    format!("Voice [{}]: {}", e.code, e.message)
-                                };
-                                let _ = upd_tx.send(DaemonUpdate::Banner(msg));
+                                payload: Some(request::Payload::ReconnectPeers(ReconnectPeersRequest {})),
+                            }).await && r.ok && let Some(response::Payload::ReconnectPeers(rp)) = r.payload {
+                                let _ = upd_tx.send(DaemonUpdate::Banner(format!("Dialed {} peers", rp.triggered_peers)));
                             }
                         }
-                        DaemonCmd::ScreenShareAction { action } => {
+                        DaemonCmd::VoiceAction { action, room_id } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
+                                    action,
+                                    room_id,
+                                })),
+                            }).await {
+                                if r.ok && let Some(response::Payload::VoiceAction(v)) = r.payload {
+                                    let _ = upd_tx.send(DaemonUpdate::VoiceState { active: v.active, muted: v.muted });
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!(
+                                        "Voice: {} | {}",
+                                        if v.active { "ACTIVE" } else { "OFF" },
+                                        if v.muted { "MUTED" } else { "LIVE" }
+                                    )));
+                                } else if let Some(e) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Voice [{}]: {}", e.code, e.message)));
+                                }
+                            }
+                        }
+                        DaemonCmd::ScreenShareAction { action, bitrate_mbps, fps } => {
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::ScreenShareAction(ScreenShareActionRequest {
                                     action: action.clone(),
                                     target_node_id: vec![],
-                                    target_bitrate_mbps: 50,
-                                    target_fps: 60,
+                                    target_bitrate_mbps: bitrate_mbps,
+                                    target_fps: fps,
                                     mtu_override: 0,
                                 })),
                             }).await {
-                                let msg = if r.ok {
-                                    match r.payload {
-                                        Some(response::Payload::ScreenShareAction(s)) => {
-                                            let mut viewer_note = "";
-                                            if action == "watch" && try_spawn_viewer(&socket_path) {
-                                                viewer_note = " (Viewer launched)";
-                                            }
-                                            format!(
-                                                "Screen: {}{} | MTU {} | {} | ZC:{}",
-                                                if s.sharing {
-                                                    "SHARING"
-                                                } else if s.watching {
-                                                    "WATCHING"
-                                                } else {
-                                                    "IDLE"
-                                                },
-                                                viewer_note,
-                                                s.negotiated_mtu,
-                                                s.codec,
-                                                if s.zero_copy_active { "ON" } else { "OFF" }
-                                            )
-                                        }
-                                        _ => format!("ScreenShare {action}: OK"),
+                                if r.ok && let Some(response::Payload::ScreenShareAction(s)) = r.payload {
+                                    let mut note = "";
+                                    if action == "watch" && try_spawn_viewer(&socket_path) {
+                                        note = " (Viewer launched)";
                                     }
-                                } else {
-                                    let e = r.error.unwrap_or_default();
-                                    format!("ScreenShare [{}]: {}", e.code, e.message)
-                                };
-                                let _ = upd_tx.send(DaemonUpdate::Banner(msg));
+                                    let _ = upd_tx.send(DaemonUpdate::ScreenState {
+                                        sharing: s.sharing,
+                                        watching: s.watching,
+                                        codec: s.codec.clone(),
+                                        mtu: s.negotiated_mtu,
+                                        zero_copy: s.zero_copy_active,
+                                    });
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!(
+                                        "Screen: {}{} | {}Mbps@{}fps | MTU {}",
+                                        if s.sharing { "SHARING" } else if s.watching { "WATCHING" } else { "IDLE" },
+                                        note, bitrate_mbps, fps, s.negotiated_mtu
+                                    )));
+                                } else if let Some(e) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Screen [{}]: {}", e.code, e.message)));
+                                }
                             }
                         }
                     }
@@ -1151,8 +1825,9 @@ async fn ipc_worker_loop(
                     match ev.payload {
                         Some(ipc_event::Payload::PeerPresenceChanged(_))
                         | Some(ipc_event::Payload::PeerBookUpdated(_))
-                        | Some(ipc_event::Payload::ClusterStateChanged(_)) => {
-                            if let Some(snap) = fetch_snapshot(&client, "").await {
+                        | Some(ipc_event::Payload::ClusterStateChanged(_))
+                        | Some(ipc_event::Payload::AdaptersChanged(_)) => {
+                            if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                 let _ = upd_tx.send(snap);
                             }
                         }
@@ -1160,6 +1835,14 @@ async fn ipc_worker_loop(
                             if let Some(m) = c.message {
                                 let _ = upd_tx.send(DaemonUpdate::ChatReceived(to_msg_view(&m)));
                             }
+                        }
+                        Some(ipc_event::Payload::ChunkTransferProgress(p)) => {
+                            let fid = encode_hex(&p.file_id);
+                            let short = &fid[..fid.len().min(8)];
+                            let _ = upd_tx.send(DaemonUpdate::ChunkProgress(format!(
+                                "Transfer {short}: {}/{} chunks ({} KB/s, {} src)",
+                                p.completed_chunks, p.total_chunks, p.bytes_per_sec / 1024, p.active_sources
+                            )));
                         }
                         Some(ipc_event::Payload::MediaTelemetry(t)) => {
                             let s = format!(
@@ -1183,7 +1866,12 @@ async fn ipc_worker_loop(
     }
 }
 
-async fn fetch_snapshot(client: &IpcClient, search_query: &str) -> Option<DaemonUpdate> {
+async fn fetch_snapshot(
+    client: &IpcClient,
+    channel_id: &str,
+    search_query: &str,
+    refresh_adapters: bool,
+) -> Option<DaemonUpdate> {
     let status = client
         .request(Request {
             payload: Some(request::Payload::GetStatus(GetStatusRequest {})),
@@ -1210,6 +1898,24 @@ async fn fetch_snapshot(client: &IpcClient, search_query: &str) -> Option<Daemon
         status.total_peer_count,
         status.connected_ipc_clients
     );
+
+    let channels = client
+        .request(Request {
+            payload: Some(request::Payload::ListChannels(ListChannelsRequest {})),
+        })
+        .await
+        .ok()
+        .and_then(|r| match r.payload {
+            Some(response::Payload::ListChannels(lc)) => Some(lc.channels),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| ChannelView {
+            id: c.channel_id,
+            name: c.name,
+        })
+        .collect();
 
     let peers = client
         .request(Request {
@@ -1243,7 +1949,7 @@ async fn fetch_snapshot(client: &IpcClient, search_query: &str) -> Option<Daemon
     let messages = client
         .request(Request {
             payload: Some(request::Payload::ListMessages(ListMessagesRequest {
-                channel_id: "general".into(),
+                channel_id: channel_id.to_string(),
                 limit: 200,
                 search_query: search_query.to_string(),
             })),
@@ -1259,10 +1965,84 @@ async fn fetch_snapshot(client: &IpcClient, search_query: &str) -> Option<Daemon
         .map(to_msg_view)
         .collect();
 
+    let files = client
+        .request(Request {
+            payload: Some(request::Payload::ListFiles(ListFilesRequest {
+                channel_id: String::new(),
+            })),
+        })
+        .await
+        .ok()
+        .and_then(|r| match r.payload {
+            Some(response::Payload::ListFiles(lf)) => Some(lf.files),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| {
+            let hex = encode_hex(&f.file_id);
+            FileView {
+                file_id: f.file_id,
+                short_id: hex.chars().take(8).collect(),
+                filename: f.filename,
+                size_label: format_bytes(f.total_bytes),
+                chunks_label: format!("{}/{} chunks", f.chunks_present_locally, f.total_chunks),
+                replicas: f.complete_cluster_replicas,
+            }
+        })
+        .collect();
+
+    let adapters = client
+        .request(Request {
+            payload: Some(request::Payload::ListAdapters(ListAdaptersRequest {
+                refresh: refresh_adapters,
+            })),
+        })
+        .await
+        .ok()
+        .and_then(|r| match r.payload {
+            Some(response::Payload::ListAdapters(la)) => Some(la.adapters),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| {
+            let kind_enum = ipc::AdapterKind::try_from(a.kind).unwrap_or(ipc::AdapterKind::Other);
+            let kind_str = match kind_enum {
+                ipc::AdapterKind::WireguardTun => "WireGuardTun",
+                ipc::AdapterKind::PhysicalLan => "PhysicalLan",
+                ipc::AdapterKind::ProxyTun => "ProxyTun (EXCLUDED)",
+                ipc::AdapterKind::VirtualBridge => "VirtualBridge",
+                ipc::AdapterKind::Loopback => "Loopback",
+                _ => "Other",
+            };
+            AdapterView {
+                name: if a.is_selected_bind {
+                    format!("★ {} [BIND]", a.name)
+                } else {
+                    a.name
+                },
+                kind: kind_str.into(),
+                ip_mtu: format!(
+                    "{}/{} | MTU {} | {}",
+                    a.ipv4_address,
+                    a.prefix_len,
+                    a.mtu,
+                    if a.is_up { "UP" } else { "DOWN" }
+                ),
+                is_selected: a.is_selected_bind,
+                is_proxy: kind_enum == ipc::AdapterKind::ProxyTun,
+            }
+        })
+        .collect();
+
     Some(DaemonUpdate::Snapshot {
         node_summary,
+        channels,
         peers,
         messages,
+        files,
+        adapters,
     })
 }
 
@@ -1282,10 +2062,31 @@ fn to_msg_view(m: &ipc::ChatMessage) -> MessageView {
         String::new()
     };
     MessageView {
+        event_id: m.event_id.clone(),
         short_id,
+        channel_id: m.channel_id.clone(),
         sender: m.sender_name.clone(),
         body,
         tag,
+        is_deleted: m.is_deleted,
+    }
+}
+
+fn format_bytes(b: u64) -> String {
+    if b >= 1024 * 1024 {
+        format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0))
+    } else if b >= 1024 {
+        format!("{:.1} KiB", b as f64 / 1024.0)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn default_export_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        PathBuf::from(home).join("Downloads").join("WireLoom")
+    } else {
+        std::env::temp_dir().join("wireloom-exports")
     }
 }
 

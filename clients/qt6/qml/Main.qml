@@ -5,72 +5,55 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: root
     visible: true
-    width: 1260
-    height: 820
+    width: 1340
+    height: 860
     color: "#0b0f17"
-    title: "WireLoom — Qt 6 QML Thin Head (M3 Shootout)"
+    title: "WireLoom — Qt 6 QML"
+
+    property string editingEventId: ""
+    property string editingShortId: ""
+    property int shareBitrateMbps: 50
+    property int shareFps: 60
 
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 10
         spacing: 8
 
-        // Top Status & Wayland wp-fractional-scale-v1 Diagnostics Strip
+        // Top Bar
         Rectangle {
             Layout.fillWidth: true
-            implicitHeight: topCol.implicitHeight + 16
+            implicitHeight: topRow.implicitHeight + 16
             radius: 6
             color: "#161b26"
             border.color: "#2d3748"
             border.width: 1
 
-            ColumnLayout {
-                id: topCol
+            RowLayout {
+                id: topRow
                 anchors.fill: parent
                 anchors.margins: 8
-                spacing: 4
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 12
-                    Label { text: wireloom.connectionStatus; color: "#38bdf8"; font.bold: true }
-                    Label { text: wireloom.nodeSummary; color: "#e2e8f0"; Layout.fillWidth: true; elide: Text.ElideRight }
-                    Button { text: "Reconnect"; onClicked: wireloom.reconnect() }
-                    Button { text: "Refresh"; onClicked: wireloom.refreshAll(searchField.text) }
+                spacing: 12
+                Label { text: wireloom.connectionStatus; color: "#38bdf8"; font.bold: true }
+                Label { text: wireloom.nodeSummary; color: "#e2e8f0"; Layout.fillWidth: true; elide: Text.ElideRight }
+                Label {
+                    readonly property real winDpr: root.devicePixelRatio > 0 ? root.devicePixelRatio : Screen.devicePixelRatio
+                    color: "#94a3b8"
+                    font.pixelSize: 11
+                    text: wireloom.platformTag + " | " + winDpr.toFixed(2) + "x"
                 }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label {
-                        readonly property real winDpr: root.devicePixelRatio > 0 ? root.devicePixelRatio : Screen.devicePixelRatio
-                        color: "#a5f3fc"
-                        font.pixelSize: 12
-                        text: wireloom.platformTag
-                            + " | Window Scale " + winDpr.toFixed(2) + "x"
-                            + " (Screen " + Screen.devicePixelRatio.toFixed(2) + "x)"
-                            + " | Logical " + Math.round(root.width) + "x" + Math.round(root.height)
-                            + " -> Physical " + Math.round(root.width * winDpr) + "x"
-                            + Math.round(root.height * winDpr) + " px"
-                    }
-                    Item { Layout.fillWidth: true }
-                    Label {
-                        color: "#cbd5e1"
-                        font.pixelSize: 12
-                        text: "清晰度基准 12px/14px 超高清投屏 1408 MTU — 1px 细线零模糊检测"
-                    }
-                }
-
-                Rectangle { Layout.fillWidth: true; height: 1; color: "#64748b" }
+                Button { text: "Reconnect"; onClicked: wireloom.reconnect() }
+                Button { text: "Refresh"; onClicked: wireloom.refreshAll(searchField.text, false) }
             }
         }
 
-        // Main 3-Column Shootout Area
+        // Main 3-Column Area
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
             spacing: 8
 
-            // Left: Online Peers + Cluster Invite
+            // Left: Channels + Peers + Cluster Invites
             Rectangle {
                 Layout.preferredWidth: 280
                 Layout.fillHeight: true
@@ -83,8 +66,50 @@ ApplicationWindow {
                     anchors.margins: 8
                     spacing: 6
 
-                    Label { text: "Online Peers (WireGuard / PEX)"; color: "#f1f5f9"; font.bold: true }
+                    Label { text: "Channels"; color: "#f1f5f9"; font.bold: true }
+                    ListView {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 110
+                        clip: true
+                        spacing: 4
+                        model: wireloom.channels
+                        delegate: Button {
+                            width: ListView.view.width
+                            text: (modelData.id === wireloom.activeChannel ? "▸ #" : "  #") + modelData.name
+                            onClicked: {
+                                root.editingEventId = ""
+                                wireloom.selectChannel(modelData.id)
+                            }
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        TextField {
+                            id: newChannelField
+                            Layout.fillWidth: true
+                            placeholderText: "new-channel"
+                            font.pixelSize: 12
+                            onAccepted: {
+                                wireloom.createChannel(text)
+                                text = ""
+                            }
+                        }
+                        Button {
+                            text: "+"
+                            onClicked: {
+                                wireloom.createChannel(newChannelField.text)
+                                newChannelField.text = ""
+                            }
+                        }
+                    }
 
+                    Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label { text: "Peers (WG / PEX)"; color: "#f1f5f9"; font.bold: true; Layout.fillWidth: true }
+                        Button { text: "Dial"; onClicked: wireloom.reconnectPeers() }
+                    }
                     ListView {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
@@ -105,10 +130,12 @@ ApplicationWindow {
                         }
                     }
 
-                    Button {
+                    Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
+
+                    RowLayout {
                         Layout.fillWidth: true
-                        text: "Init Cluster & Generate Invite"
-                        onClicked: wireloom.initCluster()
+                        Button { Layout.fillWidth: true; text: "Init Cluster"; onClicked: wireloom.initCluster() }
+                        Button { Layout.fillWidth: true; text: "New Invite"; onClicked: wireloom.createInvite() }
                     }
                     TextField {
                         Layout.fillWidth: true
@@ -124,6 +151,10 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             placeholderText: "Paste wl1:... invite"
                             font.pixelSize: 11
+                            onAccepted: {
+                                wireloom.joinCluster(text)
+                                text = ""
+                            }
                         }
                         Button {
                             text: "Join"
@@ -136,7 +167,7 @@ ApplicationWindow {
                 }
             }
 
-            // Center: Chat Timeline + FTS5 Search + Native zwp-text-input-v3 IME-Safe Composer
+            // Center: Chat + FTS5 Search + Edit/Delete + IME-Safe Composer
             Rectangle {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -151,15 +182,15 @@ ApplicationWindow {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        Label { text: "#general — Local-First OpLog Chat"; color: "#f1f5f9"; font.bold: true }
+                        Label { text: "#" + wireloom.activeChannel + " — Local-First OpLog Chat"; color: "#f1f5f9"; font.bold: true }
                         Item { Layout.fillWidth: true }
                         TextField {
                             id: searchField
-                            Layout.preferredWidth: 220
-                            placeholderText: "CJK FTS5 搜索 (如: 投屏)"
-                            onAccepted: wireloom.refreshAll(text)
+                            Layout.preferredWidth: 210
+                            placeholderText: "CJK FTS5 搜索..."
+                            onAccepted: wireloom.refreshAll(text, false)
                         }
-                        Button { text: "Search"; onClicked: wireloom.refreshAll(searchField.text) }
+                        Button { text: "Search"; onClicked: wireloom.refreshAll(searchField.text, false) }
                     }
 
                     ListView {
@@ -172,9 +203,27 @@ ApplicationWindow {
                             width: ListView.view.width
                             spacing: 2
                             RowLayout {
+                                Layout.fillWidth: true
                                 spacing: 8
                                 Label { text: modelData.sender; color: "#60a5fa"; font.bold: true }
                                 Label { text: modelData.tag; color: "#fbbf24"; font.pixelSize: 11 }
+                                Item { Layout.fillWidth: true }
+                                Button {
+                                    visible: !modelData.isDeleted
+                                    text: "Edit"
+                                    font.pixelSize: 10
+                                    onClicked: {
+                                        root.editingEventId = modelData.eventIdHex
+                                        root.editingShortId = modelData.shortId
+                                        composer.text = modelData.body
+                                    }
+                                }
+                                Button {
+                                    visible: !modelData.isDeleted
+                                    text: "Del"
+                                    font.pixelSize: 10
+                                    onClicked: wireloom.deleteMessage(modelData.eventIdHex)
+                                }
                             }
                             Label {
                                 Layout.fillWidth: true
@@ -188,21 +237,30 @@ ApplicationWindow {
 
                     RowLayout {
                         Layout.fillWidth: true
-                        Layout.fillHeight: false
-                        Layout.preferredHeight: 68
-                        Layout.maximumHeight: 68
+                        visible: root.editingEventId.length > 0
+                        Label { text: "Editing message " + root.editingShortId; color: "#fbbf24"; font.pixelSize: 12; Layout.fillWidth: true }
+                        Button {
+                            text: "Cancel Edit"
+                            onClicked: {
+                                root.editingEventId = ""
+                                composer.text = ""
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 64
+                        Layout.maximumHeight: 64
                         ScrollView {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             TextArea {
                                 id: composer
                                 wrapMode: TextEdit.Wrap
-                                placeholderText: "输入中文拼音: Enter 发送 / Shift+Enter 换行 / 拼音组合态 Enter 不误发"
+                                placeholderText: "输入消息（Enter 发送 / Shift+Enter 换行 / 拼音组合态自动拦截）"
                                 Keys.onReturnPressed: (event) => {
-                                    // Native Qt 6 Wayland zwp-text-input-v3 preedit guard:
-                                    // Never submit while IME is actively composing Pinyin!
                                     if (preeditText.length > 0) {
-                                        wireloom.logImeEvent("BLOCKED Enter during Qt preedit: " + preeditText, false)
                                         event.accepted = false
                                         return
                                     }
@@ -211,17 +269,27 @@ ApplicationWindow {
                                         return
                                     }
                                     event.accepted = true
-                                    wireloom.sendMessage(composer.text)
+                                    if (root.editingEventId.length > 0) {
+                                        wireloom.editMessage(root.editingEventId, composer.text)
+                                        root.editingEventId = ""
+                                    } else {
+                                        wireloom.sendMessage(composer.text)
+                                    }
                                     composer.text = ""
                                 }
                             }
                         }
                         Button {
-                            text: "Send"
-                            Layout.preferredWidth: 84
+                            text: root.editingEventId.length > 0 ? "Save" : "Send"
+                            Layout.preferredWidth: 80
                             Layout.fillHeight: true
                             onClicked: {
-                                wireloom.sendMessage(composer.text)
+                                if (root.editingEventId.length > 0) {
+                                    wireloom.editMessage(root.editingEventId, composer.text)
+                                    root.editingEventId = ""
+                                } else {
+                                    wireloom.sendMessage(composer.text)
+                                }
                                 composer.text = ""
                             }
                         }
@@ -229,9 +297,9 @@ ApplicationWindow {
                 }
             }
 
-            // Right: Dedicated Simplified Chinese IME Stress Lab (Fcitx5 & IBus)
+            // Right: Production 3-Tab Utility Panel (Files / Media / Network)
             Rectangle {
-                Layout.preferredWidth: 340
+                Layout.preferredWidth: 345
                 Layout.fillHeight: true
                 radius: 6
                 color: "#131720"
@@ -240,49 +308,153 @@ ApplicationWindow {
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: 8
-                    spacing: 6
+                    spacing: 8
 
-                    Label { text: "简中输入法专项压测 (zwp-text-input-v3)"; color: "#f1f5f9"; font.bold: true }
-                    Label {
-                        color: "#a5f3fc"
-                        font.pixelSize: 11
-                        text: "preedit=" + (composer.preeditText.length > 0 ? composer.preeditText : "<empty>")
-                            + " | cursor=(" + Math.round(Qt.inputMethod.cursorRectangle.x) + ","
-                            + Math.round(Qt.inputMethod.cursorRectangle.y) + ")"
-                    }
-                    TextField {
+                    TabBar {
+                        id: rightTabs
                         Layout.fillWidth: true
-                        placeholderText: "1. 单行拼音 Preedit & 候选框跟随压测..."
-                        onTextEdited: wireloom.logImeEvent("SINGLE EDIT: " + text, true)
+                        TabButton { text: "Files" }
+                        TabButton { text: "Media" }
+                        TabButton {
+                            text: "Network"
+                            onClicked: wireloom.refreshAll(searchField.text, true)
+                        }
                     }
-                    TextArea {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 84
-                        wrapMode: TextEdit.Wrap
-                        placeholderText: "2. 多行编辑 & 150% 缩放光标锚点测试..."
-                    }
-                    Label {
-                        color: "#cbd5e1"
-                        font.pixelSize: 11
-                        text: "Send: " + wireloom.enterSendCount + " | Edits/Commits: " + wireloom.imeCommitCount
-                    }
-                    ListView {
+
+                    StackLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        clip: true
-                        model: wireloom.imeLog
-                        delegate: Label { text: modelData; color: "#94a3b8"; font.pixelSize: 11 }
-                    }
-                    Label { text: "3. 窗口右下角候选框防漂移测试:"; color: "#94a3b8"; font.pixelSize: 11 }
-                    TextField {
-                        Layout.fillWidth: true
-                        placeholderText: "验证候选框贴紧右下角光标..."
+                        currentIndex: rightTabs.currentIndex
+
+                        // Tab 0: Files (Mini ChunkStore)
+                        ColumnLayout {
+                            spacing: 6
+                            Label { text: "Mini ChunkStore (BLAKE3 / RF=2)"; color: "#f1f5f9"; font.bold: true }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                TextField {
+                                    id: uploadField
+                                    Layout.fillWidth: true
+                                    placeholderText: "Local file path to upload..."
+                                    font.pixelSize: 12
+                                    onAccepted: {
+                                        wireloom.putFile(text)
+                                        text = ""
+                                    }
+                                }
+                                Button {
+                                    text: "Upload"
+                                    onClicked: {
+                                        wireloom.putFile(uploadField.text)
+                                        uploadField.text = ""
+                                    }
+                                }
+                            }
+                            Label { text: wireloom.chunkProgress; color: "#86efac"; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                            ListView {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                spacing: 6
+                                model: wireloom.files
+                                delegate: ColumnLayout {
+                                    width: ListView.view.width
+                                    spacing: 2
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label { text: modelData.filename; color: "#f8fafc"; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
+                                        Button {
+                                            text: "Fetch"
+                                            font.pixelSize: 11
+                                            onClicked: wireloom.fetchFile(modelData.fileIdHex, modelData.filename)
+                                        }
+                                    }
+                                    Label { text: modelData.meta; color: "#94a3b8"; font.pixelSize: 11 }
+                                }
+                            }
+                        }
+
+                        // Tab 1: Media (Opus Voice + 50Mbps Screen Share)
+                        ColumnLayout {
+                            spacing: 8
+                            Label { text: "Opus Voice (P0 DSCP EF)"; color: "#f1f5f9"; font.bold: true }
+                            Label {
+                                color: "#86efac"
+                                font.pixelSize: 12
+                                text: "State: " + (wireloom.voiceActive ? "IN ROOM" : "OFF") + " | Mic: " + (wireloom.voiceMuted ? "MUTED" : "LIVE")
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Button { Layout.fillWidth: true; text: wireloom.voiceActive ? "Leave Voice" : "Join Voice"; onClicked: wireloom.voiceAction("toggle_join") }
+                                Button { Layout.fillWidth: true; text: wireloom.voiceMuted ? "Unmute" : "Mute"; onClicked: wireloom.voiceAction("toggle_mute") }
+                            }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
+                            Label { text: "50Mbps Screen Share (1408 MTU + RS-FEC)"; color: "#f1f5f9"; font.bold: true }
+                            Label { text: wireloom.screenInfo; color: "#a5f3fc"; font.pixelSize: 12 }
+                            RowLayout {
+                                spacing: 4
+                                Label { text: "Bitrate:"; color: "#cbd5e1"; font.pixelSize: 12 }
+                                Button { text: root.shareBitrateMbps === 10 ? "[10M]" : "10M"; onClicked: root.shareBitrateMbps = 10 }
+                                Button { text: root.shareBitrateMbps === 25 ? "[25M]" : "25M"; onClicked: root.shareBitrateMbps = 25 }
+                                Button { text: root.shareBitrateMbps === 50 ? "[50M]" : "50M"; onClicked: root.shareBitrateMbps = 50 }
+                                Button { text: root.shareBitrateMbps === 80 ? "[80M]" : "80M"; onClicked: root.shareBitrateMbps = 80 }
+                            }
+                            RowLayout {
+                                spacing: 6
+                                Label { text: "FPS:"; color: "#cbd5e1"; font.pixelSize: 12 }
+                                Button { text: root.shareFps === 60 ? "[60fps]" : "60fps"; onClicked: root.shareFps = 60 }
+                                Button { text: root.shareFps === 120 ? "[120fps]" : "120fps"; onClicked: root.shareFps = 120 }
+                            }
+                            Button {
+                                Layout.fillWidth: true
+                                text: wireloom.screenSharing ? "Stop Screen Share" : "Start Screen Share"
+                                onClicked: wireloom.screenShareAction("toggle_share", root.shareBitrateMbps, root.shareFps)
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Button { Layout.fillWidth: true; text: "Watch (Viewer)"; onClicked: wireloom.screenShareAction("watch", root.shareBitrateMbps, root.shareFps) }
+                                Button { Layout.fillWidth: true; text: "Request PLI"; onClicked: wireloom.screenShareAction("pli", root.shareBitrateMbps, root.shareFps) }
+                            }
+                            Item { Layout.fillHeight: true }
+                        }
+
+                        // Tab 2: Network (WireGuard & Adapters)
+                        ColumnLayout {
+                            spacing: 6
+                            Label { text: "WireGuard & Adapter Classifier"; color: "#f1f5f9"; font.bold: true }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Button { Layout.fillWidth: true; text: "Refresh Adapters"; onClicked: wireloom.refreshAll(searchField.text, true) }
+                                Button { Layout.fillWidth: true; text: "Reconnect Peers"; onClicked: wireloom.reconnectPeers() }
+                            }
+                            ListView {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                spacing: 6
+                                model: wireloom.adapters
+                                delegate: ColumnLayout {
+                                    width: ListView.view.width
+                                    spacing: 1
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label { text: modelData.name; color: "#f8fafc"; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
+                                        Label {
+                                            text: modelData.kind
+                                            font.pixelSize: 11
+                                            color: modelData.isSelected ? "#22c55e" : (modelData.isProxy ? "#f87171" : "#94a3b8")
+                                        }
+                                    }
+                                    Label { text: modelData.ipMtu; color: "#94a3b8"; font.pixelSize: 11 }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Bottom Voice / 50Mbps Screen Share Triggers & Telemetry
+        // Bottom Stateful Bar
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: botRow.implicitHeight + 16
@@ -295,10 +467,10 @@ ApplicationWindow {
                 anchors.fill: parent
                 anchors.margins: 8
                 spacing: 8
-                Button { text: "Join / Leave Voice"; onClicked: wireloom.voiceAction("toggle_join") }
-                Button { text: "Mute / Unmute"; onClicked: wireloom.voiceAction("toggle_mute") }
-                Button { text: "Start / Stop 50Mbps Share"; onClicked: wireloom.screenShareAction("toggle_share") }
-                Button { text: "Watch Remote (Viewer)"; onClicked: wireloom.screenShareAction("watch") }
+                Button { text: wireloom.voiceActive ? "● Leave Voice" : "Join Voice"; onClicked: wireloom.voiceAction("toggle_join") }
+                Button { text: wireloom.voiceMuted ? "🔇 Unmute" : "Mute"; onClicked: wireloom.voiceAction("toggle_mute") }
+                Button { text: wireloom.screenSharing ? "■ Stop Share" : "Start Share"; onClicked: wireloom.screenShareAction("toggle_share", root.shareBitrateMbps, root.shareFps) }
+                Button { text: "Watch (Viewer)"; onClicked: wireloom.screenShareAction("watch", root.shareBitrateMbps, root.shareFps) }
                 Item { Layout.fillWidth: true }
                 Label { text: wireloom.telemetrySummary; color: "#86efac"; font.pixelSize: 12 }
                 Label { text: wireloom.actionBanner; color: "#fde047"; font.pixelSize: 12 }
