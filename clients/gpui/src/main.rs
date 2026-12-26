@@ -701,6 +701,8 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some("org.wireloom.gpui".into()),
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
                     title: Some("WireLoom — GPUI 0.3 Thin Head (M3 Shootout)".into()),
                     ..Default::default()
