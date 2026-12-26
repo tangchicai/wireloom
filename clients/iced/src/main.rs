@@ -32,6 +32,7 @@ fn main() -> iced::Result {
     let args = Args::parse();
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
 
+    #[allow(unused_mut)]
     let mut win_settings = window::Settings {
         size: Size::new(1260.0, 820.0),
         ..window::Settings::default()

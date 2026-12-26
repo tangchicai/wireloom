@@ -117,7 +117,15 @@ $ZipPath = Join-Path $OutDir "$BundleName.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
 
-$Hash = (Get-FileHash -Algorithm SHA256 $ZipPath).Hash.ToLowerInvariant()
+$Sha256 = [System.Security.Cryptography.SHA256]::Create()
+$Stream = [System.IO.File]::OpenRead($ZipPath)
+try {
+    $HashBytes = $Sha256.ComputeHash($Stream)
+} finally {
+    $Stream.Dispose()
+    $Sha256.Dispose()
+}
+$Hash = ([System.BitConverter]::ToString($HashBytes) -replace '-', '').ToLowerInvariant()
 "$Hash  $(Split-Path -Leaf $ZipPath)" | Set-Content (Join-Path $OutDir "$BundleName.zip.sha256")
 
 Write-Host ""

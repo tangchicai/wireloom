@@ -6,7 +6,7 @@ use std::thread::JoinHandle;
 #[cfg(any(windows, all(target_os = "linux", feature = "wayland-portal")))]
 use std::time::Instant;
 
-#[cfg(any(windows, all(target_os = "linux", feature = "wayland-portal")))]
+#[cfg(all(target_os = "linux", feature = "wayland-portal"))]
 use tracing::{debug, info};
 use tracing::warn;
 
