@@ -17,7 +17,6 @@ mod wayland_app {
     use libadwaita as adw;
     use libadwaita::prelude::*;
     use tokio::sync::mpsc as tokio_mpsc;
-    use wireloom_crypto::encode_hex;
     use wireloom_daemon::{IpcClient, default_socket_path};
     use wireloom_proto::ipc::v1::{
         self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteMessageRequest,
@@ -1428,6 +1427,16 @@ mod wayland_app {
             files,
             adapters,
         })
+    }
+
+    fn encode_hex(bytes: &[u8]) -> String {
+        const LUT: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(LUT[(b >> 4) as usize] as char);
+            out.push(LUT[(b & 0x0f) as usize] as char);
+        }
+        out
     }
 
     fn format_bytes(b: u64) -> String {

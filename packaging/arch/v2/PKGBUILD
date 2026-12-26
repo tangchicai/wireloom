@@ -19,7 +19,10 @@ makedepends=(
   'cargo'
   'rust'
   'pkgconf'
+  'clang'
+  'cmake'
   'alsa-lib'
+  'libpipewire'
   'wayland'
   'libxkbcommon'
   'gtk4'
@@ -88,9 +91,9 @@ check() {
 
 package_wireloom-core() {
   pkgdesc='WireLoom core daemon (wireloomd), headless CLI, and systemd units (x86-64-v2 legacy-safe)'
-  depends=('glibc' 'gcc-libs' 'alsa-lib')
+  depends=('glibc' 'gcc-libs' 'alsa-lib' 'libpipewire')
   optdepends=(
-    'pipewire-pulse: recommended low-latency desktop voice backend'
+    'pipewire: native low-latency desktop audio daemon'
     'wireguard-tools: private WireGuard mesh transport'
     'gstreamer: Wayland PipeWire screen share capture'
     'gst-plugins-base: screen share capture pipeline'

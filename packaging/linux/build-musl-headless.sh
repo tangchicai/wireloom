@@ -50,7 +50,7 @@ esac
 TARGET="x86_64-unknown-linux-musl"
 TARGET_DIR="${REPO_ROOT}/target/musl-${TIER}"
 
-# Select musl C compiler for bundled SQLite + ring C sources
+# Select musl C compiler for bundled SQLite + aws-lc-sys C sources
 if command -v musl-gcc >/dev/null 2>&1; then
   export CC_x86_64_unknown_linux_musl="musl-gcc"
 elif ldd --version 2>&1 | grep -qi musl; then
@@ -70,7 +70,7 @@ echo "==> Building pure static ${TARGET} headless binaries (tier=${TIER}, CC=${C
   export CFLAGS="${MUSL_CFLAGS}"
   export CXXFLAGS="${MUSL_CFLAGS}"
 
-  # Build without desktop-media (no cpal/ALSA/PulseAudio, no ashpd/D-Bus) — 100% static musl!
+  # Build without desktop-media (no cpal/PipeWire/ALSA, no ashpd/D-Bus) — 100% static musl!
   CARGO_TARGET_DIR="${TARGET_DIR}" cargo build --release \
     --target "${TARGET}" \
     --no-default-features --features server \

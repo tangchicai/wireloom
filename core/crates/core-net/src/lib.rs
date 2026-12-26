@@ -23,3 +23,4 @@ pub use media_transport::{
 pub use mesh::{
     FetchSummary, LivePeerSnapshot, MeshConfig, MeshEngine, MeshError, MeshEvent, PeerConnState,
 };
+pub use tls::run_tls_pq_self_test;

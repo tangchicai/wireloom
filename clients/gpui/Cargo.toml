@@ -8,7 +8,6 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 wireloom-proto = { path = "../../core/crates/core-proto" }
-wireloom-crypto = { path = "../../core/crates/core-crypto" }
 wireloom-daemon = { path = "../../core/crates/core-daemon", default-features = false }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland"] }

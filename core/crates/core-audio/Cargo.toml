@@ -20,4 +20,4 @@ tracing = { workspace = true }
 rand = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = { workspace = true, optional = true, features = ["pulseaudio"] }
+cpal = { workspace = true, optional = true, features = ["pipewire"] }

@@ -24,7 +24,7 @@ pub struct AudioDeviceInfo {
     pub hardware_playback_active: bool,
 }
 
-/// Cross-platform audio I/O bridge (`cpal`: PipeWire-Pulse / ALSA on Linux, WASAPI on Windows)
+/// Cross-platform audio I/O bridge (`cpal`: native PipeWire on Linux, WASAPI on Windows)
 /// with automatic resampling/channel adaptation to 48 kHz mono `f32` and graceful headless fallback.
 pub struct AudioIoSession {
     info: AudioDeviceInfo,

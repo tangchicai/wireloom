@@ -8,7 +8,7 @@ ARG WIRELOOM_TIER=v2
 FROM rust:alpine AS builder
 
 ARG WIRELOOM_TIER
-RUN apk add --no-cache musl-dev gcc
+RUN apk add --no-cache musl-dev gcc cmake make
 
 WORKDIR /src
 COPY Cargo.toml ./

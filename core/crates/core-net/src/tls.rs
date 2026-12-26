@@ -1,10 +1,8 @@
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-// ring is intentionally used for zero-CMake/NASM portability across Windows GNU/MSVC and Linux musl.
-#[allow(deprecated)]
-use rustls::crypto::ring::default_provider;
-use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme};
@@ -42,16 +40,13 @@ impl ServerCertVerifier for WireLoomCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        Err(TlsError::General(
+            "TLS 1.2 is strictly disabled; WireLoom requires TLS 1.3".into(),
+        ))
     }
 
     fn verify_tls13_signature(
@@ -93,16 +88,13 @@ impl ClientCertVerifier for WireLoomCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        Err(TlsError::General(
+            "TLS 1.2 is strictly disabled; WireLoom requires TLS 1.3".into(),
+        ))
     }
 
     fn verify_tls13_signature(
@@ -129,7 +121,6 @@ impl ClientCertVerifier for WireLoomCertVerifier {
 pub fn build_quic_configs(
     identity: &NodeIdentity,
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig), CryptoError> {
-    #[allow(deprecated)]
     let provider = Arc::new(default_provider());
     let (cert_der, key_der) = identity.build_tls_identity()?;
     let cert_chain = vec![CertificateDer::from(cert_der)];
@@ -175,4 +166,64 @@ pub fn build_quic_configs(
     client_cfg.transport_config(transport);
 
     Ok((server_cfg, client_cfg))
+}
+
+/// Offline self-test verifying aws-lc-rs Post-Quantum hybrid key exchange (X25519MLKEM768),
+/// TLS 1.3-only QUIC config construction, and ChaCha20-Poly1305 AEAD (also runs in QEMU Nehalem gate).
+pub fn run_tls_pq_self_test() -> Result<String, CryptoError> {
+    use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+
+    let provider = default_provider();
+    let preferred_kx = provider
+        .kx_groups
+        .first()
+        .map(|g| format!("{:?}", g.name()))
+        .unwrap_or_else(|| "none".into());
+    if !preferred_kx.contains("MLKEM") {
+        return Err(CryptoError::Certificate(format!(
+            "expected post-quantum ML-KEM preferred kx group, got {preferred_kx}"
+        )));
+    }
+
+    let id = NodeIdentity::generate();
+    let (_srv, _cli) = build_quic_configs(&id)?;
+
+    // Exercise aws-lc-rs AEAD path under x86-64-v2 / Nehalem
+    let key = LessSafeKey::new(
+        UnboundKey::new(&CHACHA20_POLY1305, &[0x42u8; 32])
+            .map_err(|_| CryptoError::Certificate("aws-lc-rs key init failed".into()))?,
+    );
+    let mut buf = b"wireloom-pq-aead-selftest".to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key([0x11u8; 12]),
+        Aad::from(b"wl-aad"),
+        &mut buf,
+    )
+    .map_err(|_| CryptoError::Certificate("aws-lc-rs seal failed".into()))?;
+    let plain = key
+        .open_in_place(
+            Nonce::assume_unique_for_key([0x11u8; 12]),
+            Aad::from(b"wl-aad"),
+            &mut buf,
+        )
+        .map_err(|_| CryptoError::Certificate("aws-lc-rs open failed".into()))?;
+    if plain != b"wireloom-pq-aead-selftest" {
+        return Err(CryptoError::Certificate("aws-lc-rs roundtrip mismatch".into()));
+    }
+
+    Ok(preferred_kx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls13_uses_aws_lc_rs_post_quantum_mlkem_first() {
+        let kx = run_tls_pq_self_test().expect("PQ TLS 1.3 + aws-lc-rs self-test must pass");
+        assert!(
+            kx.contains("X25519MLKEM768"),
+            "expected X25519MLKEM768 preferred kx group, got {kx}"
+        );
+    }
 }

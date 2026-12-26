@@ -1356,11 +1356,14 @@ fn run_self_test(as_json: bool) -> Result<()> {
     assert_eq!(adapters[1].kind, AdapterKind::ProxyTun);
     assert_eq!(derive_media_payload_bytes(1408, false), 1352);
 
-    // 5. M4 Opus 48kHz + In-Band FEC + WebRTC AEC3/NS/AGC2 + AdaptiveJitterBuffer (x86-64-v2 SIGILL gate)
+    // 5. Post-Quantum TLS 1.3 (X25519MLKEM768) + aws-lc-rs ChaCha20-Poly1305 (x86-64-v2 SIGILL gate)
+    let pq_kx = wireloom_net::run_tls_pq_self_test()?;
+
+    // 6. M4 Opus 48kHz + In-Band FEC + WebRTC AEC3/NS/AGC2 + AdaptiveJitterBuffer (x86-64-v2 SIGILL gate)
     let (audio_samples, audio_level_db) =
         wireloom_audio::run_audio_self_test().map_err(anyhow::Error::msg)?;
 
-    // 6. M5 1408 MTU DF=1 Video Framing + Leopard RS-FEC + Shared-Memory Triple-Buffer (x86-64-v2 SIGILL gate)
+    // 7. M5 1408 MTU DF=1 Video Framing + Leopard RS-FEC + Shared-Memory Triple-Buffer (x86-64-v2 SIGILL gate)
     let (video_shard_1408, video_recovered_bytes) =
         wireloom_video::run_video_self_test().map_err(anyhow::Error::msg)?;
 
@@ -1372,6 +1375,7 @@ fn run_self_test(as_json: bool) -> Result<()> {
                 "blake3_4m": hash_hex,
                 "fts5_cjk_hits": hits.len(),
                 "mtu_1408_media_payload": 1352,
+                "tls13_pq_kx": pq_kx,
                 "audio_decoded_samples": audio_samples,
                 "audio_level_db": audio_level_db,
                 "video_shard_1408": video_shard_1408,
@@ -1384,6 +1388,7 @@ fn run_self_test(as_json: bool) -> Result<()> {
         println!(
             "  Ed25519 + Invite + SQLite OpLog + CJK FTS5 + ChunkStore + Classifier(MTU=1408->1352B): OK"
         );
+        println!("  TLS 1.3 Post-Quantum (aws-lc-rs): OK (preferred kx={pq_kx})");
         println!(
             "  Opus 48kHz + In-Band FEC + AEC3/NS/AGC2 + JitterBuffer: OK ({audio_samples} samples, {audio_level_db:.1} dBFS)"
         );

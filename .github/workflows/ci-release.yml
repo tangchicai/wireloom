@@ -23,8 +23,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libasound2-dev libwayland-dev libxkbcommon-dev \
-            libgtk-4-dev libadwaita-1-dev
+            pkg-config clang libclang-dev cmake libasound2-dev libpipewire-0.3-dev \
+            libwayland-dev libxkbcommon-dev libgtk-4-dev libadwaita-1-dev
       - name: Audit dual-microarchitecture hygiene (no native CPU flags)
         run: |
           chmod +x scripts/verify-x86-64-v2-sigill-gate.sh
@@ -50,7 +50,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-user musl-tools pkg-config libasound2-dev libwayland-dev libxkbcommon-dev
+            qemu-user musl-tools pkg-config clang libclang-dev cmake \
+            libasound2-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev
       - name: Run QEMU -cpu Nehalem Anti-SIGILL & Zero-X11 Gate (GNU + Static musl + v3 trap check)
         run: |
           chmod +x scripts/verify-x86-64-v2-sigill-gate.sh packaging/linux/build-musl-headless.sh
