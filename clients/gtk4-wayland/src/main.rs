@@ -251,7 +251,7 @@ mod wayland_app {
         let bot_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let vj_btn = gtk4::Button::with_label("Join / Leave Voice");
         let vm_btn = gtk4::Button::with_label("Mute / Unmute");
-        let ss_btn = gtk4::Button::with_label("Start 50Mbps Share");
+        let ss_btn = gtk4::Button::with_label("Start / Stop 50Mbps Share");
         let sw_btn = gtk4::Button::with_label("Watch Remote (Viewer)");
         let telemetry_label = gtk4::Label::new(Some("Telemetry: Idle (M4/M5 ready)"));
         telemetry_label.set_hexpand(true);
@@ -401,7 +401,7 @@ mod wayland_app {
             let tx = cmd_tx.clone();
             ss_btn.connect_clicked(move |_| {
                 let _ = tx.send(DaemonCmd::ScreenShareAction {
-                    action: "start_share".into(),
+                    action: "toggle_share".into(),
                 });
             });
             let tx = cmd_tx.clone();
@@ -632,7 +632,29 @@ mod wayland_app {
                                     })),
                                 }).await {
                                     let msg = if r.ok {
-                                        format!("ScreenShare {action}: OK")
+                                        match r.payload {
+                                            Some(response::Payload::ScreenShareAction(s)) => {
+                                                let mut viewer_note = "";
+                                                if action == "watch" && try_spawn_viewer(&socket_path) {
+                                                    viewer_note = " (Viewer launched)";
+                                                }
+                                                format!(
+                                                    "Screen: {}{} | MTU {} | {} | ZC:{}",
+                                                    if s.sharing {
+                                                        "SHARING"
+                                                    } else if s.watching {
+                                                        "WATCHING"
+                                                    } else {
+                                                        "IDLE"
+                                                    },
+                                                    viewer_note,
+                                                    s.negotiated_mtu,
+                                                    s.codec,
+                                                    if s.zero_copy_active { "ON" } else { "OFF" }
+                                                )
+                                            }
+                                            _ => format!("ScreenShare {action}: OK"),
+                                        }
                                     } else {
                                         let e = r.error.unwrap_or_default();
                                         format!("ScreenShare [{}]: {}", e.code, e.message)
@@ -664,13 +686,15 @@ mod wayland_app {
                             }
                             Some(ipc_event::Payload::MediaTelemetry(t)) => {
                                 let _ = upd_tx.send(DaemonUpdate::Telemetry(format!(
-                                    "Voice {:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | Video {:.1} Mbps@{:.0}fps",
+                                    "Voice {:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | Video {:.1} Mbps@{:.0}fps | FEC {:.1}% | ZC {}",
                                     t.voice_level_db,
                                     t.rtt_ms,
                                     t.effective_mtu,
                                     t.packet_loss_percent,
                                     t.video_bitrate_kbps as f32 / 1000.0,
-                                    t.video_fps
+                                    t.video_fps,
+                                    t.fec_overhead_percent,
+                                    if t.zero_copy_active { "ON" } else { "OFF" }
                                 )));
                             }
                             _ => {}
@@ -742,6 +766,36 @@ mod wayland_app {
             peers,
             messages,
         })
+    }
+
+    fn try_spawn_viewer(socket_path: &std::path::Path) -> bool {
+        let exe_name = "wireloom-viewer";
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(cur) = std::env::current_exe()
+            && let Some(dir) = cur.parent()
+        {
+            candidates.push(dir.join(exe_name));
+        }
+        candidates.push(PathBuf::from("clients/viewer/target/release").join(exe_name));
+        candidates.push(PathBuf::from("clients/viewer/target/debug").join(exe_name));
+        candidates.push(PathBuf::from("../viewer/target/release").join(exe_name));
+        candidates.push(PathBuf::from("../viewer/target/debug").join(exe_name));
+        candidates.push(PathBuf::from(exe_name));
+
+        for cand in candidates {
+            if cand.components().count() > 1 && !cand.exists() {
+                continue;
+            }
+            if std::process::Command::new(&cand)
+                .arg("--socket")
+                .arg(socket_path)
+                .spawn()
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 

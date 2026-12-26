@@ -203,6 +203,9 @@ impl AdaptiveJitterBuffer {
             self.clean_frames_streak += 1;
             self.maybe_shrink_target_delay();
             if pkt.dtx_silence || pkt.payload.is_empty() {
+                // Explicit talkspurt-end / DTX comfort-noise marker: enter priming cleanly so
+                // subsequent silence ticks never count as false packet loss or skip future seqs.
+                self.priming = true;
                 return PlayoutAction::Silence;
             }
             return PlayoutAction::DecodePacket(pkt.payload);

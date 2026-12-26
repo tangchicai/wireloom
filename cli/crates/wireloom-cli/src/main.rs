@@ -21,8 +21,8 @@ use wireloom_proto::ipc::v1::{
     EditMessageRequest, FetchFileRequest, GetFileStatusRequest, GetStatusRequest,
     InitClusterRequest, JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest,
     ListFilesRequest, ListMessagesRequest, ListPeersRequest, PutFileRequest, ReconnectPeersRequest,
-    Request, SendMessageRequest, SetAdapterOverrideRequest, UpdateLocalEndpointsRequest,
-    VoiceActionRequest, event, request, response,
+    Request, ScreenShareActionRequest, SendMessageRequest, SetAdapterOverrideRequest,
+    UpdateLocalEndpointsRequest, VoiceActionRequest, event, request, response,
 };
 use wireloom_proto::wire::v1::{InvitePayload, PexPeerCard, WireNodeRole};
 use wireloom_store::CoreStore;
@@ -96,6 +96,11 @@ enum Commands {
     Voice {
         #[command(subcommand)]
         action: VoiceCmd,
+    },
+    /// 50Mbps / 60~120fps screen share (1408 MTU DF=1 + Leopard RS-FEC + NACK/PLI + SHM viewer)
+    Screen {
+        #[command(subcommand)]
+        action: ScreenCmd,
     },
     /// Subscribe to real-time IPC events pushed by wireloomd
     Events,
@@ -267,6 +272,46 @@ enum VoiceCmd {
     Status,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliVideoSource {
+    Auto,
+    Portal,
+    Test,
+}
+
+#[derive(Debug, Subcommand)]
+enum ScreenCmd {
+    /// Start screen sharing (10/25/50/80 Mbps, 60/120 fps, 1408 MTU DF=1 + RS-FEC)
+    Share {
+        #[arg(long, default_value_t = 50)]
+        bitrate: u32,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        #[arg(long, default_value_t = 0)]
+        mtu: u32,
+        #[arg(long, value_enum, default_value_t = CliVideoSource::Auto)]
+        source: CliVideoSource,
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// Stop active screen share
+    StopShare,
+    /// Start watching a remote sharer (writes decoded frames to SHM ring for wireloom-viewer)
+    Watch {
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// Stop watching remote screen share
+    StopWatch,
+    /// Send a P1 PLI immediate IDR keyframe request
+    Pli {
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// Query active share/watch state, negotiated MTU, codec, zero-copy status, and SHM path
+    Status,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -305,6 +350,7 @@ async fn main() -> Result<()> {
                     capabilities::FULL_REPLICA
                         | capabilities::HEADLESS_CLI
                         | capabilities::AUDIO_OPUS
+                        | capabilities::SCREEN_SHARE_50MBPS
                 }
                 CliRole::Light => capabilities::HEADLESS_CLI | capabilities::AUDIO_OPUS,
             };
@@ -1124,6 +1170,74 @@ async fn handle_rpc_command(client: IpcClient, cmd: Commands, as_json: bool) -> 
                 );
             }
         }
+        Commands::Screen { action } => {
+            let (act_str, peer_hex, bitrate, fps, mtu) = match action {
+                ScreenCmd::Share {
+                    bitrate,
+                    fps,
+                    mtu,
+                    source,
+                    peer,
+                } => {
+                    let act = match source {
+                        CliVideoSource::Auto => "start_share",
+                        CliVideoSource::Portal => "start_share_portal",
+                        CliVideoSource::Test => "start_share_test",
+                    };
+                    (act, peer, bitrate, fps, mtu)
+                }
+                ScreenCmd::StopShare => ("stop_share", None, 0, 0, 0),
+                ScreenCmd::Watch { peer } => ("watch", peer, 0, 0, 0),
+                ScreenCmd::StopWatch => ("stop_watch", None, 0, 0, 0),
+                ScreenCmd::Pli { peer } => ("pli", peer, 0, 0, 0),
+                ScreenCmd::Status => ("status", None, 0, 0, 0),
+            };
+            let target_node_id = match peer_hex {
+                Some(h) => decode_hex(&h)?,
+                None => Vec::new(),
+            };
+            let resp = send_ok(
+                &client,
+                Request {
+                    payload: Some(request::Payload::ScreenShareAction(
+                        ScreenShareActionRequest {
+                            action: act_str.to_string(),
+                            target_node_id,
+                            target_bitrate_mbps: bitrate,
+                            target_fps: fps,
+                            mtu_override: mtu,
+                        },
+                    )),
+                },
+            )
+            .await?;
+            let Some(response::Payload::ScreenShareAction(s)) = resp.payload else {
+                bail!("unexpected response payload");
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "action": act_str,
+                        "active": s.active,
+                        "sharing": s.sharing,
+                        "watching": s.watching,
+                        "negotiated_mtu": s.negotiated_mtu,
+                        "codec": s.codec,
+                        "zero_copy_active": s.zero_copy_active,
+                        "frame_shm_path": s.frame_shm_path,
+                    })
+                );
+            } else {
+                println!(
+                    "Screen ({act_str}): sharing={} | watching={} | MTU {} | codec={} | zero_copy={}",
+                    s.sharing, s.watching, s.negotiated_mtu, s.codec, s.zero_copy_active
+                );
+                if !s.frame_shm_path.is_empty() {
+                    println!("  Frame SHM: {}", s.frame_shm_path);
+                }
+            }
+        }
         Commands::Daemon { .. } | Commands::Events | Commands::SelfTest => unreachable!(),
     }
     Ok(())
@@ -1228,6 +1342,10 @@ fn run_self_test(as_json: bool) -> Result<()> {
     let (audio_samples, audio_level_db) =
         wireloom_audio::run_audio_self_test().map_err(anyhow::Error::msg)?;
 
+    // 6. M5 1408 MTU DF=1 Video Framing + Leopard RS-FEC + Shared-Memory Triple-Buffer (x86-64-v2 SIGILL gate)
+    let (video_shard_1408, video_recovered_bytes) =
+        wireloom_video::run_video_self_test().map_err(anyhow::Error::msg)?;
+
     if as_json {
         println!(
             "{}",
@@ -1238,6 +1356,8 @@ fn run_self_test(as_json: bool) -> Result<()> {
                 "mtu_1408_media_payload": 1352,
                 "audio_decoded_samples": audio_samples,
                 "audio_level_db": audio_level_db,
+                "video_shard_1408": video_shard_1408,
+                "video_fec_recovered_bytes": video_recovered_bytes,
             })
         );
     } else {
@@ -1248,6 +1368,9 @@ fn run_self_test(as_json: bool) -> Result<()> {
         );
         println!(
             "  Opus 48kHz + In-Band FEC + AEC3/NS/AGC2 + JitterBuffer: OK ({audio_samples} samples, {audio_level_db:.1} dBFS)"
+        );
+        println!(
+            "  Video 1408 MTU ({video_shard_1408}B shard) + Leopard RS-FEC + SHM Triple-Buffer: OK ({video_recovered_bytes}B recovered)"
         );
     }
     Ok(())
@@ -1442,14 +1565,16 @@ fn format_event_human(ev: &ipc::Event) -> String {
             p.active_sources
         ),
         Some(event::Payload::MediaTelemetry(t)) => format!(
-            "[#{}] MEDIA voice={:.1}dBFS rtt={}ms mtu={} loss={:.2}% video={:.1}Mbps@{:.1}fps",
+            "[#{}] MEDIA voice={:.1}dBFS rtt={}ms mtu={} loss={:.2}% video={:.1}Mbps@{:.1}fps fec={:.1}% zc={}",
             ev.event_seq,
             t.voice_level_db,
             t.rtt_ms,
             t.effective_mtu,
             t.packet_loss_percent,
             t.video_bitrate_kbps as f32 / 1000.0,
-            t.video_fps
+            t.video_fps,
+            t.fec_overhead_percent,
+            if t.zero_copy_active { "ON" } else { "OFF" }
         ),
         _ => format!("[#{}] EVENT", ev.event_seq),
     }

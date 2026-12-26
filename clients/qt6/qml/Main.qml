@@ -297,7 +297,7 @@ ApplicationWindow {
                 spacing: 8
                 Button { text: "Join / Leave Voice"; onClicked: wireloom.voiceAction("toggle_join") }
                 Button { text: "Mute / Unmute"; onClicked: wireloom.voiceAction("toggle_mute") }
-                Button { text: "Start 50Mbps Share"; onClicked: wireloom.screenShareAction("start_share") }
+                Button { text: "Start / Stop 50Mbps Share"; onClicked: wireloom.screenShareAction("toggle_share") }
                 Button { text: "Watch Remote (Viewer)"; onClicked: wireloom.screenShareAction("watch") }
                 Item { Layout.fillWidth: true }
                 Label { text: wireloom.telemetrySummary; color: "#86efac"; font.pixelSize: 12 }

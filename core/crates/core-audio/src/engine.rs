@@ -534,8 +534,9 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
                 Ok(encoded) => {
                     let should_send = if encoded.is_dtx_silence {
                         dtx_keepalive_counter += 1;
-                        // Send 1 comfort/keepalive DTX packet every 20 frames (~400ms)
-                        dtx_keepalive_counter.is_multiple_of(20)
+                        // Send the first DTX frame immediately as an explicit talkspurt-end marker,
+                        // then 1 comfort/keepalive DTX packet every 20 frames (~400ms).
+                        dtx_keepalive_counter == 1 || dtx_keepalive_counter.is_multiple_of(20)
                     } else {
                         dtx_keepalive_counter = 0;
                         true

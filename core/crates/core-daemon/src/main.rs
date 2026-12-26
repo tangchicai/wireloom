@@ -72,7 +72,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let caps = match args.role {
         CliRole::Full => {
-            capabilities::FULL_REPLICA | capabilities::HEADLESS_CLI | capabilities::AUDIO_OPUS
+            capabilities::FULL_REPLICA
+                | capabilities::HEADLESS_CLI
+                | capabilities::AUDIO_OPUS
+                | capabilities::SCREEN_SHARE_50MBPS
         }
         CliRole::Light => capabilities::HEADLESS_CLI | capabilities::AUDIO_OPUS,
     };

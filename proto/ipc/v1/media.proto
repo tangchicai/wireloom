@@ -23,6 +23,11 @@ message ScreenShareActionRequest {
 message ScreenShareActionResponse {
   bool active = 1;
   uint32 negotiated_mtu = 2;
+  bool sharing = 3;
+  bool watching = 4;
+  string frame_shm_path = 5;
+  string codec = 6;
+  bool zero_copy_active = 7;
 }
 
 message MediaTelemetryEvent {

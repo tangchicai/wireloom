@@ -1,0 +1,37 @@
+[package]
+name = "wireloom-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["engine"]
+engine = [
+    "dep:wireloom-crypto",
+    "dep:wireloom-net",
+    "dep:reed-solomon-simd",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:ashpd",
+    "dep:libc",
+]
+
+[dependencies]
+memmap2.workspace = true
+thiserror.workspace = true
+
+wireloom-crypto = { workspace = true, optional = true }
+wireloom-net = { workspace = true, optional = true }
+reed-solomon-simd = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+wireloom-audio.workspace = true

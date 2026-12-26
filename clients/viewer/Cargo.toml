@@ -1,0 +1,36 @@
+[package]
+name = "wireloom-viewer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[[bin]]
+name = "wireloom-viewer"
+path = "src/main.rs"
+
+[dependencies]
+# Thin viewer: ONLY IPC client + shared-memory triple-buffer reader (zero core/QUIC/SQLite/FEC/DSP)
+wireloom-proto = { path = "../../core/crates/core-proto" }
+wireloom-daemon = { path = "../../core/crates/core-daemon", default-features = false }
+wireloom-video = { path = "../../core/crates/core-video", default-features = false }
+
+# Pure Wayland on Linux (X11 strictly disabled!), native Win32 on Windows
+winit = { version = "0.30", default-features = false, features = [
+    "rwh_06",
+    "wayland",
+    "wayland-dlopen",
+    "wayland-csd-adwaita",
+] }
+# Vulkan / DX12 / Metal + GLES/EGL fallback (runs smoothly on Mesa Intel HD 630 Wayland too!)
+wgpu = { version = "27.0", default-features = false, features = [
+    "std",
+    "wgsl",
+    "vulkan",
+    "gles",
+    "dx12",
+    "metal",
+] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time"] }
+clap = { version = "4.5", features = ["derive", "env"] }

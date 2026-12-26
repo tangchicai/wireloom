@@ -10,4 +10,7 @@ message MediaSessionControl {
   string room_id = 5;
   uint32 media_udp_port = 6;
   uint32 frame_duration_ms = 7; // 20 (default) or 10
+  uint32 target_fps = 8;        // 60 | 120
+  uint32 width = 9;
+  uint32 height = 10;
 }

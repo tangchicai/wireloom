@@ -267,9 +267,57 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 MtuOverride = 0
             }
         });
-        ActionBanner = resp.Ok
-            ? $"ScreenShare {action}: active={resp.ScreenShareAction?.Active}, mtu={resp.ScreenShareAction?.NegotiatedMtu}"
-            : $"ScreenShare [{resp.Error?.Code}]: {resp.Error?.Message}";
+        if (resp.Ok && resp.ScreenShareAction is { } sa)
+        {
+            string viewerNote = string.Empty;
+            if (action == "watch" && TrySpawnViewer(_socketPath))
+            {
+                viewerNote = " (Viewer launched)";
+            }
+            string mode = sa.Sharing ? "SHARING" : sa.Watching ? "WATCHING" : "IDLE";
+            string zc = sa.ZeroCopyActive ? "ON" : "OFF";
+            ActionBanner = $"Screen: {mode}{viewerNote} | MTU {sa.NegotiatedMtu} | {sa.Codec} | ZC:{zc}";
+        }
+        else
+        {
+            ActionBanner = $"ScreenShare [{resp.Error?.Code}]: {resp.Error?.Message}";
+        }
+    }
+
+    private static bool TrySpawnViewer(string socketPath)
+    {
+        string exeName = OperatingSystem.IsWindows() ? "wireloom-viewer.exe" : "wireloom-viewer";
+        string[] candidates =
+        {
+            System.IO.Path.Combine(AppContext.BaseDirectory, exeName),
+            System.IO.Path.Combine("clients", "viewer", "target", "release", exeName),
+            System.IO.Path.Combine("clients", "viewer", "target", "debug", exeName),
+            System.IO.Path.Combine("..", "viewer", "target", "release", exeName),
+            System.IO.Path.Combine("..", "viewer", "target", "debug", exeName),
+            exeName
+        };
+        foreach (string cand in candidates)
+        {
+            if (cand.Contains(System.IO.Path.DirectorySeparatorChar) && !System.IO.File.Exists(cand))
+            {
+                continue;
+            }
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo(cand) { UseShellExecute = false };
+                psi.ArgumentList.Add("--socket");
+                psi.ArgumentList.Add(socketPath);
+                if (System.Diagnostics.Process.Start(psi) is not null)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+                // Try next candidate
+            }
+        }
+        return false;
     }
 
     public void LogImeEvent(string line)
@@ -310,7 +358,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     }
                     break;
                 case Event.PayloadOneofCase.MediaTelemetry when ev.MediaTelemetry is { } t:
-                    TelemetrySummary = $"Voice {t.VoiceLevelDb:F1} dBFS | RTT {t.RttMs}ms | MTU {t.EffectiveMtu} | Loss {t.PacketLossPercent:F2}% | Video {t.VideoBitrateKbps / 1000.0:F1} Mbps@{t.VideoFps:F0}fps";
+                    TelemetrySummary = $"Voice {t.VoiceLevelDb:F1} dBFS | RTT {t.RttMs}ms | MTU {t.EffectiveMtu} | Loss {t.PacketLossPercent:F2}% | Video {t.VideoBitrateKbps / 1000.0:F1} Mbps@{t.VideoFps:F0}fps | FEC {t.FecOverheadPercent:F1}% | ZC {(t.ZeroCopyActive ? "ON" : "OFF")}";
                     break;
             }
         });

@@ -22,6 +22,10 @@ use wireloom_proto::ipc::v1::{
 };
 use wireloom_proto::wire::v1::{InvitePayload, MediaSessionControl, WireNodeRole};
 use wireloom_store::{CoreStore, FileStatusSummary, StoreError, StoredChannel, StoredMessage};
+use wireloom_video::{
+    COMPACT_SLOT_CAPACITY_BYTES, DEFAULT_SLOT_CAPACITY_BYTES, ShareParams, VideoConfig,
+    VideoEngine, VideoError, VideoSourceMode, default_frame_shm_path,
+};
 
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -47,6 +51,8 @@ pub enum CoreError {
     Media(#[from] MediaTransportError),
     #[error("voice error: {0}")]
     Voice(#[from] VoiceError),
+    #[error("video error: {0}")]
+    Video(#[from] VideoError),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 }
@@ -70,6 +76,10 @@ pub struct CoreConfig {
     pub voice_frame_ms: u32,
     /// Use virtual headless audio I/O instead of opening OS audio devices (useful for tests/CI).
     pub voice_virtual_io: bool,
+    /// Optional explicit path for M5 shared-memory video frame ring (`wireloom-viewer`).
+    pub video_frame_shm_path: Option<PathBuf>,
+    /// Skip OS Wayland/DXGI capture portals and use synthetic test-pattern stream (for tests/CI).
+    pub video_virtual_capture: bool,
 }
 
 impl Default for CoreConfig {
@@ -87,11 +97,14 @@ impl Default for CoreConfig {
             advertise_endpoints: Vec::new(),
             capabilities_bits: capabilities::FULL_REPLICA
                 | capabilities::HEADLESS_CLI
-                | capabilities::AUDIO_OPUS,
+                | capabilities::AUDIO_OPUS
+                | capabilities::SCREEN_SHARE_50MBPS,
             target_replication_factor: 2,
             light_node_cache_bytes: DEFAULT_LIGHT_NODE_CACHE_BYTES,
             voice_frame_ms: 20,
             voice_virtual_io: false,
+            video_frame_shm_path: None,
+            video_virtual_capture: false,
         }
     }
 }
@@ -115,6 +128,7 @@ pub struct WireLoomCore {
     mesh: MeshEngine,
     media_transport: MediaTransport,
     voice: VoiceEngine,
+    video: VideoEngine,
     adapter_settings: Arc<RwLock<AdapterSettings>>,
     adapters_cache: Arc<RwLock<Vec<AdapterInfo>>>,
     events_tx: broadcast::Sender<Event>,
@@ -276,6 +290,31 @@ impl WireLoomCore {
             voice_cfg,
         );
 
+        let frame_shm_path = if let Some(p) = config.video_frame_shm_path.clone() {
+            p
+        } else if let Some(tmp) = &ephemeral_dir {
+            tmp.path().join("video-frames.shm")
+        } else {
+            default_frame_shm_path()
+        };
+        let video_cfg = VideoConfig {
+            frame_shm_path,
+            shm_slot_capacity_bytes: if config.in_memory {
+                COMPACT_SLOT_CAPACITY_BYTES
+            } else {
+                DEFAULT_SLOT_CAPACITY_BYTES
+            },
+            virtual_capture_only: config.video_virtual_capture || config.in_memory,
+            ..Default::default()
+        };
+        let video = VideoEngine::start(
+            local_state.identity.node_id(),
+            media_transport.clone(),
+            media_rx.video_rx,
+            media_rx.video_control_rx,
+            video_cfg,
+        );
+
         let (events_tx, _) = broadcast::channel(512);
         let event_seq = Arc::new(AtomicU64::new(1));
 
@@ -285,6 +324,7 @@ impl WireLoomCore {
             mesh,
             media_transport,
             voice,
+            video,
             adapter_settings: Arc::new(RwLock::new(settings)),
             adapters_cache: Arc::new(RwLock::new(adapters)),
             events_tx,
@@ -294,24 +334,49 @@ impl WireLoomCore {
         };
 
         core.spawn_mesh_event_bridge();
-        core.spawn_voice_telemetry_bridge();
+        core.spawn_media_telemetry_bridge();
         Ok(core)
     }
 
-    fn spawn_voice_telemetry_bridge(&self) {
-        let mut rx = self.voice.subscribe_telemetry();
+    fn spawn_media_telemetry_bridge(&self) {
+        let mut voice_rx = self.voice.subscribe_telemetry();
+        let mut video_rx = self.video.subscribe_telemetry();
         let core = self.clone();
         tokio::spawn(async move {
-            while let Ok(snap) = rx.recv().await {
+            loop {
+                tokio::select! {
+                    res = voice_rx.recv() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    res = video_rx.recv() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let v = core.voice.telemetry();
+                let vid = core.video.telemetry();
+                let eff_mtu = if vid.effective_mtu > 0 {
+                    vid.effective_mtu
+                } else {
+                    v.effective_mtu
+                };
+                let loss = if vid.watching {
+                    vid.packet_loss_percent
+                } else {
+                    v.packet_loss_percent
+                };
                 core.emit_event(event::Payload::MediaTelemetry(ipc::MediaTelemetryEvent {
-                    video_bitrate_kbps: 0,
-                    video_fps: 0.0,
-                    rtt_ms: snap.rtt_ms,
-                    effective_mtu: snap.effective_mtu,
-                    packet_loss_percent: snap.packet_loss_percent,
-                    fec_overhead_percent: 0.0,
-                    voice_level_db: snap.voice_level_db,
-                    zero_copy_active: false,
+                    video_bitrate_kbps: vid.video_bitrate_kbps,
+                    video_fps: vid.video_fps,
+                    rtt_ms: v.rtt_ms,
+                    effective_mtu: eff_mtu,
+                    packet_loss_percent: loss,
+                    fec_overhead_percent: vid.fec_overhead_percent,
+                    voice_level_db: v.voice_level_db,
+                    zero_copy_active: vid.zero_copy_active,
                 }));
             }
         });
@@ -327,6 +392,26 @@ impl WireLoomCore {
             room_id: room_id.to_string(),
             media_udp_port: self.media_transport.local_addr().port() as u32,
             frame_duration_ms: st.frame_duration_ms,
+            target_fps: 0,
+            width: 0,
+            height: 0,
+        }
+    }
+
+    fn build_video_control(&self, action: &str) -> MediaSessionControl {
+        let st = self.video.status();
+        let tel = self.video.telemetry();
+        MediaSessionControl {
+            action: action.to_string(),
+            target_bitrate_kbps: st.target_bitrate_mbps * 1000,
+            max_udp_payload: self.media_transport.max_udp_payload_bytes() as u32,
+            codec: st.codec.as_str().to_string(),
+            room_id: "screen".to_string(),
+            media_udp_port: self.media_transport.local_addr().port() as u32,
+            frame_duration_ms: 0,
+            target_fps: st.target_fps,
+            width: tel.width as u32,
+            height: tel.height as u32,
         }
     }
 
@@ -340,12 +425,18 @@ impl WireLoomCore {
                         match snap.state {
                             PeerConnState::Offline => {
                                 core.voice.remove_peer(&snap.node_id);
+                                core.video.remove_peer(&snap.node_id);
                             }
                             PeerConnState::Online => {
                                 let vst = core.voice.status();
                                 if vst.active {
                                     let ctrl = core.build_voice_control("voice_join", &vst.room_id);
                                     let _ = core.mesh.send_media_control(snap.node_id, ctrl).await;
+                                }
+                                let vid_st = core.video.status();
+                                if vid_st.sharing {
+                                    let offer = core.build_video_control("offer");
+                                    let _ = core.mesh.send_media_control(snap.node_id, offer).await;
                                 }
                             }
                             PeerConnState::Connecting => {}
@@ -433,6 +524,46 @@ impl WireLoomCore {
                             "voice_leave" => {
                                 core.voice.remove_peer(&peer_id);
                             }
+                            "offer" => {
+                                let udp_port = if control.media_udp_port > 0
+                                    && control.media_udp_port <= u16::MAX as u32
+                                {
+                                    control.media_udp_port as u16
+                                } else {
+                                    peer_remote_addr.port().saturating_add(1)
+                                };
+                                let udp_addr = SocketAddr::new(peer_remote_addr.ip(), udp_port);
+                                core.video.set_sharer_peer(peer_id, udp_addr);
+                                if core.video.status().watching {
+                                    let ans = core.build_video_control("answer");
+                                    let _ = core.mesh.send_media_control(peer_id, ans).await;
+                                }
+                            }
+                            "answer" => {
+                                let udp_port = if control.media_udp_port > 0
+                                    && control.media_udp_port <= u16::MAX as u32
+                                {
+                                    control.media_udp_port as u16
+                                } else {
+                                    peer_remote_addr.port().saturating_add(1)
+                                };
+                                let udp_addr = SocketAddr::new(peer_remote_addr.ip(), udp_port);
+                                core.video.upsert_viewer_peer(peer_id, udp_addr);
+                            }
+                            "pli" => {
+                                core.video.force_keyframe();
+                            }
+                            "bitrate_hint" => {
+                                if control.target_bitrate_kbps > 0 {
+                                    core.video.on_bitrate_hint_kbps(control.target_bitrate_kbps);
+                                }
+                            }
+                            "stop" => {
+                                core.video.remove_peer(&peer_id);
+                            }
+                            "stop_watch" => {
+                                core.video.remove_viewer_peer(&peer_id);
+                            }
                             _ => {}
                         }
                     }
@@ -474,7 +605,12 @@ impl WireLoomCore {
         &self.voice
     }
 
+    pub fn video(&self) -> &VideoEngine {
+        &self.video
+    }
+
     pub async fn shutdown(&self) {
+        self.video.shutdown();
         self.voice.shutdown();
         self.media_transport.shutdown();
         self.mesh.shutdown().await;
@@ -1037,6 +1173,165 @@ impl WireLoomCore {
         })
     }
 
+    // --- M5 50Mbps / 60~120fps Screen Share Methods ---
+
+    pub async fn screen_share_action(
+        &self,
+        req: ipc::ScreenShareActionRequest,
+    ) -> Result<ipc::ScreenShareActionResponse, CoreError> {
+        let action = req.action.trim().to_ascii_lowercase();
+        let target_peer: Option<NodeId> = if req.target_node_id.is_empty() {
+            None
+        } else {
+            Some(NodeId::from_slice(&req.target_node_id)?)
+        };
+
+        let status = match action.as_str() {
+            "start_share" | "start_share_portal" | "start_share_test" => {
+                let source_mode = match action.as_str() {
+                    "start_share_portal" => VideoSourceMode::NativePortal,
+                    "start_share_test" => VideoSourceMode::TestPattern,
+                    _ => VideoSourceMode::Auto,
+                };
+                let st = self
+                    .video
+                    .start_share(ShareParams {
+                        target_bitrate_mbps: req.target_bitrate_mbps,
+                        target_fps: req.target_fps,
+                        mtu_override: req.mtu_override,
+                        source_mode,
+                        ..Default::default()
+                    })
+                    .await?;
+                let offer = self.build_video_control("offer");
+                if let Some(pid) = target_peer {
+                    let _ = self.mesh.send_media_control(pid, offer).await;
+                } else {
+                    self.mesh.broadcast_media_control(offer).await;
+                }
+                st
+            }
+            "stop_share" => {
+                let st = self.video.stop_share();
+                let stop = self.build_video_control("stop");
+                self.mesh.broadcast_media_control(stop).await;
+                st
+            }
+            "toggle_share" => {
+                if self.video.status().sharing {
+                    let st = self.video.stop_share();
+                    let stop = self.build_video_control("stop");
+                    self.mesh.broadcast_media_control(stop).await;
+                    st
+                } else {
+                    let st = self
+                        .video
+                        .start_share(ShareParams {
+                            target_bitrate_mbps: req.target_bitrate_mbps,
+                            target_fps: req.target_fps,
+                            mtu_override: req.mtu_override,
+                            source_mode: VideoSourceMode::Auto,
+                            ..Default::default()
+                        })
+                        .await?;
+                    let offer = self.build_video_control("offer");
+                    if let Some(pid) = target_peer {
+                        let _ = self.mesh.send_media_control(pid, offer).await;
+                    } else {
+                        self.mesh.broadcast_media_control(offer).await;
+                    }
+                    st
+                }
+            }
+            "watch" => {
+                let local = self.store.load_local_state()?;
+                let local_id = local.identity.node_id();
+                let local_udp = self.media_transport.local_addr();
+                let online = self.mesh.online_peer_addrs().await;
+
+                if target_peer.is_none() && online.is_empty() && self.video.status().sharing {
+                    // Self-loopback preview when sharing locally with no remote peers connected.
+                    self.video.upsert_viewer_peer(local_id, local_udp);
+                    self.video.start_watch(Some((local_id, local_udp)))
+                } else {
+                    let st = self.video.start_watch(None);
+                    let ans = self.build_video_control("answer");
+                    if let Some(pid) = target_peer {
+                        let _ = self.mesh.send_media_control(pid, ans).await;
+                    } else {
+                        self.mesh.broadcast_media_control(ans).await;
+                    }
+                    st
+                }
+            }
+            "stop_watch" => {
+                if let Ok(local) = self.store.load_local_state() {
+                    self.video.remove_viewer_peer(&local.identity.node_id());
+                }
+                let st = self.video.stop_watch();
+                let ctrl = self.build_video_control("stop_watch");
+                self.mesh.broadcast_media_control(ctrl).await;
+                st
+            }
+            "toggle_watch" => {
+                if self.video.status().watching {
+                    if let Ok(local) = self.store.load_local_state() {
+                        self.video.remove_viewer_peer(&local.identity.node_id());
+                    }
+                    let st = self.video.stop_watch();
+                    let ctrl = self.build_video_control("stop_watch");
+                    self.mesh.broadcast_media_control(ctrl).await;
+                    st
+                } else {
+                    let local = self.store.load_local_state()?;
+                    let local_id = local.identity.node_id();
+                    let local_udp = self.media_transport.local_addr();
+                    let online = self.mesh.online_peer_addrs().await;
+                    if target_peer.is_none() && online.is_empty() && self.video.status().sharing {
+                        self.video.upsert_viewer_peer(local_id, local_udp);
+                        self.video.start_watch(Some((local_id, local_udp)))
+                    } else {
+                        let st = self.video.start_watch(None);
+                        let ans = self.build_video_control("answer");
+                        if let Some(pid) = target_peer {
+                            let _ = self.mesh.send_media_control(pid, ans).await;
+                        } else {
+                            self.mesh.broadcast_media_control(ans).await;
+                        }
+                        st
+                    }
+                }
+            }
+            "pli" => {
+                self.video.force_keyframe();
+                self.video.request_keyframe_from_sharer();
+                let ctrl = self.build_video_control("pli");
+                if let Some(pid) = target_peer {
+                    let _ = self.mesh.send_media_control(pid, ctrl).await;
+                } else {
+                    self.mesh.broadcast_media_control(ctrl).await;
+                }
+                self.video.status()
+            }
+            "status" => self.video.status(),
+            other => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "unsupported screen share action '{other}' (expected start_share|start_share_portal|start_share_test|stop_share|toggle_share|watch|stop_watch|toggle_watch|pli|status)"
+                )));
+            }
+        };
+
+        Ok(ipc::ScreenShareActionResponse {
+            active: status.sharing || status.watching,
+            negotiated_mtu: status.negotiated_mtu,
+            sharing: status.sharing,
+            watching: status.watching,
+            frame_shm_path: status.frame_shm_path.to_string_lossy().into_owned(),
+            codec: status.codec.as_str().to_string(),
+            zero_copy_active: status.zero_copy_active,
+        })
+    }
+
     pub async fn handle_request(&self, req: Request, connected_ipc_clients: u32) -> Response {
         let Some(payload) = req.payload else {
             return err_response("INVALID_ARGUMENT", "empty request payload");
@@ -1125,10 +1420,11 @@ impl WireLoomCore {
                 .await
                 .map(response::Payload::VoiceAction),
 
-            // M5 Screen Share
-            request::Payload::ScreenShareAction(_) => {
-                return err_response("UNIMPLEMENTED", "screen share scheduled for M5 milestone");
-            }
+            // M5 50Mbps / 60~120fps Screen Share
+            request::Payload::ScreenShareAction(r) => self
+                .screen_share_action(r)
+                .await
+                .map(response::Payload::ScreenShareAction),
         };
 
         match result {
@@ -1503,6 +1799,172 @@ mod tests {
             .await
             .unwrap();
         assert!(!leave_resp.active && !leave_resp.muted);
+
+        core_a.shutdown().await;
+        core_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn m5_two_node_screen_share_signaling_udp_fec_and_shm_delivery() {
+        let core_a = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "share-a".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let core_b = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "watch-b".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let init = core_a
+            .init_cluster(ipc::InitClusterRequest {
+                display_name: "share-a".into(),
+                role: ipc::NodeRole::Full as i32,
+                advertise_endpoints: vec![],
+            })
+            .await
+            .unwrap();
+
+        core_b
+            .join_cluster(ipc::JoinClusterRequest {
+                invite_code: init.invite_code,
+                display_name: "watch-b".into(),
+                role: ipc::NodeRole::Full as i32,
+                advertise_endpoints: vec![],
+            })
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            let st_a = core_a.get_status(1).await.unwrap();
+            let st_b = core_b.get_status(1).await.unwrap();
+            if st_a.online_peer_count >= 1 && st_b.online_peer_count >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(core_a.get_status(1).await.unwrap().online_peer_count >= 1);
+
+        let mut events_b = core_b.subscribe_events();
+
+        // Node A starts 50Mbps @ 60fps screen share over MTU 1408 via IPC Request
+        let share_resp = core_a
+            .handle_request(
+                Request {
+                    payload: Some(request::Payload::ScreenShareAction(
+                        ipc::ScreenShareActionRequest {
+                            action: "start_share_test".into(),
+                            target_node_id: vec![],
+                            target_bitrate_mbps: 50,
+                            target_fps: 60,
+                            mtu_override: 1408,
+                        },
+                    )),
+                },
+                1,
+            )
+            .await;
+        assert!(share_resp.ok);
+        let Some(response::Payload::ScreenShareAction(sa)) = share_resp.payload else {
+            panic!("expected ScreenShareAction response");
+        };
+        assert!(sa.active && sa.sharing && sa.negotiated_mtu == 1408);
+
+        // Node B calls watch via IPC Request -> QUIC answer registers UDP viewer -> live frames flow!
+        let watch_resp = core_b
+            .handle_request(
+                Request {
+                    payload: Some(request::Payload::ScreenShareAction(
+                        ipc::ScreenShareActionRequest {
+                            action: "watch".into(),
+                            target_node_id: vec![],
+                            target_bitrate_mbps: 0,
+                            target_fps: 0,
+                            mtu_override: 0,
+                        },
+                    )),
+                },
+                1,
+            )
+            .await;
+        assert!(watch_resp.ok);
+        let Some(response::Payload::ScreenShareAction(wb)) = watch_resp.payload else {
+            panic!("expected ScreenShareAction response");
+        };
+        assert!(wb.active && wb.watching && !wb.frame_shm_path.is_empty());
+
+        // Wait for live MediaTelemetryEvent with positive video bitrate & FPS on Node B
+        let mut saw_video_tel = false;
+        let tel_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < tel_deadline {
+            match tokio::time::timeout(Duration::from_millis(250), events_b.recv()).await {
+                Ok(Ok(ev)) => {
+                    if let Some(event::Payload::MediaTelemetry(t)) = ev.payload
+                        && t.video_bitrate_kbps > 5_000
+                        && t.video_fps >= 10.0
+                    {
+                        assert_eq!(t.effective_mtu, 1408);
+                        saw_video_tel = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            saw_video_tel,
+            "Node B must receive MediaTelemetryEvent showing live video Mbps & FPS"
+        );
+
+        // Verify shared-memory triple buffer on Node B has a valid decoded frame for wireloom-viewer
+        let mut reader = wireloom_video::FrameRingReader::open(&wb.frame_shm_path).unwrap();
+        let mut pixels = Vec::new();
+        let meta = reader
+            .read_latest_into(&mut pixels)
+            .expect("Node B SHM ring must contain decoded frame");
+        assert!(meta.width >= 320 && meta.height >= 180 && !pixels.is_empty());
+
+        // Stop share & watch cleanly
+        let stop_a = core_a
+            .screen_share_action(ipc::ScreenShareActionRequest {
+                action: "stop_share".into(),
+                target_node_id: vec![],
+                target_bitrate_mbps: 0,
+                target_fps: 0,
+                mtu_override: 0,
+            })
+            .await
+            .unwrap();
+        assert!(!stop_a.sharing);
+
+        let stop_b = core_b
+            .screen_share_action(ipc::ScreenShareActionRequest {
+                action: "stop_watch".into(),
+                target_node_id: vec![],
+                target_bitrate_mbps: 0,
+                target_fps: 0,
+                mtu_override: 0,
+            })
+            .await
+            .unwrap();
+        assert!(!stop_b.watching);
 
         core_a.shutdown().await;
         core_b.shutdown().await;

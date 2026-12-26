@@ -578,6 +578,7 @@ pub struct MediaRxChannels {
     pub voice_rx: mpsc::Receiver<ReceivedMediaPacket>,
     pub control_rx: mpsc::Receiver<ReceivedMediaPacket>,
     pub video_rx: mpsc::Receiver<ReceivedMediaPacket>,
+    pub video_control_rx: mpsc::Receiver<ReceivedMediaPacket>,
 }
 
 /// Unified UDP media transport shared by M4 Voice (`P0`), Control (`P1`), and M5 Video/FEC (`P2`).
@@ -619,7 +620,8 @@ impl MediaTransport {
 
         let (voice_tx, voice_rx) = mpsc::channel(256);
         let (control_tx, control_rx) = mpsc::channel(256);
-        let (video_tx, video_rx) = mpsc::channel(2048);
+        let (video_tx, video_rx) = mpsc::channel(4096);
+        let (video_control_tx, video_control_rx) = mpsc::channel(512);
 
         let rx_cipher = cipher.clone();
         let rx_shutdown = shutdown.clone();
@@ -668,7 +670,14 @@ impl MediaTransport {
                         let _ = voice_tx.try_send(pkt);
                     }
                     MediaPacketKind::MediaControl => {
-                        let _ = control_tx.try_send(pkt);
+                        match pkt.payload.first().copied() {
+                            Some(media_ctrl_subtype::NACK) | Some(media_ctrl_subtype::PLI) => {
+                                let _ = video_control_tx.try_send(pkt);
+                            }
+                            _ => {
+                                let _ = control_tx.try_send(pkt);
+                            }
+                        }
                     }
                     MediaPacketKind::VideoChunk | MediaPacketKind::VideoFec => {
                         let _ = video_tx.try_send(pkt);
@@ -690,6 +699,7 @@ impl MediaTransport {
                 voice_rx,
                 control_rx,
                 video_rx,
+                video_control_rx,
             },
         ))
     }
@@ -848,6 +858,9 @@ mod tests {
         let ctrl_drain = tokio::spawn(async move {
             while rx_ch.control_rx.recv().await.is_some() {}
         });
+        let vctrl_drain = tokio::spawn(async move {
+            while rx_ch.video_control_rx.recv().await.is_some() {}
+        });
 
         // Background P2 flooder: continuously push 1300-byte video datagrams (50+ Mbps saturation)
         // plus periodic P1 NACK/PLI control packets.
@@ -952,6 +965,7 @@ mod tests {
         receiver.shutdown();
         video_drain.abort();
         ctrl_drain.abort();
+        vctrl_drain.abort();
 
         let loss_percent = (total_voice_packets as usize - received_seqs.len()) as f64 * 100.0
             / total_voice_packets as f64;

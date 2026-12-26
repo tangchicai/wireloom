@@ -15,6 +15,7 @@ wireloom-store = { workspace = true }
 wireloom-chunks = { workspace = true }
 wireloom-net = { workspace = true }
 wireloom-audio = { workspace = true }
+wireloom-video = { workspace = true }
 tempfile = { workspace = true }
 wireloom-core = { workspace = true }
 wireloom-daemon = { workspace = true }

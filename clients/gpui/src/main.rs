@@ -786,9 +786,9 @@ impl Render for WireLoomGpuiView {
                                 });
                             }))
                             .child(
-                                btn("Start 50Mbps Share", "btn-ss").on_click(move |_, _, _| {
+                                btn("Start / Stop 50Mbps Share", "btn-ss").on_click(move |_, _, _| {
                                     let _ = cmd_share.send(DaemonCmd::ScreenShareAction {
-                                        action: "start_share".into(),
+                                        action: "toggle_share".into(),
                                     });
                                 }),
                             )
@@ -1109,7 +1109,29 @@ async fn ipc_worker_loop(
                                 })),
                             }).await {
                                 let msg = if r.ok {
-                                    format!("ScreenShare {action}: OK")
+                                    match r.payload {
+                                        Some(response::Payload::ScreenShareAction(s)) => {
+                                            let mut viewer_note = "";
+                                            if action == "watch" && try_spawn_viewer(&socket_path) {
+                                                viewer_note = " (Viewer launched)";
+                                            }
+                                            format!(
+                                                "Screen: {}{} | MTU {} | {} | ZC:{}",
+                                                if s.sharing {
+                                                    "SHARING"
+                                                } else if s.watching {
+                                                    "WATCHING"
+                                                } else {
+                                                    "IDLE"
+                                                },
+                                                viewer_note,
+                                                s.negotiated_mtu,
+                                                s.codec,
+                                                if s.zero_copy_active { "ON" } else { "OFF" }
+                                            )
+                                        }
+                                        _ => format!("ScreenShare {action}: OK"),
+                                    }
                                 } else {
                                     let e = r.error.unwrap_or_default();
                                     format!("ScreenShare [{}]: {}", e.code, e.message)
@@ -1141,13 +1163,15 @@ async fn ipc_worker_loop(
                         }
                         Some(ipc_event::Payload::MediaTelemetry(t)) => {
                             let s = format!(
-                                "Voice {:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | Video {:.1} Mbps@{:.0}fps",
+                                "Voice {:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | Video {:.1} Mbps@{:.0}fps | FEC {:.1}% | ZC {}",
                                 t.voice_level_db,
                                 t.rtt_ms,
                                 t.effective_mtu,
                                 t.packet_loss_percent,
                                 t.video_bitrate_kbps as f32 / 1000.0,
-                                t.video_fps
+                                t.video_fps,
+                                t.fec_overhead_percent,
+                                if t.zero_copy_active { "ON" } else { "OFF" }
                             );
                             let _ = upd_tx.send(DaemonUpdate::Telemetry(s));
                         }
@@ -1263,4 +1287,38 @@ fn to_msg_view(m: &ipc::ChatMessage) -> MessageView {
         body,
         tag,
     }
+}
+
+fn try_spawn_viewer(socket_path: &std::path::Path) -> bool {
+    let exe_name = if cfg!(windows) {
+        "wireloom-viewer.exe"
+    } else {
+        "wireloom-viewer"
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        candidates.push(dir.join(exe_name));
+    }
+    candidates.push(PathBuf::from("clients/viewer/target/release").join(exe_name));
+    candidates.push(PathBuf::from("clients/viewer/target/debug").join(exe_name));
+    candidates.push(PathBuf::from("../viewer/target/release").join(exe_name));
+    candidates.push(PathBuf::from("../viewer/target/debug").join(exe_name));
+    candidates.push(PathBuf::from(exe_name));
+
+    for cand in candidates {
+        if cand.components().count() > 1 && !cand.exists() {
+            continue;
+        }
+        if std::process::Command::new(&cand)
+            .arg("--socket")
+            .arg(socket_path)
+            .spawn()
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }

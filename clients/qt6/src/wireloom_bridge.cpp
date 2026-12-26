@@ -1,8 +1,12 @@
 #include "wireloom_bridge.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QHostInfo>
+#include <QProcess>
 #include <QVariantMap>
 
 #include "ipc/v1/envelope.pb.h"
@@ -13,6 +17,33 @@ namespace {
 QString toHexShort(const std::string& bytes, int chars) {
     QByteArray ba(bytes.data(), static_cast<qsizetype>(bytes.size()));
     return QString::fromLatin1(ba.toHex()).left(chars);
+}
+
+bool trySpawnViewer(const QString& socketPath) {
+    const QString exeName =
+#ifdef Q_OS_WIN
+        QStringLiteral("wireloom-viewer.exe");
+#else
+        QStringLiteral("wireloom-viewer");
+#endif
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QStringList candidates = {
+        QDir(appDir).filePath(exeName),
+        QStringLiteral("clients/viewer/target/release/") + exeName,
+        QStringLiteral("clients/viewer/target/debug/") + exeName,
+        QStringLiteral("../viewer/target/release/") + exeName,
+        QStringLiteral("../viewer/target/debug/") + exeName,
+        exeName,
+    };
+    for (const QString& cand : candidates) {
+        if (cand.contains(QLatin1Char('/')) && !QFileInfo::exists(cand)) {
+            continue;
+        }
+        if (QProcess::startDetached(cand, {QStringLiteral("--socket"), socketPath})) {
+            return true;
+        }
+    }
+    return false;
 }
 } // namespace
 
@@ -252,6 +283,22 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         Q_EMIT stateChanged();
         break;
     }
+    case Response::kScreenShareAction: {
+        const auto& s = resp.screen_share_action();
+        QString viewerNote;
+        if (s.watching() && trySpawnViewer(m_socketPath)) {
+            viewerNote = QStringLiteral(" (Viewer launched)");
+        }
+        const QString mode = s.sharing() ? QStringLiteral("SHARING")
+            : (s.watching() ? QStringLiteral("WATCHING") : QStringLiteral("IDLE"));
+        m_actionBanner = QStringLiteral("Screen: %1%2 | MTU %3 | %4 | ZC:%5")
+            .arg(mode, viewerNote)
+            .arg(s.negotiated_mtu())
+            .arg(QString::fromStdString(s.codec()))
+            .arg(s.zero_copy_active() ? QStringLiteral("ON") : QStringLiteral("OFF"));
+        Q_EMIT stateChanged();
+        break;
+    }
     default:
         break;
     }
@@ -285,13 +332,15 @@ void WireLoomBridge::handleEvent(const Event& ev) {
     }
     case Event::kMediaTelemetry: {
         const auto& t = ev.media_telemetry();
-        m_telemetrySummary = QStringLiteral("Voice %1 dBFS | RTT %2ms | MTU %3 | Loss %4% | Video %5 Mbps@%6fps")
+        m_telemetrySummary = QStringLiteral("Voice %1 dBFS | RTT %2ms | MTU %3 | Loss %4% | Video %5 Mbps@%6fps | FEC %7% | ZC %8")
             .arg(t.voice_level_db(), 0, 'f', 1)
             .arg(t.rtt_ms())
             .arg(t.effective_mtu())
             .arg(t.packet_loss_percent(), 0, 'f', 2)
             .arg(t.video_bitrate_kbps() / 1000.0, 0, 'f', 1)
-            .arg(t.video_fps(), 0, 'f', 0);
+            .arg(t.video_fps(), 0, 'f', 0)
+            .arg(t.fec_overhead_percent(), 0, 'f', 1)
+            .arg(t.zero_copy_active() ? QStringLiteral("ON") : QStringLiteral("OFF"));
         Q_EMIT stateChanged();
         break;
     }

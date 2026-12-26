@@ -7,6 +7,7 @@ members = [
     "core/crates/core-chunks",
     "core/crates/core-net",
     "core/crates/core-audio",
+    "core/crates/core-video",
     "core/crates/core-lib",
     "core/crates/core-daemon",
     "cli/crates/wireloom-cli",
@@ -25,6 +26,7 @@ wireloom-store = { path = "core/crates/core-store" }
 wireloom-chunks = { path = "core/crates/core-chunks" }
 wireloom-net = { path = "core/crates/core-net" }
 wireloom-audio = { path = "core/crates/core-audio" }
+wireloom-video = { path = "core/crates/core-video" }
 wireloom-core = { path = "core/crates/core-lib" }
 wireloom-daemon = { path = "core/crates/core-daemon" }
 
@@ -62,6 +64,11 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 cpal = "0.18"
 opus1 = "0.3"
 sonora = "0.3"
+
+# Video, RS-FEC & Zero-Copy SHM (M5 — 100% pure Rust, x86-64-v2 runtime CPUID safe)
+reed-solomon-simd = "3.1"
+memmap2 = "0.9"
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "screencast"] }
 
 # CLI & Logging & Errors
 clap = { version = "4.5", features = ["derive", "env"] }
