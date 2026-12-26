@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -6,20 +6,21 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokio::sync::broadcast;
+use wireloom_audio::{FrameDuration, VoiceConfig, VoiceEngine, VoiceError};
 use wireloom_chunks::{ChunkError, ChunkStore, DEFAULT_LIGHT_NODE_CACHE_BYTES};
 use wireloom_crypto::{
     ClusterSecret, CryptoError, INVITE_VERSION, NodeId, decode_and_verify_invite, encode_invite,
     now_unix_ms,
 };
 use wireloom_net::{
-    AdapterInfo, AdapterKind, AdapterSettings, LivePeerSnapshot, MeshConfig, MeshEngine, MeshError,
-    MeshEvent, PeerConnState, enumerate_system_adapters, resolve_bind_targets,
-    select_primary_wireguard,
+    AdapterInfo, AdapterKind, AdapterSettings, LivePeerSnapshot, MediaTransport,
+    MediaTransportConfig, MediaTransportError, MeshConfig, MeshEngine, MeshError, MeshEvent,
+    PeerConnState, enumerate_system_adapters, resolve_bind_targets, select_primary_wireguard,
 };
 use wireloom_proto::ipc::v1::{
     self as ipc, ErrorInfo, Event, Request, Response, event, request, response,
 };
-use wireloom_proto::wire::v1::{InvitePayload, WireNodeRole};
+use wireloom_proto::wire::v1::{InvitePayload, MediaSessionControl, WireNodeRole};
 use wireloom_store::{CoreStore, FileStatusSummary, StoreError, StoredChannel, StoredMessage};
 
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -42,6 +43,10 @@ pub enum CoreError {
     Crypto(#[from] CryptoError),
     #[error("mesh error: {0}")]
     Mesh(#[from] MeshError),
+    #[error("media transport error: {0}")]
+    Media(#[from] MediaTransportError),
+    #[error("voice error: {0}")]
+    Voice(#[from] VoiceError),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 }
@@ -61,6 +66,10 @@ pub struct CoreConfig {
     pub capabilities_bits: u64,
     pub target_replication_factor: u32,
     pub light_node_cache_bytes: u64,
+    /// Voice frame duration in milliseconds (20ms default, or 10ms ultra-low latency).
+    pub voice_frame_ms: u32,
+    /// Use virtual headless audio I/O instead of opening OS audio devices (useful for tests/CI).
+    pub voice_virtual_io: bool,
 }
 
 impl Default for CoreConfig {
@@ -76,9 +85,13 @@ impl Default for CoreConfig {
             wg_cidrs: Vec::new(),
             proxy_cidrs: Vec::new(),
             advertise_endpoints: Vec::new(),
-            capabilities_bits: capabilities::FULL_REPLICA | capabilities::HEADLESS_CLI,
+            capabilities_bits: capabilities::FULL_REPLICA
+                | capabilities::HEADLESS_CLI
+                | capabilities::AUDIO_OPUS,
             target_replication_factor: 2,
             light_node_cache_bytes: DEFAULT_LIGHT_NODE_CACHE_BYTES,
+            voice_frame_ms: 20,
+            voice_virtual_io: false,
         }
     }
 }
@@ -100,6 +113,8 @@ pub struct WireLoomCore {
     store: CoreStore,
     chunks: ChunkStore,
     mesh: MeshEngine,
+    media_transport: MediaTransport,
+    voice: VoiceEngine,
     adapter_settings: Arc<RwLock<AdapterSettings>>,
     adapters_cache: Arc<RwLock<Vec<AdapterInfo>>>,
     events_tx: broadcast::Sender<Event>,
@@ -215,6 +230,52 @@ impl WireLoomCore {
             let _ = store.bump_local_endpoints(initial_eps)?;
         }
 
+        // Bind unified UDP media channel (P0 Voice / P1 Control / P2 Video) with DF=1 & DSCP EF
+        let desired_media_port = if config.listen_port == 0 {
+            0
+        } else {
+            bound_addr
+                .map(|a| a.port().saturating_add(1))
+                .unwrap_or_else(|| config.listen_port.saturating_add(1))
+        };
+        let (media_ip, media_if_idx, media_if_name, media_mtu) = mesh.bind_info();
+        let media_cfg = MediaTransportConfig {
+            bind_ip: media_ip,
+            bind_port: desired_media_port,
+            bind_interface_index: media_if_idx,
+            bind_interface_name: media_if_name.clone(),
+            local_mtu: media_mtu,
+            set_dont_fragment: true,
+            ..Default::default()
+        };
+        let (media_transport, media_rx) = match MediaTransport::bind(
+            media_cfg.clone(),
+            local_state.cluster_secret.as_ref(),
+        ) {
+            Ok(pair) => pair,
+            Err(_) if desired_media_port != 0 => MediaTransport::bind(
+                MediaTransportConfig {
+                    bind_port: 0,
+                    ..media_cfg
+                },
+                local_state.cluster_secret.as_ref(),
+            )?,
+            Err(e) => return Err(e.into()),
+        };
+
+        let voice_cfg = VoiceConfig {
+            frame_duration: FrameDuration::from_ms(config.voice_frame_ms),
+            virtual_io: config.voice_virtual_io,
+            ..Default::default()
+        };
+        let voice = VoiceEngine::start(
+            local_state.identity.node_id(),
+            media_transport.clone(),
+            media_rx.voice_rx,
+            media_rx.control_rx,
+            voice_cfg,
+        );
+
         let (events_tx, _) = broadcast::channel(512);
         let event_seq = Arc::new(AtomicU64::new(1));
 
@@ -222,6 +283,8 @@ impl WireLoomCore {
             store,
             chunks,
             mesh,
+            media_transport,
+            voice,
             adapter_settings: Arc::new(RwLock::new(settings)),
             adapters_cache: Arc::new(RwLock::new(adapters)),
             events_tx,
@@ -231,7 +294,40 @@ impl WireLoomCore {
         };
 
         core.spawn_mesh_event_bridge();
+        core.spawn_voice_telemetry_bridge();
         Ok(core)
+    }
+
+    fn spawn_voice_telemetry_bridge(&self) {
+        let mut rx = self.voice.subscribe_telemetry();
+        let core = self.clone();
+        tokio::spawn(async move {
+            while let Ok(snap) = rx.recv().await {
+                core.emit_event(event::Payload::MediaTelemetry(ipc::MediaTelemetryEvent {
+                    video_bitrate_kbps: 0,
+                    video_fps: 0.0,
+                    rtt_ms: snap.rtt_ms,
+                    effective_mtu: snap.effective_mtu,
+                    packet_loss_percent: snap.packet_loss_percent,
+                    fec_overhead_percent: 0.0,
+                    voice_level_db: snap.voice_level_db,
+                    zero_copy_active: false,
+                }));
+            }
+        });
+    }
+
+    fn build_voice_control(&self, action: &str, room_id: &str) -> MediaSessionControl {
+        let st = self.voice.status();
+        MediaSessionControl {
+            action: action.to_string(),
+            target_bitrate_kbps: 32,
+            max_udp_payload: self.media_transport.max_udp_payload_bytes() as u32,
+            codec: "opus".to_string(),
+            room_id: room_id.to_string(),
+            media_udp_port: self.media_transport.local_addr().port() as u32,
+            frame_duration_ms: st.frame_duration_ms,
+        }
     }
 
     fn spawn_mesh_event_bridge(&self) {
@@ -241,6 +337,19 @@ impl WireLoomCore {
             while let Ok(ev) = rx.recv().await {
                 match ev {
                     MeshEvent::PeerPresenceChanged(snap) => {
+                        match snap.state {
+                            PeerConnState::Offline => {
+                                core.voice.remove_peer(&snap.node_id);
+                            }
+                            PeerConnState::Online => {
+                                let vst = core.voice.status();
+                                if vst.active {
+                                    let ctrl = core.build_voice_control("voice_join", &vst.room_id);
+                                    let _ = core.mesh.send_media_control(snap.node_id, ctrl).await;
+                                }
+                            }
+                            PeerConnState::Connecting => {}
+                        }
                         if let Ok(peer_proto) = core.build_peer_proto(&snap.node_id, Some(&snap)) {
                             core.emit_event(event::Payload::PeerPresenceChanged(
                                 ipc::PeerPresenceChanged {
@@ -289,6 +398,44 @@ impl WireLoomCore {
                             },
                         ));
                     }
+                    MeshEvent::MediaControlReceived {
+                        peer_id,
+                        peer_remote_addr,
+                        control,
+                    } => {
+                        let room = if control.room_id.trim().is_empty() {
+                            "general".to_string()
+                        } else {
+                            control.room_id.clone()
+                        };
+                        match control.action.as_str() {
+                            "voice_join" | "voice_offer" | "voice_answer" => {
+                                let udp_port = if control.media_udp_port > 0
+                                    && control.media_udp_port <= u16::MAX as u32
+                                {
+                                    control.media_udp_port as u16
+                                } else {
+                                    peer_remote_addr.port().saturating_add(1)
+                                };
+                                let udp_addr = SocketAddr::new(peer_remote_addr.ip(), udp_port);
+                                core.voice.upsert_peer_endpoint(peer_id, &room, udp_addr);
+
+                                if control.action != "voice_answer" {
+                                    let local_vst = core.voice.status();
+                                    if local_vst.active && local_vst.room_id == room {
+                                        let ans =
+                                            core.build_voice_control("voice_answer", &room);
+                                        let _ =
+                                            core.mesh.send_media_control(peer_id, ans).await;
+                                    }
+                                }
+                            }
+                            "voice_leave" => {
+                                core.voice.remove_peer(&peer_id);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         });
@@ -319,7 +466,17 @@ impl WireLoomCore {
         &self.mesh
     }
 
+    pub fn media_transport(&self) -> &MediaTransport {
+        &self.media_transport
+    }
+
+    pub fn voice(&self) -> &VoiceEngine {
+        &self.voice
+    }
+
     pub async fn shutdown(&self) {
+        self.voice.shutdown();
+        self.media_transport.shutdown();
         self.mesh.shutdown().await;
     }
 
@@ -443,6 +600,7 @@ impl WireLoomCore {
             role,
             eps,
         )?;
+        self.media_transport.set_cluster_secret(Some(&secret));
         let invite_code = self.build_invite_string(&state, &secret, 0, Vec::new())?;
         let cluster_id_hex = secret.cluster_id_hex();
 
@@ -493,6 +651,7 @@ impl WireLoomCore {
             role,
             eps,
         )?;
+        self.media_transport.set_cluster_secret(Some(&secret));
         let (seed_id, _) = self.store.upsert_verified_peer_card(&seed_card)?;
         self.mesh.trigger_reconnect();
 
@@ -820,6 +979,64 @@ impl WireLoomCore {
         })
     }
 
+    // --- M4 Low-Latency Voice Methods ---
+
+    pub async fn voice_action(
+        &self,
+        req: ipc::VoiceActionRequest,
+    ) -> Result<ipc::VoiceActionResponse, CoreError> {
+        let action = req.action.trim().to_ascii_lowercase();
+        let room = if req.room_id.trim().is_empty() {
+            "general".to_string()
+        } else {
+            req.room_id.trim().to_string()
+        };
+
+        let status = match action.as_str() {
+            "join" => {
+                let st = self.voice.join(&room);
+                let ctrl = self.build_voice_control("voice_join", &st.room_id);
+                self.mesh.broadcast_media_control(ctrl).await;
+                st
+            }
+            "leave" => {
+                let prev_room = self.voice.status().room_id;
+                let st = self.voice.leave();
+                let ctrl = self.build_voice_control("voice_leave", &prev_room);
+                self.mesh.broadcast_media_control(ctrl).await;
+                st
+            }
+            "toggle_join" => {
+                let cur = self.voice.status();
+                if cur.active {
+                    let st = self.voice.leave();
+                    let ctrl = self.build_voice_control("voice_leave", &cur.room_id);
+                    self.mesh.broadcast_media_control(ctrl).await;
+                    st
+                } else {
+                    let st = self.voice.join(&room);
+                    let ctrl = self.build_voice_control("voice_join", &st.room_id);
+                    self.mesh.broadcast_media_control(ctrl).await;
+                    st
+                }
+            }
+            "mute" => self.voice.set_muted(true),
+            "unmute" => self.voice.set_muted(false),
+            "toggle_mute" => self.voice.toggle_mute(),
+            "status" => self.voice.status(),
+            other => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "unsupported voice action '{other}' (expected join|leave|mute|unmute|toggle_mute|toggle_join|status)"
+                )));
+            }
+        };
+
+        Ok(ipc::VoiceActionResponse {
+            active: status.active,
+            muted: status.muted,
+        })
+    }
+
     pub async fn handle_request(&self, req: Request, connected_ipc_clients: u32) -> Response {
         let Some(payload) = req.payload else {
             return err_response("INVALID_ARGUMENT", "empty request payload");
@@ -902,9 +1119,15 @@ impl WireLoomCore {
                 self.fetch_file(r).await.map(response::Payload::FetchFile)
             }
 
-            // M4/M5
-            request::Payload::VoiceAction(_) | request::Payload::ScreenShareAction(_) => {
-                return err_response("UNIMPLEMENTED", "endpoint scheduled for M4-M5 milestones");
+            // M4 Low-Latency Opus Voice + AEC3/NS/AGC2 + P0 QoS
+            request::Payload::VoiceAction(r) => self
+                .voice_action(r)
+                .await
+                .map(response::Payload::VoiceAction),
+
+            // M5 Screen Share
+            request::Payload::ScreenShareAction(_) => {
+                return err_response("UNIMPLEMENTED", "screen share scheduled for M5 milestone");
             }
         };
 
@@ -1118,5 +1341,170 @@ fn err_response(code: &str, message: &str) -> Response {
             message: message.to_string(),
         }),
         payload: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn two_node_voice_signaling_ipc_and_telemetry_roundtrip() {
+        let core_a = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "voice-a".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let core_b = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "voice-b".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let init = core_a
+            .init_cluster(ipc::InitClusterRequest {
+                display_name: "voice-a".into(),
+                role: ipc::NodeRole::Full as i32,
+                advertise_endpoints: vec![],
+            })
+            .await
+            .unwrap();
+
+        core_b
+            .join_cluster(ipc::JoinClusterRequest {
+                invite_code: init.invite_code,
+                display_name: "voice-b".into(),
+                role: ipc::NodeRole::Full as i32,
+                advertise_endpoints: vec![],
+            })
+            .await
+            .unwrap();
+
+        // Wait until A and B complete mutual QUIC authentication
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            let st_a = core_a.get_status(1).await.unwrap();
+            let st_b = core_b.get_status(1).await.unwrap();
+            if st_a.online_peer_count >= 1 && st_b.online_peer_count >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(core_a.get_status(1).await.unwrap().online_peer_count >= 1);
+
+        let mut events_b = core_b.subscribe_events();
+
+        // Join voice via IPC Request API on both nodes
+        let join_a = core_a
+            .handle_request(
+                Request {
+                    payload: Some(request::Payload::VoiceAction(ipc::VoiceActionRequest {
+                        action: "join".into(),
+                        room_id: "general".into(),
+                    })),
+                },
+                1,
+            )
+            .await;
+        assert!(join_a.ok);
+        assert!(matches!(
+            join_a.payload,
+            Some(response::Payload::VoiceAction(ipc::VoiceActionResponse {
+                active: true,
+                muted: false
+            }))
+        ));
+
+        let join_b = core_b
+            .handle_request(
+                Request {
+                    payload: Some(request::Payload::VoiceAction(ipc::VoiceActionRequest {
+                        action: "join".into(),
+                        room_id: "general".into(),
+                    })),
+                },
+                1,
+            )
+            .await;
+        assert!(join_b.ok);
+
+        // Push a 440Hz tone into Node A's virtual mic so Opus voice flows over encrypted UDP P0
+        let io_a = core_a.voice().audio_io().unwrap();
+        for frame_idx in 0..25 {
+            let frame: Vec<f32> = (0..960)
+                .map(|i| {
+                    let t = (frame_idx * 960 + i) as f32 / 48_000.0;
+                    0.35 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                })
+                .collect();
+            io_a.push_virtual_capture(&frame);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Verify Node B receives MediaTelemetryEvent via IPC broadcast
+        let mut saw_telemetry = false;
+        let tel_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < tel_deadline {
+            match tokio::time::timeout(Duration::from_millis(200), events_b.recv()).await {
+                Ok(Ok(ev)) => {
+                    if let Some(event::Payload::MediaTelemetry(t)) = ev.payload {
+                        assert_eq!(t.effective_mtu, 1408);
+                        saw_telemetry = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(saw_telemetry, "expected MediaTelemetryEvent on IPC event stream");
+
+        // Verify Node B received Opus packets over encrypted UDP and decoded audio
+        let tel_b = core_b.voice().telemetry();
+        assert!(
+            tel_b.packets_received >= 5,
+            "Node B should receive encrypted UDP Opus packets from A (got {})",
+            tel_b.packets_received
+        );
+        let io_b = core_b.voice().audio_io().unwrap();
+        let played = io_b.drain_virtual_playback(48_000);
+        assert!(
+            played.iter().any(|&s| s.abs() > 0.01),
+            "Node B virtual speaker should contain decoded voice samples"
+        );
+
+        // Toggle mute and leave cleanly
+        let muted_resp = core_a
+            .voice_action(ipc::VoiceActionRequest {
+                action: "toggle_mute".into(),
+                room_id: "general".into(),
+            })
+            .await
+            .unwrap();
+        assert!(muted_resp.active && muted_resp.muted);
+
+        let leave_resp = core_a
+            .voice_action(ipc::VoiceActionRequest {
+                action: "leave".into(),
+                room_id: "general".into(),
+            })
+            .await
+            .unwrap();
+        assert!(!leave_resp.active && !leave_resp.muted);
+
+        core_a.shutdown().await;
+        core_b.shutdown().await;
     }
 }

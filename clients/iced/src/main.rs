@@ -495,8 +495,8 @@ impl App {
         // Bottom Voice / 50Mbps Screen Share Bar
         let bottom_bar = container(
             row![
-                button("Join Voice").on_press(Message::VoiceAction("join".into())),
-                button("Mute").on_press(Message::VoiceAction("mute".into())),
+                button("Join / Leave Voice").on_press(Message::VoiceAction("toggle_join".into())),
+                button("Mute / Unmute").on_press(Message::VoiceAction("toggle_mute".into())),
                 button("Start 50Mbps Share")
                     .on_press(Message::ScreenShareAction("start_share".into())),
                 button("Watch Remote (Viewer)")
@@ -631,7 +631,14 @@ fn daemon_worker_stream(
                                     })),
                                 }).await {
                                     let msg = if r.ok {
-                                        format!("Voice {action}: OK")
+                                        match r.payload {
+                                            Some(response::Payload::VoiceAction(v)) => format!(
+                                                "Voice: {} | {}",
+                                                if v.active { "ACTIVE" } else { "OFF" },
+                                                if v.muted { "MUTED" } else { "LIVE" }
+                                            ),
+                                            _ => format!("Voice {action}: OK"),
+                                        }
                                     } else {
                                         let e = r.error.unwrap_or_default();
                                         format!("Voice [{}]: {}", e.code, e.message)
@@ -685,13 +692,13 @@ fn daemon_worker_stream(
                             }
                             Some(ipc_event::Payload::MediaTelemetry(t)) => {
                                 let s = format!(
-                                    "{:.1} Mbps | {:.1} fps | RTT {}ms | MTU {} | Loss {:.2}% | FEC {:.1}%",
-                                    t.video_bitrate_kbps as f32 / 1000.0,
-                                    t.video_fps,
+                                    "Voice {:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | Video {:.1} Mbps@{:.0}fps",
+                                    t.voice_level_db,
                                     t.rtt_ms,
                                     t.effective_mtu,
                                     t.packet_loss_percent,
-                                    t.fec_overhead_percent
+                                    t.video_bitrate_kbps as f32 / 1000.0,
+                                    t.video_fps
                                 );
                                 let _ = output.send(DaemonUpdate::Telemetry(s)).await;
                             }

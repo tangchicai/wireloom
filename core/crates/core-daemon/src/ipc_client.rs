@@ -2,17 +2,23 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
-use wireloom_crypto::now_unix_ms;
 use wireloom_proto::ipc::v1::{
     Event, Hello, HelloAck, IpcEnvelope, Ping, Request, Response, ipc_envelope,
 };
 use wireloom_proto::{IPC_PROTOCOL_MAJOR, IPC_PROTOCOL_MINOR};
 
 use crate::transport::connect_uds;
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 #[derive(Debug, Error)]
 pub enum IpcClientError {
@@ -179,7 +185,7 @@ impl IpcClient {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;

@@ -10,6 +10,9 @@ int main(int argc, char* argv[]) {
 #if defined(Q_OS_LINUX)
     // Strictly Wayland-only on Linux (never fall back to X11/XCB).
     qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("wayland"));
+    // Prefer native Wayland zwp-text-input-v3 over legacy QT_IM_MODULE overrides (e.g. ibus/fcitx).
+    qunsetenv("QT_IM_MODULE");
+    qputenv("QT_IM_MODULES", QByteArrayLiteral("wayland;fcitx;ibus"));
 #endif
     // Enable crisp native fractional scaling on Qt 6 Wayland (wp-fractional-scale-v1) and Windows PerMonitorV2.
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(

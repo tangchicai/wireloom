@@ -1,10 +1,13 @@
 syntax = "proto3";
 package wireloom.wire.v1;
 
-// Forward-reserved M4/M5 Media Control wire messages.
+// M4/M5 Media Control wire messages exchanged over authenticated QUIC control streams.
 message MediaSessionControl {
-  string action = 1; // "offer" | "answer" | "pli" | "stop" | "bitrate_hint"
+  string action = 1; // "voice_join" | "voice_leave" | "voice_offer" | "voice_answer" | "offer" | "answer" | "pli" | "stop" | "bitrate_hint"
   uint32 target_bitrate_kbps = 2;
   uint32 max_udp_payload = 3;
-  string codec = 4; // "hevc" | "h264" | "av1"
+  string codec = 4; // "opus" | "hevc" | "h264" | "av1"
+  string room_id = 5;
+  uint32 media_udp_port = 6;
+  uint32 frame_duration_ms = 7; // 20 (default) or 10
 }

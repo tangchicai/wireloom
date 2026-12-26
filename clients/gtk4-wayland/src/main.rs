@@ -249,8 +249,8 @@ mod wayland_app {
 
         // Bottom Voice & 50Mbps Screen Share Triggers + Telemetry
         let bot_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let vj_btn = gtk4::Button::with_label("Join Voice");
-        let vm_btn = gtk4::Button::with_label("Mute");
+        let vj_btn = gtk4::Button::with_label("Join / Leave Voice");
+        let vm_btn = gtk4::Button::with_label("Mute / Unmute");
         let ss_btn = gtk4::Button::with_label("Start 50Mbps Share");
         let sw_btn = gtk4::Button::with_label("Watch Remote (Viewer)");
         let telemetry_label = gtk4::Label::new(Some("Telemetry: Idle (M4/M5 ready)"));
@@ -388,11 +388,15 @@ mod wayland_app {
         {
             let tx = cmd_tx.clone();
             vj_btn.connect_clicked(move |_| {
-                let _ = tx.send(DaemonCmd::VoiceAction { action: "join".into() });
+                let _ = tx.send(DaemonCmd::VoiceAction {
+                    action: "toggle_join".into(),
+                });
             });
             let tx = cmd_tx.clone();
             vm_btn.connect_clicked(move |_| {
-                let _ = tx.send(DaemonCmd::VoiceAction { action: "mute".into() });
+                let _ = tx.send(DaemonCmd::VoiceAction {
+                    action: "toggle_mute".into(),
+                });
             });
             let tx = cmd_tx.clone();
             ss_btn.connect_clicked(move |_| {
@@ -602,7 +606,14 @@ mod wayland_app {
                                     })),
                                 }).await {
                                     let msg = if r.ok {
-                                        format!("Voice {action}: OK")
+                                        match r.payload {
+                                            Some(response::Payload::VoiceAction(v)) => format!(
+                                                "Voice: {} | {}",
+                                                if v.active { "ACTIVE" } else { "OFF" },
+                                                if v.muted { "MUTED" } else { "LIVE" }
+                                            ),
+                                            _ => format!("Voice {action}: OK"),
+                                        }
                                     } else {
                                         let e = r.error.unwrap_or_default();
                                         format!("Voice [{}]: {}", e.code, e.message)
@@ -653,11 +664,13 @@ mod wayland_app {
                             }
                             Some(ipc_event::Payload::MediaTelemetry(t)) => {
                                 let _ = upd_tx.send(DaemonUpdate::Telemetry(format!(
-                                    "{:.1} Mbps | {:.1} fps | RTT {}ms | MTU {}",
-                                    t.video_bitrate_kbps as f32 / 1000.0,
-                                    t.video_fps,
+                                    "Voice {:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | Video {:.1} Mbps@{:.0}fps",
+                                    t.voice_level_db,
                                     t.rtt_ms,
-                                    t.effective_mtu
+                                    t.effective_mtu,
+                                    t.packet_loss_percent,
+                                    t.video_bitrate_kbps as f32 / 1000.0,
+                                    t.video_fps
                                 )));
                             }
                             _ => {}

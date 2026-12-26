@@ -14,6 +14,7 @@ wireloom-crypto = { workspace = true }
 wireloom-store = { workspace = true }
 wireloom-chunks = { workspace = true }
 wireloom-net = { workspace = true }
+wireloom-audio = { workspace = true }
 tempfile = { workspace = true }
 wireloom-core = { workspace = true }
 wireloom-daemon = { workspace = true }

@@ -6,6 +6,7 @@ members = [
     "core/crates/core-store",
     "core/crates/core-chunks",
     "core/crates/core-net",
+    "core/crates/core-audio",
     "core/crates/core-lib",
     "core/crates/core-daemon",
     "cli/crates/wireloom-cli",
@@ -23,6 +24,7 @@ wireloom-crypto = { path = "core/crates/core-crypto" }
 wireloom-store = { path = "core/crates/core-store" }
 wireloom-chunks = { path = "core/crates/core-chunks" }
 wireloom-net = { path = "core/crates/core-net" }
+wireloom-audio = { path = "core/crates/core-audio" }
 wireloom-core = { path = "core/crates/core-lib" }
 wireloom-daemon = { path = "core/crates/core-daemon" }
 
@@ -38,6 +40,7 @@ serde_json = "1.0"
 # Crypto & Identity
 ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8"] }
 blake3 = "1.6"
+ring = "0.17"
 rand = "0.8"
 base64 = "0.22"
 subtle = "2.6"
@@ -54,6 +57,11 @@ ipnet = "2.10"
 
 # Storage
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Audio & DSP (M4 — 100% pure Rust, x86-64-v2 safe, zero clang/bindgen)
+cpal = "0.18"
+opus1 = "0.3"
+sonora = "0.3"
 
 # CLI & Logging & Errors
 clap = { version = "4.5", features = ["derive", "env"] }

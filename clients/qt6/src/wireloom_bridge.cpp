@@ -244,6 +244,14 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         refreshAll(m_activeSearchQuery);
         break;
     }
+    case Response::kVoiceAction: {
+        const auto& v = resp.voice_action();
+        m_actionBanner = QStringLiteral("Voice: %1 | %2")
+            .arg(v.active() ? QStringLiteral("ACTIVE") : QStringLiteral("OFF"))
+            .arg(v.muted() ? QStringLiteral("MUTED") : QStringLiteral("LIVE"));
+        Q_EMIT stateChanged();
+        break;
+    }
     default:
         break;
     }
@@ -277,12 +285,13 @@ void WireLoomBridge::handleEvent(const Event& ev) {
     }
     case Event::kMediaTelemetry: {
         const auto& t = ev.media_telemetry();
-        m_telemetrySummary = QStringLiteral("%1 Mbps | %2 fps | RTT %3ms | MTU %4 | Loss %5%")
-            .arg(t.video_bitrate_kbps() / 1000.0, 0, 'f', 1)
-            .arg(t.video_fps(), 0, 'f', 1)
+        m_telemetrySummary = QStringLiteral("Voice %1 dBFS | RTT %2ms | MTU %3 | Loss %4% | Video %5 Mbps@%6fps")
+            .arg(t.voice_level_db(), 0, 'f', 1)
             .arg(t.rtt_ms())
             .arg(t.effective_mtu())
-            .arg(t.packet_loss_percent(), 0, 'f', 2);
+            .arg(t.packet_loss_percent(), 0, 'f', 2)
+            .arg(t.video_bitrate_kbps() / 1000.0, 0, 'f', 1)
+            .arg(t.video_fps(), 0, 'f', 0);
         Q_EMIT stateChanged();
         break;
     }

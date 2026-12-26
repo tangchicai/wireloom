@@ -245,7 +245,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             VoiceAction = new VoiceActionRequest { Action = action, RoomId = "general" }
         });
         ActionBanner = resp.Ok
-            ? $"Voice {action}: active={resp.VoiceAction?.Active}"
+            ? $"Voice: {(resp.VoiceAction?.Active == true ? "ACTIVE" : "OFF")} | {(resp.VoiceAction?.Muted == true ? "MUTED" : "LIVE")}"
             : $"Voice [{resp.Error?.Code}]: {resp.Error?.Message}";
     }
 
@@ -310,7 +310,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     }
                     break;
                 case Event.PayloadOneofCase.MediaTelemetry when ev.MediaTelemetry is { } t:
-                    TelemetrySummary = $"{t.VideoBitrateKbps / 1000.0:F1} Mbps | {t.VideoFps:F1} fps | RTT {t.RttMs}ms | MTU {t.EffectiveMtu} | Loss {t.PacketLossPercent:F2}% | FEC {t.FecOverheadPercent:F1}% | {(t.ZeroCopyActive ? "ZERO-COPY" : "SW")}";
+                    TelemetrySummary = $"Voice {t.VoiceLevelDb:F1} dBFS | RTT {t.RttMs}ms | MTU {t.EffectiveMtu} | Loss {t.PacketLossPercent:F2}% | Video {t.VideoBitrateKbps / 1000.0:F1} Mbps@{t.VideoFps:F0}fps";
                     break;
             }
         });

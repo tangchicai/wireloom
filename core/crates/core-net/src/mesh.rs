@@ -13,9 +13,9 @@ use wireloom_crypto::{
     CryptoError, NodeId, encode_hex, extract_node_id_from_cert_der, now_unix_ms, verify_peer_card,
 };
 use wireloom_proto::wire::v1::{
-    ClusterAuthAck, ClusterAuthHello, EndpointUpdateGossip, HaveChunks, OpLogBatch, OpLogWireEntry,
-    PexPeerCard, PexSync, PresencePing, PresencePong, VectorClockEntry, VectorClockExchange,
-    WireFrame, WireNodeRole, wire_frame,
+    ClusterAuthAck, ClusterAuthHello, EndpointUpdateGossip, HaveChunks, MediaSessionControl,
+    OpLogBatch, OpLogWireEntry, PexPeerCard, PexSync, PresencePing, PresencePong,
+    VectorClockEntry, VectorClockExchange, WireFrame, WireNodeRole, wire_frame,
 };
 use wireloom_proto::{WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR};
 use wireloom_store::{CoreStore, PeerUpsertOutcome, StoreError, StoredChunkRef};
@@ -95,6 +95,11 @@ pub enum MeshEvent {
         total_chunks: u32,
         bytes_per_sec: u64,
         active_sources: u32,
+    },
+    MediaControlReceived {
+        peer_id: NodeId,
+        peer_remote_addr: SocketAddr,
+        control: MediaSessionControl,
     },
 }
 
@@ -236,6 +241,50 @@ impl MeshEngine {
 
     pub fn local_mtu(&self) -> u32 {
         self.shared.config.read().expect("config rwlock").local_mtu
+    }
+
+    pub fn bind_info(&self) -> (Ipv4Addr, Option<u32>, Option<String>, u32) {
+        let cfg = self.shared.config.read().expect("config rwlock");
+        (
+            cfg.bind_ip,
+            cfg.bind_interface_index,
+            cfg.bind_interface_name.clone(),
+            cfg.local_mtu,
+        )
+    }
+
+    /// Sends a `MediaSessionControl` message over the authenticated QUIC control stream to one peer.
+    pub async fn send_media_control(&self, peer_id: NodeId, control: MediaSessionControl) -> bool {
+        let tx_opt = {
+            let sessions = self.shared.sessions.lock().await;
+            sessions.get(&peer_id).map(|s| s.tx.clone())
+        };
+        if let Some(tx) = tx_opt {
+            tx.send(WireFrame {
+                body: Some(wire_frame::Body::MediaControl(control)),
+            })
+            .await
+            .is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Broadcasts a `MediaSessionControl` message to all currently online peers.
+    pub async fn broadcast_media_control(&self, control: MediaSessionControl) {
+        let frame = WireFrame {
+            body: Some(wire_frame::Body::MediaControl(control)),
+        };
+        broadcast_frame(&self.shared, frame, None).await;
+    }
+
+    /// Returns the currently active remote `SocketAddr` for each online peer.
+    pub async fn online_peer_addrs(&self) -> HashMap<NodeId, SocketAddr> {
+        let sessions = self.shared.sessions.lock().await;
+        sessions
+            .iter()
+            .map(|(&id, s)| (id, s.conn.remote_address()))
+            .collect()
     }
 
     pub fn trigger_reconnect(&self) {
@@ -1243,6 +1292,13 @@ async fn run_authenticated_session(
                     shared.replicate_notify.notify_waiters();
                 }
             }
+            Some(wire_frame::Body::MediaControl(control)) => {
+                let _ = shared.events_tx.send(MeshEvent::MediaControlReceived {
+                    peer_id,
+                    peer_remote_addr: conn.remote_address(),
+                    control,
+                });
+            }
             _ => {}
         }
     }
@@ -1803,7 +1859,12 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(8), || async {
                 let msgs_c = store_c.list_messages("general", 50, "").unwrap().len();
-                let online_c = mesh_c.live_peer_snapshots().await.len();
+                let online_c = mesh_c
+                    .live_peer_snapshots()
+                    .await
+                    .values()
+                    .filter(|s| s.state == PeerConnState::Online)
+                    .count();
                 let st_c = store_c.get_file_status(&file_id).unwrap();
                 msgs_c == 3
                     && online_c >= 2

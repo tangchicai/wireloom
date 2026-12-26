@@ -434,7 +434,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 
 pub fn decode_hex(s: &str) -> Result<Vec<u8>, CryptoError> {
     let trimmed = s.trim();
-    if trimmed.len() % 2 != 0 {
+    if !trimmed.len().is_multiple_of(2) {
         return Err(CryptoError::InvalidHex("odd hex length".to_string()));
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);

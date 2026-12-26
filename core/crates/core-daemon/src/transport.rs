@@ -10,10 +10,10 @@ use wireloom_proto::ipc::v1::IpcEnvelope;
 pub fn default_socket_path() -> PathBuf {
     #[cfg(unix)]
     {
-        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
-            if !runtime.trim().is_empty() {
-                return PathBuf::from(runtime).join("wireloom").join("ipc.sock");
-            }
+        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR")
+            && !runtime.trim().is_empty()
+        {
+            return PathBuf::from(runtime).join("wireloom").join("ipc.sock");
         }
         PathBuf::from("/tmp").join("wireloom").join("ipc.sock")
     }

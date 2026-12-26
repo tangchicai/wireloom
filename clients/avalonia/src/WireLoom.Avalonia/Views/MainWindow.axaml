@@ -31,8 +31,8 @@
     <Border DockPanel.Dock="Bottom" Padding="10,8" Margin="0,8,0,0" CornerRadius="6" Background="#1E2430" BorderBrush="#334155" BorderThickness="1">
       <DockPanel>
         <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="8">
-          <Button Content="Join Voice" Command="{Binding TriggerVoiceCommand}" CommandParameter="join" />
-          <Button Content="Mute" Command="{Binding TriggerVoiceCommand}" CommandParameter="mute" />
+          <Button Content="Join / Leave Voice" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_join" />
+          <Button Content="Mute / Unmute" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_mute" />
           <Button Content="Start 50Mbps Share" Command="{Binding TriggerScreenShareCommand}" CommandParameter="start_share" />
           <Button Content="Watch Remote (Native Viewer)" Command="{Binding TriggerScreenShareCommand}" CommandParameter="watch" />
         </StackPanel>

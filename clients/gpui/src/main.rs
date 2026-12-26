@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use gpui::{
-    App, Bounds, Context, Entity, KeyBinding, Render, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, CursorStyle, Decorations, Entity, KeyBinding, MouseButton, Render,
+    ResizeEdge, SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use ime_input::{
@@ -305,6 +306,52 @@ fn btn(label: &'static str, id: &'static str) -> gpui::Stateful<gpui::Div> {
         .child(label)
 }
 
+fn csd_btn(
+    label: &'static str,
+    id: &'static str,
+    is_close: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(28.0))
+        .h(px(26.0))
+        .rounded(px(6.0))
+        .bg(rgb(0x1b2434))
+        .text_size(px(12.0))
+        .text_color(rgb(0xe2e8f0))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            // Prevent titlebar drag handler from stealing button clicks.
+            cx.stop_propagation();
+        })
+        .hover(move |s| {
+            if is_close {
+                s.bg(rgb(0xdc2626)).text_color(rgb(0xffffff))
+            } else {
+                s.bg(rgb(0x334155))
+            }
+        })
+        .child(label)
+}
+
+fn resize_handle(
+    id: &'static str,
+    edge: ResizeEdge,
+    cursor: CursorStyle,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .absolute()
+        .cursor(cursor)
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            window.start_window_resize(edge);
+        })
+}
+
 impl Render for WireLoomGpuiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale = window.scale_factor();
@@ -328,6 +375,12 @@ impl Render for WireLoomGpuiView {
             "GPUI 0.3 | {platform} | Scale {scale:.2}x | Logical {log_w:.0}x{log_h:.0} -> Physical {phys_w}x{phys_h} px"
         );
 
+        let decorations = window.window_decorations();
+        let is_csd = matches!(decorations, Decorations::Client { .. });
+        let is_maximized = window.is_maximized();
+        let controls = window.window_controls();
+        let show_resize_handles = is_csd && !is_maximized;
+
         let cmd_reconn = self.cmd_tx.clone();
         let cmd_ref = self.cmd_tx.clone();
         let search_q = self.search_input.read(cx).text().to_string();
@@ -337,12 +390,94 @@ impl Render for WireLoomGpuiView {
         let cmd_share = self.cmd_tx.clone();
         let cmd_watch = self.cmd_tx.clone();
 
-        div()
+        let mut root = div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(0x0b0f17))
             .text_color(rgb(0xe2e8f0))
+            .overflow_hidden();
+
+        if is_csd && !is_maximized {
+            root = root.border_1().border_color(rgb(0x334155));
+        }
+
+        if is_csd {
+            let mut win_buttons = div().flex().flex_row().items_center().gap(px(6.0));
+            if controls.minimize {
+                win_buttons = win_buttons.child(
+                    csd_btn("−", "csd-min", false)
+                        .window_control_area(WindowControlArea::Min)
+                        .on_click(|_, window, _| {
+                            window.minimize_window();
+                        }),
+                );
+            }
+            if controls.maximize {
+                let max_glyph = if is_maximized { "❐" } else { "□" };
+                win_buttons = win_buttons.child(
+                    csd_btn(max_glyph, "csd-max", false)
+                        .window_control_area(WindowControlArea::Max)
+                        .on_click(|_, window, _| {
+                            window.zoom_window();
+                        }),
+                );
+            }
+            win_buttons = win_buttons.child(
+                csd_btn("✕", "csd-close", true)
+                    .window_control_area(WindowControlArea::Close)
+                    .on_click(|_, window, _| {
+                        window.remove_window();
+                    }),
+            );
+
+            root = root.child(
+                div()
+                    .id("csd-titlebar")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(px(38.0))
+                    .px(px(12.0))
+                    .bg(rgb(0x111723))
+                    .border_b_1()
+                    .border_color(rgb(0x243044))
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                        if ev.click_count >= 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, |ev, window, _| {
+                        window.show_window_menu(ev.position);
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(rgb(0x38bdf8)))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0xe2e8f0))
+                                    .child("WireLoom — GPUI 0.3 Thin Head (Wayland CSD)"),
+                            ),
+                    )
+                    .child(win_buttons),
+            );
+        }
+
+        let content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
             .p(px(10.0))
             .gap(px(8.0))
             // Top bar
@@ -419,6 +554,7 @@ impl Render for WireLoomGpuiView {
                     .flex()
                     .flex_row()
                     .flex_1()
+                    .min_h_0()
                     .gap(px(8.0))
                     // Left: Peers
                     .child(
@@ -426,6 +562,8 @@ impl Render for WireLoomGpuiView {
                             .flex()
                             .flex_col()
                             .w(px(270.0))
+                            .flex_shrink_0()
+                            .overflow_hidden()
                             .p(px(8.0))
                             .gap(px(6.0))
                             .rounded(px(6.0))
@@ -437,54 +575,64 @@ impl Render for WireLoomGpuiView {
                                     .text_size(px(13.0))
                                     .child("Online Peers (WireGuard / PEX)"),
                             )
-                            .child(div().flex().flex_col().flex_1().gap(px(6.0)).children(
-                                self.peers.iter().map(|p| {
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .text_color(if p.online {
-                                                            rgb(0x22c55e)
-                                                        } else {
-                                                            rgb(0x94a3b8)
-                                                        })
-                                                        .child(if p.online {
-                                                            "●"
-                                                        } else {
-                                                            "○"
-                                                        }),
-                                                )
-                                                .child(
-                                                    div().text_size(px(13.0)).child(p.name.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(rgb(0x93c5fd))
-                                                        .child(p.role.clone()),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(rgb(0x94a3b8))
-                                                .child(p.metrics.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(rgb(0x64748b))
-                                                .child(p.endpoints.clone()),
-                                        )
-                                }),
-                            ))
+                            .child(
+                                div()
+                                    .id("peers-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .gap(px(6.0))
+                                    .children(self.peers.iter().map(|p| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_color(if p.online {
+                                                                rgb(0x22c55e)
+                                                            } else {
+                                                                rgb(0x94a3b8)
+                                                            })
+                                                            .child(if p.online {
+                                                                "●"
+                                                            } else {
+                                                                "○"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .child(p.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(0x93c5fd))
+                                                            .child(p.role.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(0x94a3b8))
+                                                    .child(p.metrics.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(0x64748b))
+                                                    .child(p.endpoints.clone()),
+                                            )
+                                    })),
+                            )
                             .child(btn("Init Cluster & Generate Invite", "btn-init").on_click(
                                 move |_, _, _| {
                                     let _ = cmd_init.send(DaemonCmd::InitCluster);
@@ -505,6 +653,8 @@ impl Render for WireLoomGpuiView {
                             .flex()
                             .flex_col()
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .p(px(8.0))
                             .gap(px(8.0))
                             .rounded(px(6.0))
@@ -525,33 +675,41 @@ impl Render for WireLoomGpuiView {
                                     )
                                     .child(div().w(px(240.0)).child(self.search_input.clone())),
                             )
-                            .child(div().flex().flex_col().flex_1().gap(px(6.0)).children(
-                                self.messages.iter().map(|m| {
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(rgb(0x60a5fa))
-                                                        .child(m.sender.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(rgb(0xfbbf24))
-                                                        .child(m.tag.clone()),
-                                                ),
-                                        )
-                                        .child(div().text_size(px(14.0)).child(m.body.clone()))
-                                }),
-                            ))
+                            .child(
+                                div()
+                                    .id("chat-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .gap(px(6.0))
+                                    .children(self.messages.iter().map(|m| {
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(rgb(0x60a5fa))
+                                                            .child(m.sender.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(0xfbbf24))
+                                                            .child(m.tag.clone()),
+                                                    ),
+                                            )
+                                            .child(div().text_size(px(14.0)).child(m.body.clone()))
+                                    })),
+                            )
                             .child(self.composer_input.clone()),
                     )
                     // Right: IME Stress Lab
@@ -560,6 +718,8 @@ impl Render for WireLoomGpuiView {
                             .flex()
                             .flex_col()
                             .w(px(330.0))
+                            .flex_shrink_0()
+                            .overflow_hidden()
                             .p(px(8.0))
                             .gap(px(6.0))
                             .rounded(px(6.0))
@@ -568,8 +728,8 @@ impl Render for WireLoomGpuiView {
                             .border_color(rgb(0x283140))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .child("简中输入法专项压测 (GPUI EntityInputHandler)"),
+                                    .text_size(px(12.0))
+                                    .child("简中输入法专项压测 (EntityInputHandler)"),
                             )
                             .child(self.ime_single_input.clone())
                             .child(div().text_size(px(11.0)).text_color(rgb(0xa5f3fc)).child(
@@ -578,14 +738,22 @@ impl Render for WireLoomGpuiView {
                                     self.enter_send_count, self.ime_commit_count
                                 ),
                             ))
-                            .child(div().flex().flex_col().flex_1().gap(px(2.0)).children(
-                                self.ime_log.iter().map(|line| {
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(0x94a3b8))
-                                        .child(line.clone())
-                                }),
-                            ))
+                            .child(
+                                div()
+                                    .id("ime-log-scroll")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .gap(px(2.0))
+                                    .children(self.ime_log.iter().map(|line| {
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0x94a3b8))
+                                            .child(line.clone())
+                                    })),
+                            )
                             .child(div().text_size(px(11.0)).child("右下角候选框防漂移压测:"))
                             .child(self.ime_corner_input.clone()),
                     ),
@@ -607,14 +775,14 @@ impl Render for WireLoomGpuiView {
                             .flex()
                             .flex_row()
                             .gap(px(8.0))
-                            .child(btn("Join Voice", "btn-vj").on_click(move |_, _, _| {
+                            .child(btn("Join / Leave Voice", "btn-vj").on_click(move |_, _, _| {
                                 let _ = cmd_voice_j.send(DaemonCmd::VoiceAction {
-                                    action: "join".into(),
+                                    action: "toggle_join".into(),
                                 });
                             }))
-                            .child(btn("Mute", "btn-vm").on_click(move |_, _, _| {
+                            .child(btn("Mute / Unmute", "btn-vm").on_click(move |_, _, _| {
                                 let _ = cmd_voice_m.send(DaemonCmd::VoiceAction {
-                                    action: "mute".into(),
+                                    action: "toggle_mute".into(),
                                 });
                             }))
                             .child(
@@ -650,7 +818,89 @@ impl Render for WireLoomGpuiView {
                                     .child(self.action_banner.clone()),
                             ),
                     ),
-            )
+            );
+
+        root = root.child(content);
+
+        if show_resize_handles {
+            root = root
+                // 4 edges
+                .child(
+                    resize_handle("rz-top", ResizeEdge::Top, CursorStyle::ResizeUpDown)
+                        .top_0()
+                        .left(px(10.0))
+                        .right(px(10.0))
+                        .h(px(4.0)),
+                )
+                .child(
+                    resize_handle("rz-bottom", ResizeEdge::Bottom, CursorStyle::ResizeUpDown)
+                        .bottom_0()
+                        .left(px(10.0))
+                        .right(px(10.0))
+                        .h(px(5.0)),
+                )
+                .child(
+                    resize_handle("rz-left", ResizeEdge::Left, CursorStyle::ResizeLeftRight)
+                        .left_0()
+                        .top(px(10.0))
+                        .bottom(px(10.0))
+                        .w(px(5.0)),
+                )
+                .child(
+                    resize_handle("rz-right", ResizeEdge::Right, CursorStyle::ResizeLeftRight)
+                        .right_0()
+                        .top(px(10.0))
+                        .bottom(px(10.0))
+                        .w(px(5.0)),
+                )
+                // 4 corners
+                .child(
+                    resize_handle(
+                        "rz-tl",
+                        ResizeEdge::TopLeft,
+                        CursorStyle::ResizeUpLeftDownRight,
+                    )
+                    .top_0()
+                    .left_0()
+                    .w(px(10.0))
+                    .h(px(10.0)),
+                )
+                .child(
+                    resize_handle(
+                        "rz-tr",
+                        ResizeEdge::TopRight,
+                        CursorStyle::ResizeUpRightDownLeft,
+                    )
+                    .top_0()
+                    .right_0()
+                    .w(px(8.0))
+                    .h(px(8.0)),
+                )
+                .child(
+                    resize_handle(
+                        "rz-bl",
+                        ResizeEdge::BottomLeft,
+                        CursorStyle::ResizeUpRightDownLeft,
+                    )
+                    .bottom_0()
+                    .left_0()
+                    .w(px(10.0))
+                    .h(px(10.0)),
+                )
+                .child(
+                    resize_handle(
+                        "rz-br",
+                        ResizeEdge::BottomRight,
+                        CursorStyle::ResizeUpLeftDownRight,
+                    )
+                    .bottom_0()
+                    .right_0()
+                    .w(px(10.0))
+                    .h(px(10.0)),
+                );
+        }
+
+        root
     }
 }
 
@@ -680,6 +930,12 @@ fn main() {
     let upd_rx = Arc::new(Mutex::new(upd_rx));
     application().run(move |cx: &mut App| {
         eprintln!("[wireloom-ui-gpui] gpui app ready, displays={}", cx.displays().len());
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.bind_keys([
             KeyBinding::new("backspace", Backspace, Some("WlInput")),
             KeyBinding::new("delete", Delete, Some("WlInput")),
@@ -827,7 +1083,14 @@ async fn ipc_worker_loop(
                                 })),
                             }).await {
                                 let msg = if r.ok {
-                                    format!("Voice {action}: OK")
+                                    match r.payload {
+                                        Some(response::Payload::VoiceAction(v)) => format!(
+                                            "Voice: {} | {}",
+                                            if v.active { "ACTIVE" } else { "OFF" },
+                                            if v.muted { "MUTED" } else { "LIVE" }
+                                        ),
+                                        _ => format!("Voice {action}: OK"),
+                                    }
                                 } else {
                                     let e = r.error.unwrap_or_default();
                                     format!("Voice [{}]: {}", e.code, e.message)
@@ -878,11 +1141,13 @@ async fn ipc_worker_loop(
                         }
                         Some(ipc_event::Payload::MediaTelemetry(t)) => {
                             let s = format!(
-                                "{:.1} Mbps | {:.1} fps | RTT {}ms | MTU {}",
-                                t.video_bitrate_kbps as f32 / 1000.0,
-                                t.video_fps,
+                                "Voice {:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | Video {:.1} Mbps@{:.0}fps",
+                                t.voice_level_db,
                                 t.rtt_ms,
-                                t.effective_mtu
+                                t.effective_mtu,
+                                t.packet_loss_percent,
+                                t.video_bitrate_kbps as f32 / 1000.0,
+                                t.video_fps
                             );
                             let _ = upd_tx.send(DaemonUpdate::Telemetry(s));
                         }

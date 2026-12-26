@@ -21,8 +21,8 @@ use wireloom_proto::ipc::v1::{
     EditMessageRequest, FetchFileRequest, GetFileStatusRequest, GetStatusRequest,
     InitClusterRequest, JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest,
     ListFilesRequest, ListMessagesRequest, ListPeersRequest, PutFileRequest, ReconnectPeersRequest,
-    Request, SendMessageRequest, SetAdapterOverrideRequest, UpdateLocalEndpointsRequest, event,
-    request, response,
+    Request, SendMessageRequest, SetAdapterOverrideRequest, UpdateLocalEndpointsRequest,
+    VoiceActionRequest, event, request, response,
 };
 use wireloom_proto::wire::v1::{InvitePayload, PexPeerCard, WireNodeRole};
 use wireloom_store::CoreStore;
@@ -91,6 +91,11 @@ enum Commands {
     File {
         #[command(subcommand)]
         action: FileCmd,
+    },
+    /// Low-latency Opus voice rooms (join/leave/mute/unmute/status over P0 DSCP EF UDP)
+    Voice {
+        #[command(subcommand)]
+        action: VoiceCmd,
     },
     /// Subscribe to real-time IPC events pushed by wireloomd
     Events,
@@ -243,6 +248,25 @@ enum FileCmd {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum VoiceCmd {
+    /// Join a voice room (opens PipeWire/WASAPI audio + Opus 48kHz + AEC3/NS/AGC2)
+    Join {
+        #[arg(long, default_value = "general")]
+        room: String,
+    },
+    /// Leave the active voice room and release audio devices
+    Leave,
+    /// Mute local microphone capture
+    Mute,
+    /// Unmute local microphone capture
+    Unmute,
+    /// Toggle microphone mute state
+    ToggleMute,
+    /// Query current voice session state (active / muted)
+    Status,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -277,8 +301,12 @@ async fn main() -> Result<()> {
                 CliRole::Light => WireNodeRole::Light,
             };
             let caps = match role {
-                CliRole::Full => capabilities::FULL_REPLICA | capabilities::HEADLESS_CLI,
-                CliRole::Light => capabilities::HEADLESS_CLI,
+                CliRole::Full => {
+                    capabilities::FULL_REPLICA
+                        | capabilities::HEADLESS_CLI
+                        | capabilities::AUDIO_OPUS
+                }
+                CliRole::Light => capabilities::HEADLESS_CLI | capabilities::AUDIO_OPUS,
             };
             let mut cfg = CoreConfig {
                 data_dir,
@@ -1057,6 +1085,45 @@ async fn handle_rpc_command(client: IpcClient, cmd: Commands, as_json: bool) -> 
                 }
             }
         },
+        Commands::Voice { action } => {
+            let (act_str, room_id) = match action {
+                VoiceCmd::Join { room } => ("join", room),
+                VoiceCmd::Leave => ("leave", "general".to_string()),
+                VoiceCmd::Mute => ("mute", "general".to_string()),
+                VoiceCmd::Unmute => ("unmute", "general".to_string()),
+                VoiceCmd::ToggleMute => ("toggle_mute", "general".to_string()),
+                VoiceCmd::Status => ("status", "general".to_string()),
+            };
+            let resp = send_ok(
+                &client,
+                Request {
+                    payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
+                        action: act_str.to_string(),
+                        room_id: room_id.clone(),
+                    })),
+                },
+            )
+            .await?;
+            let Some(response::Payload::VoiceAction(v)) = resp.payload else {
+                bail!("unexpected response payload");
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "action": act_str,
+                        "room": room_id,
+                        "active": v.active,
+                        "muted": v.muted,
+                    })
+                );
+            } else {
+                println!(
+                    "Voice ({act_str}): active={} | muted={}",
+                    v.active, v.muted
+                );
+            }
+        }
         Commands::Daemon { .. } | Commands::Events | Commands::SelfTest => unreachable!(),
     }
     Ok(())
@@ -1157,6 +1224,10 @@ fn run_self_test(as_json: bool) -> Result<()> {
     assert_eq!(adapters[1].kind, AdapterKind::ProxyTun);
     assert_eq!(derive_media_payload_bytes(1408, false), 1352);
 
+    // 5. M4 Opus 48kHz + In-Band FEC + WebRTC AEC3/NS/AGC2 + AdaptiveJitterBuffer (x86-64-v2 SIGILL gate)
+    let (audio_samples, audio_level_db) =
+        wireloom_audio::run_audio_self_test().map_err(anyhow::Error::msg)?;
+
     if as_json {
         println!(
             "{}",
@@ -1165,6 +1236,8 @@ fn run_self_test(as_json: bool) -> Result<()> {
                 "blake3_4m": hash_hex,
                 "fts5_cjk_hits": hits.len(),
                 "mtu_1408_media_payload": 1352,
+                "audio_decoded_samples": audio_samples,
+                "audio_level_db": audio_level_db,
             })
         );
     } else {
@@ -1172,6 +1245,9 @@ fn run_self_test(as_json: bool) -> Result<()> {
         println!("  BLAKE3 4MiB: {}", &hash_hex[..16]);
         println!(
             "  Ed25519 + Invite + SQLite OpLog + CJK FTS5 + ChunkStore + Classifier(MTU=1408->1352B): OK"
+        );
+        println!(
+            "  Opus 48kHz + In-Band FEC + AEC3/NS/AGC2 + JitterBuffer: OK ({audio_samples} samples, {audio_level_db:.1} dBFS)"
         );
     }
     Ok(())
@@ -1284,6 +1360,17 @@ fn format_event_json(ev: &ipc::Event) -> String {
             "bytes_per_sec": p.bytes_per_sec,
             "active_sources": p.active_sources,
         }),
+        Some(event::Payload::MediaTelemetry(t)) => json!({
+            "type": "media_telemetry",
+            "video_bitrate_kbps": t.video_bitrate_kbps,
+            "video_fps": t.video_fps,
+            "rtt_ms": t.rtt_ms,
+            "effective_mtu": t.effective_mtu,
+            "packet_loss_percent": t.packet_loss_percent,
+            "fec_overhead_percent": t.fec_overhead_percent,
+            "voice_level_db": t.voice_level_db,
+            "zero_copy_active": t.zero_copy_active,
+        }),
         _ => json!({ "type": "other" }),
     };
     json!({ "seq": ev.event_seq, "ts": ev.timestamp_ms, "event": kind }).to_string()
@@ -1353,6 +1440,16 @@ fn format_event_human(ev: &ipc::Event) -> String {
             p.total_chunks,
             p.bytes_per_sec,
             p.active_sources
+        ),
+        Some(event::Payload::MediaTelemetry(t)) => format!(
+            "[#{}] MEDIA voice={:.1}dBFS rtt={}ms mtu={} loss={:.2}% video={:.1}Mbps@{:.1}fps",
+            ev.event_seq,
+            t.voice_level_db,
+            t.rtt_ms,
+            t.effective_mtu,
+            t.packet_loss_percent,
+            t.video_bitrate_kbps as f32 / 1000.0,
+            t.video_fps
         ),
         _ => format!("[#{}] EVENT", ev.event_seq),
     }

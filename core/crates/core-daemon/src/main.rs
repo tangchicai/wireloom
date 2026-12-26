@@ -71,8 +71,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         CliRole::Light => WireNodeRole::Light,
     };
     let caps = match args.role {
-        CliRole::Full => capabilities::FULL_REPLICA | capabilities::HEADLESS_CLI,
-        CliRole::Light => capabilities::HEADLESS_CLI,
+        CliRole::Full => {
+            capabilities::FULL_REPLICA | capabilities::HEADLESS_CLI | capabilities::AUDIO_OPUS
+        }
+        CliRole::Light => capabilities::HEADLESS_CLI | capabilities::AUDIO_OPUS,
     };
 
     let mut cfg = CoreConfig {

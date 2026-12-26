@@ -42,13 +42,15 @@ ApplicationWindow {
                 RowLayout {
                     Layout.fillWidth: true
                     Label {
+                        readonly property real winDpr: root.devicePixelRatio > 0 ? root.devicePixelRatio : Screen.devicePixelRatio
                         color: "#a5f3fc"
                         font.pixelSize: 12
                         text: wireloom.platformTag
-                            + " | Scale " + Screen.devicePixelRatio.toFixed(2) + "x"
+                            + " | Window Scale " + winDpr.toFixed(2) + "x"
+                            + " (Screen " + Screen.devicePixelRatio.toFixed(2) + "x)"
                             + " | Logical " + Math.round(root.width) + "x" + Math.round(root.height)
-                            + " -> Physical " + Math.round(root.width * Screen.devicePixelRatio) + "x"
-                            + Math.round(root.height * Screen.devicePixelRatio) + " px"
+                            + " -> Physical " + Math.round(root.width * winDpr) + "x"
+                            + Math.round(root.height * winDpr) + " px"
                     }
                     Item { Layout.fillWidth: true }
                     Label {
@@ -293,8 +295,8 @@ ApplicationWindow {
                 anchors.fill: parent
                 anchors.margins: 8
                 spacing: 8
-                Button { text: "Join Voice"; onClicked: wireloom.voiceAction("join") }
-                Button { text: "Mute"; onClicked: wireloom.voiceAction("mute") }
+                Button { text: "Join / Leave Voice"; onClicked: wireloom.voiceAction("toggle_join") }
+                Button { text: "Mute / Unmute"; onClicked: wireloom.voiceAction("toggle_mute") }
                 Button { text: "Start 50Mbps Share"; onClicked: wireloom.screenShareAction("start_share") }
                 Button { text: "Watch Remote (Viewer)"; onClicked: wireloom.screenShareAction("watch") }
                 Item { Layout.fillWidth: true }
