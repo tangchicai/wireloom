@@ -655,8 +655,16 @@ impl Render for WireLoomGpuiView {
 }
 
 fn main() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
+
     let args = Args::parse();
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
+    eprintln!("[wireloom-ui-gpui] starting (socket={})", socket_path.display());
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DaemonCmd>();
     let (upd_tx, upd_rx) = mpsc::unbounded_channel::<DaemonUpdate>();
 
@@ -671,6 +679,7 @@ fn main() {
 
     let upd_rx = Arc::new(Mutex::new(upd_rx));
     application().run(move |cx: &mut App| {
+        eprintln!("[wireloom-ui-gpui] gpui app ready, displays={}", cx.displays().len());
         cx.bind_keys([
             KeyBinding::new("backspace", Backspace, Some("WlInput")),
             KeyBinding::new("delete", Delete, Some("WlInput")),
@@ -691,6 +700,7 @@ fn main() {
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                app_id: Some("org.wireloom.gpui".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("WireLoom — GPUI 0.3 Thin Head (M3 Shootout)".into()),
                     ..Default::default()
@@ -698,14 +708,18 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
+                eprintln!("[wireloom-ui-gpui] building root view (scale={:.2}x)", window.scale_factor());
                 cx.new(|cx| WireLoomGpuiView::new(cmd_tx.clone(), upd_rx.clone(), window, cx))
             },
         );
         cx.activate(true);
         cx.spawn(async move |cx| {
-            if let Err(err) = opening.await {
-                eprintln!("[wireloom-ui-gpui] failed to open window: {err:#}");
-                let _ = cx.update(|cx| cx.quit());
+            match opening.await {
+                Ok(_) => eprintln!("[wireloom-ui-gpui] window opened successfully"),
+                Err(err) => {
+                    eprintln!("[wireloom-ui-gpui] failed to open window: {err:#}");
+                    let _ = cx.update(|cx| cx.quit());
+                }
             }
         })
         .detach();
