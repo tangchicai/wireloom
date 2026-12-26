@@ -22,7 +22,18 @@ public partial class App : Application
             MainWindowViewModel vm = new(socketPath);
             MainWindow window = new() { DataContext = vm };
             desktop.MainWindow = window;
-            desktop.Exit += (_, _) => vm.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            desktop.Exit += (_, _) =>
+            {
+                try
+                {
+                    Task.Run(async () => await vm.DisposeAsync().ConfigureAwait(false))
+                        .Wait(TimeSpan.FromMilliseconds(500));
+                }
+                catch
+                {
+                    // Best-effort cleanup on exit; never block UI shutdown.
+                }
+            };
             _ = vm.InitializeAsync();
         }
 
