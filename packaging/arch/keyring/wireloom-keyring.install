@@ -1,0 +1,47 @@
+#!/bin/sh
+
+populate_wireloom() {
+	if usr/bin/pacman-key -l >/dev/null 2>&1; then
+		usr/bin/pacman-key --populate wireloom
+	else
+		echo " >>> Run \`pacman-key --init\` to set up your pacman keyring."
+		echo " >>> Then run \`pacman-key --populate wireloom\` to enable the WireLoom keyring."
+	fi
+}
+
+post_upgrade() {
+	populate_wireloom
+}
+
+post_install() {
+	if [ -x usr/bin/pacman-key ]; then
+		populate_wireloom
+	fi
+}
+
+pre_remove() {
+	if [ -x usr/bin/pacman-key ] && usr/bin/pacman-key -l >/dev/null 2>&1; then
+		keys_to_delete=""
+		if [ -f usr/share/pacman/keyrings/wireloom-trusted ]; then
+			while IFS=: read -r fpr _; do
+				case "$fpr" in
+					""|\#*) continue ;;
+				esac
+				keys_to_delete="$keys_to_delete $fpr"
+			done < usr/share/pacman/keyrings/wireloom-trusted
+		fi
+		if [ -f usr/share/pacman/keyrings/wireloom-revoked ]; then
+			while IFS= read -r fpr; do
+				case "$fpr" in
+					""|\#*) continue ;;
+				esac
+				keys_to_delete="$keys_to_delete $fpr"
+			done < usr/share/pacman/keyrings/wireloom-revoked
+		fi
+		for fpr in $keys_to_delete; do
+			if usr/bin/pacman-key --list-keys "$fpr" >/dev/null 2>&1; then
+				usr/bin/pacman-key --delete "$fpr" || true
+			fi
+		done
+	fi
+}

@@ -1,0 +1,140 @@
+# Maintainer: WireLoom Maintainers <176378669+tangchicai@users.noreply.github.com>
+# Arch Linux Canonical Keyring Package — manages WireLoom Pacman repo PGP keys declaratively.
+#
+# Lifecycle:
+# - Install/Upgrade: `pacman-key --populate wireloom` trusts keys listed in `wireloom-trusted`
+#   and automatically disables retired/compromised keys listed in `wireloom-revoked`.
+# - Removal: `pre_remove` cleanly deletes every key managed by this package from pacman's keyring.
+#
+# Key rotation SOP (zero manual cleanup on clients):
+# 1. Export the new ASCII-armored PUBLIC key into `<NEW_FPR>.pub` alongside this PKGBUILD
+#    and add it to `source=()` (keep old `<OLD_FPR>.pub` in `source=()` so revocation is tracked).
+# 2. Add `<NEW_FPR>:4:` to `wireloom-trusted`; move retired `<OLD_FPR>` to `wireloom-revoked`
+#    (bare 40-char uppercase hex, one per line, zero comments/blank lines).
+# 3. Bump `pkgver` (`YYYYMMDD`), refresh `sha256sums` (`updpkgsums`), rebuild & publish into
+#    both `[wireloom-v3]` and `[wireloom-v2]` so existing clients update via `pacman -Syu`.
+
+pkgname=wireloom-keyring
+pkgver=20261227
+pkgrel=1
+pkgdesc='WireLoom Arch Linux Pacman repository PGP keyring'
+arch=('any')
+url='https://github.com/tangchicai/wireloom'
+license=('MIT' 'Apache-2.0')
+depends=('pacman')
+makedepends=('gnupg')
+install='wireloom-keyring.install'
+source=(
+  'wireloom-trusted'
+  'wireloom-revoked'
+  '6624F2646D54DA175E27CB7DD30A3125387A6C7B.pub'
+)
+sha256sums=(
+  '421c6cc319ebe04c0b34e49d776020c9adc6b408f6531de182e8cbcb48a15a9e'
+  'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+  '17169babd21734a5c25a280524e4b53b82a2217a89198e8ee89e0ca3d9db3362'
+)
+
+build() {
+  local gpghome
+  gpghome="$(mktemp -d "${srcdir}/gnupg-build.XXXXXX")"
+  chmod 700 "${gpghome}"
+  mkdir -p "${srcdir}/build"
+
+  shopt -s nullglob
+  local key_files=("${srcdir}"/*.pub)
+  shopt -u nullglob
+
+  if [[ ${#key_files[@]} -eq 0 ]]; then
+    echo "ERROR: no ASCII-armored *.pub public key files found!" >&2
+    rm -rf "${gpghome}"
+    return 1
+  fi
+
+  local key_file
+  for key_file in "${key_files[@]}"; do
+    GNUPGHOME="${gpghome}" gpg --batch --no-tty --quiet --import "${key_file}"
+  done
+
+  # Hard safety gate: never package any private/secret key material.
+  if [[ -n "$(GNUPGHOME="${gpghome}" gpg --batch --no-tty --with-colons --list-secret-keys)" ]]; then
+    echo "ERROR: secret key material detected during keyring build!" >&2
+    rm -rf "${gpghome}"
+    return 1
+  fi
+
+  GNUPGHOME="${gpghome}" gpg --batch --no-tty --export --export-options export-minimal \
+    --output "${srcdir}/build/wireloom.gpg"
+
+  rm -rf "${gpghome}"
+}
+
+check() {
+  local gpghome
+  gpghome="$(mktemp -d "${srcdir}/gnupg-check.XXXXXX")"
+  chmod 700 "${gpghome}"
+
+  GNUPGHOME="${gpghome}" gpg --batch --no-tty --quiet --import "${srcdir}/build/wireloom.gpg"
+
+  # Extract primary key fingerprints from compiled binary keyring
+  local keyring_fprs
+  keyring_fprs="$(GNUPGHOME="${gpghome}" gpg --batch --no-tty --with-colons --fingerprint \
+    | awk -F: '$1 == "pub" {want=1; next} want && $1 == "fpr" {print $10; want=0}')"
+
+  # 1. Validate wireloom-trusted entries
+  local trusted_count=0
+  local fpr trust rest
+  while IFS=: read -r fpr trust rest; do
+    [[ -z "${fpr}" || "${fpr:0:1}" == "#" ]] && continue
+    if [[ ! "${fpr}" =~ ^[0-9A-F]{40}$ ]] || [[ ! "${trust}" =~ ^[45]$ ]] || [[ -n "${rest}" ]]; then
+      echo "ERROR: invalid wireloom-trusted entry: ${fpr}:${trust}:${rest}" >&2
+      rm -rf "${gpghome}"
+      return 1
+    fi
+    if ! grep -qx "${fpr}" <<< "${keyring_fprs}"; then
+      echo "ERROR: trusted key ${fpr} is missing from wireloom.gpg!" >&2
+      rm -rf "${gpghome}"
+      return 1
+    fi
+    trusted_count=$((trusted_count + 1))
+  done < "${srcdir}/wireloom-trusted"
+
+  if [[ "${trusted_count}" -lt 1 ]]; then
+    echo "ERROR: wireloom-trusted must declare at least one active key!" >&2
+    rm -rf "${gpghome}"
+    return 1
+  fi
+
+  # 2. Validate wireloom-revoked entries (pacman-key feeds every line verbatim to gpg --edit-key,
+  #    so comments and blank lines are strictly forbidden here).
+  if [[ -s "${srcdir}/wireloom-revoked" ]]; then
+    while IFS= read -r fpr; do
+      if [[ ! "${fpr}" =~ ^[0-9A-F]{40}$ ]]; then
+        echo "ERROR: invalid wireloom-revoked line (must be bare 40-char uppercase hex): '${fpr}'" >&2
+        rm -rf "${gpghome}"
+        return 1
+      fi
+      if ! grep -qx "${fpr}" <<< "${keyring_fprs}"; then
+        echo "ERROR: revoked key ${fpr} must remain present in wireloom.gpg so pacman-key can disable it!" >&2
+        rm -rf "${gpghome}"
+        return 1
+      fi
+      if grep -qE "^${fpr}:" "${srcdir}/wireloom-trusted"; then
+        echo "ERROR: key ${fpr} cannot be in both wireloom-trusted and wireloom-revoked!" >&2
+        rm -rf "${gpghome}"
+        return 1
+      fi
+    done < "${srcdir}/wireloom-revoked"
+  fi
+
+  rm -rf "${gpghome}"
+}
+
+package() {
+  install -Dm644 "${srcdir}/build/wireloom.gpg" \
+    "${pkgdir}/usr/share/pacman/keyrings/wireloom.gpg"
+  install -Dm644 "${srcdir}/wireloom-trusted" \
+    "${pkgdir}/usr/share/pacman/keyrings/wireloom-trusted"
+  install -Dm644 "${srcdir}/wireloom-revoked" \
+    "${pkgdir}/usr/share/pacman/keyrings/wireloom-revoked"
+}

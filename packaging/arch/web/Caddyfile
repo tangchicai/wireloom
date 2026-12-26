@@ -5,7 +5,8 @@
 # Security design:
 # - Strictly binds ONLY to the private WireGuard interface IP (never 0.0.0.0).
 # - Transport encryption is handled by WireGuard; package & DB authenticity is
-#   enforced end-to-end by Pacman GPG signatures (SigLevel = Required DatabaseRequired).
+#   enforced end-to-end by Pacman GPG signatures (SigLevel = Required DatabaseRequired)
+#   managed declaratively via the `wireloom-keyring` package.
 # - auto_https off prevents any unsolicited public ACME/internet requests.
 {
 	auto_https off
@@ -16,12 +17,17 @@ http://10.240.0.2:8088 {
 	bind 10.240.0.2
 	root * /srv/wireloom-repo
 
-	# Always serve fresh repository databases and GPG key metadata without stale caches
-	@mutable path *.db *.db.* *.files *.files.* *.asc *.snippet
+	# Always serve fresh repository databases, bootstrap artifacts, checksums, and snippets
+	@mutable {
+		path *.db *.db.* *.files *.files.* *.snippet *.sha256 /bootstrap/*
+	}
 	header @mutable Cache-Control "no-cache, must-revalidate"
 
-	# Immutable versioned packages & detached signatures
-	@packages path *.pkg.tar.zst *.pkg.tar.zst.sig
+	# Immutable versioned packages & detached signatures inside tier repos
+	@packages {
+		path *.pkg.tar.zst *.pkg.tar.zst.sig
+		not path /bootstrap/*
+	}
 	header @packages Cache-Control "public, max-age=31536000, immutable"
 
 	header {
