@@ -7,6 +7,10 @@
 #include "wireloom_bridge.h"
 
 int main(int argc, char* argv[]) {
+#if defined(Q_OS_LINUX)
+    // Strictly Wayland-only on Linux (never fall back to X11/XCB).
+    qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("wayland"));
+#endif
     // Enable crisp native fractional scaling on Qt 6 Wayland (wp-fractional-scale-v1) and Windows PerMonitorV2.
     QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
         Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
