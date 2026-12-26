@@ -1,0 +1,35 @@
+# WireLoom Headless Full-Replica Node (RF=2) over Host WireGuard TUN
+# Build & launch from repo root:
+#   docker compose -f packaging/docker/docker-compose.yml up -d --build
+#
+# Run CLI commands against the containerized daemon:
+#   docker exec -it wireloom-replica wireloom-cli status
+#   docker exec -it wireloom-replica wireloom-cli cluster join "wl1:..." --name nas-replica --role full
+
+services:
+  wireloom-replica:
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+      args:
+        WIRELOOM_TIER: "v2"
+    image: wireloom-headless:latest
+    container_name: wireloom-replica
+    restart: unless-stopped
+    # Host networking lets wireloomd bind directly to the host WireGuard TUN (e.g. wg0 10.240.0.x)
+    # and read its real MTU (1408, DF=1) with zero Docker NAT overhead.
+    network_mode: host
+    environment:
+      WIRELOOM_NODE_NAME: "wireloom-replica"
+      WIRELOOM_ROLE: "full"
+      WIRELOOM_LISTEN_PORT: "41900"
+      # Optional: pin explicit WireGuard IPv4 & MTU
+      # WIRELOOM_BIND_IP: "10.240.0.10"
+      # WIRELOOM_MTU: "1408"
+      # WIRELOOM_ADVERTISE: "10.240.0.10:41900"
+      RUST_LOG: "info"
+    volumes:
+      - wireloom_data:/var/lib/wireloom
+
+volumes:
+  wireloom_data:

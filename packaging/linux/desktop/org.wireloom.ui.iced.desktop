@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=WireLoom
+GenericName=WireGuard Mesh Chat & Voice
+Comment=Private WireGuard-mesh messaging, low-latency Opus voice, and 50Mbps screen sharing (iced thin head)
+Exec=wireloom-ui-iced
+Icon=wireloom
+Terminal=false
+Categories=Network;Chat;InstantMessaging;AudioVideo;
+StartupWMClass=org.wireloom.ui.iced
+StartupNotify=true
+Keywords=wireguard;chat;voice;screenshare;p2p;local-first;

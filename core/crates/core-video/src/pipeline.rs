@@ -3,9 +3,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+#[cfg(any(windows, all(target_os = "linux", feature = "wayland-portal")))]
 use std::time::Instant;
 
-use tracing::{debug, info, warn};
+#[cfg(any(windows, all(target_os = "linux", feature = "wayland-portal")))]
+use tracing::{debug, info};
+use tracing::warn;
 
 use crate::frame_shm::PixelFormat;
 use crate::packet::VideoCodec;
@@ -474,7 +477,7 @@ impl Drop for NativeCaptureHandle {
 /// Launches Linux Pure-Wayland `xdg-desktop-portal` ScreenCast + PipeWire capture (ZERO X11!).
 /// Uses true DMA-BUF zero-copy VAAPI/NVENC/Vulkan when hardware encoder is available, else falls back
 /// to software PipeWire GStreamer encode.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "wayland-portal"))]
 pub async fn try_start_wayland_portal_capture(
     target_bitrate_mbps: u32,
     target_fps: u32,
@@ -718,6 +721,16 @@ pub async fn try_start_wayland_portal_capture(
         child: child_arc,
         _reader: reader,
     })
+}
+
+/// Headless/static Linux fallback when built without `wayland-portal` feature.
+#[cfg(all(target_os = "linux", not(feature = "wayland-portal")))]
+pub async fn try_start_wayland_portal_capture(
+    _target_bitrate_mbps: u32,
+    _target_fps: u32,
+    _caps: &VideoCapabilities,
+) -> Result<NativeCaptureHandle, String> {
+    Err("built without wayland-portal feature (headless mode)".into())
 }
 
 /// Windows DXGI Desktop Duplication (`ddagrab`) + hardware encode (`h264_nvenc`/`amf`/`qsv`/`mf`).

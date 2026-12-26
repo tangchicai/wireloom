@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=WireLoom Viewer
+GenericName=50Mbps Screen Share Viewer
+Comment=Standalone pure-Wayland wgpu screen share viewer for WireLoom
+Exec=wireloom-viewer
+Icon=wireloom
+Terminal=false
+Categories=Network;AudioVideo;Video;
+StartupWMClass=org.wireloom.viewer
+StartupNotify=true
+Keywords=wireguard;screenshare;viewer;wayland;wgpu;

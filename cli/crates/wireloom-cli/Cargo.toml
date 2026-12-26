@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["desktop-media"]
+desktop-media = [
+    "wireloom-core/desktop-media",
+    "wireloom-daemon/desktop-media",
+    "wireloom-audio/audio-devices",
+    "wireloom-video/wayland-portal",
+]
+
 [[bin]]
 name = "wireloom-cli"
 path = "src/main.rs"
@@ -14,11 +23,11 @@ wireloom-crypto = { workspace = true }
 wireloom-store = { workspace = true }
 wireloom-chunks = { workspace = true }
 wireloom-net = { workspace = true }
-wireloom-audio = { workspace = true }
-wireloom-video = { workspace = true }
+wireloom-audio = { workspace = true, default-features = false }
+wireloom-video = { workspace = true, default-features = false, features = ["engine"] }
 tempfile = { workspace = true }
-wireloom-core = { workspace = true }
-wireloom-daemon = { workspace = true }
+wireloom-core = { workspace = true, default-features = false }
+wireloom-daemon = { workspace = true, default-features = false, features = ["server"] }
 blake3 = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }

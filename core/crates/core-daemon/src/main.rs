@@ -29,31 +29,31 @@ struct Args {
     name: Option<String>,
 
     /// Node replication role (full = desktop/server RF=2 replica; light = portable/mobile)
-    #[arg(long, value_enum, default_value_t = CliRole::Full)]
+    #[arg(long, value_enum, env = "WIRELOOM_ROLE", default_value_t = CliRole::Full)]
     role: CliRole,
 
     /// UDP/QUIC listen port
-    #[arg(long, default_value_t = 41900)]
+    #[arg(long, env = "WIRELOOM_LISTEN_PORT", default_value_t = 41900)]
     listen_port: u16,
 
     /// Explicit IPv4 address to bind (defaults to WireGuard TUN or Physical LAN)
-    #[arg(long)]
+    #[arg(long, env = "WIRELOOM_BIND_IP")]
     bind_ip: Option<Ipv4Addr>,
 
     /// Optional MTU override (default: auto-read from bound WireGuard interface, e.g. 1408)
-    #[arg(long)]
+    #[arg(long, env = "WIRELOOM_MTU")]
     mtu: Option<u32>,
 
     /// Additional WireGuard CIDRs (repeatable, e.g. --wg-cidr 10.240.0.0/16)
-    #[arg(long = "wg-cidr")]
+    #[arg(long = "wg-cidr", env = "WIRELOOM_WG_CIDRS", value_delimiter = ',')]
     wg_cidrs: Vec<String>,
 
     /// Additional Proxy TUN CIDRs to exclude (repeatable)
-    #[arg(long = "proxy-cidr")]
+    #[arg(long = "proxy-cidr", env = "WIRELOOM_PROXY_CIDRS", value_delimiter = ',')]
     proxy_cidrs: Vec<String>,
 
     /// Explicit advertised endpoints (repeatable, e.g. 10.240.0.2:41900)
-    #[arg(long = "advertise")]
+    #[arg(long = "advertise", env = "WIRELOOM_ADVERTISE", value_delimiter = ',')]
     advertise_endpoints: Vec<String>,
 }
 
@@ -107,9 +107,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         server.socket_path().display()
     );
 
-    tokio::signal::ctrl_c().await?;
+    wait_for_shutdown_signal().await;
     tracing::info!("shutting down wireloomd...");
     server.shutdown();
     core.shutdown().await;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

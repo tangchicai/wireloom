@@ -1,0 +1,18 @@
+[Unit]
+Description=WireLoom Core Local Daemon (WireGuard-Mesh IM, Opus Voice, 50Mbps Screen Share, Local-First ChunkStore)
+Documentation=https://github.com/tangchicai/wireloom
+After=network-online.target pipewire.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=RUST_LOG=info
+EnvironmentFile=-%E/wireloom/wireloomd.env
+ExecStart=/usr/bin/wireloomd
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target

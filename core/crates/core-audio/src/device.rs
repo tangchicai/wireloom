@@ -1,10 +1,15 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "audio-devices")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(feature = "audio-devices")]
 use cpal::{SampleFormat, Stream, StreamConfig};
-use tracing::{info, warn};
+#[cfg(feature = "audio-devices")]
+use tracing::warn;
+use tracing::info;
 
+#[cfg(feature = "audio-devices")]
 use crate::codec::VOICE_SAMPLE_RATE;
 
 /// Bounded ring-buffer capacity (~160ms @ 48 kHz mono) so audio callbacks never allocate or bloat latency.
@@ -25,14 +30,17 @@ pub struct AudioIoSession {
     info: AudioDeviceInfo,
     capture_ring: Arc<Mutex<VecDeque<f32>>>,
     playback_ring: Arc<Mutex<VecDeque<f32>>>,
+    #[cfg(feature = "audio-devices")]
     _input_stream: Option<Stream>,
+    #[cfg(feature = "audio-devices")]
     _output_stream: Option<Stream>,
 }
 
 impl AudioIoSession {
     /// Opens default system capture & playback devices via `cpal`.
-    /// If no audio hardware is available (e.g. headless server / Docker / CI), falls back cleanly
-    /// to virtual silence I/O instead of failing voice join.
+    /// If no audio hardware is available (or built in headless/static musl mode without
+    /// `audio-devices`), falls back cleanly to virtual silence I/O instead of failing voice join.
+    #[cfg(feature = "audio-devices")]
     pub fn open_system() -> Self {
         let capture_ring = Arc::new(Mutex::new(VecDeque::with_capacity(4096)));
         let playback_ring = Arc::new(Mutex::new(VecDeque::with_capacity(4096)));
@@ -75,6 +83,13 @@ impl AudioIoSession {
         }
     }
 
+    /// Headless/static build fallback when `audio-devices` feature is disabled.
+    #[cfg(not(feature = "audio-devices"))]
+    pub fn open_system() -> Self {
+        info!("core-audio built without audio-devices feature; running in pure headless virtual mode");
+        Self::open_virtual()
+    }
+
     /// Creates a pure virtual/headless audio I/O session for automated tests or headless nodes.
     pub fn open_virtual() -> Self {
         Self {
@@ -87,7 +102,9 @@ impl AudioIoSession {
             },
             capture_ring: Arc::new(Mutex::new(VecDeque::with_capacity(4096))),
             playback_ring: Arc::new(Mutex::new(VecDeque::with_capacity(4096))),
+            #[cfg(feature = "audio-devices")]
             _input_stream: None,
+            #[cfg(feature = "audio-devices")]
             _output_stream: None,
         }
     }
@@ -150,6 +167,7 @@ fn push_ring(ring_arc: &Arc<Mutex<VecDeque<f32>>>, samples: &[f32]) {
     }
 }
 
+#[cfg(feature = "audio-devices")]
 fn open_input_stream(
     host: &cpal::Host,
     capture_ring: Arc<Mutex<VecDeque<f32>>>,
@@ -234,6 +252,7 @@ fn open_input_stream(
     }
 }
 
+#[cfg(feature = "audio-devices")]
 fn open_output_stream(
     host: &cpal::Host,
     playback_ring: Arc<Mutex<VecDeque<f32>>>,
@@ -332,6 +351,7 @@ fn open_output_stream(
     }
 }
 
+#[cfg(feature = "audio-devices")]
 fn downmix_f32(interleaved: &[f32], channels: usize) -> Vec<f32> {
     if channels == 1 {
         return interleaved.to_vec();
@@ -343,6 +363,7 @@ fn downmix_f32(interleaved: &[f32], channels: usize) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(feature = "audio-devices")]
 fn downmix_i16(interleaved: &[i16], channels: usize) -> Vec<f32> {
     let scale = 1.0 / (channels as f32 * 32768.0);
     interleaved
@@ -351,6 +372,7 @@ fn downmix_i16(interleaved: &[i16], channels: usize) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(feature = "audio-devices")]
 fn downmix_u16(interleaved: &[u16], channels: usize) -> Vec<f32> {
     let scale = 1.0 / (channels as f32 * 32768.0);
     interleaved
@@ -359,6 +381,7 @@ fn downmix_u16(interleaved: &[u16], channels: usize) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(feature = "audio-devices")]
 struct LinearResampler {
     src_rate: u32,
     dst_rate: u32,
@@ -366,6 +389,7 @@ struct LinearResampler {
     prev_sample: f32,
 }
 
+#[cfg(feature = "audio-devices")]
 impl LinearResampler {
     fn new(src_rate: u32, dst_rate: u32) -> Self {
         Self {
@@ -405,6 +429,7 @@ impl LinearResampler {
     }
 }
 
+#[cfg(feature = "audio-devices")]
 struct PlaybackResampler {
     src_rate: u32,
     dst_rate: u32,
@@ -413,6 +438,7 @@ struct PlaybackResampler {
     next: f32,
 }
 
+#[cfg(feature = "audio-devices")]
 impl PlaybackResampler {
     fn new(src_rate: u32, dst_rate: u32) -> Self {
         Self {

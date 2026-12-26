@@ -725,9 +725,15 @@ impl ApplicationHandler for ViewerApp {
         if self.window.is_some() {
             return;
         }
-        let attrs = WindowAttributes::default()
+        #[allow(unused_mut)]
+        let mut attrs = WindowAttributes::default()
             .with_title("WireLoom Viewer — Connecting to wireloomd...")
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attrs = attrs.with_name("org.wireloom.viewer", "wireloom-viewer");
+        }
         match event_loop.create_window(attrs) {
             Ok(w) => {
                 let win = Arc::new(w);

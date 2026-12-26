@@ -5,16 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["engine"]
+default = ["engine", "wayland-portal"]
 engine = [
     "dep:wireloom-crypto",
     "dep:wireloom-net",
     "dep:reed-solomon-simd",
     "dep:tokio",
     "dep:tracing",
-    "dep:ashpd",
     "dep:libc",
 ]
+wayland-portal = ["engine", "dep:ashpd"]
 
 [dependencies]
 memmap2.workspace = true

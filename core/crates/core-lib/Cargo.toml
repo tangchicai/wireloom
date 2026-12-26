@@ -4,14 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["desktop-media"]
+desktop-media = [
+    "wireloom-audio/audio-devices",
+    "wireloom-video/wayland-portal",
+]
+
 [dependencies]
 wireloom-proto = { workspace = true }
 wireloom-crypto = { workspace = true }
 wireloom-store = { workspace = true }
 wireloom-chunks = { workspace = true }
 wireloom-net = { workspace = true }
-wireloom-audio = { workspace = true }
-wireloom-video = { workspace = true }
+wireloom-audio = { workspace = true, default-features = false }
+wireloom-video = { workspace = true, default-features = false, features = ["engine"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }

@@ -1,0 +1,163 @@
+# Maintainer: WireLoom Maintainers <176378669+tangchicai@users.noreply.github.com>
+# Arch Linux Split PKGBUILD — x86-64-v2 Tier (Legacy Surface / Nehalem / Ivy Bridge — ZERO AVX/AVX2/FMA/BMI)
+# Enforces an automated QEMU -cpu Nehalem anti-SIGILL check gate before emitting packages.
+
+pkgbase=wireloom
+pkgname=(
+  wireloom-core
+  wireloom-viewer
+  wireloom-ui-iced
+  wireloom-ui-gtk4
+)
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Private WireGuard-mesh IM, low-latency Opus voice, 50Mbps screen share, and Local-First ChunkStore (x86-64-v2)'
+arch=('x86_64')
+url='https://github.com/tangchicai/wireloom'
+license=('MIT' 'Apache-2.0')
+makedepends=(
+  'cargo'
+  'rust'
+  'pkgconf'
+  'alsa-lib'
+  'wayland'
+  'libxkbcommon'
+  'gtk4'
+  'libadwaita'
+)
+checkdepends=('qemu-user')
+options=('!lto' '!debug')
+source=("${WIRELOOM_TARBALL:-wireloom-${pkgver}.tar.gz}")
+sha256sums=('SKIP')
+
+_apply_v2_flags() {
+  unset CARGO_BUILD_RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+  export RUSTFLAGS="-C target-cpu=x86-64-v2 -C target-feature=-avx,-avx2,-fma,-bmi1,-bmi2,-f16c"
+  export CFLAGS="-march=x86-64-v2 -mno-avx -mno-avx2 -mno-fma -mno-bmi -mno-bmi2 -mno-f16c -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3"
+  export CXXFLAGS="$CFLAGS"
+  if [[ -n "${WIRELOOM_CARGO_HOME:-}" ]]; then
+    export CARGO_HOME="$WIRELOOM_CARGO_HOME"
+  fi
+}
+
+_cargo_release() {
+  local manifest="$1"
+  shift
+  local dir
+  dir="$(dirname "$manifest")"
+  local extra=()
+  if [[ -f "${dir}/Cargo.lock" ]]; then
+    extra+=(--locked)
+  fi
+  if [[ "${WIRELOOM_CARGO_OFFLINE:-0}" == "1" ]]; then
+    extra+=(--offline)
+  fi
+  cargo build --release --manifest-path "$manifest" "${extra[@]}" "$@"
+}
+
+build() {
+  cd "${srcdir}/wireloom-${pkgver}"
+  _apply_v2_flags
+
+  _cargo_release Cargo.toml -p wireloom-daemon -p wireloom-cli
+  _cargo_release clients/viewer/Cargo.toml
+  _cargo_release clients/iced/Cargo.toml
+  _cargo_release clients/gtk4-wayland/Cargo.toml
+}
+
+check() {
+  cd "${srcdir}/wireloom-${pkgver}"
+
+  # Pure-Wayland zero-X11 audit on wireloom-viewer
+  if ldd ./clients/viewer/target/release/wireloom-viewer | grep -qiE 'libX11|libxcb'; then
+    echo "ERROR: X11 library leaked into wireloom-viewer!" >&2
+    return 1
+  fi
+
+  # Mandatory QEMU -cpu Nehalem anti-SIGILL gate (exercises BLAKE3, Ed25519, SQLite FTS5,
+  # Opus 48kHz, WebRTC AEC3/NS/AGC2, Leopard RS-FEC, SHM, and viewer startup under Nehalem ISA).
+  if command -v qemu-x86_64 >/dev/null 2>&1; then
+    echo "==> Running QEMU -cpu Nehalem anti-SIGILL gate on x86-64-v2 binaries..."
+    qemu-x86_64 -cpu Nehalem ./target/release/wireloom-cli self-test --json
+    qemu-x86_64 -cpu Nehalem ./clients/viewer/target/release/wireloom-viewer --check
+  else
+    echo "ERROR: qemu-x86_64 (qemu-user) is required to run the x86-64-v2 Nehalem SIGILL gate!" >&2
+    return 1
+  fi
+}
+
+package_wireloom-core() {
+  pkgdesc='WireLoom core daemon (wireloomd), headless CLI, and systemd units (x86-64-v2 legacy-safe)'
+  depends=('glibc' 'gcc-libs' 'alsa-lib')
+  optdepends=(
+    'pipewire-pulse: recommended low-latency desktop voice backend'
+    'wireguard-tools: private WireGuard mesh transport'
+    'gstreamer: Wayland PipeWire screen share capture'
+    'gst-plugins-base: screen share capture pipeline'
+    'gst-plugins-good: PipeWire GStreamer source'
+    'gst-plugins-bad: VA-API / NVENC / Vulkan hardware zero-copy encode'
+    'ffmpeg: low-latency video decoder fallback'
+  )
+
+  cd "${srcdir}/wireloom-${pkgver}"
+  install -Dm755 target/release/wireloomd "${pkgdir}/usr/bin/wireloomd"
+  install -Dm755 target/release/wireloom-cli "${pkgdir}/usr/bin/wireloom-cli"
+
+  install -Dm644 packaging/linux/systemd/wireloomd.service \
+    "${pkgdir}/usr/lib/systemd/user/wireloomd.service"
+  install -Dm644 packaging/linux/systemd/wireloomd-headless@.service \
+    "${pkgdir}/usr/lib/systemd/system/wireloomd-headless@.service"
+  install -Dm644 packaging/linux/systemd/wireloom-sysusers.conf \
+    "${pkgdir}/usr/lib/sysusers.d/wireloom.conf"
+  install -Dm644 packaging/linux/systemd/wireloomd.env.example \
+    "${pkgdir}/usr/share/doc/wireloom/wireloomd.env.example"
+  install -Dm644 packaging/linux/icons/wireloom.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/wireloom.svg"
+
+  install -dm755 "${pkgdir}/usr/share/wireloom"
+  printf 'x86-64-v2\n' > "${pkgdir}/usr/share/wireloom/microarch-tier"
+}
+
+package_wireloom-viewer() {
+  pkgdesc='WireLoom standalone pure-Wayland 50Mbps screen share viewer (x86-64-v2 legacy-safe)'
+  depends=('wireloom-core' 'glibc' 'gcc-libs' 'wayland' 'vulkan-icd-loader' 'libglvnd')
+  optdepends=(
+    'vulkan-intel: Intel GPU hardware presenter'
+    'vulkan-radeon: AMD GPU hardware presenter'
+    'nvidia-utils: NVIDIA GPU hardware presenter'
+  )
+
+  cd "${srcdir}/wireloom-${pkgver}"
+  install -Dm755 clients/viewer/target/release/wireloom-viewer \
+    "${pkgdir}/usr/bin/wireloom-viewer"
+  install -Dm644 packaging/linux/desktop/org.wireloom.viewer.desktop \
+    "${pkgdir}/usr/share/applications/org.wireloom.viewer.desktop"
+}
+
+package_wireloom-ui-iced() {
+  pkgdesc='WireLoom cross-platform pure-Rust thin GUI head using iced 0.14 (x86-64-v2 legacy-safe)'
+  depends=('wireloom-core' 'glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'fontconfig')
+  optdepends=(
+    'wireloom-viewer: standalone 50Mbps screen share viewer'
+  )
+
+  cd "${srcdir}/wireloom-${pkgver}"
+  install -Dm755 clients/iced/target/release/wireloom-ui-iced \
+    "${pkgdir}/usr/bin/wireloom-ui-iced"
+  install -Dm644 packaging/linux/desktop/org.wireloom.ui.iced.desktop \
+    "${pkgdir}/usr/share/applications/org.wireloom.ui.iced.desktop"
+}
+
+package_wireloom-ui-gtk4() {
+  pkgdesc='WireLoom native GNOME Wayland thin GUI head using GTK 4 + libadwaita (x86-64-v2 legacy-safe)'
+  depends=('wireloom-core' 'glibc' 'gcc-libs' 'gtk4' 'libadwaita' 'wayland')
+  optdepends=(
+    'wireloom-viewer: standalone 50Mbps screen share viewer'
+  )
+
+  cd "${srcdir}/wireloom-${pkgver}"
+  install -Dm755 clients/gtk4-wayland/target/release/wireloom-ui-gtk4 \
+    "${pkgdir}/usr/bin/wireloom-ui-gtk4"
+  install -Dm644 packaging/linux/desktop/org.wireloom.ui.gtk4.desktop \
+    "${pkgdir}/usr/share/applications/org.wireloom.ui.gtk4.desktop"
+}

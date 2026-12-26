@@ -21,7 +21,7 @@ use wireloom_proto::ipc::v1::{
 #[command(
     name = "wireloom-ui-iced",
     version,
-    about = "WireLoom iced thin GUI head (M3 shootout)"
+    about = "WireLoom cross-platform pure-Rust thin GUI head (iced 0.14)"
 )]
 struct Args {
     #[arg(long, env = "WIRELOOM_SOCKET")]
@@ -32,15 +32,24 @@ fn main() -> iced::Result {
     let args = Args::parse();
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
 
+    let mut win_settings = window::Settings {
+        size: Size::new(1260.0, 820.0),
+        ..window::Settings::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        win_settings.platform_specific.application_id = "org.wireloom.ui.iced".into();
+    }
+
     iced::application(
         move || App::boot(socket_path.clone()),
         App::update,
         App::view,
     )
-    .title("WireLoom — iced 0.14 Thin Head (M3 Shootout)")
+    .title("WireLoom — iced 0.14 Thin Head")
     .theme(Theme::Dark)
     .subscription(App::subscription)
-    .window_size(Size::new(1260.0, 820.0))
+    .window(win_settings)
     .run()
 }
 

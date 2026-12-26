@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=WireLoom (GTK4)
+GenericName=WireGuard Mesh Chat & Voice
+Comment=Private WireGuard-mesh messaging, low-latency Opus voice, and 50Mbps screen sharing (GNOME GTK4 Wayland head)
+Exec=env GDK_BACKEND=wayland wireloom-ui-gtk4
+Icon=wireloom
+Terminal=false
+Categories=Network;Chat;InstantMessaging;AudioVideo;
+StartupWMClass=org.wireloom.ui.gtk4
+StartupNotify=true
+Keywords=wireguard;chat;voice;screenshare;p2p;local-first;gnome;

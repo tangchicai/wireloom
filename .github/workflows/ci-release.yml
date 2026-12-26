@@ -1,0 +1,93 @@
+name: WireLoom CI & Multi-Platform Packaging
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-test-and-lint:
+    name: Linux Workspace Tests, Clippy & Pure-Wayland Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install Linux audio/Wayland/GTK4 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libwayland-dev libxkbcommon-dev \
+            libgtk-4-dev libadwaita-1-dev
+      - name: Audit dual-microarchitecture hygiene (no native CPU flags)
+        run: |
+          chmod +x scripts/verify-x86-64-v2-sigill-gate.sh
+          ./scripts/verify-x86-64-v2-sigill-gate.sh --audit-only
+      - name: Workspace tests (M1~M5 + P0 voice coexistence)
+        run: cargo test --workspace
+      - name: Strict clippy (-D warnings) across core & primary Wayland heads
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path clients/viewer/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path clients/iced/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path clients/gtk4-wayland/Cargo.toml --all-targets -- -D warnings
+
+  sigill-gate-x86-64-v2:
+    name: x86-64-v2 QEMU Nehalem Anti-SIGILL Gate (GNU + Static musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install qemu-user, musl-tools, and Wayland/audio libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-user musl-tools pkg-config libasound2-dev libwayland-dev libxkbcommon-dev
+      - name: Run QEMU -cpu Nehalem Anti-SIGILL & Zero-X11 Gate (GNU + Static musl + v3 trap check)
+        run: |
+          chmod +x scripts/verify-x86-64-v2-sigill-gate.sh packaging/linux/build-musl-headless.sh
+          ./scripts/verify-x86-64-v2-sigill-gate.sh --with-musl --verify-v3-traps
+      - name: Upload static musl x86-64-v2 headless bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: wireloom-linux-musl-x86_64-v2
+          path: dist/musl-headless/x86_64-v2/
+
+  windows-bundles:
+    name: Windows Release Bundle (${{ matrix.tier }})
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        tier: [v3, v2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build & self-test Windows x86-64-${{ matrix.tier }} bundle
+        shell: pwsh
+        run: |
+          .\packaging\windows\build-windows-bundle.ps1 -Tier ${{ matrix.tier }}
+      - name: Upload Windows x86-64-${{ matrix.tier }} zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: wireloom-windows-x86_64-${{ matrix.tier }}
+          path: |
+            dist/windows/*.zip
+            dist/windows/*.sha256
+
+  docker-headless-check:
+    name: Docker Headless RF=2 Full-Replica Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static musl x86-64-v2 Docker image
+        run: |
+          docker build -f packaging/docker/Dockerfile -t wireloom-headless:ci .
+          docker run --rm --entrypoint /usr/local/bin/wireloom-cli wireloom-headless:ci self-test --json

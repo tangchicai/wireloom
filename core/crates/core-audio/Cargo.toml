@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["audio-devices"]
+audio-devices = ["dep:cpal"]
+
 [dependencies]
 wireloom-crypto = { workspace = true }
 wireloom-net = { workspace = true }
-cpal = { workspace = true }
+cpal = { workspace = true, optional = true }
 opus1 = { workspace = true }
 sonora = { workspace = true }
 tokio = { workspace = true }
@@ -16,4 +20,4 @@ tracing = { workspace = true }
 rand = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = { workspace = true, features = ["pulseaudio"] }
+cpal = { workspace = true, optional = true, features = ["pulseaudio"] }

@@ -115,19 +115,19 @@ enum DaemonCmd {
         data_dir: Option<PathBuf>,
         #[arg(long, env = "WIRELOOM_NODE_NAME")]
         name: Option<String>,
-        #[arg(long, value_enum, default_value_t = CliRole::Full)]
+        #[arg(long, value_enum, env = "WIRELOOM_ROLE", default_value_t = CliRole::Full)]
         role: CliRole,
-        #[arg(long, default_value_t = 41900)]
+        #[arg(long, env = "WIRELOOM_LISTEN_PORT", default_value_t = 41900)]
         listen_port: u16,
-        #[arg(long)]
+        #[arg(long, env = "WIRELOOM_BIND_IP")]
         bind_ip: Option<Ipv4Addr>,
-        #[arg(long)]
+        #[arg(long, env = "WIRELOOM_MTU")]
         mtu: Option<u32>,
-        #[arg(long = "wg-cidr")]
+        #[arg(long = "wg-cidr", env = "WIRELOOM_WG_CIDRS", value_delimiter = ',')]
         wg_cidrs: Vec<String>,
-        #[arg(long = "proxy-cidr")]
+        #[arg(long = "proxy-cidr", env = "WIRELOOM_PROXY_CIDRS", value_delimiter = ',')]
         proxy_cidrs: Vec<String>,
-        #[arg(long = "advertise")]
+        #[arg(long = "advertise", env = "WIRELOOM_ADVERTISE", value_delimiter = ',')]
         advertise_endpoints: Vec<String>,
     },
 }
@@ -377,7 +377,25 @@ async fn main() -> Result<()> {
                 core.mesh().local_addr().ok(),
                 server.socket_path().display()
             );
-            tokio::signal::ctrl_c().await?;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            let _ = s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
             server.shutdown();
             core.shutdown().await;
             return Ok(());
