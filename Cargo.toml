@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "core/crates/core-proto",
+    "core/crates/core-crypto",
+    "core/crates/core-store",
+    "core/crates/core-chunks",
+    "core/crates/core-net",
+    "core/crates/core-lib",
+    "core/crates/core-daemon",
+    "cli/crates/wireloom-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Workspace crates
+wireloom-proto = { path = "core/crates/core-proto" }
+wireloom-crypto = { path = "core/crates/core-crypto" }
+wireloom-store = { path = "core/crates/core-store" }
+wireloom-chunks = { path = "core/crates/core-chunks" }
+wireloom-net = { path = "core/crates/core-net" }
+wireloom-core = { path = "core/crates/core-lib" }
+wireloom-daemon = { path = "core/crates/core-daemon" }
+
+# Async & Runtime
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal", "fs"] }
+
+# Serialization & Protobuf
+prost = "0.13"
+prost-build = "0.13"
+protoc-bin-vendored = "3.1"
+serde_json = "1.0"
+
+# Crypto & Identity
+ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8"] }
+blake3 = "1.6"
+rand = "0.8"
+base64 = "0.22"
+subtle = "2.6"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rustls-pki-types = "1.10"
+x509-parser = "0.16"
+
+# Networking & QUIC (ring backend avoids cmake/nasm dependency on Windows GNU & MSVC)
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+socket2 = { version = "0.5", features = ["all"] }
+regex = "1.11"
+ipnet = "2.10"
+
+# Storage
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# CLI & Logging & Errors
+clap = { version = "4.5", features = ["derive", "env"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+dirs = "6.0"
+tempfile = "3.15"
+
+# Platform-specific
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+uds_windows = "1.1"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# NOTE: Never set target-cpu=native here. Microarchitecture level (x86-64-v3 vs x86-64-v2)
+# is controlled explicitly via RUSTFLAGS in packaging profiles.

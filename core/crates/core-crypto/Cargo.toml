@@ -1,0 +1,18 @@
+[package]
+name = "wireloom-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wireloom-proto = { workspace = true }
+ed25519-dalek = { workspace = true }
+blake3 = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+subtle = { workspace = true }
+rcgen = { workspace = true }
+rustls-pki-types = { workspace = true }
+x509-parser = { workspace = true }
+prost = { workspace = true }
+thiserror = { workspace = true }

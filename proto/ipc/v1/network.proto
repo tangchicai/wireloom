@@ -1,0 +1,178 @@
+syntax = "proto3";
+package wireloom.ipc.v1;
+
+enum AdapterKind {
+  ADAPTER_KIND_UNSPECIFIED = 0;
+  ADAPTER_KIND_PROXY_TUN = 1;
+  ADAPTER_KIND_WIREGUARD_TUN = 2;
+  ADAPTER_KIND_PHYSICAL_LAN = 3;
+  ADAPTER_KIND_VIRTUAL_BRIDGE = 4;
+  ADAPTER_KIND_LOOPBACK = 5;
+  ADAPTER_KIND_OTHER = 6;
+}
+
+enum NodeRole {
+  NODE_ROLE_UNSPECIFIED = 0;
+  NODE_ROLE_FULL = 1;
+  NODE_ROLE_LIGHT = 2;
+}
+
+enum PeerConnectionState {
+  PEER_CONNECTION_STATE_UNSPECIFIED = 0;
+  PEER_CONNECTION_STATE_OFFLINE = 1;
+  PEER_CONNECTION_STATE_CONNECTING = 2;
+  PEER_CONNECTION_STATE_ONLINE = 3;
+}
+
+message NetworkAdapterInfo {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  AdapterKind kind = 4;
+  bool is_role_overridden = 5;
+  bool is_up = 6;
+  uint32 interface_index = 7;
+  string ipv4_address = 8;
+  uint32 prefix_len = 9;
+  string gateway = 10;
+  uint32 mtu = 11;
+  uint32 derived_media_payload_bytes = 12;
+  bool is_selected_bind = 13;
+}
+
+message PeerInfo {
+  bytes node_id = 1;
+  string fingerprint = 2;
+  string display_name = 3;
+  NodeRole role = 4;
+  uint64 endpoint_seq = 5;
+  repeated string endpoints = 6;
+  string active_endpoint = 7;
+  PeerConnectionState state = 8;
+  uint32 rtt_ms = 9;
+  AdapterKind link_kind = 10;
+  uint32 effective_mtu = 11;
+  uint64 capabilities_bits = 12;
+  uint64 last_seen_ms = 13;
+  bool is_self = 14;
+}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  string daemon_version = 1;
+  bytes node_id = 2;
+  string fingerprint = 3;
+  string display_name = 4;
+  NodeRole role = 5;
+  bool cluster_initialized = 6;
+  string cluster_id_hex = 7;
+  repeated string bound_listen_addrs = 8;
+  repeated string advertised_endpoints = 9;
+  uint64 endpoint_seq = 10;
+  uint32 effective_mtu = 11;
+  uint32 online_peer_count = 12;
+  uint32 total_peer_count = 13;
+  uint32 connected_ipc_clients = 14;
+}
+
+message ListAdaptersRequest {
+  bool refresh = 1;
+}
+
+message ListAdaptersResponse {
+  repeated NetworkAdapterInfo adapters = 1;
+}
+
+message ListPeersRequest {}
+
+message ListPeersResponse {
+  repeated PeerInfo peers = 1;
+}
+
+message InitClusterRequest {
+  string display_name = 1;
+  NodeRole role = 2;
+  repeated string advertise_endpoints = 3;
+}
+
+message InitClusterResponse {
+  string cluster_id_hex = 1;
+  string invite_code = 2;
+}
+
+message CreateInviteRequest {
+  uint64 ttl_seconds = 1; // 0 = no expiration
+  repeated string override_endpoints = 2;
+}
+
+message CreateInviteResponse {
+  string invite_code = 1;
+}
+
+message JoinClusterRequest {
+  string invite_code = 1;
+  string display_name = 2;
+  NodeRole role = 3;
+  repeated string advertise_endpoints = 4;
+}
+
+message JoinClusterResponse {
+  string cluster_id_hex = 1;
+  PeerInfo seed_peer = 2;
+}
+
+message AddPeerRequest {
+  bytes node_id = 1; // Optional when bootstrapping by endpoint-only? Prefer full 32B Ed25519 key.
+  string display_name = 2;
+  repeated string endpoints = 3;
+  NodeRole role = 4;
+}
+
+message AddPeerResponse {
+  PeerInfo peer = 1;
+}
+
+message UpdateLocalEndpointsRequest {
+  repeated string endpoints = 1;
+}
+
+message UpdateLocalEndpointsResponse {
+  uint64 new_endpoint_seq = 1;
+  repeated string endpoints = 2;
+}
+
+message ReconnectPeersRequest {}
+
+message ReconnectPeersResponse {
+  uint32 triggered_peers = 1;
+}
+
+message SetAdapterOverrideRequest {
+  string adapter_id_or_name = 1;
+  AdapterKind kind = 2; // ADAPTER_KIND_UNSPECIFIED clears override
+}
+
+message SetAdapterOverrideResponse {
+  repeated NetworkAdapterInfo adapters = 1;
+}
+
+// Events
+message PeerPresenceChanged {
+  PeerInfo peer = 1;
+}
+
+message PeerBookUpdated {
+  PeerInfo peer = 1;
+  string reason = 2; // "pex" | "endpoint_update" | "manual" | "join"
+}
+
+message AdaptersChanged {
+  repeated NetworkAdapterInfo adapters = 1;
+}
+
+message ClusterStateChanged {
+  bool initialized = 1;
+  string cluster_id_hex = 2;
+  uint64 endpoint_seq = 3;
+}

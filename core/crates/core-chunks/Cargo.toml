@@ -1,0 +1,16 @@
+[package]
+name = "wireloom-chunks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wireloom-proto = { workspace = true }
+wireloom-crypto = { workspace = true }
+wireloom-store = { workspace = true }
+blake3 = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

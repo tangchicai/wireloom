@@ -1,0 +1,79 @@
+syntax = "proto3";
+package wireloom.ipc.v1;
+
+message ChannelInfo {
+  string channel_id = 1;
+  string name = 2;
+  string topic = 3;
+}
+
+message ChatMessage {
+  bytes event_id = 1;
+  string channel_id = 2;
+  bytes sender_node_id = 3;
+  string sender_name = 4;
+  uint64 hlc_physical_ms = 5;
+  uint32 hlc_logical = 6;
+  string body_text = 7;
+  bool is_deleted = 8;
+  bool synced = 9;
+  bytes attachment_file_id = 10;
+  bool is_edited = 11;
+}
+
+message CreateChannelRequest {
+  string channel_id = 1;
+  string name = 2;
+  string topic = 3;
+}
+
+message CreateChannelResponse {
+  ChannelInfo channel = 1;
+}
+
+message ListChannelsRequest {}
+
+message ListChannelsResponse {
+  repeated ChannelInfo channels = 1;
+}
+
+message SendMessageRequest {
+  string channel_id = 1;
+  string body_text = 2;
+  bytes attachment_file_id = 3;
+}
+
+message SendMessageResponse {
+  ChatMessage message = 1;
+}
+
+message EditMessageRequest {
+  bytes target_event_id = 1;
+  string new_body_text = 2;
+}
+
+message EditMessageResponse {
+  ChatMessage message = 1;
+}
+
+message DeleteMessageRequest {
+  bytes target_event_id = 1;
+}
+
+message DeleteMessageResponse {
+  bool deleted = 1;
+}
+
+message ListMessagesRequest {
+  string channel_id = 1;
+  uint32 limit = 2;
+  string search_query = 3;
+}
+
+message ListMessagesResponse {
+  repeated ChatMessage messages = 1;
+}
+
+message ChatMessageReceived {
+  ChatMessage message = 1;
+}

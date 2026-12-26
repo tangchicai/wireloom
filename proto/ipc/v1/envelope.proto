@@ -1,0 +1,143 @@
+syntax = "proto3";
+package wireloom.ipc.v1;
+
+import "ipc/v1/network.proto";
+import "ipc/v1/chat.proto";
+import "ipc/v1/storage.proto";
+import "ipc/v1/media.proto";
+
+// Length-prefixed over AF_UNIX stream socket:
+// [4-byte u32 LE payload_length][payload_length bytes serialized IpcEnvelope]
+// Max frame size: 4 MiB.
+message IpcEnvelope {
+  uint64 correlation_id = 1; // Non-zero for Request/Response; 0 for server-pushed Event.
+  oneof body {
+    Hello hello = 2;
+    HelloAck hello_ack = 3;
+    Request request = 4;
+    Response response = 5;
+    Event event = 6;
+    Ping ping = 7;
+    Pong pong = 8;
+  }
+}
+
+message Hello {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  string client_kind = 3; // "cli" | "avalonia" | "qt6" | "gtk4" | "iced" | "gpui" | "viewer"
+  string client_version = 4;
+  repeated string subscriptions = 5; // "all" | "presence" | "chat" | "storage" | "voice" | "media"
+}
+
+message HelloAck {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  string daemon_version = 3;
+  bytes node_id = 4; // 32-byte Ed25519 public key
+  string node_fingerprint = 5;
+  string display_name = 6;
+  bool accepted = 7;
+  string reject_reason = 8;
+}
+
+message Ping {
+  uint64 nonce = 1;
+  uint64 sent_at_ms = 2;
+}
+
+message Pong {
+  uint64 nonce = 1;
+  uint64 echoed_at_ms = 2;
+}
+
+message ErrorInfo {
+  string code = 1; // e.g. "INVALID_ARGUMENT", "NOT_INITIALIZED", "AUTH_FAILED", "INTERNAL"
+  string message = 2;
+}
+
+message Request {
+  oneof payload {
+    GetStatusRequest get_status = 1;
+    ListAdaptersRequest list_adapters = 2;
+    ListPeersRequest list_peers = 3;
+    InitClusterRequest init_cluster = 4;
+    CreateInviteRequest create_invite = 5;
+    JoinClusterRequest join_cluster = 6;
+    AddPeerRequest add_peer = 7;
+    UpdateLocalEndpointsRequest update_local_endpoints = 8;
+    ReconnectPeersRequest reconnect_peers = 9;
+    SetAdapterOverrideRequest set_adapter_override = 10;
+
+    // M2 Chat & OpLog RPCs
+    SendMessageRequest send_message = 20;
+    ListMessagesRequest list_messages = 21;
+    EditMessageRequest edit_message = 22;
+    DeleteMessageRequest delete_message = 23;
+    CreateChannelRequest create_channel = 24;
+    ListChannelsRequest list_channels = 25;
+
+    // M2 Mini ChunkStore RPCs
+    PutFileRequest put_file = 30;
+    GetFileStatusRequest get_file_status = 31;
+    ListFilesRequest list_files = 32;
+    FetchFileRequest fetch_file = 33;
+
+    // Reserved for M4/M5 Voice & Media RPCs
+    VoiceActionRequest voice_action = 40;
+    ScreenShareActionRequest screen_share_action = 41;
+  }
+}
+
+message Response {
+  bool ok = 1;
+  ErrorInfo error = 2;
+  oneof payload {
+    GetStatusResponse get_status = 10;
+    ListAdaptersResponse list_adapters = 11;
+    ListPeersResponse list_peers = 12;
+    InitClusterResponse init_cluster = 13;
+    CreateInviteResponse create_invite = 14;
+    JoinClusterResponse join_cluster = 15;
+    AddPeerResponse add_peer = 16;
+    UpdateLocalEndpointsResponse update_local_endpoints = 17;
+    ReconnectPeersResponse reconnect_peers = 18;
+    SetAdapterOverrideResponse set_adapter_override = 19;
+
+    // M2 Chat & OpLog Responses
+    SendMessageResponse send_message = 30;
+    ListMessagesResponse list_messages = 31;
+    EditMessageResponse edit_message = 32;
+    DeleteMessageResponse delete_message = 33;
+    CreateChannelResponse create_channel = 34;
+    ListChannelsResponse list_channels = 35;
+
+    // M2 Mini ChunkStore Responses
+    PutFileResponse put_file = 40;
+    GetFileStatusResponse get_file_status = 41;
+    ListFilesResponse list_files = 42;
+    FetchFileResponse fetch_file = 43;
+
+    // Reserved for M4/M5
+    VoiceActionResponse voice_action = 50;
+    ScreenShareActionResponse screen_share_action = 51;
+  }
+}
+
+message Event {
+  uint64 event_seq = 1;
+  uint64 timestamp_ms = 2;
+  oneof payload {
+    PeerPresenceChanged peer_presence_changed = 3;
+    PeerBookUpdated peer_book_updated = 4;
+    AdaptersChanged adapters_changed = 5;
+    ClusterStateChanged cluster_state_changed = 6;
+
+    // M2 Events
+    ChatMessageReceived chat_message_received = 20;
+    ChunkTransferProgress chunk_transfer_progress = 30;
+
+    // Reserved for M4/M5
+    MediaTelemetryEvent media_telemetry = 40;
+  }
+}

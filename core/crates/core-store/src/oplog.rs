@@ -1,0 +1,924 @@
+use std::collections::{HashMap, HashSet};
+
+use prost::Message;
+use rusqlite::{Connection, OptionalExtension, params};
+use wireloom_crypto::{NodeId, now_unix_ms, verify_oplog_entry};
+use wireloom_proto::wire::v1::{
+    OpCreateChannel, OpDeleteMessage, OpEditMessage, OpKind, OpLogWireEntry, OpPayload,
+    OpRegisterFileManifest, OpSendMessage, op_payload,
+};
+
+use crate::fts::{build_fts_match_query, tokenize_for_fts};
+use crate::{CoreStore, StoreError};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredChannel {
+    pub channel_id: String,
+    pub name: String,
+    pub topic: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredMessage {
+    pub event_id: [u8; 32],
+    pub channel_id: String,
+    pub sender_node_id: NodeId,
+    pub sender_name: String,
+    pub hlc_physical_ms: u64,
+    pub hlc_logical: u32,
+    pub body_text: String,
+    pub is_deleted: bool,
+    pub is_edited: bool,
+    pub attachment_file_id: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OpLogApplyReport {
+    pub newly_inserted: usize,
+    pub affected_message_ids: Vec<[u8; 32]>,
+    pub affected_file_ids: Vec<[u8; 32]>,
+    pub new_entries: Vec<OpLogWireEntry>,
+}
+
+impl CoreStore {
+    pub fn append_create_channel(
+        &self,
+        channel_id: &str,
+        name: &str,
+        topic: &str,
+    ) -> Result<(OpLogWireEntry, StoredChannel), StoreError> {
+        let ch_id = channel_id.trim();
+        if ch_id.is_empty() {
+            return Err(StoreError::InvalidData("channel_id cannot be empty".into()));
+        }
+        let ch_name = if name.trim().is_empty() {
+            ch_id
+        } else {
+            name.trim()
+        };
+        let payload = OpPayload {
+            body: Some(op_payload::Body::CreateChannel(OpCreateChannel {
+                channel_id: ch_id.to_string(),
+                name: ch_name.to_string(),
+                topic: topic.trim().to_string(),
+            })),
+        };
+        let entry = self.append_local_op(OpKind::CreateChannel, &payload)?;
+        let ch = StoredChannel {
+            channel_id: ch_id.to_string(),
+            name: ch_name.to_string(),
+            topic: topic.trim().to_string(),
+        };
+        Ok((entry, ch))
+    }
+
+    pub fn append_send_message(
+        &self,
+        channel_id: &str,
+        body_text: &str,
+        attachment_file_id: Option<[u8; 32]>,
+    ) -> Result<(OpLogWireEntry, StoredMessage), StoreError> {
+        let ch_id = if channel_id.trim().is_empty() {
+            "general"
+        } else {
+            channel_id.trim()
+        };
+        let payload = OpPayload {
+            body: Some(op_payload::Body::SendMessage(OpSendMessage {
+                channel_id: ch_id.to_string(),
+                body_text: body_text.to_string(),
+                attachment_file_id: attachment_file_id.map(|id| id.to_vec()).unwrap_or_default(),
+            })),
+        };
+        let entry = self.append_local_op(OpKind::SendMessage, &payload)?;
+        let mut eid = [0u8; 32];
+        eid.copy_from_slice(&entry.event_id);
+        let msg = self
+            .get_message(&eid)?
+            .ok_or_else(|| StoreError::InvalidData("projected message missing".into()))?;
+        Ok((entry, msg))
+    }
+
+    pub fn append_edit_message(
+        &self,
+        target_event_id: [u8; 32],
+        new_body_text: &str,
+    ) -> Result<(OpLogWireEntry, Option<StoredMessage>), StoreError> {
+        let payload = OpPayload {
+            body: Some(op_payload::Body::EditMessage(OpEditMessage {
+                target_event_id: target_event_id.to_vec(),
+                new_body_text: new_body_text.to_string(),
+            })),
+        };
+        let entry = self.append_local_op(OpKind::EditMessage, &payload)?;
+        let msg = self.get_message(&target_event_id)?;
+        Ok((entry, msg))
+    }
+
+    pub fn append_delete_message(
+        &self,
+        target_event_id: [u8; 32],
+    ) -> Result<OpLogWireEntry, StoreError> {
+        let payload = OpPayload {
+            body: Some(op_payload::Body::DeleteMessage(OpDeleteMessage {
+                target_event_id: target_event_id.to_vec(),
+            })),
+        };
+        self.append_local_op(OpKind::DeleteMessage, &payload)
+    }
+
+    pub fn append_register_file_manifest(
+        &self,
+        manifest: OpRegisterFileManifest,
+    ) -> Result<OpLogWireEntry, StoreError> {
+        let payload = OpPayload {
+            body: Some(op_payload::Body::RegisterFileManifest(manifest)),
+        };
+        self.append_local_op(OpKind::RegisterFileManifest, &payload)
+    }
+
+    fn append_local_op(
+        &self,
+        kind: OpKind,
+        payload: &OpPayload,
+    ) -> Result<OpLogWireEntry, StoreError> {
+        let local = self.load_local_state()?;
+        let mut payload_bytes = Vec::with_capacity(payload.encoded_len());
+        payload
+            .encode(&mut payload_bytes)
+            .map_err(|e| StoreError::InvalidData(e.to_string()))?;
+
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let (hlc_phys, hlc_log) = advance_local_hlc(&tx, now_unix_ms())?;
+        let origin_bytes = local.identity.node_id().to_vec();
+        let next_seq: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(origin_seq), 0) + 1 FROM oplog WHERE origin_node_id = ?1",
+            params![origin_bytes.as_slice()],
+            |r| r.get(0),
+        )?;
+
+        let mut entry = OpLogWireEntry {
+            event_id: vec![],
+            origin_node_id: origin_bytes,
+            origin_seq: next_seq as u64,
+            hlc_physical_ms: hlc_phys,
+            hlc_logical: hlc_log,
+            op_kind: kind as u32,
+            payload: payload_bytes,
+            signature: vec![],
+        };
+        local.identity.sign_oplog_entry(&mut entry);
+
+        let mut report = OpLogApplyReport::default();
+        insert_and_project_entry(&tx, &entry, &mut report)?;
+        tx.commit()?;
+        Ok(entry)
+    }
+
+    /// Verifies and idempotently applies a batch of remote signed OpLog entries in a single transaction.
+    /// Deterministic and arrival-order independent (CRDT projection).
+    pub fn apply_remote_oplog_batch(
+        &self,
+        entries: &[OpLogWireEntry],
+    ) -> Result<OpLogApplyReport, StoreError> {
+        // Verify all signatures before acquiring DB write lock.
+        for entry in entries {
+            verify_oplog_entry(entry)?;
+        }
+
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let now = now_unix_ms();
+        let mut report = OpLogApplyReport::default();
+
+        for entry in entries {
+            observe_remote_hlc(&tx, now, entry.hlc_physical_ms, entry.hlc_logical)?;
+            insert_and_project_entry(&tx, entry, &mut report)?;
+        }
+
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Returns this node's compact Vector Clock (`{ origin_node_id -> contiguous_max_seq }`).
+    pub fn vector_clock(&self) -> Result<HashMap<NodeId, u64>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare("SELECT origin_node_id, max_seq FROM sync_watermarks")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (raw_id, seq) = r?;
+            if let Ok(id) = NodeId::from_slice(&raw_id) {
+                map.insert(id, seq as u64);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Queries OpLog entries strictly newer than `remote_clock` up to `limit` entries.
+    pub fn oplog_delta_for_clock(
+        &self,
+        remote_clock: &HashMap<NodeId, u64>,
+        limit: usize,
+    ) -> Result<(Vec<OpLogWireEntry>, bool), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut origin_stmt = conn.prepare("SELECT DISTINCT origin_node_id FROM oplog")?;
+        let origins: Vec<Vec<u8>> = origin_stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::new();
+        let mut has_more = false;
+        let cap = limit.max(1);
+
+        let mut fetch_stmt = conn.prepare(
+            r#"
+            SELECT event_id, origin_node_id, origin_seq, hlc_physical_ms, hlc_logical,
+                   op_kind, payload, signature
+            FROM oplog
+            WHERE origin_node_id = ?1 AND origin_seq > ?2
+            ORDER BY origin_seq ASC
+            LIMIT ?3
+            "#,
+        )?;
+
+        for raw_origin in origins {
+            let Ok(origin_id) = NodeId::from_slice(&raw_origin) else {
+                continue;
+            };
+            let after_seq = remote_clock.get(&origin_id).copied().unwrap_or(0);
+            let remaining = cap.saturating_sub(out.len());
+            if remaining == 0 {
+                // Check if this origin still has unseen entries
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM oplog WHERE origin_node_id = ?1 AND origin_seq > ?2)",
+                        params![raw_origin.as_slice(), after_seq as i64],
+                        |r| r.get(0),
+                    )?;
+                if exists {
+                    has_more = true;
+                    break;
+                }
+                continue;
+            }
+
+            let rows = fetch_stmt.query_map(
+                params![
+                    raw_origin.as_slice(),
+                    after_seq as i64,
+                    (remaining + 1) as i64
+                ],
+                |row| {
+                    Ok(OpLogWireEntry {
+                        event_id: row.get(0)?,
+                        origin_node_id: row.get(1)?,
+                        origin_seq: row.get::<_, i64>(2)? as u64,
+                        hlc_physical_ms: row.get::<_, i64>(3)? as u64,
+                        hlc_logical: row.get::<_, i64>(4)? as u32,
+                        op_kind: row.get::<_, i64>(5)? as u32,
+                        payload: row.get(6)?,
+                        signature: row.get(7)?,
+                    })
+                },
+            )?;
+
+            let mut fetched = Vec::new();
+            for item in rows {
+                fetched.push(item?);
+            }
+            if fetched.len() > remaining {
+                fetched.truncate(remaining);
+                has_more = true;
+            }
+            out.extend(fetched);
+        }
+
+        Ok((out, has_more))
+    }
+
+    pub fn list_channels(&self) -> Result<Vec<StoredChannel>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt =
+            conn.prepare("SELECT channel_id, name, topic FROM channels ORDER BY channel_id ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StoredChannel {
+                channel_id: row.get(0)?,
+                name: row.get(1)?,
+                topic: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_message(&self, event_id: &[u8; 32]) -> Result<Option<StoredMessage>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let name_map = load_display_name_map(&conn)?;
+        let row = conn
+            .query_row(
+                r#"
+                SELECT event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
+                       body_text, is_deleted, is_edited, attachment_file_id
+                FROM messages WHERE event_id = ?1
+                "#,
+                params![event_id.as_slice()],
+                |r| parse_message_row(r, &name_map),
+            )
+            .optional()?;
+        match row {
+            Some(v) => Ok(Some(v?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists messages in deterministic HLC order; if `search_query` is non-empty, performs CJK-aware FTS5 search.
+    pub fn list_messages(
+        &self,
+        channel_id: &str,
+        limit: u32,
+        search_query: &str,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let name_map = load_display_name_map(&conn)?;
+        let lim = if limit == 0 { 200 } else { limit.min(1000) } as i64;
+        let trimmed_channel = channel_id.trim();
+
+        let mut out = Vec::new();
+        if let Some(fts_q) = build_fts_match_query(search_query) {
+            if trimmed_channel.is_empty() {
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT m.event_id, m.channel_id, m.sender_node_id, m.hlc_physical_ms, m.hlc_logical,
+                           m.body_text, m.is_deleted, m.is_edited, m.attachment_file_id
+                    FROM messages_fts f
+                    JOIN messages m ON m.event_id = f.event_id
+                    WHERE messages_fts MATCH ?1 AND m.is_deleted = 0
+                    ORDER BY m.hlc_physical_ms ASC, m.hlc_logical ASC, m.event_id ASC
+                    LIMIT ?2
+                    "#,
+                )?;
+                let rows =
+                    stmt.query_map(params![fts_q, lim], |r| parse_message_row(r, &name_map))?;
+                for r in rows {
+                    out.push(r??);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT m.event_id, m.channel_id, m.sender_node_id, m.hlc_physical_ms, m.hlc_logical,
+                           m.body_text, m.is_deleted, m.is_edited, m.attachment_file_id
+                    FROM messages_fts f
+                    JOIN messages m ON m.event_id = f.event_id
+                    WHERE messages_fts MATCH ?1 AND m.channel_id = ?2 AND m.is_deleted = 0
+                    ORDER BY m.hlc_physical_ms ASC, m.hlc_logical ASC, m.event_id ASC
+                    LIMIT ?3
+                    "#,
+                )?;
+                let rows = stmt.query_map(params![fts_q, trimmed_channel, lim], |r| {
+                    parse_message_row(r, &name_map)
+                })?;
+                for r in rows {
+                    out.push(r??);
+                }
+            }
+            return Ok(out);
+        }
+
+        if trimmed_channel.is_empty() {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
+                       body_text, is_deleted, is_edited, attachment_file_id
+                FROM messages
+                ORDER BY hlc_physical_ms ASC, hlc_logical ASC, event_id ASC
+                LIMIT ?1
+                "#,
+            )?;
+            let rows = stmt.query_map(params![lim], |r| parse_message_row(r, &name_map))?;
+            for r in rows {
+                out.push(r??);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
+                       body_text, is_deleted, is_edited, attachment_file_id
+                FROM messages
+                WHERE channel_id = ?1
+                ORDER BY hlc_physical_ms ASC, hlc_logical ASC, event_id ASC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt.query_map(params![trimmed_channel, lim], |r| {
+                parse_message_row(r, &name_map)
+            })?;
+            for r in rows {
+                out.push(r??);
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+fn advance_local_hlc(tx: &Connection, physical_now_ms: u64) -> Result<(u64, u32), StoreError> {
+    let (last_phys, last_log): (i64, i64) = tx
+        .query_row(
+            "SELECT last_physical_ms, last_logical FROM hlc_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    let last_phys = last_phys as u64;
+    let last_log = last_log as u32;
+
+    let (new_phys, new_log) = if physical_now_ms > last_phys {
+        (physical_now_ms, 0)
+    } else {
+        (last_phys, last_log.saturating_add(1))
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO hlc_state (id, last_physical_ms, last_logical) VALUES (1, ?1, ?2)",
+        params![new_phys as i64, new_log as i64],
+    )?;
+    Ok((new_phys, new_log))
+}
+
+fn observe_remote_hlc(
+    tx: &Connection,
+    physical_now_ms: u64,
+    remote_phys: u64,
+    remote_log: u32,
+) -> Result<(), StoreError> {
+    let (last_phys, last_log): (i64, i64) = tx
+        .query_row(
+            "SELECT last_physical_ms, last_logical FROM hlc_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+    let last_phys = last_phys as u64;
+    let last_log = last_log as u32;
+
+    let max_phys = physical_now_ms.max(last_phys).max(remote_phys);
+    let new_log = if max_phys == last_phys && max_phys == remote_phys {
+        last_log.max(remote_log).saturating_add(1)
+    } else if max_phys == last_phys {
+        last_log.saturating_add(1)
+    } else if max_phys == remote_phys {
+        remote_log.saturating_add(1)
+    } else {
+        0
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO hlc_state (id, last_physical_ms, last_logical) VALUES (1, ?1, ?2)",
+        params![max_phys as i64, new_log as i64],
+    )?;
+    Ok(())
+}
+
+fn insert_and_project_entry(
+    tx: &Connection,
+    entry: &OpLogWireEntry,
+    report: &mut OpLogApplyReport,
+) -> Result<(), StoreError> {
+    let inserted = tx.execute(
+        r#"
+        INSERT OR IGNORE INTO oplog (
+            event_id, origin_node_id, origin_seq, hlc_physical_ms, hlc_logical,
+            op_kind, payload, signature
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "#,
+        params![
+            entry.event_id.as_slice(),
+            entry.origin_node_id.as_slice(),
+            entry.origin_seq as i64,
+            entry.hlc_physical_ms as i64,
+            entry.hlc_logical as i64,
+            entry.op_kind as i64,
+            entry.payload.as_slice(),
+            entry.signature.as_slice(),
+        ],
+    )?;
+    if inserted == 0 {
+        return Ok(());
+    }
+
+    report.newly_inserted += 1;
+    report.new_entries.push(entry.clone());
+
+    // Advance contiguous watermark for origin_node_id
+    advance_contiguous_watermark(tx, &entry.origin_node_id)?;
+
+    // Decode typed OpPayload and deterministically project materialized views
+    let payload = OpPayload::decode(entry.payload.as_slice())
+        .map_err(|e| StoreError::InvalidData(format!("invalid OpPayload: {e}")))?;
+
+    let mut eid = [0u8; 32];
+    eid.copy_from_slice(&entry.event_id);
+
+    match payload.body {
+        Some(op_payload::Body::CreateChannel(ch)) => {
+            project_channel_lww(tx, entry, &ch)?;
+        }
+        Some(op_payload::Body::SendMessage(msg)) => {
+            // Ensure channel row exists even if CreateChannel has not arrived yet
+            tx.execute(
+                r#"
+                INSERT OR IGNORE INTO channels (channel_id, name, topic, lww_hlc_phys, lww_hlc_log, lww_event_id)
+                VALUES (?1, ?1, '', 0, 0, X'')
+                "#,
+                params![msg.channel_id],
+            )?;
+            let att: Option<&[u8]> =
+                (msg.attachment_file_id.len() == 32).then_some(msg.attachment_file_id.as_slice());
+            tx.execute(
+                r#"
+                INSERT OR IGNORE INTO message_bases (
+                    event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
+                    initial_body, attachment_file_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "#,
+                params![
+                    entry.event_id.as_slice(),
+                    msg.channel_id,
+                    entry.origin_node_id.as_slice(),
+                    entry.hlc_physical_ms as i64,
+                    entry.hlc_logical as i64,
+                    msg.body_text,
+                    att,
+                ],
+            )?;
+            reproject_message(tx, &eid)?;
+            report.affected_message_ids.push(eid);
+        }
+        Some(op_payload::Body::EditMessage(ed)) => {
+            if ed.target_event_id.len() == 32 {
+                let mut target = [0u8; 32];
+                target.copy_from_slice(&ed.target_event_id);
+                tx.execute(
+                    r#"
+                    INSERT OR IGNORE INTO message_mutations (
+                        mutation_event_id, target_event_id, kind, hlc_physical_ms, hlc_logical, new_body_text
+                    ) VALUES (?1, ?2, 1, ?3, ?4, ?5)
+                    "#,
+                    params![
+                        entry.event_id.as_slice(),
+                        target.as_slice(),
+                        entry.hlc_physical_ms as i64,
+                        entry.hlc_logical as i64,
+                        ed.new_body_text,
+                    ],
+                )?;
+                if reproject_message(tx, &target)? {
+                    report.affected_message_ids.push(target);
+                }
+            }
+        }
+        Some(op_payload::Body::DeleteMessage(del)) => {
+            if del.target_event_id.len() == 32 {
+                let mut target = [0u8; 32];
+                target.copy_from_slice(&del.target_event_id);
+                tx.execute(
+                    r#"
+                    INSERT OR IGNORE INTO message_mutations (
+                        mutation_event_id, target_event_id, kind, hlc_physical_ms, hlc_logical, new_body_text
+                    ) VALUES (?1, ?2, 2, ?3, ?4, '')
+                    "#,
+                    params![
+                        entry.event_id.as_slice(),
+                        target.as_slice(),
+                        entry.hlc_physical_ms as i64,
+                        entry.hlc_logical as i64,
+                    ],
+                )?;
+                if reproject_message(tx, &target)? {
+                    report.affected_message_ids.push(target);
+                }
+            }
+        }
+        Some(op_payload::Body::RegisterFileManifest(mf)) if mf.file_id.len() == 32 => {
+            let mut fid = [0u8; 32];
+            fid.copy_from_slice(&mf.file_id);
+            tx.execute(
+                r#"
+                INSERT OR IGNORE INTO file_manifests (
+                    file_id, filename, mime_type, total_bytes, chunk_size, chunk_count,
+                    channel_id, created_hlc_ms, origin_node_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+                params![
+                    fid.as_slice(),
+                    mf.filename,
+                    mf.mime_type,
+                    mf.total_bytes as i64,
+                    mf.chunk_size as i64,
+                    mf.chunks.len() as i64,
+                    mf.channel_id,
+                    entry.hlc_physical_ms as i64,
+                    entry.origin_node_id.as_slice(),
+                ],
+            )?;
+            for ch in &mf.chunks {
+                if ch.chunk_hash.len() == 32 {
+                    tx.execute(
+                        r#"
+                        INSERT OR IGNORE INTO file_chunks (file_id, chunk_index, chunk_hash, chunk_len)
+                        VALUES (?1, ?2, ?3, ?4)
+                        "#,
+                        params![
+                            fid.as_slice(),
+                            ch.chunk_index as i64,
+                            ch.chunk_hash.as_slice(),
+                            ch.chunk_len as i64,
+                        ],
+                    )?;
+                }
+            }
+            report.affected_file_ids.push(fid);
+        }
+        Some(op_payload::Body::RegisterFileManifest(_)) => {}
+        None => {}
+    }
+
+    Ok(())
+}
+
+fn advance_contiguous_watermark(tx: &Connection, origin_node_id: &[u8]) -> Result<(), StoreError> {
+    let mut current: i64 = tx
+        .query_row(
+            "SELECT max_seq FROM sync_watermarks WHERE origin_node_id = ?1",
+            params![origin_node_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+
+    let mut stmt = tx.prepare(
+        "SELECT origin_seq FROM oplog WHERE origin_node_id = ?1 AND origin_seq > ?2 ORDER BY origin_seq ASC",
+    )?;
+    let seqs: Vec<i64> = stmt
+        .query_map(params![origin_node_id, current], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for s in seqs {
+        if s == current + 1 {
+            current = s;
+        } else {
+            break;
+        }
+    }
+
+    tx.execute(
+        "INSERT OR REPLACE INTO sync_watermarks (origin_node_id, max_seq) VALUES (?1, ?2)",
+        params![origin_node_id, current],
+    )?;
+    Ok(())
+}
+
+fn project_channel_lww(
+    tx: &Connection,
+    entry: &OpLogWireEntry,
+    ch: &OpCreateChannel,
+) -> Result<(), StoreError> {
+    let existing: Option<(i64, i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT lww_hlc_phys, lww_hlc_log, lww_event_id FROM channels WHERE channel_id = ?1",
+            params![ch.channel_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let should_replace = match existing {
+        None => true,
+        Some((p, l, eid)) => {
+            (
+                entry.hlc_physical_ms,
+                entry.hlc_logical,
+                entry.event_id.as_slice(),
+            ) > (p as u64, l as u32, eid.as_slice())
+        }
+    };
+
+    if should_replace {
+        tx.execute(
+            r#"
+            INSERT OR REPLACE INTO channels (
+                channel_id, name, topic, lww_hlc_phys, lww_hlc_log, lww_event_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![
+                ch.channel_id,
+                ch.name,
+                ch.topic,
+                entry.hlc_physical_ms as i64,
+                entry.hlc_logical as i64,
+                entry.event_id.as_slice(),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+struct MessageBaseRow {
+    channel_id: String,
+    sender_node_id: Vec<u8>,
+    hlc_phys: i64,
+    hlc_log: i64,
+    initial_body: String,
+    attachment_file_id: Option<Vec<u8>>,
+}
+
+/// Deterministically materializes a single message from its base + all edits + tombstones.
+/// Order-independent: Tombstone-Wins guarantees deleted messages never resurrect regardless of sync order.
+fn reproject_message(tx: &Connection, target_event_id: &[u8; 32]) -> Result<bool, StoreError> {
+    let base: Option<MessageBaseRow> = tx
+        .query_row(
+            r#"
+            SELECT channel_id, sender_node_id, hlc_physical_ms, hlc_logical, initial_body, attachment_file_id
+            FROM message_bases WHERE event_id = ?1
+            "#,
+            params![target_event_id.as_slice()],
+            |r| {
+                Ok(MessageBaseRow {
+                    channel_id: r.get(0)?,
+                    sender_node_id: r.get(1)?,
+                    hlc_phys: r.get(2)?,
+                    hlc_log: r.get(3)?,
+                    initial_body: r.get(4)?,
+                    attachment_file_id: r.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let Some(MessageBaseRow {
+        channel_id,
+        sender_node_id,
+        hlc_phys,
+        hlc_log,
+        initial_body,
+        attachment_file_id,
+    }) = base
+    else {
+        return Ok(false);
+    };
+
+    // Check Tombstone-Wins (kind = 2)
+    let is_deleted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_mutations WHERE target_event_id = ?1 AND kind = 2)",
+        params![target_event_id.as_slice()],
+        |r| r.get(0),
+    )?;
+
+    // Pick highest LWW edit (kind = 1) by (hlc_physical_ms, hlc_logical, mutation_event_id)
+    let latest_edit: Option<String> = tx
+        .query_row(
+            r#"
+            SELECT new_body_text FROM message_mutations
+            WHERE target_event_id = ?1 AND kind = 1
+            ORDER BY hlc_physical_ms DESC, hlc_logical DESC, mutation_event_id DESC
+            LIMIT 1
+            "#,
+            params![target_event_id.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    let (body_text, is_edited) = if is_deleted {
+        (String::new(), false)
+    } else if let Some(ed_body) = latest_edit {
+        (ed_body, true)
+    } else {
+        (initial_body, false)
+    };
+
+    tx.execute(
+        r#"
+        INSERT OR REPLACE INTO messages (
+            event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
+            body_text, is_deleted, is_edited, attachment_file_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "#,
+        params![
+            target_event_id.as_slice(),
+            channel_id,
+            sender_node_id.as_slice(),
+            hlc_phys,
+            hlc_log,
+            body_text,
+            i32::from(is_deleted),
+            i32::from(is_edited),
+            attachment_file_id.as_deref(),
+        ],
+    )?;
+
+    // Keep CJK FTS5 index strictly synchronized (deleted messages removed from FTS)
+    tx.execute(
+        "DELETE FROM messages_fts WHERE event_id = ?1",
+        params![target_event_id.as_slice()],
+    )?;
+    if !is_deleted && !body_text.is_empty() {
+        let tokens = tokenize_for_fts(&body_text);
+        if !tokens.is_empty() {
+            tx.execute(
+                "INSERT INTO messages_fts (event_id, channel_id, fts_tokens) VALUES (?1, ?2, ?3)",
+                params![target_event_id.as_slice(), channel_id, tokens],
+            )?;
+        }
+    }
+
+    Ok(true)
+}
+
+fn load_display_name_map(conn: &Connection) -> Result<HashMap<NodeId, String>, StoreError> {
+    let mut map = HashMap::new();
+    // Self name from local_state
+    if let Some((secret, name)) = conn
+        .query_row(
+            "SELECT node_secret_key, display_name FROM local_state WHERE id = 1",
+            [],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+        && let Ok(id) = wireloom_crypto::NodeIdentity::from_secret_bytes(&secret)
+    {
+        map.insert(id.node_id(), name);
+    }
+    // Known peers
+    let mut stmt = conn.prepare("SELECT node_id, display_name FROM peers")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for r in rows {
+        let (raw_id, name) = r?;
+        if let Ok(id) = NodeId::from_slice(&raw_id) {
+            map.insert(id, name);
+        }
+    }
+    Ok(map)
+}
+
+fn parse_message_row(
+    row: &rusqlite::Row<'_>,
+    names: &HashMap<NodeId, String>,
+) -> rusqlite::Result<Result<StoredMessage, StoreError>> {
+    let eid_raw: Vec<u8> = row.get(0)?;
+    let channel_id: String = row.get(1)?;
+    let sender_raw: Vec<u8> = row.get(2)?;
+    let hlc_phys: i64 = row.get(3)?;
+    let hlc_log: i64 = row.get(4)?;
+    let body_text: String = row.get(5)?;
+    let is_deleted: i32 = row.get(6)?;
+    let is_edited: i32 = row.get(7)?;
+    let att_raw: Option<Vec<u8>> = row.get(8)?;
+
+    let res = (|| -> Result<StoredMessage, StoreError> {
+        if eid_raw.len() != 32 {
+            return Err(StoreError::InvalidData("invalid event_id length".into()));
+        }
+        let mut event_id = [0u8; 32];
+        event_id.copy_from_slice(&eid_raw);
+        let sender_node_id = NodeId::from_slice(&sender_raw)?;
+        let sender_name = names
+            .get(&sender_node_id)
+            .cloned()
+            .unwrap_or_else(|| sender_node_id.fingerprint());
+        let attachment_file_id = att_raw.and_then(|v| {
+            if v.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&v);
+                Some(arr)
+            } else {
+                None
+            }
+        });
+        Ok(StoredMessage {
+            event_id,
+            channel_id,
+            sender_node_id,
+            sender_name,
+            hlc_physical_ms: hlc_phys as u64,
+            hlc_logical: hlc_log as u32,
+            body_text,
+            is_deleted: is_deleted != 0,
+            is_edited: is_edited != 0,
+            attachment_file_id,
+        })
+    })();
+    Ok(res)
+}
+
+/// Deduplicates affected event IDs in order.
+pub fn dedup_ids(ids: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+    let mut seen = HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
+}

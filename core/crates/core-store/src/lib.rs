@@ -1,0 +1,934 @@
+pub mod chunks_meta;
+pub mod fts;
+pub mod oplog;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use thiserror::Error;
+use wireloom_crypto::{
+    ClusterSecret, CryptoError, NodeId, NodeIdentity, now_unix_ms, verify_peer_card,
+};
+use wireloom_proto::wire::v1::{PexPeerCard, WireNodeRole};
+
+pub use chunks_meta::{FileStatusSummary, StoredChunkRef, StoredFileManifest};
+pub use oplog::{OpLogApplyReport, StoredChannel, StoredMessage};
+
+const SCHEMA_VERSION_M1: i64 = 1;
+const SCHEMA_VERSION_M2: i64 = 2;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("store lock poisoned")]
+    LockPoisoned,
+    #[error("cluster is not initialized")]
+    ClusterNotInitialized,
+    #[error("invalid data: {0}")]
+    InvalidData(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalNodeState {
+    pub identity: NodeIdentity,
+    pub display_name: String,
+    pub role: WireNodeRole,
+    pub endpoint_seq: u64,
+    pub advertised_endpoints: Vec<String>,
+    pub capabilities_bits: u64,
+    pub updated_at_ms: u64,
+    pub cluster_secret: Option<ClusterSecret>,
+}
+
+impl LocalNodeState {
+    pub fn build_signed_card(&self) -> PexPeerCard {
+        let mut card = PexPeerCard {
+            node_id: self.identity.node_id().to_vec(),
+            display_name: self.display_name.clone(),
+            role: self.role as i32,
+            endpoint_seq: self.endpoint_seq,
+            endpoints: self.advertised_endpoints.clone(),
+            capabilities_bits: self.capabilities_bits,
+            updated_at_ms: self.updated_at_ms,
+            signature: vec![],
+        };
+        self.identity.sign_peer_card(&mut card);
+        card
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredPeer {
+    pub node_id: NodeId,
+    pub display_name: String,
+    pub role: WireNodeRole,
+    pub endpoint_seq: u64,
+    pub endpoints: Vec<String>,
+    pub capabilities_bits: u64,
+    pub updated_at_ms: u64,
+    pub signature: Vec<u8>,
+    pub last_seen_ms: u64,
+}
+
+impl StoredPeer {
+    pub fn to_pex_card(&self) -> PexPeerCard {
+        PexPeerCard {
+            node_id: self.node_id.to_vec(),
+            display_name: self.display_name.clone(),
+            role: self.role as i32,
+            endpoint_seq: self.endpoint_seq,
+            endpoints: self.endpoints.clone(),
+            capabilities_bits: self.capabilities_bits,
+            updated_at_ms: self.updated_at_ms,
+            signature: self.signature.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerUpsertOutcome {
+    Inserted,
+    Updated,
+    Unchanged,
+    RejectedStale,
+}
+
+#[derive(Clone)]
+pub struct CoreStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl CoreStore {
+    pub fn open_file(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.configure_and_migrate()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.configure_and_migrate()?;
+        Ok(store)
+    }
+
+    fn configure_and_migrate(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at_ms INTEGER NOT NULL
+            );
+            "#,
+        )?;
+
+        let current_version: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+
+        if current_version < SCHEMA_VERSION_M1 {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS local_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    node_secret_key BLOB NOT NULL,
+                    display_name TEXT NOT NULL,
+                    role INTEGER NOT NULL,
+                    endpoint_seq INTEGER NOT NULL,
+                    advertised_endpoints_json TEXT NOT NULL,
+                    capabilities_bits INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    cluster_secret BLOB NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS peers (
+                    node_id BLOB PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    role INTEGER NOT NULL,
+                    endpoint_seq INTEGER NOT NULL,
+                    endpoints_json TEXT NOT NULL,
+                    capabilities_bits INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    signature BLOB NOT NULL,
+                    last_seen_ms INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS adapter_overrides (
+                    adapter_key TEXT PRIMARY KEY,
+                    kind INTEGER NOT NULL
+                );
+                "#,
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_M1, now_unix_ms() as i64],
+            )?;
+        }
+
+        if current_version < SCHEMA_VERSION_M2 {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS hlc_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    last_physical_ms INTEGER NOT NULL,
+                    last_logical INTEGER NOT NULL
+                );
+                INSERT OR IGNORE INTO hlc_state (id, last_physical_ms, last_logical) VALUES (1, 0, 0);
+
+                CREATE TABLE IF NOT EXISTS oplog (
+                    event_id        BLOB PRIMARY KEY,
+                    origin_node_id  BLOB NOT NULL,
+                    origin_seq      INTEGER NOT NULL,
+                    hlc_physical_ms INTEGER NOT NULL,
+                    hlc_logical     INTEGER NOT NULL,
+                    op_kind         INTEGER NOT NULL,
+                    payload         BLOB NOT NULL,
+                    signature       BLOB NOT NULL,
+                    UNIQUE(origin_node_id, origin_seq)
+                );
+                CREATE INDEX IF NOT EXISTS idx_oplog_origin_seq ON oplog(origin_node_id, origin_seq);
+                CREATE INDEX IF NOT EXISTS idx_oplog_hlc ON oplog(hlc_physical_ms, hlc_logical, event_id);
+
+                CREATE TABLE IF NOT EXISTS sync_watermarks (
+                    origin_node_id BLOB PRIMARY KEY,
+                    max_seq        INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS channels (
+                    channel_id   TEXT PRIMARY KEY,
+                    name         TEXT NOT NULL,
+                    topic        TEXT NOT NULL DEFAULT '',
+                    lww_hlc_phys INTEGER NOT NULL DEFAULT 0,
+                    lww_hlc_log  INTEGER NOT NULL DEFAULT 0,
+                    lww_event_id BLOB NOT NULL DEFAULT X''
+                );
+                INSERT OR IGNORE INTO channels (channel_id, name, topic, lww_hlc_phys, lww_hlc_log, lww_event_id)
+                VALUES ('general', 'general', 'Default WireLoom channel', 0, 0, X'');
+
+                CREATE TABLE IF NOT EXISTS message_bases (
+                    event_id           BLOB PRIMARY KEY,
+                    channel_id         TEXT NOT NULL,
+                    sender_node_id     BLOB NOT NULL,
+                    hlc_physical_ms    INTEGER NOT NULL,
+                    hlc_logical        INTEGER NOT NULL,
+                    initial_body       TEXT NOT NULL,
+                    attachment_file_id BLOB NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS message_mutations (
+                    mutation_event_id BLOB PRIMARY KEY,
+                    target_event_id   BLOB NOT NULL,
+                    kind              INTEGER NOT NULL, -- 1 = Edit, 2 = Delete Tombstone
+                    hlc_physical_ms   INTEGER NOT NULL,
+                    hlc_logical       INTEGER NOT NULL,
+                    new_body_text     TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_msg_mut_target ON message_mutations(target_event_id);
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    event_id           BLOB PRIMARY KEY,
+                    channel_id         TEXT NOT NULL,
+                    sender_node_id     BLOB NOT NULL,
+                    hlc_physical_ms    INTEGER NOT NULL,
+                    hlc_logical        INTEGER NOT NULL,
+                    body_text          TEXT NOT NULL,
+                    is_deleted         INTEGER NOT NULL DEFAULT 0,
+                    is_edited          INTEGER NOT NULL DEFAULT 0,
+                    attachment_file_id BLOB NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_messages_channel_hlc
+                    ON messages(channel_id, hlc_physical_ms, hlc_logical, event_id);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    event_id UNINDEXED,
+                    channel_id UNINDEXED,
+                    fts_tokens,
+                    tokenize = 'unicode61'
+                );
+
+                CREATE TABLE IF NOT EXISTS file_manifests (
+                    file_id        BLOB PRIMARY KEY,
+                    filename       TEXT NOT NULL,
+                    mime_type      TEXT NOT NULL,
+                    total_bytes    INTEGER NOT NULL,
+                    chunk_size     INTEGER NOT NULL,
+                    chunk_count    INTEGER NOT NULL,
+                    channel_id     TEXT NOT NULL DEFAULT '',
+                    created_hlc_ms INTEGER NOT NULL,
+                    origin_node_id BLOB NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS file_chunks (
+                    file_id     BLOB NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    chunk_hash  BLOB NOT NULL,
+                    chunk_len   INTEGER NOT NULL,
+                    PRIMARY KEY (file_id, chunk_index)
+                );
+                CREATE INDEX IF NOT EXISTS idx_file_chunks_hash ON file_chunks(chunk_hash);
+
+                CREATE TABLE IF NOT EXISTS chunk_holders (
+                    chunk_hash     BLOB NOT NULL,
+                    node_id        BLOB NOT NULL,
+                    verified_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (chunk_hash, node_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS local_chunks (
+                    chunk_hash       BLOB PRIMARY KEY,
+                    size_bytes       INTEGER NOT NULL,
+                    pinned           INTEGER NOT NULL DEFAULT 0,
+                    last_accessed_ms INTEGER NOT NULL
+                );
+                "#,
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_M2, now_unix_ms() as i64],
+            )?;
+        }
+
+        Ok(())
+    }
+
+    pub fn load_or_init_local_state(
+        &self,
+        default_display_name: &str,
+        default_role: WireNodeRole,
+        capabilities_bits: u64,
+    ) -> Result<LocalNodeState, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let existing = conn
+            .query_row(
+                r#"
+                SELECT node_secret_key, display_name, role, endpoint_seq,
+                       advertised_endpoints_json, capabilities_bits, updated_at_ms, cluster_secret
+                FROM local_state WHERE id = 1
+                "#,
+                [],
+                |row| {
+                    let secret: Vec<u8> = row.get(0)?;
+                    let display_name: String = row.get(1)?;
+                    let role: i32 = row.get(2)?;
+                    let endpoint_seq: i64 = row.get(3)?;
+                    let endpoints_json: String = row.get(4)?;
+                    let caps: i64 = row.get(5)?;
+                    let updated_at_ms: i64 = row.get(6)?;
+                    let cluster_secret: Option<Vec<u8>> = row.get(7)?;
+                    Ok((
+                        secret,
+                        display_name,
+                        role,
+                        endpoint_seq,
+                        endpoints_json,
+                        caps,
+                        updated_at_ms,
+                        cluster_secret,
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((
+            secret,
+            display_name,
+            role_raw,
+            endpoint_seq,
+            endpoints_json,
+            caps,
+            updated_at_ms,
+            cluster_secret_raw,
+        )) = existing
+        {
+            let identity = NodeIdentity::from_secret_bytes(&secret)?;
+            let endpoints: Vec<String> = serde_json::from_str(&endpoints_json)?;
+            let cluster_secret = match cluster_secret_raw {
+                Some(b) => Some(ClusterSecret::from_slice(&b)?),
+                None => None,
+            };
+            let role = WireNodeRole::try_from(role_raw).unwrap_or(WireNodeRole::Full);
+            return Ok(LocalNodeState {
+                identity,
+                display_name,
+                role,
+                endpoint_seq: endpoint_seq as u64,
+                advertised_endpoints: endpoints,
+                capabilities_bits: caps as u64,
+                updated_at_ms: updated_at_ms as u64,
+                cluster_secret,
+            });
+        }
+
+        let identity = NodeIdentity::generate();
+        let now = now_unix_ms();
+        let empty_endpoints: Vec<String> = Vec::new();
+        let endpoints_json = serde_json::to_string(&empty_endpoints)?;
+        conn.execute(
+            r#"
+            INSERT INTO local_state (
+                id, node_secret_key, display_name, role, endpoint_seq,
+                advertised_endpoints_json, capabilities_bits, updated_at_ms, cluster_secret
+            ) VALUES (1, ?1, ?2, ?3, 1, ?4, ?5, ?6, NULL)
+            "#,
+            params![
+                identity.secret_bytes().as_slice(),
+                default_display_name,
+                default_role as i32,
+                endpoints_json,
+                capabilities_bits as i64,
+                now as i64
+            ],
+        )?;
+
+        Ok(LocalNodeState {
+            identity,
+            display_name: default_display_name.to_string(),
+            role: default_role,
+            endpoint_seq: 1,
+            advertised_endpoints: empty_endpoints,
+            capabilities_bits,
+            updated_at_ms: now,
+            cluster_secret: None,
+        })
+    }
+
+    pub fn load_local_state(&self) -> Result<LocalNodeState, StoreError> {
+        self.load_or_init_local_state("wireloom-node", WireNodeRole::Full, 0)
+    }
+
+    pub fn set_cluster_config(
+        &self,
+        cluster_secret: &ClusterSecret,
+        display_name: Option<&str>,
+        role: Option<WireNodeRole>,
+        advertised_endpoints: Option<Vec<String>>,
+    ) -> Result<LocalNodeState, StoreError> {
+        let mut state = self.load_local_state()?;
+        if let Some(name) = display_name
+            && !name.trim().is_empty()
+        {
+            state.display_name = name.trim().to_string();
+        }
+        if let Some(r) = role
+            && r != WireNodeRole::Unspecified
+        {
+            state.role = r;
+        }
+        if let Some(eps) = advertised_endpoints
+            && !eps.is_empty()
+        {
+            state.advertised_endpoints = eps;
+        }
+        state.endpoint_seq = state.endpoint_seq.saturating_add(1);
+        state.updated_at_ms = now_unix_ms();
+        state.cluster_secret = Some(cluster_secret.clone());
+
+        let endpoints_json = serde_json::to_string(&state.advertised_endpoints)?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            r#"
+            UPDATE local_state
+            SET display_name = ?1,
+                role = ?2,
+                endpoint_seq = ?3,
+                advertised_endpoints_json = ?4,
+                updated_at_ms = ?5,
+                cluster_secret = ?6
+            WHERE id = 1
+            "#,
+            params![
+                state.display_name,
+                state.role as i32,
+                state.endpoint_seq as i64,
+                endpoints_json,
+                state.updated_at_ms as i64,
+                cluster_secret.as_bytes().as_slice(),
+            ],
+        )?;
+        Ok(state)
+    }
+
+    pub fn bump_local_endpoints(
+        &self,
+        new_endpoints: Vec<String>,
+    ) -> Result<(LocalNodeState, PexPeerCard), StoreError> {
+        let mut state = self.load_local_state()?;
+        state.advertised_endpoints = new_endpoints;
+        state.endpoint_seq = state.endpoint_seq.saturating_add(1);
+        state.updated_at_ms = now_unix_ms();
+
+        let endpoints_json = serde_json::to_string(&state.advertised_endpoints)?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            r#"
+            UPDATE local_state
+            SET endpoint_seq = ?1,
+                advertised_endpoints_json = ?2,
+                updated_at_ms = ?3
+            WHERE id = 1
+            "#,
+            params![
+                state.endpoint_seq as i64,
+                endpoints_json,
+                state.updated_at_ms as i64,
+            ],
+        )?;
+        let card = state.build_signed_card();
+        Ok((state, card))
+    }
+
+    /// Validates Ed25519 signature and monotonic `endpoint_seq` before persisting a peer card.
+    pub fn upsert_verified_peer_card(
+        &self,
+        card: &PexPeerCard,
+    ) -> Result<(NodeId, PeerUpsertOutcome), StoreError> {
+        let node_id = verify_peer_card(card)?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+
+        let existing: Option<(i64, Vec<u8>)> = conn
+            .query_row(
+                "SELECT endpoint_seq, signature FROM peers WHERE node_id = ?1",
+                params![node_id.as_bytes().as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((existing_seq, existing_sig)) = existing {
+            let existing_seq = existing_seq as u64;
+            if card.endpoint_seq < existing_seq {
+                return Ok((node_id, PeerUpsertOutcome::RejectedStale));
+            }
+            if card.endpoint_seq == existing_seq {
+                if existing_sig == card.signature {
+                    return Ok((node_id, PeerUpsertOutcome::Unchanged));
+                }
+                // Equal sequence number with different signature cannot replace existing card.
+                return Ok((node_id, PeerUpsertOutcome::RejectedStale));
+            }
+
+            let endpoints_json = serde_json::to_string(&card.endpoints)?;
+            conn.execute(
+                r#"
+                UPDATE peers
+                SET display_name = ?1,
+                    role = ?2,
+                    endpoint_seq = ?3,
+                    endpoints_json = ?4,
+                    capabilities_bits = ?5,
+                    updated_at_ms = ?6,
+                    signature = ?7
+                WHERE node_id = ?8
+                "#,
+                params![
+                    card.display_name,
+                    card.role,
+                    card.endpoint_seq as i64,
+                    endpoints_json,
+                    card.capabilities_bits as i64,
+                    card.updated_at_ms as i64,
+                    card.signature.as_slice(),
+                    node_id.as_bytes().as_slice(),
+                ],
+            )?;
+            return Ok((node_id, PeerUpsertOutcome::Updated));
+        }
+
+        let endpoints_json = serde_json::to_string(&card.endpoints)?;
+        conn.execute(
+            r#"
+            INSERT INTO peers (
+                node_id, display_name, role, endpoint_seq, endpoints_json,
+                capabilities_bits, updated_at_ms, signature, last_seen_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
+            "#,
+            params![
+                node_id.as_bytes().as_slice(),
+                card.display_name,
+                card.role,
+                card.endpoint_seq as i64,
+                endpoints_json,
+                card.capabilities_bits as i64,
+                card.updated_at_ms as i64,
+                card.signature.as_slice(),
+            ],
+        )?;
+        Ok((node_id, PeerUpsertOutcome::Inserted))
+    }
+
+    /// Manually registers a peer before first handshake (unsigned bootstrap seed with seq=0).
+    pub fn upsert_manual_seed_peer(
+        &self,
+        node_id: NodeId,
+        display_name: &str,
+        role: WireNodeRole,
+        endpoints: Vec<String>,
+    ) -> Result<StoredPeer, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let endpoints_json = serde_json::to_string(&endpoints)?;
+        let now = now_unix_ms();
+        conn.execute(
+            r#"
+            INSERT INTO peers (
+                node_id, display_name, role, endpoint_seq, endpoints_json,
+                capabilities_bits, updated_at_ms, signature, last_seen_ms
+            ) VALUES (?1, ?2, ?3, 0, ?4, 0, ?5, X'', 0)
+            ON CONFLICT(node_id) DO UPDATE SET
+                endpoints_json = CASE WHEN peers.endpoint_seq = 0 THEN excluded.endpoints_json ELSE peers.endpoints_json END,
+                display_name = CASE WHEN peers.endpoint_seq = 0 THEN excluded.display_name ELSE peers.display_name END
+            "#,
+            params![
+                node_id.as_bytes().as_slice(),
+                display_name,
+                role as i32,
+                endpoints_json,
+                now as i64,
+            ],
+        )?;
+        drop(conn);
+        self.get_peer(&node_id)?
+            .ok_or_else(|| StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    }
+
+    pub fn touch_peer_last_seen(&self, node_id: &NodeId, ts_ms: u64) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE peers SET last_seen_ms = ?1 WHERE node_id = ?2",
+            params![ts_ms as i64, node_id.as_bytes().as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_peer(&self, node_id: &NodeId) -> Result<Option<StoredPeer>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let row = conn
+            .query_row(
+                r#"
+                SELECT node_id, display_name, role, endpoint_seq, endpoints_json,
+                       capabilities_bits, updated_at_ms, signature, last_seen_ms
+                FROM peers WHERE node_id = ?1
+                "#,
+                params![node_id.as_bytes().as_slice()],
+                parse_peer_row,
+            )
+            .optional()?;
+        match row {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_peers(&self) -> Result<Vec<StoredPeer>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT node_id, display_name, role, endpoint_seq, endpoints_json,
+                   capabilities_bits, updated_at_ms, signature, last_seen_ms
+            FROM peers ORDER BY display_name ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], parse_peer_row)?;
+        let mut peers = Vec::new();
+        for item in rows {
+            peers.push(item??);
+        }
+        Ok(peers)
+    }
+
+    /// Returns all signed peer cards suitable for PEX sharing (excluding unsigned seq=0 placeholders).
+    pub fn list_signed_pex_cards(&self) -> Result<Vec<PexPeerCard>, StoreError> {
+        let peers = self.list_peers()?;
+        Ok(peers
+            .into_iter()
+            .filter(|p| p.endpoint_seq > 0 && p.signature.len() == 64)
+            .map(|p| p.to_pex_card())
+            .collect())
+    }
+
+    pub fn get_adapter_overrides(&self) -> Result<HashMap<String, i32>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare("SELECT adapter_key, kind FROM adapter_overrides")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i32>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn set_adapter_override(&self, key: &str, kind: Option<i32>) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        match kind {
+            Some(k) if k != 0 => {
+                conn.execute(
+                    "INSERT OR REPLACE INTO adapter_overrides (adapter_key, kind) VALUES (?1, ?2)",
+                    params![key, k],
+                )?;
+            }
+            _ => {
+                conn.execute(
+                    "DELETE FROM adapter_overrides WHERE adapter_key = ?1",
+                    params![key],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_peer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredPeer, StoreError>> {
+    let node_id_raw: Vec<u8> = row.get(0)?;
+    let display_name: String = row.get(1)?;
+    let role_raw: i32 = row.get(2)?;
+    let endpoint_seq: i64 = row.get(3)?;
+    let endpoints_json: String = row.get(4)?;
+    let capabilities_bits: i64 = row.get(5)?;
+    let updated_at_ms: i64 = row.get(6)?;
+    let signature: Vec<u8> = row.get(7)?;
+    let last_seen_ms: i64 = row.get(8)?;
+
+    let res = (|| -> Result<StoredPeer, StoreError> {
+        let node_id = NodeId::from_slice(&node_id_raw)?;
+        let endpoints: Vec<String> = serde_json::from_str(&endpoints_json)?;
+        let role = WireNodeRole::try_from(role_raw).unwrap_or(WireNodeRole::Full);
+        Ok(StoredPeer {
+            node_id,
+            display_name,
+            role,
+            endpoint_seq: endpoint_seq as u64,
+            endpoints,
+            capabilities_bits: capabilities_bits as u64,
+            updated_at_ms: updated_at_ms as u64,
+            signature,
+            last_seen_ms: last_seen_ms as u64,
+        })
+    })();
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotonic_signed_peer_card_upsert_rejects_stale_and_forged() {
+        let store = CoreStore::open_in_memory().unwrap();
+        let peer_id = NodeIdentity::generate();
+
+        let mut card_v2 = PexPeerCard {
+            node_id: vec![],
+            display_name: "surface".into(),
+            role: WireNodeRole::Light as i32,
+            endpoint_seq: 2,
+            endpoints: vec!["10.240.0.10:41900".into()],
+            capabilities_bits: 0,
+            updated_at_ms: 2000,
+            signature: vec![],
+        };
+        peer_id.sign_peer_card(&mut card_v2);
+
+        let (_, out1) = store.upsert_verified_peer_card(&card_v2).unwrap();
+        assert_eq!(out1, PeerUpsertOutcome::Inserted);
+
+        // Identical card is unchanged
+        let (_, out_dup) = store.upsert_verified_peer_card(&card_v2).unwrap();
+        assert_eq!(out_dup, PeerUpsertOutcome::Unchanged);
+
+        // Older seq=1 must be rejected as stale
+        let mut card_v1 = card_v2.clone();
+        card_v1.endpoint_seq = 1;
+        card_v1.endpoints = vec!["10.240.0.99:41900".into()];
+        peer_id.sign_peer_card(&mut card_v1);
+        let (_, out_stale) = store.upsert_verified_peer_card(&card_v1).unwrap();
+        assert_eq!(out_stale, PeerUpsertOutcome::RejectedStale);
+
+        // Newer seq=3 with valid signature updates endpoint
+        let mut card_v3 = card_v2.clone();
+        card_v3.endpoint_seq = 3;
+        card_v3.endpoints = vec!["10.240.0.11:41900".into()];
+        peer_id.sign_peer_card(&mut card_v3);
+        let (_, out_upd) = store.upsert_verified_peer_card(&card_v3).unwrap();
+        assert_eq!(out_upd, PeerUpsertOutcome::Updated);
+
+        let stored = store.get_peer(&peer_id.node_id()).unwrap().unwrap();
+        assert_eq!(stored.endpoint_seq, 3);
+        assert_eq!(stored.endpoints, vec!["10.240.0.11:41900"]);
+
+        // Forged card with higher seq=4 signed by attacker fails verification
+        let attacker = NodeIdentity::generate();
+        let mut forged = card_v3.clone();
+        forged.endpoint_seq = 4;
+        forged.signature = attacker.sign_raw(b"fake").to_vec();
+        assert!(store.upsert_verified_peer_card(&forged).is_err());
+    }
+
+    #[test]
+    fn offline_dual_write_and_out_of_order_convergence() {
+        let store_a = CoreStore::open_in_memory().unwrap();
+        let store_b = CoreStore::open_in_memory().unwrap();
+        let store_c = CoreStore::open_in_memory().unwrap();
+
+        store_a
+            .load_or_init_local_state("node-a", WireNodeRole::Full, 1)
+            .unwrap();
+        store_b
+            .load_or_init_local_state("node-b", WireNodeRole::Full, 1)
+            .unwrap();
+        store_c
+            .load_or_init_local_state("node-c", WireNodeRole::Light, 0)
+            .unwrap();
+
+        // Offline writes on Node A and Node B
+        let (op_a1, msg_a1) = store_a
+            .append_send_message("general", "A 离线发送的第一条消息", None)
+            .unwrap();
+        let (op_a2, msg_a2) = store_a
+            .append_send_message("general", "这条稍后会被编辑和撤回", None)
+            .unwrap();
+        let (op_a2_edit, _) = store_a
+            .append_edit_message(msg_a2.event_id, "编辑后的文本")
+            .unwrap();
+
+        let (op_b1, _) = store_b
+            .append_send_message("general", "B 离线发送的并行消息", None)
+            .unwrap();
+        // Node B deletes A's second message (even if Tombstone arrives before SendMessage on C!)
+        let op_b_del = store_b.append_delete_message(msg_a2.event_id).unwrap();
+        // Node A also edits msg_a1 concurrently
+        let (op_a1_edit, _) = store_a
+            .append_edit_message(msg_a1.event_id, "A 修订后的第一条消息")
+            .unwrap();
+
+        // Feed ops to C in DELIBERATELY REVERSED / OUT-OF-ORDER sequence:
+        // Delete arrives BEFORE Edit and SendMessage!
+        let reversed = vec![
+            op_b_del.clone(),
+            op_a2_edit.clone(),
+            op_a1_edit.clone(),
+            op_b1.clone(),
+            op_a2.clone(),
+            op_a1.clone(),
+        ];
+        store_c.apply_remote_oplog_batch(&reversed).unwrap();
+
+        // Sync A <-> B via Vector Clock delta exchange
+        let clock_a = store_a.vector_clock().unwrap();
+        let (delta_for_a, _) = store_b.oplog_delta_for_clock(&clock_a, 100).unwrap();
+        store_a.apply_remote_oplog_batch(&delta_for_a).unwrap();
+
+        let clock_b = store_b.vector_clock().unwrap();
+        let (delta_for_b, _) = store_a.oplog_delta_for_clock(&clock_b, 100).unwrap();
+        store_b.apply_remote_oplog_batch(&delta_for_b).unwrap();
+
+        let msgs_a = store_a.list_messages("general", 100, "").unwrap();
+        let msgs_b = store_b.list_messages("general", 100, "").unwrap();
+        let msgs_c = store_c.list_messages("general", 100, "").unwrap();
+
+        assert_eq!(msgs_a.len(), 3);
+        assert_eq!(msgs_b.len(), 3);
+        assert_eq!(msgs_c.len(), 3);
+
+        // Compare row-by-row canonical projection across all 3 nodes
+        let snap = |list: &[StoredMessage]| -> Vec<([u8; 32], String, bool, bool)> {
+            list.iter()
+                .map(|m| (m.event_id, m.body_text.clone(), m.is_deleted, m.is_edited))
+                .collect()
+        };
+        assert_eq!(snap(&msgs_a), snap(&msgs_b));
+        assert_eq!(snap(&msgs_b), snap(&msgs_c));
+
+        // Tombstone-Wins: msg_a2 is deleted on all 3 nodes despite edits & reversed arrival order
+        let del_msg = msgs_c
+            .iter()
+            .find(|m| m.event_id == msg_a2.event_id)
+            .unwrap();
+        assert!(del_msg.is_deleted);
+        assert!(del_msg.body_text.is_empty());
+
+        // Edited message reflects revision
+        let edited_msg = msgs_c
+            .iter()
+            .find(|m| m.event_id == msg_a1.event_id)
+            .unwrap();
+        assert!(edited_msg.is_edited);
+        assert_eq!(edited_msg.body_text, "A 修订后的第一条消息");
+    }
+
+    #[test]
+    fn fts5_chinese_and_mixed_search_updates_on_edit_and_delete() {
+        let store = CoreStore::open_in_memory().unwrap();
+        store
+            .load_or_init_local_state("desktop", WireNodeRole::Full, 1)
+            .unwrap();
+
+        let (_, m1) = store
+            .append_send_message("general", "今晚测试50Mbps超高清投屏", None)
+            .unwrap();
+        let (_, m2) = store
+            .append_send_message("general", "修复 WireGuard 1408 MTU 分片问题", None)
+            .unwrap();
+        let (_, _m3) = store
+            .append_send_message("general", "语音降噪与回声消除测试", None)
+            .unwrap();
+
+        // 2-char Chinese match
+        let hits = store.list_messages("general", 50, "投屏").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].event_id, m1.event_id);
+
+        // Multi-char Chinese + ASCII mixed match
+        let hits = store
+            .list_messages("general", 50, "50Mbps 超高清投屏")
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].event_id, m1.event_id);
+
+        // WireGuard + 2-char Chinese match
+        let hits = store
+            .list_messages("general", 50, "WireGuard 分片")
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].event_id, m2.event_id);
+
+        // Edit updates FTS index
+        store
+            .append_edit_message(m2.event_id, "已完成 1408 MTU 零分片验证")
+            .unwrap();
+        let hits_new = store.list_messages("general", 50, "零分片").unwrap();
+        assert_eq!(hits_new.len(), 1);
+
+        // Delete removes message from FTS search results
+        store.append_delete_message(m1.event_id).unwrap();
+        let hits_after_del = store.list_messages("general", 50, "投屏").unwrap();
+        assert!(hits_after_del.is_empty());
+    }
+}

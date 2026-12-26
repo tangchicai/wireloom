@@ -1,0 +1,31 @@
+[package]
+name = "wireloom-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wireloom-proto = { workspace = true }
+wireloom-crypto = { workspace = true }
+wireloom-store = { workspace = true }
+wireloom-chunks = { workspace = true }
+blake3 = { workspace = true }
+tokio = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+socket2 = { workspace = true }
+prost = { workspace = true }
+regex = { workspace = true }
+ipnet = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+rand = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

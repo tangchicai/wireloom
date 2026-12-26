@@ -1,0 +1,27 @@
+[package]
+name = "wireloom-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wireloomd"
+path = "src/main.rs"
+
+[dependencies]
+wireloom-proto = { workspace = true }
+wireloom-core = { workspace = true }
+wireloom-crypto = { workspace = true }
+tokio = { workspace = true }
+prost = { workspace = true }
+clap = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dirs = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+uds_windows = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

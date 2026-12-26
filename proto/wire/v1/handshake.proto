@@ -1,0 +1,58 @@
+syntax = "proto3";
+package wireloom.wire.v1;
+
+import "wire/v1/pex.proto";
+import "wire/v1/sync.proto";
+import "wire/v1/media_ctl.proto";
+
+// Framed on QUIC control streams as [4-byte u32 LE length][WireFrame].
+message WireFrame {
+  oneof body {
+    ClusterAuthHello auth_hello = 1;
+    ClusterAuthAck auth_ack = 2;
+    PresencePing ping = 3;
+    PresencePong pong = 4;
+    PexSync pex_sync = 5;
+    EndpointUpdateGossip endpoint_update = 6;
+
+    // M2 Local-First OpLog & Mini ChunkStore control messages
+    VectorClockExchange vector_clock = 20;
+    OpLogBatch oplog_batch = 21;
+    ChunkBitfield chunk_bitfield = 22;
+    HaveChunks have_chunks = 23;
+
+    // Reserved for M4/M5 Media Control
+    MediaSessionControl media_control = 30;
+  }
+}
+
+message ClusterAuthHello {
+  uint32 wire_major = 1;
+  uint32 wire_minor = 2;
+  bytes node_id = 3;      // 32-byte Ed25519 public key
+  bytes cluster_id = 4;   // 16-byte BLAKE3 derived cluster identifier
+  bytes auth_mac = 5;     // 32-byte BLAKE3 keyed MAC bound to TLS exporter secret
+  PexPeerCard self_card = 6;
+}
+
+message ClusterAuthAck {
+  bool accepted = 1;
+  string reject_reason = 2;
+  bytes node_id = 3;
+  bytes auth_mac = 4;     // Mutual proof from responder bound to same TLS exporter secret
+  PexPeerCard self_card = 5;
+}
+
+message PresencePing {
+  uint64 seq = 1;
+  uint64 sent_at_ms = 2;
+  uint32 local_mtu = 3;
+  uint64 capabilities_bits = 4;
+}
+
+message PresencePong {
+  uint64 seq = 1;
+  uint64 echoed_sent_at_ms = 2;
+  uint32 responder_mtu = 3;
+  uint64 capabilities_bits = 4;
+}

@@ -1,0 +1,26 @@
+[package]
+name = "wireloom-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wireloom-cli"
+path = "src/main.rs"
+
+[dependencies]
+wireloom-proto = { workspace = true }
+wireloom-crypto = { workspace = true }
+wireloom-store = { workspace = true }
+wireloom-chunks = { workspace = true }
+wireloom-net = { workspace = true }
+tempfile = { workspace = true }
+wireloom-core = { workspace = true }
+wireloom-daemon = { workspace = true }
+blake3 = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

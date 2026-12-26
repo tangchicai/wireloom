@@ -1,0 +1,39 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Local runtime / test data
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sock
+*.lock
+
+# C# / .NET (Avalonia)
+**/bin/
+**/obj/
+.vs/
+
+# C++ / Qt 6
+/clients/qt6/build*/
+
+# Android
+/clients/android-compose/.gradle/
+/clients/android-compose/build/
+/clients/android-compose/app/build/
+/clients/android-compose/local.properties
+
+# Packaging artifacts
+/dist/
+/packaging/arch/src/
+/packaging/arch/pkg/
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
+*.apk
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

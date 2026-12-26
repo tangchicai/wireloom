@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/WireLoom.Avalonia/WireLoom.Avalonia.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/WireLoom.Avalonia.Tests/WireLoom.Avalonia.Tests.csproj" />
+  </Folder>
+</Solution>

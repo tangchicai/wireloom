@@ -1,0 +1,10 @@
+syntax = "proto3";
+package wireloom.wire.v1;
+
+// Forward-reserved M4/M5 Media Control wire messages.
+message MediaSessionControl {
+  string action = 1; // "offer" | "answer" | "pli" | "stop" | "bitrate_hint"
+  uint32 target_bitrate_kbps = 2;
+  uint32 max_udp_payload = 3;
+  string codec = 4; // "hevc" | "h264" | "av1"
+}

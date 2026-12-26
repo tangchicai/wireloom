@@ -1,0 +1,63 @@
+syntax = "proto3";
+package wireloom.ipc.v1;
+
+message FileManifestInfo {
+  bytes file_id = 1;
+  string filename = 2;
+  string mime_type = 3;
+  uint64 total_bytes = 4;
+  uint32 chunk_size = 5;
+  uint32 total_chunks = 6;
+  uint32 chunks_present_locally = 7;
+  uint32 complete_cluster_replicas = 8;
+  repeated bytes holder_node_ids = 9;
+  string channel_id = 10;
+  uint64 created_hlc_ms = 11;
+}
+
+message PutFileRequest {
+  string local_path = 1;
+  string channel_id = 2;
+  string mime_type = 3;
+}
+
+message PutFileResponse {
+  FileManifestInfo manifest = 1;
+}
+
+message GetFileStatusRequest {
+  bytes file_id = 1;
+}
+
+message GetFileStatusResponse {
+  FileManifestInfo manifest = 1;
+}
+
+message ListFilesRequest {
+  string channel_id = 1; // empty = all files
+}
+
+message ListFilesResponse {
+  repeated FileManifestInfo files = 1;
+}
+
+message FetchFileRequest {
+  bytes file_id = 1;
+  string export_path = 2; // optional: export assembled file once chunks complete
+  bool pin = 3;
+}
+
+message FetchFileResponse {
+  FileManifestInfo manifest = 1;
+  string exported_path = 2;
+  uint32 chunks_fetched = 3;
+  uint32 sources_used = 4;
+}
+
+message ChunkTransferProgress {
+  bytes file_id = 1;
+  uint32 completed_chunks = 2;
+  uint32 total_chunks = 3;
+  uint64 bytes_per_sec = 4;
+  uint32 active_sources = 5;
+}

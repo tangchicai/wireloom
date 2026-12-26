@@ -1,0 +1,95 @@
+syntax = "proto3";
+package wireloom.wire.v1;
+
+enum OpKind {
+  OP_KIND_UNSPECIFIED = 0;
+  OP_KIND_CREATE_CHANNEL = 1;
+  OP_KIND_SEND_MESSAGE = 2;
+  OP_KIND_EDIT_MESSAGE = 3;
+  OP_KIND_DELETE_MESSAGE = 4;
+  OP_KIND_REGISTER_FILE_MANIFEST = 5;
+}
+
+message VectorClockEntry {
+  bytes origin_node_id = 1;
+  uint64 max_seq = 2;
+}
+
+message VectorClockExchange {
+  repeated VectorClockEntry entries = 1;
+  bool request_peer_clock = 2;
+}
+
+message OpLogWireEntry {
+  bytes event_id = 1;          // BLAKE3(canonical_oplog_bytes) (32B)
+  bytes origin_node_id = 2;    // 32B Ed25519 public key
+  uint64 origin_seq = 3;       // Strictly monotonic 1, 2, 3... per origin
+  uint64 hlc_physical_ms = 4;  // Hybrid Logical Clock physical milliseconds
+  uint32 hlc_logical = 5;      // Hybrid Logical Clock logical counter
+  uint32 op_kind = 6;          // OpKind numeric tag
+  bytes payload = 7;           // Serialized OpPayload
+  bytes signature = 8;         // 64B Ed25519 signature by origin_node_id
+}
+
+message OpLogBatch {
+  repeated OpLogWireEntry entries = 1;
+  bool has_more = 2;
+}
+
+message OpPayload {
+  oneof body {
+    OpCreateChannel create_channel = 1;
+    OpSendMessage send_message = 2;
+    OpEditMessage edit_message = 3;
+    OpDeleteMessage delete_message = 4;
+    OpRegisterFileManifest register_file_manifest = 5;
+  }
+}
+
+message OpCreateChannel {
+  string channel_id = 1;
+  string name = 2;
+  string topic = 3;
+}
+
+message OpSendMessage {
+  string channel_id = 1;
+  string body_text = 2;
+  bytes attachment_file_id = 3;
+}
+
+message OpEditMessage {
+  bytes target_event_id = 1;
+  string new_body_text = 2;
+}
+
+message OpDeleteMessage {
+  bytes target_event_id = 1;
+}
+
+message ChunkDescriptor {
+  uint32 chunk_index = 1;
+  bytes chunk_hash = 2; // 32B BLAKE3
+  uint32 chunk_len = 3;
+}
+
+message OpRegisterFileManifest {
+  bytes file_id = 1; // 32B BLAKE3 root over ordered chunk_hashes
+  string filename = 2;
+  string mime_type = 3;
+  uint64 total_bytes = 4;
+  uint32 chunk_size = 5;
+  repeated ChunkDescriptor chunks = 6;
+  string channel_id = 7;
+}
+
+// Lightweight chunk holder announcements exchanged on QUIC control stream (never persisted in OpLog).
+message ChunkBitfield {
+  bytes file_id = 1;
+  uint32 total_chunks = 2;
+  bytes have_bits = 3; // Bitset LSB-first per byte: bit (i % 8) of byte (i / 8)
+}
+
+message HaveChunks {
+  repeated bytes chunk_hashes = 1; // Incremental newly-acquired BLAKE3 chunk hashes
+}

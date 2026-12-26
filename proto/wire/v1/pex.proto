@@ -1,0 +1,41 @@
+syntax = "proto3";
+package wireloom.wire.v1;
+
+enum WireNodeRole {
+  WIRE_NODE_ROLE_UNSPECIFIED = 0;
+  WIRE_NODE_ROLE_FULL = 1;
+  WIRE_NODE_ROLE_LIGHT = 2;
+}
+
+// Self-signed peer identity & endpoint record exchanged via Invite, PEX, and EndpointUpdate.
+message PexPeerCard {
+  bytes node_id = 1;           // 32-byte Ed25519 public key
+  string display_name = 2;
+  WireNodeRole role = 3;
+  uint64 endpoint_seq = 4;     // Strictly monotonic counter per node_id
+  repeated string endpoints = 5; // Ordered "ip:port" or "host:port"
+  uint64 capabilities_bits = 6;
+  uint64 updated_at_ms = 7;
+  bytes signature = 8;         // 64-byte Ed25519 signature over canonical signed bytes
+}
+
+// Single-line invite code payload encoded as "wl1:<base64url(InvitePayload)>".
+message InvitePayload {
+  uint32 version = 1;
+  bytes cluster_secret = 2;    // 32-byte cluster PSK
+  PexPeerCard seed_card = 3;   // Self-signed seed peer card
+  repeated string wg_hint_cidrs = 4;
+  uint64 created_at_ms = 5;
+  uint64 expires_at_ms = 6;    // 0 = never expires
+}
+
+// PEX peer table exchange upon session establishment or table revision change.
+message PexSync {
+  repeated PexPeerCard cards = 1;
+}
+
+// Signed address self-healing broadcast when a peer's WireGuard IP/endpoint changes.
+message EndpointUpdateGossip {
+  PexPeerCard card = 1;
+  uint32 hop_count = 2; // Bounded gossip hops (max 4)
+}

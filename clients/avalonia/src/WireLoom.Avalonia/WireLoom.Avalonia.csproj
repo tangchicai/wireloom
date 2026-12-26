@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" />
+    <PackageReference Include="Avalonia.Desktop" />
+    <PackageReference Include="Avalonia.Themes.Fluent" />
+    <PackageReference Include="Avalonia.Fonts.Inter" />
+    <PackageReference Include="CommunityToolkit.Mvvm" />
+    <PackageReference Include="Google.Protobuf" />
+    <PackageReference Include="Grpc.Tools" PrivateAssets="All" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Protobuf Include="..\..\..\..\proto\ipc\v1\envelope.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
+    <Protobuf Include="..\..\..\..\proto\ipc\v1\network.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
+    <Protobuf Include="..\..\..\..\proto\ipc\v1\chat.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
+    <Protobuf Include="..\..\..\..\proto\ipc\v1\storage.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
+    <Protobuf Include="..\..\..\..\proto\ipc\v1\media.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
+  </ItemGroup>
+</Project>
