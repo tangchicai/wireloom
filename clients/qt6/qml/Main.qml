@@ -424,8 +424,9 @@ ApplicationWindow {
                             Label { text: "WireGuard & Adapter Classifier"; color: "#f1f5f9"; font.bold: true }
                             RowLayout {
                                 Layout.fillWidth: true
-                                Button { Layout.fillWidth: true; text: "Refresh Adapters"; onClicked: wireloom.refreshAll(searchField.text, true) }
-                                Button { Layout.fillWidth: true; text: "Reconnect Peers"; onClicked: wireloom.reconnectPeers() }
+                                Button { Layout.fillWidth: true; text: "Refresh"; onClicked: wireloom.refreshAll(searchField.text, true) }
+                                Button { Layout.fillWidth: true; text: "Auto"; onClicked: wireloom.selectBindAdapter("") }
+                                Button { Layout.fillWidth: true; text: "Dial"; onClicked: wireloom.reconnectPeers() }
                             }
                             ListView {
                                 Layout.fillWidth: true
@@ -445,7 +446,16 @@ ApplicationWindow {
                                             color: modelData.isSelected ? "#22c55e" : (modelData.isProxy ? "#f87171" : "#94a3b8")
                                         }
                                     }
-                                    Label { text: modelData.ipMtu; color: "#94a3b8"; font.pixelSize: 11 }
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label { text: modelData.ipMtu; color: "#94a3b8"; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                                        Button {
+                                            visible: modelData.canBind
+                                            text: "Bind"
+                                            implicitHeight: 24
+                                            onClicked: wireloom.selectBindAdapter(modelData.ipv4)
+                                        }
+                                    }
                                 }
                             }
                         }

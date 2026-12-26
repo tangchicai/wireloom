@@ -23,8 +23,8 @@ mod wayland_app {
         EditMessageRequest, FetchFileRequest, GetStatusRequest, InitClusterRequest,
         JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest, ListFilesRequest,
         ListMessagesRequest, ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest,
-        Request, ScreenShareActionRequest, SendMessageRequest, VoiceActionRequest,
-        event as ipc_event, request, response,
+        Request, ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest,
+        VoiceActionRequest, event as ipc_event, request, response,
     };
 
     type EditTarget = Rc<RefCell<Option<(Vec<u8>, String)>>>;
@@ -75,6 +75,7 @@ mod wayland_app {
             invite: String,
         },
         ReconnectPeers,
+        SelectBindAdapter(String),
         VoiceAction {
             action: String,
             room_id: String,
@@ -410,11 +411,14 @@ mod wayland_app {
         let net_title = gtk4::Label::new(Some("WireGuard & Adapter Classifier"));
         net_title.set_halign(gtk4::Align::Start);
         let net_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let ref_ad_btn = gtk4::Button::with_label("Refresh Adapters");
+        let ref_ad_btn = gtk4::Button::with_label("Refresh");
         ref_ad_btn.set_hexpand(true);
-        let net_dial_btn = gtk4::Button::with_label("Reconnect Peers");
+        let auto_bind_btn = gtk4::Button::with_label("Auto");
+        auto_bind_btn.set_hexpand(true);
+        let net_dial_btn = gtk4::Button::with_label("Dial");
         net_dial_btn.set_hexpand(true);
         net_btns.append(&ref_ad_btn);
+        net_btns.append(&auto_bind_btn);
         net_btns.append(&net_dial_btn);
         let ad_list = gtk4::ListBox::new();
         ad_list.set_selection_mode(gtk4::SelectionMode::None);
@@ -589,6 +593,10 @@ mod wayland_app {
             let tx2 = cmd_tx.clone();
             net_dial_btn.connect_clicked(move |_| {
                 let _ = tx2.send(DaemonCmd::ReconnectPeers);
+            });
+            let tx3 = cmd_tx.clone();
+            auto_bind_btn.connect_clicked(move |_| {
+                let _ = tx3.send(DaemonCmd::SelectBindAdapter(String::new()));
             });
         }
         {
@@ -847,12 +855,14 @@ mod wayland_app {
 
                         clear_listbox(&ad_list);
                         for a in adapters {
-                            let kind = match ipc::AdapterKind::try_from(a.kind) {
-                                Ok(ipc::AdapterKind::WireguardTun) => "WireGuardTun",
-                                Ok(ipc::AdapterKind::PhysicalLan) => "PhysicalLan",
-                                Ok(ipc::AdapterKind::ProxyTun) => "ProxyTun (EXCLUDED)",
-                                Ok(ipc::AdapterKind::VirtualBridge) => "VirtualBridge",
-                                Ok(ipc::AdapterKind::Loopback) => "Loopback",
+                            let kind_enum = ipc::AdapterKind::try_from(a.kind)
+                                .unwrap_or(ipc::AdapterKind::Other);
+                            let kind = match kind_enum {
+                                ipc::AdapterKind::WireguardTun => "WireGuardTun",
+                                ipc::AdapterKind::PhysicalLan => "PhysicalLan",
+                                ipc::AdapterKind::ProxyTun => "ProxyTun (EXCLUDED)",
+                                ipc::AdapterKind::VirtualBridge => "VirtualBridge",
+                                ipc::AdapterKind::Loopback => "Loopback",
                                 _ => "Other",
                             };
                             let star = if a.is_selected_bind { "★ [BIND] " } else { "" };
@@ -864,10 +874,23 @@ mod wayland_app {
                                 a.mtu,
                                 if a.is_up { "UP" } else { "DOWN" }
                             );
+                            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                             let lbl = gtk4::Label::new(Some(&txt));
                             lbl.set_halign(gtk4::Align::Start);
+                            lbl.set_hexpand(true);
                             lbl.set_wrap(true);
-                            ad_list.append(&lbl);
+                            row.append(&lbl);
+                            if a.is_up && !a.is_selected_bind && kind_enum != ipc::AdapterKind::ProxyTun {
+                                let bind_btn = gtk4::Button::with_label("Bind");
+                                bind_btn.set_valign(gtk4::Align::Center);
+                                let ip = a.ipv4_address.clone();
+                                let tx = cmd_for_ui.clone();
+                                bind_btn.connect_clicked(move |_| {
+                                    let _ = tx.send(DaemonCmd::SelectBindAdapter(ip.clone()));
+                                });
+                                row.append(&bind_btn);
+                            }
+                            ad_list.append(&row);
                         }
                     }
                     DaemonUpdate::ChatReceived(m) => {
@@ -1210,6 +1233,25 @@ mod wayland_app {
                                     payload: Some(request::Payload::ReconnectPeers(ReconnectPeersRequest {})),
                                 }).await && r.ok && let Some(response::Payload::ReconnectPeers(rp)) = r.payload {
                                     let _ = upd_tx.send(DaemonUpdate::Banner(format!("Dialed {} peers", rp.triggered_peers)));
+                                }
+                            }
+                            DaemonCmd::SelectBindAdapter(target) => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::SelectBindAdapter(SelectBindAdapterRequest {
+                                        adapter_id_or_ip: target,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::SelectBindAdapter(sb)) = r.payload {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!(
+                                            "Bound {} (MTU {})",
+                                            sb.bound_listen_addr, sb.effective_mtu
+                                        )));
+                                        if let Some(snap) = fetch_snapshot(&client, &current_channel, "", true).await {
+                                            let _ = upd_tx.send(snap);
+                                        }
+                                    } else if let Some(err) = r.error {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Bind failed: {}", err.message)));
+                                    }
                                 }
                             }
                             DaemonCmd::VoiceAction { action, room_id } => {

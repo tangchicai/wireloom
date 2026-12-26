@@ -22,11 +22,11 @@ services:
     environment:
       WIRELOOM_NODE_NAME: "wireloom-replica"
       WIRELOOM_ROLE: "full"
-      WIRELOOM_LISTEN_PORT: "41900"
+      WIRELOOM_LISTEN_PORT: "14900"
       # Optional: pin explicit WireGuard IPv4 & MTU
       # WIRELOOM_BIND_IP: "10.240.0.10"
       # WIRELOOM_MTU: "1408"
-      # WIRELOOM_ADVERTISE: "10.240.0.10:41900"
+      # WIRELOOM_ADVERTISE: "10.240.0.10:14900"
       RUST_LOG: "info"
     volumes:
       - wireloom_data:/var/lib/wireloom

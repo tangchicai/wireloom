@@ -12,4 +12,4 @@ Build native Windows release bundles (`wireloomd.exe`, `wireloom-cli.exe`, `wire
 
 Artifacts are written to `dist\windows\wireloom-<ver>-windows-x86_64-<tier>.zip` plus `.sha256`.
 
-Unzip and run `.\start-wireloom.ps1` (or start `wireloomd.exe` as a scheduled logon task) — WireLoom automatically binds the active WireGuard interface (e.g. `10.240.0.2:41900`, MTU 1408) and excludes `sing-box`/`Clash` ProxyTun and FakeIP (`198.18.0.0/15`).
+Unzip and run `.\start-wireloom.ps1` (or start `wireloomd.exe` as a scheduled logon task) — WireLoom automatically binds the active WireGuard interface (e.g. `10.240.0.2:14900`, MTU 1408) and excludes `sing-box`/`Clash` ProxyTun and FakeIP (`198.18.0.0/15`).

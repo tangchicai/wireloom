@@ -28,6 +28,7 @@ use wireloom_video::{
 };
 
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SETTING_PREFERRED_BIND_ADAPTER: &str = "preferred_bind_adapter";
 
 /// Bitmask capability flags advertised in `PexPeerCard` and `PresencePing/Pong`.
 pub mod capabilities {
@@ -89,7 +90,7 @@ impl Default for CoreConfig {
             in_memory: false,
             display_name: default_hostname(),
             role: WireNodeRole::Full,
-            listen_port: 41900,
+            listen_port: 14900,
             bind_ip_override: None,
             mtu_override: None,
             wg_cidrs: Vec::new(),
@@ -119,6 +120,24 @@ fn default_hostname() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "wireloom-node".to_string())
+}
+
+fn find_adapter_by_query(adapters: &[AdapterInfo], query: &str) -> Option<AdapterInfo> {
+    let q = query.trim();
+    if let Ok(ip) = q.parse::<Ipv4Addr>()
+        && let Some(a) = adapters.iter().find(|a| a.ipv4_address == ip)
+    {
+        return Some(a.clone());
+    }
+    adapters
+        .iter()
+        .find(|a| a.id.eq_ignore_ascii_case(q) || a.name.eq_ignore_ascii_case(q))
+        .cloned()
+}
+
+fn find_usable_adapter(adapters: &[AdapterInfo], query: &str) -> Option<AdapterInfo> {
+    find_adapter_by_query(adapters, query)
+        .filter(|a| a.is_up && a.kind != AdapterKind::ProxyTun)
 }
 
 #[derive(Clone)]
@@ -159,6 +178,8 @@ impl WireLoomCore {
             }
         }
 
+        let saved_preferred_bind = store.get_setting(SETTING_PREFERRED_BIND_ADAPTER)?;
+
         let settings = AdapterSettings {
             wg_cidrs: config.wg_cidrs.clone(),
             proxy_cidrs: config.proxy_cidrs.clone(),
@@ -174,8 +195,11 @@ impl WireLoomCore {
 
         let adapters = enumerate_system_adapters(&settings);
         let bind_targets = resolve_bind_targets(&adapters, &settings, false);
-        let primary_bind = select_primary_wireguard(&adapters, &settings)
-            .cloned()
+        let saved_bind_match = saved_preferred_bind.as_deref().and_then(|pref| {
+            find_usable_adapter(&adapters, pref)
+        });
+        let primary_bind = saved_bind_match
+            .or_else(|| select_primary_wireguard(&adapters, &settings).cloned())
             .or_else(|| bind_targets.first().cloned());
 
         let (bind_ip, bind_idx, bind_name, bind_kind, local_mtu) =
@@ -235,10 +259,8 @@ impl WireLoomCore {
         let bound_addr = mesh.local_addr().ok();
         let initial_eps = if !config.advertise_endpoints.is_empty() {
             config.advertise_endpoints.clone()
-        } else if local_state.advertised_endpoints.is_empty() {
-            bound_addr.map(|a| vec![a.to_string()]).unwrap_or_default()
         } else {
-            Vec::new()
+            bound_addr.map(|a| vec![a.to_string()]).unwrap_or_default()
         };
         if !initial_eps.is_empty() && local_state.advertised_endpoints != initial_eps {
             let _ = store.bump_local_endpoints(initial_eps)?;
@@ -675,13 +697,20 @@ impl WireLoomCore {
             self.adapters_cache.read().expect("adapters rwlock").clone()
         };
 
-        let selected = resolve_bind_targets(&adapters, &settings, false);
-        let selected_ids: std::collections::HashSet<&str> =
-            selected.iter().map(|a| a.id.as_str()).collect();
+        let (bound_ip, _, bound_name, _) = self.mesh.bind_info();
+        let has_exact_name = bound_name.as_deref().is_some_and(|bn| {
+            adapters
+                .iter()
+                .any(|a| a.ipv4_address == bound_ip && a.name == bn)
+        });
 
         adapters
             .iter()
-            .map(|a| a.to_proto(selected_ids.contains(a.id.as_str()), settings.mtu_override))
+            .map(|a| {
+                let is_bound = a.ipv4_address == bound_ip
+                    && (!has_exact_name || bound_name.as_deref() == Some(a.name.as_str()));
+                a.to_proto(is_bound, settings.mtu_override)
+            })
             .collect()
     }
 
@@ -906,6 +935,140 @@ impl WireLoomCore {
             adapters: adapters.clone(),
         }));
         Ok(ipc::SetAdapterOverrideResponse { adapters })
+    }
+
+    /// Live-rebinds QUIC mesh + UDP media sockets onto a chosen interface (or restores Auto WG->LAN),
+    /// persists the preference in SQLite, and broadcasts signed `EndpointUpdateGossip` to peers.
+    pub async fn select_bind_adapter(
+        &self,
+        req: ipc::SelectBindAdapterRequest,
+    ) -> Result<ipc::SelectBindAdapterResponse, CoreError> {
+        let query = req.adapter_id_or_ip.trim().to_string();
+        let settings = self
+            .adapter_settings
+            .read()
+            .expect("settings rwlock")
+            .clone();
+        let fresh_adapters = enumerate_system_adapters(&settings);
+        *self.adapters_cache.write().expect("adapters rwlock") = fresh_adapters.clone();
+
+        let target = if query.is_empty() {
+            let auto_settings = AdapterSettings {
+                selected_bind_ips: Vec::new(),
+                ..settings.clone()
+            };
+            let targets = resolve_bind_targets(&fresh_adapters, &auto_settings, false);
+            let chosen = select_primary_wireguard(&fresh_adapters, &auto_settings)
+                .cloned()
+                .or_else(|| targets.first().cloned())
+                .ok_or_else(|| {
+                    CoreError::InvalidArgument(
+                        "no usable WireGuard or Physical LAN adapter found".into(),
+                    )
+                })?;
+            self.store
+                .set_setting(SETTING_PREFERRED_BIND_ADAPTER, None)?;
+            chosen
+        } else {
+            let matched = find_adapter_by_query(&fresh_adapters, &query).ok_or_else(|| {
+                CoreError::InvalidArgument(format!("adapter '{query}' not found"))
+            })?;
+            if !matched.is_up {
+                return Err(CoreError::InvalidArgument(format!(
+                    "adapter '{}' ({}) is DOWN",
+                    matched.name, matched.ipv4_address
+                )));
+            }
+            if matched.kind == AdapterKind::ProxyTun {
+                return Err(CoreError::InvalidArgument(format!(
+                    "refusing to bind ProxyTun adapter '{}' ({})",
+                    matched.name, matched.ipv4_address
+                )));
+            }
+            self.store
+                .set_setting(SETTING_PREFERRED_BIND_ADAPTER, Some(&matched.id))?;
+            matched
+        };
+
+        let eff_mtu = target.effective_mtu(settings.mtu_override);
+        let current_port = self
+            .mesh
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(14900);
+
+        let (bound_addr, new_seq) = self
+            .mesh
+            .rebind_interface_and_announce(
+                target.ipv4_address,
+                current_port,
+                Some(target.interface_index),
+                Some(target.name.clone()),
+                target.kind,
+                eff_mtu,
+                Vec::new(),
+            )
+            .await?;
+
+        // Also rebind unified UDP media transport (P0 Voice / P1 Control / P2 Video)
+        let desired_media_port = if bound_addr.port() == 0 {
+            0
+        } else {
+            bound_addr.port().saturating_add(1)
+        };
+        let media_cfg = MediaTransportConfig {
+            bind_ip: target.ipv4_address,
+            bind_port: desired_media_port,
+            bind_interface_index: Some(target.interface_index),
+            bind_interface_name: Some(target.name.clone()),
+            local_mtu: eff_mtu,
+            set_dont_fragment: true,
+            ..Default::default()
+        };
+        if let Err(err) = self.media_transport.rebind(media_cfg.clone()) {
+            if desired_media_port != 0 {
+                let _ = self.media_transport.rebind(MediaTransportConfig {
+                    bind_port: 0,
+                    ..media_cfg
+                });
+            } else {
+                tracing::warn!("media transport rebind failed: {err}");
+            }
+        }
+
+        {
+            let mut s = self.adapter_settings.write().expect("settings rwlock");
+            s.selected_bind_ips = if query.is_empty() {
+                Vec::new()
+            } else {
+                vec![target.ipv4_address.to_string()]
+            };
+        }
+
+        let adapters = self.list_adapters(false);
+        self.emit_event(event::Payload::AdaptersChanged(ipc::AdaptersChanged {
+            adapters: adapters.clone(),
+        }));
+        if let Ok(local) = self.store.load_local_state() {
+            self.emit_event(event::Payload::ClusterStateChanged(
+                ipc::ClusterStateChanged {
+                    initialized: local.cluster_secret.is_some(),
+                    cluster_id_hex: local
+                        .cluster_secret
+                        .as_ref()
+                        .map(ClusterSecret::cluster_id_hex)
+                        .unwrap_or_default(),
+                    endpoint_seq: new_seq,
+                },
+            ));
+        }
+
+        Ok(ipc::SelectBindAdapterResponse {
+            bound_listen_addr: bound_addr.to_string(),
+            effective_mtu: eff_mtu,
+            new_endpoint_seq: new_seq,
+            adapters,
+        })
     }
 
     // --- M2 Chat & OpLog Methods ---
@@ -1379,6 +1542,10 @@ impl WireLoomCore {
             request::Payload::SetAdapterOverride(r) => self
                 .set_adapter_override(r)
                 .map(response::Payload::SetAdapterOverride),
+            request::Payload::SelectBindAdapter(r) => self
+                .select_bind_adapter(r)
+                .await
+                .map(response::Payload::SelectBindAdapter),
 
             // M2 Chat & OpLog
             request::Payload::CreateChannel(r) => self

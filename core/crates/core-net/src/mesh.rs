@@ -122,7 +122,7 @@ impl Default for MeshConfig {
     fn default() -> Self {
         Self {
             bind_ip: Ipv4Addr::UNSPECIFIED,
-            listen_port: 41900,
+            listen_port: 14900,
             bind_interface_index: None,
             bind_interface_name: None,
             bind_link_kind: AdapterKind::WireGuardTun,
@@ -325,14 +325,47 @@ impl MeshEngine {
         new_port: u16,
         new_advertised_endpoints: Vec<String>,
     ) -> Result<(SocketAddr, u64), MeshError> {
-        let (cfg_idx, cfg_name) = {
-            let mut cfg = self.shared.config.write().expect("config rwlock");
-            cfg.bind_ip = new_bind_ip;
-            cfg.listen_port = new_port;
-            (cfg.bind_interface_index, cfg.bind_interface_name.clone())
+        let (cfg_idx, cfg_name, cfg_kind, cfg_mtu) = {
+            let cfg = self.shared.config.read().expect("config rwlock");
+            (
+                cfg.bind_interface_index,
+                cfg.bind_interface_name.clone(),
+                cfg.bind_link_kind,
+                cfg.local_mtu,
+            )
         };
+        self.rebind_interface_and_announce(
+            new_bind_ip,
+            new_port,
+            cfg_idx,
+            cfg_name,
+            cfg_kind,
+            cfg_mtu,
+            new_advertised_endpoints,
+        )
+        .await
+    }
 
-        let udp = bind_udp_socket(new_bind_ip, new_port, cfg_idx, cfg_name.as_deref(), true)?;
+    /// Rebinds the QUIC UDP endpoint onto a different network interface / IPv4 address without
+    /// restarting the daemon, then broadcasts a signed `EndpointUpdateGossip` to the cluster.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rebind_interface_and_announce(
+        &self,
+        new_bind_ip: Ipv4Addr,
+        new_port: u16,
+        new_interface_index: Option<u32>,
+        new_interface_name: Option<String>,
+        new_link_kind: AdapterKind,
+        new_mtu: u32,
+        new_advertised_endpoints: Vec<String>,
+    ) -> Result<(SocketAddr, u64), MeshError> {
+        let udp = bind_udp_socket(
+            new_bind_ip,
+            new_port,
+            new_interface_index,
+            new_interface_name.as_deref(),
+            true,
+        )?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| std::io::Error::other("no async runtime for quinn"))?;
         let mut new_ep = quinn::Endpoint::new(
@@ -343,6 +376,16 @@ impl MeshEngine {
         )?;
         new_ep.set_default_client_config(self.shared.client_config.clone());
         let bound_addr = new_ep.local_addr()?;
+
+        {
+            let mut cfg = self.shared.config.write().expect("config rwlock");
+            cfg.bind_ip = new_bind_ip;
+            cfg.listen_port = bound_addr.port();
+            cfg.bind_interface_index = new_interface_index;
+            cfg.bind_interface_name = new_interface_name;
+            cfg.bind_link_kind = new_link_kind;
+            cfg.local_mtu = new_mtu;
+        }
 
         {
             let mut sessions = self.shared.sessions.lock().await;

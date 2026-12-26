@@ -22,8 +22,8 @@ use wireloom_proto::ipc::v1::{
     EditMessageRequest, FetchFileRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
     ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
     ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, Request,
-    ScreenShareActionRequest, SendMessageRequest, VoiceActionRequest, event as ipc_event, request,
-    response,
+    ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest, VoiceActionRequest,
+    event as ipc_event, request, response,
 };
 
 #[derive(Debug, Parser)]
@@ -82,11 +82,13 @@ struct FileView {
 
 #[derive(Clone, Debug)]
 struct AdapterView {
+    ipv4: String,
     name: String,
     kind: String,
     ip_mtu: String,
     is_selected: bool,
     is_proxy: bool,
+    is_up: bool,
 }
 
 enum DaemonCmd {
@@ -124,6 +126,7 @@ enum DaemonCmd {
         invite: String,
     },
     ReconnectPeers,
+    SelectBindAdapter(String),
     VoiceAction {
         action: String,
         room_id: String,
@@ -831,7 +834,9 @@ impl Render for WireLoomGpuiView {
             }
             RightTab::Network => {
                 let tx_ad = self.cmd_tx.clone();
+                let tx_auto = self.cmd_tx.clone();
                 let tx_dial = self.cmd_tx.clone();
+                let tx_bind_base = self.cmd_tx.clone();
                 let ch_ad = cur_ch.clone();
                 let sq_ad = search_q.clone();
                 div()
@@ -846,7 +851,7 @@ impl Render for WireLoomGpuiView {
                             .flex()
                             .flex_row()
                             .gap(px(6.0))
-                            .child(btn("Refresh Adapters", "btn-ref-ad").on_click(
+                            .child(btn("Refresh", "btn-ref-ad").on_click(
                                 move |_, _, _| {
                                     let _ = tx_ad.send(DaemonCmd::Refresh {
                                         channel_id: ch_ad.clone(),
@@ -855,7 +860,12 @@ impl Render for WireLoomGpuiView {
                                     });
                                 },
                             ))
-                            .child(btn("Reconnect Peers", "btn-dial-net").on_click(
+                            .child(btn("Auto", "btn-auto-bind").on_click(
+                                move |_, _, _| {
+                                    let _ = tx_auto.send(DaemonCmd::SelectBindAdapter(String::new()));
+                                },
+                            ))
+                            .child(btn("Dial", "btn-dial-net").on_click(
                                 move |_, _, _| {
                                     let _ = tx_dial.send(DaemonCmd::ReconnectPeers);
                                 },
@@ -870,7 +880,7 @@ impl Render for WireLoomGpuiView {
                             .min_h_0()
                             .overflow_y_scroll()
                             .gap(px(6.0))
-                            .children(self.adapters.iter().map(|a| {
+                            .children(self.adapters.iter().enumerate().map(|(idx, a)| {
                                 let badge_col = if a.is_selected {
                                     rgb(0x22c55e)
                                 } else if a.is_proxy {
@@ -878,6 +888,9 @@ impl Render for WireLoomGpuiView {
                                 } else {
                                     rgb(0x94a3b8)
                                 };
+                                let ip = a.ipv4.clone();
+                                let tx_b = tx_bind_base.clone();
+                                let can_bind = a.is_up && !a.is_proxy && !a.is_selected;
                                 div()
                                     .flex()
                                     .flex_col()
@@ -897,9 +910,24 @@ impl Render for WireLoomGpuiView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(0x94a3b8))
-                                            .child(a.ip_mtu.clone()),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(0x94a3b8))
+                                                    .child(a.ip_mtu.clone()),
+                                            )
+                                            .when(can_bind, |el| {
+                                                el.child(
+                                                    btn("Bind", SharedString::from(format!("btn-bind-{idx}")))
+                                                        .on_click(move |_, _, _| {
+                                                            let _ = tx_b.send(DaemonCmd::SelectBindAdapter(ip.clone()));
+                                                        }),
+                                                )
+                                            }),
                                     )
                             })),
                     )
@@ -1761,6 +1789,25 @@ async fn ipc_worker_loop(
                                 let _ = upd_tx.send(DaemonUpdate::Banner(format!("Dialed {} peers", rp.triggered_peers)));
                             }
                         }
+                        DaemonCmd::SelectBindAdapter(target) => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::SelectBindAdapter(SelectBindAdapterRequest {
+                                    adapter_id_or_ip: target,
+                                })),
+                            }).await {
+                                if r.ok && let Some(response::Payload::SelectBindAdapter(sb)) = r.payload {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!(
+                                        "Bound {} (MTU {})",
+                                        sb.bound_listen_addr, sb.effective_mtu
+                                    )));
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", true).await {
+                                        let _ = upd_tx.send(snap);
+                                    }
+                                } else if let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Bind failed: {}", err.message)));
+                                }
+                            }
+                        }
                         DaemonCmd::VoiceAction { action, room_id } => {
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
@@ -2016,6 +2063,7 @@ async fn fetch_snapshot(
                 _ => "Other",
             };
             AdapterView {
+                ipv4: a.ipv4_address.clone(),
                 name: if a.is_selected_bind {
                     format!("★ {} [BIND]", a.name)
                 } else {
@@ -2031,6 +2079,7 @@ async fn fetch_snapshot(
                 ),
                 is_selected: a.is_selected_bind,
                 is_proxy: kind_enum == ipc::AdapterKind::ProxyTun,
+                is_up: a.is_up,
             }
         })
         .collect();

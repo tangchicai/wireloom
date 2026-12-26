@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>WireLoom</short>
+  <description>WireLoom private WireGuard and LAN mesh transport (QUIC control/OpLog/ChunkStore on UDP 14900 and low-latency Opus voice / 50Mbps screen-share media on UDP 14901).</description>
+  <port protocol="udp" port="14900"/>
+  <port protocol="udp" port="14901"/>
+</service>

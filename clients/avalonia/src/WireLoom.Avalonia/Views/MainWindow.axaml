@@ -219,9 +219,10 @@
             <DockPanel Margin="0,6,0,0">
               <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,6">
                 <TextBlock Text="WireGuard &amp; Adapter Classifier" FontWeight="SemiBold" />
-                <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
-                  <Button Grid.Column="0" Content="Refresh Adapters" Command="{Binding RefreshAdaptersCommand}" HorizontalAlignment="Stretch" />
-                  <Button Grid.Column="1" Content="Reconnect Peers" Command="{Binding ReconnectPeersCommand}" HorizontalAlignment="Stretch" />
+                <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
+                  <Button Grid.Column="0" Content="Refresh" Command="{Binding RefreshAdaptersCommand}" HorizontalAlignment="Stretch" />
+                  <Button Grid.Column="1" Content="Auto" Command="{Binding SelectBindAdapterCommand}" CommandParameter="" HorizontalAlignment="Stretch" />
+                  <Button Grid.Column="2" Content="Dial" Command="{Binding ReconnectPeersCommand}" HorizontalAlignment="Stretch" />
                 </Grid>
               </StackPanel>
               <ListBox ItemsSource="{Binding Adapters}">
@@ -232,7 +233,13 @@
                         <TextBlock DockPanel.Dock="Right" Text="{Binding KindText}" FontSize="11" Foreground="#93C5FD" />
                         <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                       </DockPanel>
-                      <TextBlock Text="{Binding IpMtuText}" FontSize="11" Foreground="#94A3B8" />
+                      <DockPanel>
+                        <Button DockPanel.Dock="Right" Content="Bind" Padding="6,1" FontSize="11"
+                                IsVisible="{Binding CanBind}"
+                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectBindAdapterCommand}"
+                                CommandParameter="{Binding Ipv4}" />
+                        <TextBlock Text="{Binding IpMtuText}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
+                      </DockPanel>
                     </StackPanel>
                   </DataTemplate>
                 </ListBox.ItemTemplate>

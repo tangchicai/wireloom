@@ -68,6 +68,7 @@ message Request {
     UpdateLocalEndpointsRequest update_local_endpoints = 8;
     ReconnectPeersRequest reconnect_peers = 9;
     SetAdapterOverrideRequest set_adapter_override = 10;
+    SelectBindAdapterRequest select_bind_adapter = 11;
 
     // M2 Chat & OpLog RPCs
     SendMessageRequest send_message = 20;
@@ -103,6 +104,7 @@ message Response {
     UpdateLocalEndpointsResponse update_local_endpoints = 17;
     ReconnectPeersResponse reconnect_peers = 18;
     SetAdapterOverrideResponse set_adapter_override = 19;
+    SelectBindAdapterResponse select_bind_adapter = 20;
 
     // M2 Chat & OpLog Responses
     SendMessageResponse send_message = 30;

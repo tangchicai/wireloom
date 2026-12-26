@@ -1,0 +1,19 @@
+# Maintainer: WireLoom Maintainers <176378669+tangchicai@users.noreply.github.com>
+# Arch Linux firewalld service definition for WireLoom (UDP 14900 control/sync + UDP 14901 media)
+
+pkgname=wireloom-firewalld
+pkgver=0.1.0
+pkgrel=2
+pkgdesc='firewalld service definition for WireLoom (UDP 14900 QUIC + UDP 14901 media)'
+arch=('any')
+url='https://github.com/tangchicai/wireloom'
+license=('MIT' 'Apache-2.0')
+install='wireloom-firewalld.install'
+source=('wireloom.xml')
+sha256sums=('07366b0106299ff2cb1ee6a56e379731151f95f5b06d21e62562e86b6893d47f')
+
+package() {
+  depends=('firewalld')
+  install -Dm644 "${srcdir}/wireloom.xml" \
+    "${pkgdir}/usr/lib/firewalld/services/wireloom.xml"
+}

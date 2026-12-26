@@ -61,6 +61,7 @@ for cmd in makepkg repo-add tar sha256sum; do
 done
 
 KEYRING_DIR="${SCRIPT_DIR}/keyring"
+FIREWALLD_DIR="${SCRIPT_DIR}/firewalld"
 [[ -f "${KEYRING_DIR}/PKGBUILD" && -f "${KEYRING_DIR}/wireloom-trusted" ]] || {
   echo "ERROR: canonical keyring directory missing at ${KEYRING_DIR}" >&2
   exit 1
@@ -182,6 +183,29 @@ PKG_SHA256="$(awk '{print $1}' "${BOOTSTRAP_DIR}/wireloom-keyring-any.pkg.tar.zs
 rm -f "${OUT_DIR}/wireloom-repo.asc"
 
 # ------------------------------------------------------------------------------
+# 1b. Build optional `wireloom-firewalld` (`arch=('any')`) service definition pkg
+# ------------------------------------------------------------------------------
+FIREWALLD_PKG=""
+FIREWALLD_BASENAME=""
+if [[ "${KEYRING_ONLY}" != "1" && -f "${FIREWALLD_DIR}/PKGBUILD" ]]; then
+  FW_WORK="${WORK_ROOT}/build-firewalld"
+  mkdir -p "${FW_WORK}"
+  cp "${FIREWALLD_DIR}/PKGBUILD" \
+     "${FIREWALLD_DIR}/wireloom-firewalld.install" \
+     "${FIREWALLD_DIR}/wireloom.xml" \
+     "${FW_WORK}/"
+  echo "==> Building wireloom-firewalld service package..."
+  run_makepkg "${FW_WORK}" ""
+  shopt -s nullglob
+  FW_PKGS=("${FW_WORK}"/wireloom-firewalld-*-any.pkg.tar.zst)
+  shopt -u nullglob
+  if [[ "${#FW_PKGS[@]}" -eq 1 ]]; then
+    FIREWALLD_PKG="${FW_PKGS[0]}"
+    FIREWALLD_BASENAME="$(basename "${FIREWALLD_PKG}")"
+  fi
+fi
+
+# ------------------------------------------------------------------------------
 # 2. Build (or update keyring inside) each requested microarchitecture tier repo
 # ------------------------------------------------------------------------------
 TARBALL=""
@@ -257,11 +281,17 @@ for tier in "${TIER_LIST[@]}"; do
 
     cp "${PKGS[@]}" "${REPO_DIR}/"
     cp "${KEYRING_PKG}" "${REPO_DIR}/${KEYRING_BASENAME}"
+    if [[ -n "${FIREWALLD_PKG}" ]]; then
+      cp "${FIREWALLD_PKG}" "${REPO_DIR}/${FIREWALLD_BASENAME}"
+    fi
 
     REPO_ADD_ARGS=()
     if [[ -n "${GPG_KEY}" ]]; then
-      echo "==> GPG-signing $(( ${#PKGS[@]} + 1 )) packages for [${REPO_NAME}] with key ${KEY_FPR}..."
-      for pkg in "${REPO_DIR}"/*.pkg.tar.zst; do
+      shopt -s nullglob
+      ALL_TIER_PKGS=("${REPO_DIR}"/*.pkg.tar.zst)
+      shopt -u nullglob
+      echo "==> GPG-signing ${#ALL_TIER_PKGS[@]} packages for [${REPO_NAME}] with key ${KEY_FPR}..."
+      for pkg in "${ALL_TIER_PKGS[@]}"; do
         gpg --batch --yes --detach-sign --local-user "${GPG_KEY}" --output "${pkg}.sig" "${pkg}"
       done
       REPO_ADD_ARGS+=(--sign --key "${GPG_KEY}")
@@ -320,6 +350,9 @@ Server = http://${WG_HOST}/wireloom-v3/\$arch
 # Step 3 (sync & install):
 #   sudo pacman -Syu wireloom-core wireloom-viewer wireloom-ui-iced
 #   # Optional additional desktop heads: wireloom-ui-gtk4 wireloom-ui-gpui wireloom-ui-qt6
+#   # Optional firewalld service (UDP 14900-14901):
+#   #   sudo pacman -S wireloom-firewalld
+#   #   sudo firewall-cmd --permanent --add-service=wireloom && sudo firewall-cmd --reload
 #   systemctl --user enable --now wireloomd.service
 EOF
 

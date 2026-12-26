@@ -48,11 +48,11 @@ WORKDIR /var/lib/wireloom
 ENV WIRELOOM_ROLE=full \
     WIRELOOM_DATA_DIR=/var/lib/wireloom \
     WIRELOOM_SOCKET=/run/wireloom/wireloomd.sock \
-    WIRELOOM_LISTEN_PORT=41900 \
+    WIRELOOM_LISTEN_PORT=14900 \
     RUST_LOG=info
 
 VOLUME ["/var/lib/wireloom"]
-EXPOSE 41900/udp 41901/udp
+EXPOSE 14900/udp 14901/udp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/usr/local/bin/wireloom-cli", "--socket", "/run/wireloom/wireloomd.sock", "status", "--json"]

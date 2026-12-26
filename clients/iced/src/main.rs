@@ -13,8 +13,8 @@ use wireloom_proto::ipc::v1::{
     EditMessageRequest, FetchFileRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
     ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
     ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, Request,
-    ScreenShareActionRequest, SendMessageRequest, VoiceActionRequest, event as ipc_event, request,
-    response,
+    ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest, VoiceActionRequest,
+    event as ipc_event, request, response,
 };
 
 #[derive(Debug, Parser)]
@@ -99,11 +99,13 @@ struct FileView {
 
 #[derive(Clone, Debug)]
 struct AdapterView {
+    ipv4: String,
     name: String,
     kind: String,
     ip_mtu: String,
     is_selected: bool,
     is_proxy: bool,
+    is_up: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +175,7 @@ enum DaemonCmd {
         invite: String,
     },
     ReconnectPeers,
+    SelectBindAdapter(String),
     VoiceAction {
         action: String,
         room_id: String,
@@ -208,6 +211,7 @@ enum Message {
     InviteInputChanged(String),
     JoinCluster,
     ReconnectPeers,
+    SelectBindAdapter(String),
     SelectTab(RightTab),
     UploadPathChanged(String),
     UploadFile,
@@ -498,6 +502,9 @@ impl App {
                 bitrate_mbps: self.share_bitrate_mbps,
                 fps: self.share_fps,
             }),
+            Message::SelectBindAdapter(target) => {
+                self.send_cmd(DaemonCmd::SelectBindAdapter(target));
+            }
             Message::RuntimeEvent(ev) => match ev {
                 IcedEvent::Window(window::Event::Resized(sz)) => self.logical_size = sz,
                 IcedEvent::Window(window::Event::Rescaled(scale)) => self.scale_factor = scale,
@@ -889,6 +896,20 @@ impl App {
                     } else {
                         Color::from_rgb(0.65, 0.72, 0.80)
                     };
+                    let mut bottom_row = row![
+                        text(&a.ip_mtu)
+                            .size(11)
+                            .color(Color::from_rgb(0.58, 0.66, 0.76)),
+                        iced::widget::space::horizontal(),
+                    ]
+                    .spacing(4);
+                    if a.is_up && !a.is_proxy && !a.is_selected {
+                        bottom_row = bottom_row.push(
+                            button(text("Bind").size(11))
+                                .padding([2, 8])
+                                .on_press(Message::SelectBindAdapter(a.ipv4.clone())),
+                        );
+                    }
                     ad_col = ad_col.push(
                         column![
                             row![
@@ -897,9 +918,7 @@ impl App {
                                 text(&a.kind).size(11).color(badge_col),
                             ]
                             .spacing(4),
-                            text(&a.ip_mtu)
-                                .size(11)
-                                .color(Color::from_rgb(0.58, 0.66, 0.76)),
+                            bottom_row,
                         ]
                         .spacing(2),
                     );
@@ -907,10 +926,13 @@ impl App {
                 column![
                     text("WireGuard & Adapter Classifier").size(14),
                     row![
-                        button("Refresh Adapters")
+                        button("Refresh")
                             .width(Fill)
                             .on_press(Message::RefreshAdapters),
-                        button("Reconnect Peers")
+                        button("Auto")
+                            .width(Fill)
+                            .on_press(Message::SelectBindAdapter(String::new())),
+                        button("Dial")
                             .width(Fill)
                             .on_press(Message::ReconnectPeers),
                     ]
@@ -1186,6 +1208,25 @@ fn daemon_worker_stream(
                                     let _ = output.send(DaemonUpdate::Banner(format!("Dialed {} peers", rp.triggered_peers))).await;
                                 }
                             }
+                            DaemonCmd::SelectBindAdapter(target) => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::SelectBindAdapter(SelectBindAdapterRequest {
+                                        adapter_id_or_ip: target,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::SelectBindAdapter(sb)) = r.payload {
+                                        let _ = output.send(DaemonUpdate::Banner(format!(
+                                            "Bound {} (MTU {})",
+                                            sb.bound_listen_addr, sb.effective_mtu
+                                        ))).await;
+                                        if let Some(snap) = fetch_snapshot(&client, &current_channel, "", true).await {
+                                            let _ = output.send(snap).await;
+                                        }
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Bind failed: {}", err.message))).await;
+                                    }
+                                }
+                            }
                             DaemonCmd::VoiceAction { action, room_id } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
@@ -1453,6 +1494,7 @@ async fn fetch_snapshot(
                 _ => "Other",
             };
             AdapterView {
+                ipv4: a.ipv4_address.clone(),
                 name: if a.is_selected_bind {
                     format!("★ {} [BIND]", a.name)
                 } else {
@@ -1468,6 +1510,7 @@ async fn fetch_snapshot(
                 ),
                 is_selected: a.is_selected_bind,
                 is_proxy: kind_enum == ipc::AdapterKind::ProxyTun,
+                is_up: a.is_up,
             }
         })
         .collect();

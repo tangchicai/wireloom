@@ -157,6 +157,18 @@ message SetAdapterOverrideResponse {
   repeated NetworkAdapterInfo adapters = 1;
 }
 
+message SelectBindAdapterRequest {
+  // Adapter id, name, or IPv4 address to bind. Empty string restores automatic WG -> LAN selection.
+  string adapter_id_or_ip = 1;
+}
+
+message SelectBindAdapterResponse {
+  string bound_listen_addr = 1;
+  uint32 effective_mtu = 2;
+  uint64 new_endpoint_seq = 3;
+  repeated NetworkAdapterInfo adapters = 4;
+}
+
 // Events
 message PeerPresenceChanged {
   PeerInfo peer = 1;

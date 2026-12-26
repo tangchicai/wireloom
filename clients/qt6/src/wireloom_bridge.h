@@ -69,6 +69,7 @@ public:
     Q_INVOKABLE void createInvite();
     Q_INVOKABLE void joinCluster(const QString& inviteCode);
     Q_INVOKABLE void reconnectPeers();
+    Q_INVOKABLE void selectBindAdapter(const QString& adapterIdOrIp);
     Q_INVOKABLE void voiceAction(const QString& action);
     Q_INVOKABLE void screenShareAction(const QString& action, int bitrateMbps = 50, int fps = 60);
 

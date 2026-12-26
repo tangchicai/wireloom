@@ -22,7 +22,7 @@ public sealed record MessageRow(string EventIdHex, string ShortId, string Channe
 
 public sealed record FileRow(string FileIdHex, string ShortId, string Filename, string MetaText);
 
-public sealed record AdapterRow(string Name, string KindText, string IpMtuText, bool IsSelected, bool IsProxy);
+public sealed record AdapterRow(string Ipv4, string Name, string KindText, string IpMtuText, bool IsSelected, bool IsProxy, bool CanBind);
 
 public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
 {
@@ -213,7 +213,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     };
                     string name = a.IsSelectedBind ? $"★ {a.Name} [BIND]" : a.Name;
                     string ipMtu = $"{a.Ipv4Address}/{a.PrefixLen} | MTU {a.Mtu} | {(a.IsUp ? "UP" : "DOWN")}";
-                    Adapters.Add(new AdapterRow(name, kind, ipMtu, a.IsSelectedBind, a.Kind == AdapterKind.ProxyTun));
+                    bool isProxy = a.Kind == AdapterKind.ProxyTun;
+                    Adapters.Add(new AdapterRow(a.Ipv4Address, name, kind, ipMtu, a.IsSelectedBind, isProxy, a.IsUp && !isProxy && !a.IsSelectedBind));
                 }
             }
         }
@@ -427,6 +428,28 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         else
         {
             ActionBanner = $"Fetch failed: {resp.Error?.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private async Task SelectBindAdapterAsync(string? target)
+    {
+        if (_client is null) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            SelectBindAdapter = new SelectBindAdapterRequest
+            {
+                AdapterIdOrIp = target?.Trim() ?? string.Empty
+            }
+        });
+        if (resp.Ok && resp.SelectBindAdapter is { } sb)
+        {
+            ActionBanner = $"Bound {sb.BoundListenAddr} (MTU {sb.EffectiveMtu})";
+            await RefreshCoreAsync(refreshAdapters: true);
+        }
+        else
+        {
+            ActionBanner = $"Bind failed: {resp.Error?.Message}";
         }
     }
 

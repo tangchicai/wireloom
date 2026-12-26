@@ -1,0 +1,24 @@
+#!/bin/sh
+
+reload_firewalld() {
+	if [ -x usr/bin/firewall-cmd ] && usr/bin/firewall-cmd --state >/dev/null 2>&1; then
+		usr/bin/firewall-cmd --reload >/dev/null 2>&1 || true
+	fi
+}
+
+post_install() {
+	reload_firewalld
+	echo " >>> Installed firewalld service definition: wireloom (UDP 14900-14901)."
+	echo " >>> Enable on your desired zone (for example, default zone or WireGuard/LAN zone):"
+	echo " >>>   sudo firewall-cmd --permanent --add-service=wireloom && sudo firewall-cmd --reload"
+	echo " >>> Or scope it to a specific zone (e.g. home/trusted/wg):"
+	echo " >>>   sudo firewall-cmd --permanent --zone=trusted --add-service=wireloom && sudo firewall-cmd --reload"
+}
+
+post_upgrade() {
+	reload_firewalld
+}
+
+post_remove() {
+	reload_firewalld
+}

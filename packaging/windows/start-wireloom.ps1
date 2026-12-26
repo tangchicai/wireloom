@@ -5,7 +5,7 @@ param(
     [string]$NodeName = $env:COMPUTERNAME,
     [ValidateSet("full", "light")]
     [string]$Role = "full",
-    [int]$ListenPort = 41900,
+    [int]$ListenPort = 14900,
     [string]$BindIp = ""
 )
 

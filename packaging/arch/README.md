@@ -10,6 +10,7 @@ WireLoom publishes identical split package names across **two isolated GPG-signe
 ## Packages
 
 - `wireloom-keyring` (`arch=('any')`): canonical Arch keyring package (`packaging/arch/keyring/`, modeled on `archlinux-keyring` & `alhp-keyring`). Installs `/usr/share/pacman/keyrings/wireloom.{gpg,-trusted,-revoked}`, runs `pacman-key --populate wireloom` on install/upgrade, and automatically cleans up all WireLoom keys via `pre_remove` if uninstalled.
+- `wireloom-firewalld` (`arch=('any')`): optional `firewalld` service definition (`/usr/lib/firewalld/services/wireloom.xml`) opening WireLoom UDP `14900` (QUIC) and UDP `14901` (low-latency voice/video media). Enable via `sudo firewall-cmd --permanent --add-service=wireloom && sudo firewall-cmd --reload`.
 - `wireloom-core`: `wireloomd` (native PipeWire + Post-Quantum `X25519MLKEM768` TLS 1.3), `wireloom-cli`, `wireloomd.service` (user), `wireloomd-headless@.service` (system `RF=2` full replica), `sysusers.d`, SVG icon, sample env file, and `/usr/share/wireloom/microarch-tier`.
 - `wireloom-viewer`: standalone pure-Wayland `wgpu` 50 Mbps / 60–120 fps screen share viewer (zero X11 linkage) + `.desktop`.
 - `wireloom-ui-iced`: cross-platform pure-Rust thin GUI head (`iced 0.14`, pure Wayland) + `.desktop`.

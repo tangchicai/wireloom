@@ -142,6 +142,11 @@ impl CoreStore {
                 version INTEGER PRIMARY KEY,
                 applied_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS kv_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             "#,
         )?;
 
@@ -699,6 +704,34 @@ impl CoreStore {
                     "DELETE FROM adapter_overrides WHERE adapter_key = ?1",
                     params![key],
                 )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM kv_settings WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        match value {
+            Some(v) if !v.trim().is_empty() => {
+                conn.execute(
+                    "INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?1, ?2)",
+                    params![key, v.trim()],
+                )?;
+            }
+            _ => {
+                conn.execute("DELETE FROM kv_settings WHERE key = ?1", params![key])?;
             }
         }
         Ok(())

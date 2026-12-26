@@ -251,6 +251,12 @@ void WireLoomBridge::reconnectPeers() {
     sendRequest(req);
 }
 
+void WireLoomBridge::selectBindAdapter(const QString& adapterIdOrIp) {
+    Request req;
+    req.mutable_select_bind_adapter()->set_adapter_id_or_ip(adapterIdOrIp.trimmed().toStdString());
+    sendRequest(req);
+}
+
 void WireLoomBridge::voiceAction(const QString& action) {
     Request req;
     auto* va = req.mutable_voice_action();
@@ -419,10 +425,12 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             QVariantMap row;
             QString name = QString::fromStdString(a.name());
             if (a.is_selected_bind()) name = QStringLiteral("★ %1 [BIND]").arg(name);
+            row.insert(QStringLiteral("ipv4"), QString::fromStdString(a.ipv4_address()));
             row.insert(QStringLiteral("name"), name);
             row.insert(QStringLiteral("kind"), kind);
             row.insert(QStringLiteral("isSelected"), a.is_selected_bind());
             row.insert(QStringLiteral("isProxy"), isProxy);
+            row.insert(QStringLiteral("canBind"), a.is_up() && !isProxy && !a.is_selected_bind());
             row.insert(QStringLiteral("ipMtu"),
                 QStringLiteral("%1/%2 | MTU %3 | %4")
                     .arg(QString::fromStdString(a.ipv4_address()))
@@ -432,6 +440,15 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             m_adapters.append(row);
         }
         Q_EMIT adaptersChanged();
+        break;
+    }
+    case Response::kSelectBindAdapter: {
+        const auto& sb = resp.select_bind_adapter();
+        m_actionBanner = QStringLiteral("Bound %1 (MTU %2)")
+            .arg(QString::fromStdString(sb.bound_listen_addr()))
+            .arg(sb.effective_mtu());
+        Q_EMIT stateChanged();
+        refreshAll(m_activeSearchQuery, true);
         break;
     }
     case Response::kInitCluster: {

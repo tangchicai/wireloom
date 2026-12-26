@@ -12,7 +12,7 @@ pkgname=(
   wireloom-ui-qt6
 )
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Private WireGuard-mesh IM, low-latency Opus voice, 50Mbps screen share, and Local-First ChunkStore (x86-64-v2)'
 arch=('x86_64')
 url='https://github.com/tangchicai/wireloom'
@@ -107,6 +107,7 @@ package_wireloom-core() {
   optdepends=(
     'pipewire: native low-latency desktop audio daemon'
     'wireguard-tools: private WireGuard mesh transport'
+    'wireloom-firewalld: firewalld service definition for WireLoom UDP 14900-14901'
     'gstreamer: Wayland PipeWire screen share capture'
     'gst-plugins-base: screen share capture pipeline'
     'gst-plugins-good: PipeWire GStreamer source'

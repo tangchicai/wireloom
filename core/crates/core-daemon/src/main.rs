@@ -32,8 +32,8 @@ struct Args {
     #[arg(long, value_enum, env = "WIRELOOM_ROLE", default_value_t = CliRole::Full)]
     role: CliRole,
 
-    /// UDP/QUIC listen port
-    #[arg(long, env = "WIRELOOM_LISTEN_PORT", default_value_t = 41900)]
+    /// UDP/QUIC listen port (default 14900, below Linux ephemeral range 32768-60999)
+    #[arg(long, env = "WIRELOOM_LISTEN_PORT", default_value_t = 14900)]
     listen_port: u16,
 
     /// Explicit IPv4 address to bind (defaults to WireGuard TUN or Physical LAN)
@@ -52,7 +52,7 @@ struct Args {
     #[arg(long = "proxy-cidr", env = "WIRELOOM_PROXY_CIDRS", value_delimiter = ',')]
     proxy_cidrs: Vec<String>,
 
-    /// Explicit advertised endpoints (repeatable, e.g. 10.240.0.2:41900)
+    /// Explicit advertised endpoints (repeatable, e.g. 10.240.0.2:14900)
     #[arg(long = "advertise", env = "WIRELOOM_ADVERTISE", value_delimiter = ',')]
     advertise_endpoints: Vec<String>,
 }

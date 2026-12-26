@@ -306,6 +306,7 @@ struct PacerQueues {
 }
 
 struct PacerShared {
+    tx_sock: RwLock<StdUdpSocket>,
     queues: Mutex<PacerQueues>,
     wake: Condvar,
     cfg: MediaPacerConfig,
@@ -337,6 +338,7 @@ impl MediaPacer {
         set_udp_dscp_tos(&tx_socket, DSCP_EF_TOS);
 
         let shared = Arc::new(PacerShared {
+            tx_sock: RwLock::new(tx_socket),
             queues: Mutex::new(PacerQueues {
                 p0_voice: VecDeque::with_capacity(config.p0_queue_capacity.min(256)),
                 p1_control: VecDeque::with_capacity(config.p1_queue_capacity.min(256)),
@@ -360,12 +362,20 @@ impl MediaPacer {
         let worker_shared = shared.clone();
         let handle = std::thread::Builder::new()
             .name("wl-media-pacer".into())
-            .spawn(move || pacer_worker_loop(tx_socket, worker_shared))?;
+            .spawn(move || pacer_worker_loop(worker_shared))?;
 
         Ok(Self {
             shared,
             _worker: Arc::new(Mutex::new(Some(handle))),
         })
+    }
+
+    pub fn replace_tx_socket(&self, tx_socket: StdUdpSocket) -> io::Result<()> {
+        tx_socket.set_nonblocking(true)?;
+        set_udp_dscp_tos(&tx_socket, DSCP_EF_TOS);
+        *self.shared.tx_sock.write().expect("pacer tx_sock rwlock") = tx_socket;
+        self.shared.wake.notify_one();
+        Ok(())
     }
 
     /// Enqueues a serialized datagram at the requested priority class.
@@ -444,7 +454,7 @@ impl MediaPacer {
     }
 }
 
-fn pacer_worker_loop(sock: StdUdpSocket, shared: Arc<PacerShared>) {
+fn pacer_worker_loop(shared: Arc<PacerShared>) {
     let mut last_tos = DSCP_EF_TOS;
     let mut last_refill = Instant::now();
     let max_burst = shared.cfg.p2_max_burst_bytes.max(1500) as f64;
@@ -505,6 +515,7 @@ fn pacer_worker_loop(sock: StdUdpSocket, shared: Arc<PacerShared>) {
             continue;
         };
 
+        let sock = shared.tx_sock.read().expect("pacer tx_sock rwlock");
         let target_tos = prio.dscp_tos();
         if target_tos != last_tos {
             set_udp_dscp_tos(&sock, target_tos);
@@ -523,6 +534,7 @@ fn pacer_worker_loop(sock: StdUdpSocket, shared: Arc<PacerShared>) {
             trace!("media udp send_to {} failed: {}", pkt.dest, e);
             break;
         }
+        drop(sock);
 
         match prio {
             MediaPriority::P0Voice => {
@@ -584,8 +596,10 @@ pub struct MediaRxChannels {
 /// Unified UDP media transport shared by M4 Voice (`P0`), Control (`P1`), and M5 Video/FEC (`P2`).
 #[derive(Clone)]
 pub struct MediaTransport {
-    local_addr: SocketAddr,
+    local_addr: Arc<RwLock<SocketAddr>>,
     local_mtu: Arc<AtomicU64>,
+    rx_sock: Arc<RwLock<Arc<TokioUdpSocket>>>,
+    rebind_notify: Arc<Notify>,
     pacer: MediaPacer,
     cipher: Arc<RwLock<Option<MediaCipher>>>,
     shutdown: Arc<AtomicBool>,
@@ -607,7 +621,7 @@ impl MediaTransport {
             Some(MEDIA_SOCKET_BUF_BYTES),
             true,
         )?;
-        let local_addr = std_rx_sock.local_addr()?;
+        let local_addr = Arc::new(RwLock::new(std_rx_sock.local_addr()?));
         let std_tx_sock = std_rx_sock.try_clone()?;
 
         let pacer = MediaPacer::spawn(std_tx_sock, config.pacer)?;
@@ -616,7 +630,10 @@ impl MediaTransport {
         ));
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
-        let tokio_rx_sock = TokioUdpSocket::from_std(std_rx_sock)?;
+        let rebind_notify = Arc::new(Notify::new());
+        let rx_sock = Arc::new(RwLock::new(Arc::new(TokioUdpSocket::from_std(
+            std_rx_sock,
+        )?)));
 
         let (voice_tx, voice_rx) = mpsc::channel(256);
         let (control_tx, control_rx) = mpsc::channel(256);
@@ -626,16 +643,20 @@ impl MediaTransport {
         let rx_cipher = cipher.clone();
         let rx_shutdown = shutdown.clone();
         let rx_notify = shutdown_notify.clone();
+        let rx_rebind = rebind_notify.clone();
+        let rx_sock_loop = rx_sock.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             loop {
                 if rx_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
+                let sock = rx_sock_loop.read().expect("rx_sock rwlock").clone();
                 let (n, src) = tokio::select! {
                     biased;
                     _ = rx_notify.notified() => break,
-                    res = tokio_rx_sock.recv_from(&mut buf) => match res {
+                    _ = rx_rebind.notified() => continue,
+                    res = sock.recv_from(&mut buf) => match res {
                         Ok(pair) => pair,
                         Err(e) => {
                             debug!("media udp recv error: {e}");
@@ -690,6 +711,8 @@ impl MediaTransport {
             Self {
                 local_addr,
                 local_mtu: Arc::new(AtomicU64::new(config.local_mtu as u64)),
+                rx_sock,
+                rebind_notify,
                 pacer,
                 cipher,
                 shutdown,
@@ -704,8 +727,32 @@ impl MediaTransport {
         ))
     }
 
+    /// Rebinds the unified UDP media socket onto a new interface/IP without restarting audio/video engines.
+    pub fn rebind(&self, config: MediaTransportConfig) -> Result<SocketAddr, MediaTransportError> {
+        let std_rx_sock = bind_udp_socket_with_options(
+            config.bind_ip,
+            config.bind_port,
+            config.bind_interface_index,
+            config.bind_interface_name.as_deref(),
+            config.set_dont_fragment,
+            Some(DSCP_EF_TOS),
+            Some(MEDIA_SOCKET_BUF_BYTES),
+            true,
+        )?;
+        let new_addr = std_rx_sock.local_addr()?;
+        let std_tx_sock = std_rx_sock.try_clone()?;
+        let new_rx_sock = Arc::new(TokioUdpSocket::from_std(std_rx_sock)?);
+
+        self.pacer.replace_tx_socket(std_tx_sock)?;
+        *self.rx_sock.write().expect("rx_sock rwlock") = new_rx_sock;
+        *self.local_addr.write().expect("local_addr rwlock") = new_addr;
+        self.set_local_mtu(config.local_mtu);
+        self.rebind_notify.notify_waiters();
+        Ok(new_addr)
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        *self.local_addr.read().expect("local_addr rwlock")
     }
 
     pub fn local_mtu(&self) -> u32 {
