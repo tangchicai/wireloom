@@ -18,12 +18,12 @@ use ime_input::{
 use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
 use wireloom_proto::ipc::v1::{
-    self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteMessageRequest,
-    EditMessageRequest, FetchFileRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
-    ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
-    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, Request,
-    ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest, VoiceActionRequest,
-    event as ipc_event, request, response,
+    self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
+    DeleteMessageRequest, EditMessageRequest, FetchFileRequest, GetStatusRequest,
+    InitClusterRequest, JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest,
+    ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole, PutFileRequest,
+    ReconnectPeersRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
+    SendMessageRequest, VoiceActionRequest, event as ipc_event, request, response,
 };
 
 #[derive(Debug, Parser)]
@@ -65,9 +65,11 @@ struct MessageView {
     short_id: String,
     channel_id: String,
     sender: String,
+    timestamp: String,
     body: String,
     tag: String,
     is_deleted: bool,
+    is_self: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +102,10 @@ enum DaemonCmd {
     },
     CreateChannel {
         channel_id: String,
+    },
+    DeleteChannel {
+        channel_id: String,
+        move_messages_to_general: bool,
     },
     SendMessage {
         channel_id: String,
@@ -183,6 +189,7 @@ struct WireLoomGpuiView {
     adapters: Vec<AdapterView>,
     right_tab: RightTab,
     editing_target: Option<(Vec<u8>, String)>,
+    confirm_delete_channel: bool,
     voice_active: bool,
     voice_muted: bool,
     screen_sharing: bool,
@@ -356,6 +363,7 @@ impl WireLoomGpuiView {
             adapters: Vec::new(),
             right_tab: RightTab::Files,
             editing_target: None,
+            confirm_delete_channel: false,
             voice_active: false,
             voice_muted: false,
             screen_sharing: false,
@@ -972,8 +980,77 @@ impl Render for WireLoomGpuiView {
                             .text_size(px(13.0))
                             .child(format!("#{cur_ch} — Local-First OpLog Chat")),
                     )
-                    .child(div().w(px(230.0)).child(self.search_input.clone())),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(cur_ch != "general", |el| {
+                                el.child(btn("Del #ch", "btn-prompt-del-ch").on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        v.confirm_delete_channel = true;
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(div().w(px(210.0)).child(self.search_input.clone())),
+                    ),
             )
+            .when(self.confirm_delete_channel && cur_ch != "general", |el| {
+                let del_ch1 = cur_ch.clone();
+                let del_ch2 = cur_ch.clone();
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(0xfbbf24))
+                                .child(format!("Delete #{cur_ch}?")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(4.0))
+                                .child(btn("Keep -> #general", "btn-del-ch-keep").on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.confirm_delete_channel = false;
+                                        v.active_channel = "general".into();
+                                        v.editing_target = None;
+                                        let _ = v.cmd_tx.send(DaemonCmd::DeleteChannel {
+                                            channel_id: del_ch1.clone(),
+                                            move_messages_to_general: true,
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(btn("Delete Messages", "btn-del-ch-purge").on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.confirm_delete_channel = false;
+                                        v.active_channel = "general".into();
+                                        v.editing_target = None;
+                                        let _ = v.cmd_tx.send(DaemonCmd::DeleteChannel {
+                                            channel_id: del_ch2.clone(),
+                                            move_messages_to_general: false,
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(btn("Cancel", "btn-del-ch-cancel").on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        v.confirm_delete_channel = false;
+                                        cx.notify();
+                                    },
+                                ))),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("chat-scroll")
@@ -993,6 +1070,7 @@ impl Render for WireLoomGpuiView {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .items_center()
                                     .gap(px(8.0))
                                     .child(
                                         div()
@@ -1003,11 +1081,17 @@ impl Render for WireLoomGpuiView {
                                     .child(
                                         div()
                                             .text_size(px(11.0))
+                                            .text_color(rgb(0x64748b))
+                                            .child(m.timestamp.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
                                             .text_color(rgb(0xfbbf24))
                                             .child(m.tag.clone()),
                                     ),
                             );
-                        if !m.is_deleted {
+                        if m.is_self && !m.is_deleted {
                             let eid = m.event_id.clone();
                             let short = m.short_id.clone();
                             let body_str = m.body.clone();
@@ -1165,6 +1249,7 @@ impl Render for WireLoomGpuiView {
                                             move |v, _, _, cx| {
                                                 v.active_channel = cid.clone();
                                                 v.editing_target = None;
+                                                v.confirm_delete_channel = false;
                                                 let _ = v.cmd_tx.send(DaemonCmd::Refresh {
                                                     channel_id: cid.clone(),
                                                     search_query: v
@@ -1658,6 +1743,29 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
+                        DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
+                            current_channel = "general".into();
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
+                                    channel_id: channel_id.clone(),
+                                    move_messages_to_general,
+                                })),
+                            }).await {
+                                if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
+                                    let note = if move_messages_to_general {
+                                        format!("Deleted #{channel_id} ({} msgs moved -> #general)", dc.affected_messages)
+                                    } else {
+                                        format!("Deleted #{channel_id} ({} msgs purged)", dc.affected_messages)
+                                    };
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(note));
+                                } else if let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
+                                    let _ = upd_tx.send(snap);
+                                }
+                            }
+                        }
                         DaemonCmd::SendMessage { channel_id, body } => {
                             let _ = client.request(Request {
                                 payload: Some(request::Payload::SendMessage(SendMessageRequest {
@@ -1704,6 +1812,29 @@ async fn ipc_worker_loop(
                                     let _ = upd_tx.send(DaemonUpdate::Banner(format!("Upload failed: {}", err.message)));
                                 }
                                 if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
+                                    let _ = upd_tx.send(snap);
+                                }
+                            }
+                        }
+                        DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
+                            current_channel = "general".into();
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
+                                    channel_id: channel_id.clone(),
+                                    move_messages_to_general,
+                                })),
+                            }).await {
+                                if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
+                                    let note = if move_messages_to_general {
+                                        format!("Deleted #{channel_id} ({} msgs moved -> #general)", dc.affected_messages)
+                                    } else {
+                                        format!("Deleted #{channel_id} ({} msgs purged)", dc.affected_messages)
+                                    };
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(note));
+                                } else if let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
                                     let _ = upd_tx.send(snap);
                                 }
                             }
@@ -2114,9 +2245,11 @@ fn to_msg_view(m: &ipc::ChatMessage) -> MessageView {
         short_id,
         channel_id: m.channel_id.clone(),
         sender: m.sender_name.clone(),
+        timestamp: m.display_time.clone(),
         body,
         tag,
         is_deleted: m.is_deleted,
+        is_self: m.is_self,
     }
 }
 

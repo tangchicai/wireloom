@@ -4,8 +4,8 @@ use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 use wireloom_crypto::{NodeId, now_unix_ms, verify_oplog_entry};
 use wireloom_proto::wire::v1::{
-    OpCreateChannel, OpDeleteMessage, OpEditMessage, OpKind, OpLogWireEntry, OpPayload,
-    OpRegisterFileManifest, OpSendMessage, op_payload,
+    OpCreateChannel, OpDeleteChannel, OpDeleteMessage, OpEditMessage, OpKind, OpLogWireEntry,
+    OpPayload, OpRegisterFileManifest, OpSendMessage, op_payload,
 };
 
 use crate::fts::{build_fts_match_query, tokenize_for_fts};
@@ -72,6 +72,38 @@ impl CoreStore {
         Ok((entry, ch))
     }
 
+    pub fn append_delete_channel(
+        &self,
+        channel_id: &str,
+        move_messages_to_general: bool,
+    ) -> Result<(OpLogWireEntry, u32), StoreError> {
+        let ch_id = channel_id.trim();
+        if ch_id.is_empty() {
+            return Err(StoreError::InvalidData("channel_id cannot be empty".into()));
+        }
+        if ch_id == "general" {
+            return Err(StoreError::InvalidData(
+                "cannot delete default #general channel".into(),
+            ));
+        }
+        let affected: u32 = {
+            let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+                params![ch_id],
+                |r| r.get::<_, i64>(0),
+            )? as u32
+        };
+        let payload = OpPayload {
+            body: Some(op_payload::Body::DeleteChannel(OpDeleteChannel {
+                channel_id: ch_id.to_string(),
+                move_messages_to_general,
+            })),
+        };
+        let entry = self.append_local_op(OpKind::DeleteChannel, &payload)?;
+        Ok((entry, affected))
+    }
+
     pub fn append_send_message(
         &self,
         channel_id: &str,
@@ -104,6 +136,7 @@ impl CoreStore {
         target_event_id: [u8; 32],
         new_body_text: &str,
     ) -> Result<(OpLogWireEntry, Option<StoredMessage>), StoreError> {
+        self.verify_message_owner(&target_event_id)?;
         let payload = OpPayload {
             body: Some(op_payload::Body::EditMessage(OpEditMessage {
                 target_event_id: target_event_id.to_vec(),
@@ -119,12 +152,34 @@ impl CoreStore {
         &self,
         target_event_id: [u8; 32],
     ) -> Result<OpLogWireEntry, StoreError> {
+        self.verify_message_owner(&target_event_id)?;
         let payload = OpPayload {
             body: Some(op_payload::Body::DeleteMessage(OpDeleteMessage {
                 target_event_id: target_event_id.to_vec(),
             })),
         };
         self.append_local_op(OpKind::DeleteMessage, &payload)
+    }
+
+    fn verify_message_owner(&self, target_event_id: &[u8; 32]) -> Result<(), StoreError> {
+        let local = self.load_local_state()?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let sender_raw: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT sender_node_id FROM message_bases WHERE event_id = ?1",
+                params![target_event_id.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(sender_raw) = sender_raw else {
+            return Err(StoreError::InvalidData("target message not found".into()));
+        };
+        if sender_raw.as_slice() != local.identity.node_id().as_bytes() {
+            return Err(StoreError::InvalidData(
+                "permission denied: you can only edit or delete your own messages".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn append_register_file_manifest(
@@ -529,6 +584,9 @@ fn insert_and_project_entry(
         Some(op_payload::Body::CreateChannel(ch)) => {
             project_channel_lww(tx, entry, &ch)?;
         }
+        Some(op_payload::Body::DeleteChannel(dc)) => {
+            project_delete_channel(tx, entry, &dc)?;
+        }
         Some(op_payload::Body::SendMessage(msg)) => {
             // Ensure channel row exists even if CreateChannel has not arrived yet
             tx.execute(
@@ -689,6 +747,26 @@ fn project_channel_lww(
     entry: &OpLogWireEntry,
     ch: &OpCreateChannel,
 ) -> Result<(), StoreError> {
+    let entry_key = (
+        entry.hlc_physical_ms,
+        entry.hlc_logical,
+        entry.event_id.as_slice(),
+    );
+
+    // If a newer DeleteChannel exists for this channel_id, ignore stale CreateChannel replay.
+    let del_row: Option<(i64, i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT deleted_hlc_phys, deleted_hlc_log, deleted_event_id FROM channel_deletions WHERE channel_id = ?1",
+            params![ch.channel_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((dp, dl, deid)) = del_row
+        && entry_key <= (dp as u64, dl as u32, deid.as_slice())
+    {
+        return Ok(());
+    }
+
     let existing: Option<(i64, i64, Vec<u8>)> = tx
         .query_row(
             "SELECT lww_hlc_phys, lww_hlc_log, lww_event_id FROM channels WHERE channel_id = ?1",
@@ -699,13 +777,7 @@ fn project_channel_lww(
 
     let should_replace = match existing {
         None => true,
-        Some((p, l, eid)) => {
-            (
-                entry.hlc_physical_ms,
-                entry.hlc_logical,
-                entry.event_id.as_slice(),
-            ) > (p as u64, l as u32, eid.as_slice())
-        }
+        Some((p, l, eid)) => entry_key > (p as u64, l as u32, eid.as_slice()),
     };
 
     if should_replace {
@@ -723,6 +795,94 @@ fn project_channel_lww(
                 entry.hlc_logical as i64,
                 entry.event_id.as_slice(),
             ],
+        )?;
+    }
+    Ok(())
+}
+
+fn project_delete_channel(
+    tx: &Connection,
+    entry: &OpLogWireEntry,
+    dc: &OpDeleteChannel,
+) -> Result<(), StoreError> {
+    let ch_id = dc.channel_id.trim();
+    if ch_id.is_empty() || ch_id == "general" {
+        return Ok(());
+    }
+    let entry_key = (
+        entry.hlc_physical_ms,
+        entry.hlc_logical,
+        entry.event_id.as_slice(),
+    );
+
+    // Record latest deletion watermark
+    let prev_del: Option<(i64, i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT deleted_hlc_phys, deleted_hlc_log, deleted_event_id FROM channel_deletions WHERE channel_id = ?1",
+            params![ch_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let update_del = match prev_del {
+        None => true,
+        Some((p, l, eid)) => entry_key > (p as u64, l as u32, eid.as_slice()),
+    };
+    if update_del {
+        tx.execute(
+            "INSERT OR REPLACE INTO channel_deletions (channel_id, deleted_hlc_phys, deleted_hlc_log, deleted_event_id) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                ch_id,
+                entry.hlc_physical_ms as i64,
+                entry.hlc_logical as i64,
+                entry.event_id.as_slice(),
+            ],
+        )?;
+    }
+
+    // Only delete channel row if no newer CreateChannel recreated it
+    let ch_row: Option<(i64, i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT lww_hlc_phys, lww_hlc_log, lww_event_id FROM channels WHERE channel_id = ?1",
+            params![ch_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((cp, cl, ceid)) = ch_row
+        && entry_key >= (cp as u64, cl as u32, ceid.as_slice())
+    {
+        tx.execute("DELETE FROM channels WHERE channel_id = ?1", params![ch_id])?;
+    }
+
+    if dc.move_messages_to_general {
+        tx.execute(
+            "UPDATE message_bases SET channel_id = 'general' WHERE channel_id = ?1",
+            params![ch_id],
+        )?;
+        tx.execute(
+            "UPDATE messages SET channel_id = 'general' WHERE channel_id = ?1",
+            params![ch_id],
+        )?;
+        tx.execute(
+            "UPDATE messages_fts SET channel_id = 'general' WHERE channel_id = ?1",
+            params![ch_id],
+        )?;
+        tx.execute(
+            "UPDATE file_manifests SET channel_id = 'general' WHERE channel_id = ?1",
+            params![ch_id],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM messages_fts WHERE channel_id = ?1",
+            params![ch_id],
+        )?;
+        tx.execute(
+            "DELETE FROM message_mutations WHERE target_event_id IN (SELECT event_id FROM message_bases WHERE channel_id = ?1)",
+            params![ch_id],
+        )?;
+        tx.execute("DELETE FROM messages WHERE channel_id = ?1", params![ch_id])?;
+        tx.execute(
+            "DELETE FROM message_bases WHERE channel_id = ?1",
+            params![ch_id],
         )?;
     }
     Ok(())
@@ -772,23 +932,30 @@ fn reproject_message(tx: &Connection, target_event_id: &[u8; 32]) -> Result<bool
         return Ok(false);
     };
 
-    // Check Tombstone-Wins (kind = 2)
+    // Check Tombstone-Wins (kind = 2) — strictly authored by original message sender!
     let is_deleted: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM message_mutations WHERE target_event_id = ?1 AND kind = 2)",
-        params![target_event_id.as_slice()],
+        r#"
+        SELECT EXISTS(
+            SELECT 1 FROM message_mutations m
+            JOIN oplog o ON o.event_id = m.mutation_event_id
+            WHERE m.target_event_id = ?1 AND m.kind = 2 AND o.origin_node_id = ?2
+        )
+        "#,
+        params![target_event_id.as_slice(), sender_node_id.as_slice()],
         |r| r.get(0),
     )?;
 
-    // Pick highest LWW edit (kind = 1) by (hlc_physical_ms, hlc_logical, mutation_event_id)
+    // Pick highest LWW edit (kind = 1) authored strictly by the original message sender.
     let latest_edit: Option<String> = tx
         .query_row(
             r#"
-            SELECT new_body_text FROM message_mutations
-            WHERE target_event_id = ?1 AND kind = 1
-            ORDER BY hlc_physical_ms DESC, hlc_logical DESC, mutation_event_id DESC
+            SELECT m.new_body_text FROM message_mutations m
+            JOIN oplog o ON o.event_id = m.mutation_event_id
+            WHERE m.target_event_id = ?1 AND m.kind = 1 AND o.origin_node_id = ?2
+            ORDER BY m.hlc_physical_ms DESC, m.hlc_logical DESC, m.mutation_event_id DESC
             LIMIT 1
             "#,
-            params![target_event_id.as_slice()],
+            params![target_event_id.as_slice(), sender_node_id.as_slice()],
             |r| r.get(0),
         )
         .optional()?;

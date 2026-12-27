@@ -19,6 +19,8 @@ message ChatMessage {
   bool synced = 9;
   bytes attachment_file_id = 10;
   bool is_edited = 11;
+  bool is_self = 12;
+  string display_time = 13;
 }
 
 message CreateChannelRequest {
@@ -29,6 +31,16 @@ message CreateChannelRequest {
 
 message CreateChannelResponse {
   ChannelInfo channel = 1;
+}
+
+message DeleteChannelRequest {
+  string channel_id = 1;
+  bool move_messages_to_general = 2; // true = move messages to #general; false = delete messages
+}
+
+message DeleteChannelResponse {
+  bool deleted = 1;
+  uint32 affected_messages = 2;
 }
 
 message ListChannelsRequest {}

@@ -147,6 +147,13 @@ impl CoreStore {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS channel_deletions (
+                channel_id TEXT PRIMARY KEY,
+                deleted_hlc_phys INTEGER NOT NULL,
+                deleted_hlc_log INTEGER NOT NULL,
+                deleted_event_id BLOB NOT NULL
+            );
             "#,
         )?;
 
@@ -854,8 +861,8 @@ mod tests {
         let (op_b1, _) = store_b
             .append_send_message("general", "B 离线发送的并行消息", None)
             .unwrap();
-        // Node B deletes A's second message (even if Tombstone arrives before SendMessage on C!)
-        let op_b_del = store_b.append_delete_message(msg_a2.event_id).unwrap();
+        // Node A deletes its own second message (still fed out-of-order BEFORE SendMessage on C!)
+        let op_a2_del = store_a.append_delete_message(msg_a2.event_id).unwrap();
         // Node A also edits msg_a1 concurrently
         let (op_a1_edit, _) = store_a
             .append_edit_message(msg_a1.event_id, "A 修订后的第一条消息")
@@ -864,7 +871,7 @@ mod tests {
         // Feed ops to C in DELIBERATELY REVERSED / OUT-OF-ORDER sequence:
         // Delete arrives BEFORE Edit and SendMessage!
         let reversed = vec![
-            op_b_del.clone(),
+            op_a2_del.clone(),
             op_a2_edit.clone(),
             op_a1_edit.clone(),
             op_b1.clone(),
@@ -882,11 +889,36 @@ mod tests {
         let (delta_for_b, _) = store_a.oplog_delta_for_clock(&clock_b, 100).unwrap();
         store_b.apply_remote_oplog_batch(&delta_for_b).unwrap();
 
-        let msgs_a = store_a.list_messages("general", 100, "").unwrap();
+        // Security gate: Node B must NEVER be allowed to edit or delete Node A's message!
+        assert!(store_b.append_edit_message(msg_a1.event_id, "forged").is_err());
+        assert!(store_b.append_delete_message(msg_a1.event_id).is_err());
+
+        // Channel deletion: protect #general, test keep->#general and purge modes
+        assert!(store_a.append_delete_channel("general", true).is_err());
+        store_a.append_create_channel("temp-keep", "temp-keep", "").unwrap();
+        store_a.append_send_message("temp-keep", "保留到默认频道的消息", None).unwrap();
+        let (_, moved) = store_a.append_delete_channel("temp-keep", true).unwrap();
+        assert_eq!(moved, 1);
+        assert!(store_a.list_channels().unwrap().iter().all(|c| c.channel_id != "temp-keep"));
+        assert!(store_a.list_messages("general", 100, "").unwrap().iter().any(|m| m.body_text == "保留到默认频道的消息"));
+
+        store_a.append_create_channel("temp-purge", "temp-purge", "").unwrap();
+        store_a.append_send_message("temp-purge", "将被彻底清空的消息", None).unwrap();
+        let (_, purged) = store_a.append_delete_channel("temp-purge", false).unwrap();
+        assert_eq!(purged, 1);
+        assert!(store_a.list_messages("general", 100, "").unwrap().iter().all(|m| m.body_text != "将被彻底清空的消息"));
+
+        // Re-sync A -> B and B -> C not needed for original msg assertions; check base 3 messages on B & C
         let msgs_b = store_b.list_messages("general", 100, "").unwrap();
         let msgs_c = store_c.list_messages("general", 100, "").unwrap();
+        let msgs_a_base: Vec<StoredMessage> = store_a
+            .list_messages("general", 100, "")
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.body_text != "保留到默认频道的消息")
+            .collect();
 
-        assert_eq!(msgs_a.len(), 3);
+        assert_eq!(msgs_a_base.len(), 3);
         assert_eq!(msgs_b.len(), 3);
         assert_eq!(msgs_c.len(), 3);
 
@@ -896,7 +928,7 @@ mod tests {
                 .map(|m| (m.event_id, m.body_text.clone(), m.is_deleted, m.is_edited))
                 .collect()
         };
-        assert_eq!(snap(&msgs_a), snap(&msgs_b));
+        assert_eq!(snap(&msgs_a_base), snap(&msgs_b));
         assert_eq!(snap(&msgs_b), snap(&msgs_c));
 
         // Tombstone-Wins: msg_a2 is deleted on all 3 nodes despite edits & reversed arrival order

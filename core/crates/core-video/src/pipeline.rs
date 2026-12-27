@@ -126,9 +126,18 @@ pub fn probe_video_capabilities() -> VideoCapabilities {
 }
 
 fn command_exists(bin: &str) -> bool {
-    Command::new(bin)
-        .arg("--version")
-        .stdout(Stdio::null())
+    let mut cmd = Command::new(bin);
+    if bin == "ffmpeg" {
+        cmd.arg("-version");
+    } else {
+        cmd.arg("--version");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
@@ -452,6 +461,7 @@ pub struct NativeCaptureHandle {
     pub width: u16,
     pub height: u16,
     pub zero_copy_active: bool,
+    pub source_label: String,
     pub rx: mpsc::Receiver<EncodedAccessUnit>,
     stop: Arc<AtomicBool>,
     child: Arc<std::sync::Mutex<Option<Child>>>,
@@ -716,6 +726,7 @@ pub async fn try_start_wayland_portal_capture(
         width,
         height,
         zero_copy_active: zero_copy,
+        source_label: format!("Wayland Portal {width}x{height} ({encoder_name})"),
         rx,
         stop,
         child: child_arc,
@@ -733,15 +744,18 @@ pub async fn try_start_wayland_portal_capture(
     Err("built without wayland-portal feature (headless mode)".into())
 }
 
-/// Windows DXGI Desktop Duplication (`ddagrab`) + hardware encode (`h264_nvenc`/`amf`/`qsv`/`mf`).
+/// Windows Full Primary Desktop capture via DXGI Desktop Duplication (`ddagrab`) with
+/// automatic `gdigrab` fallback + hardware encode (`h264_nvenc`/`amf`/`qsv`/`mf`/`libx264`).
 #[cfg(windows)]
 pub async fn try_start_wayland_portal_capture(
     target_bitrate_mbps: u32,
     target_fps: u32,
     caps: &VideoCapabilities,
 ) -> Result<NativeCaptureHandle, String> {
+    use std::os::windows::process::CommandExt;
+
     if !caps.has_ffmpeg {
-        return Err("ffmpeg not available for Windows DXGI capture".into());
+        return Err("ffmpeg not found in PATH for Windows Desktop capture".into());
     }
     let encoder = caps
         .ffmpeg_hw_encoder
@@ -756,20 +770,52 @@ pub async fn try_start_wayland_portal_capture(
     let bitrate = format!("{}M", target_bitrate_mbps.clamp(2, 100));
     let fps = target_fps.clamp(15, 120);
     let gop = (fps * 2).to_string();
+    let out_w: u16 = 1920;
+    let out_h: u16 = 1080;
+
+    let has_ddagrab = Command::new("ffmpeg")
+        .args(["-hide_banner", "-filters"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("ddagrab"))
+        .unwrap_or(false);
 
     let mut args = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
-        "-filter_complex".into(),
-        format!("ddagrab=framerate={fps},hwdownload,format=bgra,format=nv12"),
+    ];
+    let capture_kind = if has_ddagrab {
+        args.extend([
+            "-filter_complex".into(),
+            format!(
+                "ddagrab=framerate={fps}:output_idx=0,hwdownload,format=bgra,scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,format=nv12"
+            ),
+        ]);
+        "Win Desktop #0 DXGI"
+    } else {
+        args.extend([
+            "-f".into(),
+            "gdigrab".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-i".into(),
+            "desktop".into(),
+            "-vf".into(),
+            format!(
+                "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,format=nv12"
+            ),
+        ]);
+        "Win Full Desktop GDI"
+    };
+    args.extend([
         "-c:v".into(),
         encoder.clone(),
         "-b:v".into(),
         bitrate,
         "-g".into(),
         gop,
-    ];
+    ]);
     if encoder == "libx264" {
         args.extend([
             "-preset".into(),
@@ -777,6 +823,8 @@ pub async fn try_start_wayland_portal_capture(
             "-tune".into(),
             "zerolatency".into(),
         ]);
+    } else if encoder.contains("nvenc") {
+        args.extend(["-preset".into(), "p1".into(), "-tune".into(), "ull".into()]);
     }
     args.extend([
         "-f".into(),
@@ -790,11 +838,12 @@ pub async fn try_start_wayland_portal_capture(
 
     let mut child = Command::new("ffmpeg")
         .args(&args)
+        .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("failed to spawn Windows DXGI ffmpeg capture: {e}"))?;
+        .map_err(|e| format!("failed to spawn Windows Desktop ffmpeg capture: {e}"))?;
     let mut stdout = child
         .stdout
         .take()
@@ -819,8 +868,8 @@ pub async fn try_start_wayland_portal_capture(
                         for (au_bytes, is_keyframe) in splitter.push_bytes(&io_buf[..n]) {
                             let _ = tx.try_send(EncodedAccessUnit {
                                 codec,
-                                width: 1920,
-                                height: 1080,
+                                width: out_w,
+                                height: out_h,
                                 is_keyframe,
                                 zero_copy_src: zero_copy,
                                 pts_us,
@@ -836,9 +885,10 @@ pub async fn try_start_wayland_portal_capture(
 
     Ok(NativeCaptureHandle {
         codec,
-        width: 1920,
-        height: 1080,
+        width: out_w,
+        height: out_h,
         zero_copy_active: zero_copy,
+        source_label: format!("{capture_kind} {out_w}x{out_h} ({encoder})"),
         rx,
         stop,
         child: child_arc,
@@ -911,9 +961,9 @@ impl VideoDecoderSession {
             "-fflags".into(),
             "nobuffer".into(),
             "-probesize".into(),
-            "32".into(),
+            "32768".into(),
             "-analyzeduration".into(),
-            "0".into(),
+            "100000".into(),
         ];
         if let Some(hw) = &caps.ffmpeg_hw_decoder {
             args.extend(["-hwaccel".into(), hw.clone()]);
@@ -932,12 +982,18 @@ impl VideoDecoderSession {
             "pipe:1".into(),
         ]);
 
-        let Ok(mut child) = Command::new("ffmpeg")
+        let mut dec_cmd = Command::new("ffmpeg");
+        dec_cmd
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            dec_cmd.creation_flags(0x0800_0000);
+        }
+        let Ok(mut child) = dec_cmd.spawn()
         else {
             warn!("failed to spawn ffmpeg low-latency decoder for {fmt}");
             return;

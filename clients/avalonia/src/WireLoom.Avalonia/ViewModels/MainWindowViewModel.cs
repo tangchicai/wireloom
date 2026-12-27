@@ -15,9 +15,9 @@ public sealed record ChannelRow(string Id, string Name, bool IsActive)
 
 public sealed record PeerRow(string Fingerprint, string Name, string StateText, string RoleText, string MetricsText, string EndpointsText, bool IsOnline);
 
-public sealed record MessageRow(string EventIdHex, string ShortId, string ChannelId, string Sender, string Body, string TagText, string TimestampText, bool IsDeleted)
+public sealed record MessageRow(string EventIdHex, string ShortId, string ChannelId, string Sender, string Body, string TagText, string TimestampText, bool IsDeleted, bool IsSelf)
 {
-    public bool CanMutate => !IsDeleted;
+    public bool CanMutate => IsSelf && !IsDeleted;
 }
 
 public sealed record FileRow(string FileIdHex, string ShortId, string Filename, string MetaText);
@@ -40,6 +40,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _composerText = string.Empty;
     [ObservableProperty] private string _editingEventIdHex = string.Empty;
     [ObservableProperty] private string _editingBanner = string.Empty;
+    [ObservableProperty] private bool _confirmDeleteChannel;
     [ObservableProperty] private string _uploadPathInput = string.Empty;
     [ObservableProperty] private string _inviteInput = string.Empty;
     [ObservableProperty] private string _lastInviteOutput = string.Empty;
@@ -52,6 +53,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private uint _shareFps = 60;
 
     public bool IsEditing => !string.IsNullOrEmpty(EditingEventIdHex);
+    public bool CanDeleteChannel => !string.Equals(ActiveChannel, "general", StringComparison.OrdinalIgnoreCase);
+    public string DeleteChannelPrompt => $"Delete #{ActiveChannel}?";
     public string ActiveChannelTitle => $"#{ActiveChannel} — Local-First OpLog Chat";
     public string SubmitButtonLabel => IsEditing ? "Save" : "Send";
     public string VoiceJoinLabel => VoiceActive ? "● Leave Voice" : "Join Voice";
@@ -231,7 +234,55 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         ActiveChannel = channelId;
         EditingEventIdHex = string.Empty;
         EditingBanner = string.Empty;
+        ConfirmDeleteChannel = false;
+        OnPropertyChanged(nameof(CanDeleteChannel));
+        OnPropertyChanged(nameof(DeleteChannelPrompt));
         await RefreshCoreAsync(refreshAdapters: false);
+    }
+
+    [RelayCommand]
+    private void PromptDeleteChannel()
+    {
+        if (CanDeleteChannel) ConfirmDeleteChannel = true;
+    }
+
+    [RelayCommand]
+    private void CancelDeleteChannel()
+    {
+        ConfirmDeleteChannel = false;
+    }
+
+    [RelayCommand]
+    private async Task ConfirmDeleteChannelAsync(string? mode)
+    {
+        ConfirmDeleteChannel = false;
+        if (_client is null || !CanDeleteChannel) return;
+        bool moveToGeneral = string.Equals(mode, "keep", StringComparison.OrdinalIgnoreCase);
+        string targetCh = ActiveChannel;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            DeleteChannel = new DeleteChannelRequest
+            {
+                ChannelId = targetCh,
+                MoveMessagesToGeneral = moveToGeneral
+            }
+        });
+        if (resp.Ok && resp.DeleteChannel is { } dc)
+        {
+            ActiveChannel = "general";
+            EditingEventIdHex = string.Empty;
+            EditingBanner = string.Empty;
+            OnPropertyChanged(nameof(CanDeleteChannel));
+            OnPropertyChanged(nameof(DeleteChannelPrompt));
+            ActionBanner = moveToGeneral
+                ? $"Deleted #{targetCh} ({dc.AffectedMessages} msgs moved -> #general)"
+                : $"Deleted #{targetCh} ({dc.AffectedMessages} msgs purged)";
+            await RefreshCoreAsync(refreshAdapters: false);
+        }
+        else
+        {
+            ActionBanner = $"Delete channel failed: {resp.Error?.Message}";
+        }
     }
 
     [RelayCommand]
@@ -249,6 +300,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         {
             ActiveChannel = clean;
             NewChannelInput = string.Empty;
+            ConfirmDeleteChannel = false;
+            OnPropertyChanged(nameof(CanDeleteChannel));
+            OnPropertyChanged(nameof(DeleteChannelPrompt));
             ActionBanner = $"Channel #{clean} ready";
             await RefreshCoreAsync(refreshAdapters: false);
         }
@@ -724,8 +778,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             string fshort = fhex.Length >= 8 ? fhex[..8] : fhex;
             tag = string.IsNullOrEmpty(tag) ? $"[file:{fshort}]" : $"{tag} [file:{fshort}]";
         }
-        string ts = DateTimeOffset.FromUnixTimeMilliseconds((long)m.HlcPhysicalMs).ToLocalTime().ToString("HH:mm:ss");
-        return new MessageRow(hex, shortId, m.ChannelId, m.SenderName, body, tag, ts, m.IsDeleted);
+        string ts = !string.IsNullOrEmpty(m.DisplayTime)
+            ? m.DisplayTime
+            : DateTimeOffset.FromUnixTimeMilliseconds((long)m.HlcPhysicalMs).ToLocalTime().ToString("MM-dd HH:mm:ss");
+        return new MessageRow(hex, shortId, m.ChannelId, m.SenderName, body, tag, ts, m.IsDeleted, m.IsSelf);
     }
 
     public async ValueTask DisposeAsync()

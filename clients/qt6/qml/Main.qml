@@ -184,13 +184,40 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Label { text: "#" + wireloom.activeChannel + " — Local-First OpLog Chat"; color: "#f1f5f9"; font.bold: true }
                         Item { Layout.fillWidth: true }
+                        Button {
+                            visible: wireloom.activeChannel !== "general"
+                            text: "Del #ch"
+                            onClicked: deleteChannelBar.visible = true
+                        }
                         TextField {
                             id: searchField
-                            Layout.preferredWidth: 210
+                            Layout.preferredWidth: 190
                             placeholderText: "CJK FTS5 搜索..."
                             onAccepted: wireloom.refreshAll(text, false)
                         }
                         Button { text: "Search"; onClicked: wireloom.refreshAll(searchField.text, false) }
+                    }
+
+                    RowLayout {
+                        id: deleteChannelBar
+                        Layout.fillWidth: true
+                        visible: false
+                        Label { text: "Delete #" + wireloom.activeChannel + "?"; color: "#fbbf24"; font.pixelSize: 12; Layout.fillWidth: true }
+                        Button {
+                            text: "Keep -> #general"
+                            onClicked: {
+                                deleteChannelBar.visible = false
+                                wireloom.deleteChannel(wireloom.activeChannel, true)
+                            }
+                        }
+                        Button {
+                            text: "Delete Messages"
+                            onClicked: {
+                                deleteChannelBar.visible = false
+                                wireloom.deleteChannel(wireloom.activeChannel, false)
+                            }
+                        }
+                        Button { text: "Cancel"; onClicked: deleteChannelBar.visible = false }
                     }
 
                     ListView {
@@ -206,10 +233,11 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 spacing: 8
                                 Label { text: modelData.sender; color: "#60a5fa"; font.bold: true }
+                                Label { text: modelData.timestamp; color: "#64748b"; font.pixelSize: 11 }
                                 Label { text: modelData.tag; color: "#fbbf24"; font.pixelSize: 11 }
                                 Item { Layout.fillWidth: true }
                                 Button {
-                                    visible: !modelData.isDeleted
+                                    visible: modelData.canMutate
                                     text: "Edit"
                                     font.pixelSize: 10
                                     onClicked: {
@@ -219,7 +247,7 @@ ApplicationWindow {
                                     }
                                 }
                                 Button {
-                                    visible: !modelData.isDeleted
+                                    visible: modelData.canMutate
                                     text: "Del"
                                     font.pixelSize: 10
                                     onClicked: wireloom.deleteMessage(modelData.eventIdHex)

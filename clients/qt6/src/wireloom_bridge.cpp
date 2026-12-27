@@ -167,6 +167,19 @@ void WireLoomBridge::createChannel(const QString& rawName) {
     sendRequest(req);
 }
 
+void WireLoomBridge::deleteChannel(const QString& channelId, bool moveMessagesToGeneral) {
+    const QString clean = channelId.trimmed();
+    if (clean.isEmpty() || clean == QStringLiteral("general")) return;
+
+    m_activeChannel = QStringLiteral("general");
+    Q_EMIT channelsChanged();
+    Request req;
+    auto* dc = req.mutable_delete_channel();
+    dc->set_channel_id(clean.toStdString());
+    dc->set_move_messages_to_general(moveMessagesToGeneral);
+    sendRequest(req);
+}
+
 void WireLoomBridge::sendMessage(const QString& text) {
     const QString trimmed = text.trimmed();
     if (trimmed.isEmpty()) return;
@@ -451,6 +464,13 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         refreshAll(m_activeSearchQuery, true);
         break;
     }
+    case Response::kDeleteChannel: {
+        const auto& dc = resp.delete_channel();
+        m_actionBanner = QStringLiteral("Channel deleted (%1 msgs affected)").arg(dc.affected_messages());
+        Q_EMIT stateChanged();
+        refreshAll(m_activeSearchQuery, false);
+        break;
+    }
     case Response::kInitCluster: {
         m_lastInvite = QString::fromStdString(resp.init_cluster().invite_code());
         m_actionBanner = QStringLiteral("Cluster initialized: %1").arg(QString::fromStdString(resp.init_cluster().cluster_id_hex()));
@@ -576,8 +596,10 @@ QVariantMap WireLoomBridge::messageToVariant(const ChatMessage& m) const {
     row.insert(QStringLiteral("eventIdHex"), hex);
     row.insert(QStringLiteral("shortId"), hex.left(12));
     row.insert(QStringLiteral("sender"), QString::fromStdString(m.sender_name()));
+    row.insert(QStringLiteral("timestamp"), QString::fromStdString(m.display_time()));
     row.insert(QStringLiteral("body"), m.is_deleted() ? QStringLiteral("<deleted>") : QString::fromStdString(m.body_text()));
     row.insert(QStringLiteral("isDeleted"), m.is_deleted());
+    row.insert(QStringLiteral("canMutate"), m.is_self() && !m.is_deleted());
     QString tag;
     if (m.is_deleted()) tag = QStringLiteral("[tombstone]");
     else if (m.is_edited()) tag = QStringLiteral("(edited)");

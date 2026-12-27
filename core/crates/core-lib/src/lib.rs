@@ -484,11 +484,12 @@ impl WireLoomCore {
                         }
                     }
                     MeshEvent::OpLogSynced { message_ids, .. } => {
+                        let local_id = core.local_node_id();
                         for mid in message_ids {
                             if let Ok(Some(msg)) = core.store.get_message(&mid) {
                                 core.emit_event(event::Payload::ChatMessageReceived(
                                     ipc::ChatMessageReceived {
-                                        message: Some(message_to_proto(&msg, true)),
+                                        message: Some(message_to_proto(&msg, true, local_id)),
                                     },
                                 ));
                             }
@@ -1096,6 +1097,24 @@ impl WireLoomCore {
         Ok(ipc::ListChannelsResponse { channels })
     }
 
+    pub async fn delete_channel(
+        &self,
+        req: ipc::DeleteChannelRequest,
+    ) -> Result<ipc::DeleteChannelResponse, CoreError> {
+        let (entry, affected) = self
+            .store
+            .append_delete_channel(&req.channel_id, req.move_messages_to_general)?;
+        self.mesh.broadcast_oplog_entries(vec![entry], None).await;
+        Ok(ipc::DeleteChannelResponse {
+            deleted: true,
+            affected_messages: affected,
+        })
+    }
+
+    fn local_node_id(&self) -> Option<NodeId> {
+        self.store.load_local_state().ok().map(|s| s.identity.node_id())
+    }
+
     pub async fn send_message(
         &self,
         req: ipc::SendMessageRequest,
@@ -1107,7 +1126,7 @@ impl WireLoomCore {
         let synced = !self.mesh.live_peer_snapshots().await.is_empty();
         self.mesh.broadcast_oplog_entries(vec![entry], None).await;
 
-        let proto = message_to_proto(&msg, synced);
+        let proto = message_to_proto(&msg, synced, self.local_node_id());
         self.emit_event(event::Payload::ChatMessageReceived(
             ipc::ChatMessageReceived {
                 message: Some(proto.clone()),
@@ -1127,7 +1146,8 @@ impl WireLoomCore {
         let synced = !self.mesh.live_peer_snapshots().await.is_empty();
         self.mesh.broadcast_oplog_entries(vec![entry], None).await;
 
-        let proto = msg_opt.map(|m| message_to_proto(&m, synced));
+        let local_id = self.local_node_id();
+        let proto = msg_opt.map(|m| message_to_proto(&m, synced, local_id));
         if let Some(p) = &proto {
             self.emit_event(event::Payload::ChatMessageReceived(
                 ipc::ChatMessageReceived {
@@ -1147,10 +1167,11 @@ impl WireLoomCore {
         let synced = !self.mesh.live_peer_snapshots().await.is_empty();
         self.mesh.broadcast_oplog_entries(vec![entry], None).await;
 
+        let local_id = self.local_node_id();
         if let Ok(Some(msg)) = self.store.get_message(&target) {
             self.emit_event(event::Payload::ChatMessageReceived(
                 ipc::ChatMessageReceived {
-                    message: Some(message_to_proto(&msg, synced)),
+                    message: Some(message_to_proto(&msg, synced, local_id)),
                 },
             ));
         }
@@ -1161,11 +1182,12 @@ impl WireLoomCore {
         &self,
         req: ipc::ListMessagesRequest,
     ) -> Result<ipc::ListMessagesResponse, CoreError> {
+        let local_id = self.local_node_id();
         let msgs = self
             .store
             .list_messages(&req.channel_id, req.limit, &req.search_query)?
             .iter()
-            .map(|m| message_to_proto(m, true))
+            .map(|m| message_to_proto(m, true, local_id))
             .collect();
         Ok(ipc::ListMessagesResponse { messages: msgs })
     }
@@ -1484,13 +1506,19 @@ impl WireLoomCore {
             }
         };
 
+        let codec_info = if status.sharing && !status.source_label.is_empty() {
+            format!("{} [{}]", status.codec.as_str(), status.source_label)
+        } else {
+            status.codec.as_str().to_string()
+        };
+
         Ok(ipc::ScreenShareActionResponse {
             active: status.sharing || status.watching,
             negotiated_mtu: status.negotiated_mtu,
             sharing: status.sharing,
             watching: status.watching,
             frame_shm_path: status.frame_shm_path.to_string_lossy().into_owned(),
-            codec: status.codec.as_str().to_string(),
+            codec: codec_info,
             zero_copy_active: status.zero_copy_active,
         })
     }
@@ -1555,6 +1583,10 @@ impl WireLoomCore {
             request::Payload::ListChannels(_) => {
                 self.list_channels().map(response::Payload::ListChannels)
             }
+            request::Payload::DeleteChannel(r) => self
+                .delete_channel(r)
+                .await
+                .map(response::Payload::DeleteChannel),
             request::Payload::SendMessage(r) => self
                 .send_message(r)
                 .await
@@ -1700,7 +1732,11 @@ fn channel_to_proto(ch: &StoredChannel) -> ipc::ChannelInfo {
     }
 }
 
-fn message_to_proto(msg: &StoredMessage, synced: bool) -> ipc::ChatMessage {
+fn message_to_proto(
+    msg: &StoredMessage,
+    synced: bool,
+    local_node_id: Option<NodeId>,
+) -> ipc::ChatMessage {
     ipc::ChatMessage {
         event_id: msg.event_id.to_vec(),
         channel_id: msg.channel_id.clone(),
@@ -1716,7 +1752,72 @@ fn message_to_proto(msg: &StoredMessage, synced: bool) -> ipc::ChatMessage {
             .map(|id| id.to_vec())
             .unwrap_or_default(),
         is_edited: msg.is_edited,
+        is_self: local_node_id.is_some_and(|id| id == msg.sender_node_id),
+        display_time: format_local_timestamp_ms(msg.hlc_physical_ms),
     }
+}
+
+fn format_local_timestamp_ms(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let secs = (ms / 1000) as i64;
+    #[cfg(unix)]
+    {
+        let t = secs as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        // SAFETY: `localtime_r` is thread-safe and writes into our stack `tm`.
+        let ptr = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
+        if !ptr.is_null() {
+            let tm = unsafe { tm.assume_init() };
+            return format!(
+                "{:02}-{:02} {:02}:{:02}:{:02}",
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct CrtTm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+        }
+        unsafe extern "C" {
+            fn _localtime64_s(tm: *mut CrtTm, time: *const i64) -> i32;
+        }
+        let mut tm = std::mem::MaybeUninit::<CrtTm>::zeroed();
+        // SAFETY: `_localtime64_s` is thread-safe UCRT function writing into stack `tm`.
+        if unsafe { _localtime64_s(tm.as_mut_ptr(), &secs) } == 0 {
+            let tm = unsafe { tm.assume_init() };
+            return format!(
+                "{:02}-{:02} {:02}:{:02}:{:02}",
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            );
+        }
+    }
+    let day_secs = secs.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        day_secs / 3600,
+        (day_secs % 3600) / 60,
+        day_secs % 60
+    )
 }
 
 fn file_status_to_proto(st: &FileStatusSummary) -> ipc::FileManifestInfo {

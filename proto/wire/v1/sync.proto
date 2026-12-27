@@ -8,6 +8,7 @@ enum OpKind {
   OP_KIND_EDIT_MESSAGE = 3;
   OP_KIND_DELETE_MESSAGE = 4;
   OP_KIND_REGISTER_FILE_MANIFEST = 5;
+  OP_KIND_DELETE_CHANNEL = 6;
 }
 
 message VectorClockEntry {
@@ -43,7 +44,13 @@ message OpPayload {
     OpEditMessage edit_message = 3;
     OpDeleteMessage delete_message = 4;
     OpRegisterFileManifest register_file_manifest = 5;
+    OpDeleteChannel delete_channel = 6;
   }
+}
+
+message OpDeleteChannel {
+  string channel_id = 1;
+  bool move_messages_to_general = 2;
 }
 
 message OpCreateChannel {

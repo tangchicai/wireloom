@@ -95,6 +95,7 @@ pub struct VideoStatus {
     pub target_bitrate_mbps: u32,
     pub target_fps: u32,
     pub codec: VideoCodec,
+    pub source_label: String,
     pub zero_copy_active: bool,
     pub frame_shm_path: PathBuf,
     pub active_viewers: usize,
@@ -158,6 +159,7 @@ struct ActiveShareConfig {
     target_fps: u32,
     mtu_override: Option<u32>,
     codec: VideoCodec,
+    source_label: String,
     width: u16,
     height: u16,
     zero_copy_active: bool,
@@ -255,6 +257,7 @@ impl VideoEngine {
                 target_fps: 60,
                 mtu_override: None,
                 codec: VideoCodec::WireLoomTest,
+                source_label: "Test Pattern".into(),
                 width: 1280,
                 height: 720,
                 zero_copy_active: false,
@@ -316,6 +319,7 @@ impl VideoEngine {
             target_bitrate_mbps: cfg.target_bitrate_mbps,
             target_fps: cfg.target_fps,
             codec: cfg.codec,
+            source_label: cfg.source_label.clone(),
             zero_copy_active: cfg.zero_copy_active,
             frame_shm_path: self.shared.config.frame_shm_path.clone(),
             active_viewers,
@@ -352,6 +356,7 @@ impl VideoEngine {
         };
 
         let mut codec = VideoCodec::WireLoomTest;
+        let mut source_label = "Test Pattern (synthetic)".to_string();
         let mut width = params.width.max(320);
         let mut height = params.height.max(180);
         let mut zero_copy = false;
@@ -363,6 +368,7 @@ impl VideoEngine {
                         .await
                         .map_err(VideoError::Capture)?;
                 codec = handle.codec;
+                source_label = handle.source_label.clone();
                 width = handle.width;
                 height = handle.height;
                 zero_copy = handle.zero_copy_active;
@@ -372,12 +378,14 @@ impl VideoEngine {
                 match try_start_wayland_portal_capture(mbps, fps, &self.shared.caps).await {
                     Ok(handle) => {
                         codec = handle.codec;
+                        source_label = handle.source_label.clone();
                         width = handle.width;
                         height = handle.height;
                         zero_copy = handle.zero_copy_active;
                         *self.shared.native_capture.lock().expect("cap lock") = Some(handle);
                     }
                     Err(reason) => {
+                        source_label = format!("Test Pattern (fallback: {reason})");
                         info!(
                             "native portal capture unavailable ({reason}); using built-in {mbps}Mbps@{fps}fps WireLoomTest stream"
                         );
@@ -394,6 +402,7 @@ impl VideoEngine {
             cfg.target_fps = fps;
             cfg.mtu_override = mtu_override;
             cfg.codec = codec;
+            cfg.source_label = source_label;
             cfg.width = width;
             cfg.height = height;
             cfg.zero_copy_active = zero_copy;

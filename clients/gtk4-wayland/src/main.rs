@@ -19,12 +19,12 @@ mod wayland_app {
     use tokio::sync::mpsc as tokio_mpsc;
     use wireloom_daemon::{IpcClient, default_socket_path};
     use wireloom_proto::ipc::v1::{
-        self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteMessageRequest,
-        EditMessageRequest, FetchFileRequest, GetStatusRequest, InitClusterRequest,
-        JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest, ListFilesRequest,
-        ListMessagesRequest, ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest,
-        Request, ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest,
-        VoiceActionRequest, event as ipc_event, request, response,
+        self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
+        DeleteMessageRequest, EditMessageRequest, FetchFileRequest, GetStatusRequest,
+        InitClusterRequest, JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest,
+        ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole, PutFileRequest,
+        ReconnectPeersRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
+        SendMessageRequest, VoiceActionRequest, event as ipc_event, request, response,
     };
 
     type EditTarget = Rc<RefCell<Option<(Vec<u8>, String)>>>;
@@ -49,6 +49,10 @@ mod wayland_app {
         },
         CreateChannel {
             channel_id: String,
+        },
+        DeleteChannel {
+            channel_id: String,
+            move_messages_to_general: bool,
         },
         SendMessage {
             channel_id: String,
@@ -272,15 +276,32 @@ mod wayland_app {
         let chat_title = gtk4::Label::new(Some("#general — Local-First OpLog Chat"));
         chat_title.set_halign(gtk4::Align::Start);
         chat_title.set_hexpand(true);
+        let del_ch_btn = gtk4::Button::with_label("Del #ch");
+        del_ch_btn.set_visible(false);
         let search_entry = gtk4::Entry::builder()
             .placeholder_text("CJK FTS5 搜索...")
-            .width_chars(22)
+            .width_chars(20)
             .build();
         let search_btn = gtk4::Button::with_label("Search");
         search_row.append(&chat_title);
+        search_row.append(&del_ch_btn);
         search_row.append(&search_entry);
         search_row.append(&search_btn);
         center_box.append(&search_row);
+
+        let del_ch_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let del_ch_lbl = gtk4::Label::new(Some("Delete channel?"));
+        del_ch_lbl.set_halign(gtk4::Align::Start);
+        del_ch_lbl.set_hexpand(true);
+        let del_ch_keep_btn = gtk4::Button::with_label("Keep -> #general");
+        let del_ch_purge_btn = gtk4::Button::with_label("Delete Messages");
+        let del_ch_cancel_btn = gtk4::Button::with_label("Cancel");
+        del_ch_bar.append(&del_ch_lbl);
+        del_ch_bar.append(&del_ch_keep_btn);
+        del_ch_bar.append(&del_ch_purge_btn);
+        del_ch_bar.append(&del_ch_cancel_btn);
+        del_ch_bar.set_visible(false);
+        center_box.append(&del_ch_bar);
 
         let msg_list = gtk4::ListBox::new();
         msg_list.set_selection_mode(gtk4::SelectionMode::None);
@@ -727,12 +748,73 @@ mod wayland_app {
         let cmd_for_ui = cmd_tx.clone();
         let ch_for_ui = active_channel.clone();
         let search_for_ui = search_entry.clone();
+        {
+            let ch = active_channel.clone();
+            let bar = del_ch_bar.clone();
+            let lbl = del_ch_lbl.clone();
+            del_ch_btn.connect_clicked(move |_| {
+                let c = ch.borrow().clone();
+                if c != "general" {
+                    lbl.set_text(&format!("Delete #{c}?"));
+                    bar.set_visible(true);
+                }
+            });
+        }
+        {
+            let bar = del_ch_bar.clone();
+            del_ch_cancel_btn.connect_clicked(move |_| {
+                bar.set_visible(false);
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let ch = active_channel.clone();
+            let bar = del_ch_bar.clone();
+            let btn = del_ch_btn.clone();
+            let ct = chat_title.clone();
+            del_ch_keep_btn.connect_clicked(move |_| {
+                let c = ch.borrow().clone();
+                bar.set_visible(false);
+                if c != "general" {
+                    *ch.borrow_mut() = "general".into();
+                    ct.set_text("#general — Local-First OpLog Chat");
+                    btn.set_visible(false);
+                    let _ = tx.send(DaemonCmd::DeleteChannel {
+                        channel_id: c,
+                        move_messages_to_general: true,
+                    });
+                }
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let ch = active_channel.clone();
+            let bar = del_ch_bar.clone();
+            let btn = del_ch_btn.clone();
+            let ct = chat_title.clone();
+            del_ch_purge_btn.connect_clicked(move |_| {
+                let c = ch.borrow().clone();
+                bar.set_visible(false);
+                if c != "general" {
+                    *ch.borrow_mut() = "general".into();
+                    ct.set_text("#general — Local-First OpLog Chat");
+                    btn.set_visible(false);
+                    let _ = tx.send(DaemonCmd::DeleteChannel {
+                        channel_id: c,
+                        move_messages_to_general: false,
+                    });
+                }
+            });
+        }
+
         let edit_tgt_ui = editing_target.clone();
         let edit_bar_ui = edit_bar.clone();
         let edit_lbl_ui = edit_label.clone();
         let send_btn_ui = send_btn.clone();
         let comp_ui = composer_entry.clone();
         let chat_title_ui = chat_title.clone();
+        let del_ch_btn_ui = del_ch_btn.clone();
+        let del_ch_bar_ui = del_ch_bar.clone();
 
         glib::timeout_add_local(Duration::from_millis(50), move || {
             let rx = rx_cell.borrow();
@@ -768,9 +850,13 @@ mod wayland_app {
                             let ch_ref = ch_for_ui.clone();
                             let se = search_for_ui.clone();
                             let ct = chat_title_ui.clone();
+                            let dbtn = del_ch_btn_ui.clone();
+                            let dbar = del_ch_bar_ui.clone();
                             b.connect_clicked(move |_| {
                                 *ch_ref.borrow_mut() = cid.clone();
                                 ct.set_text(&format!("#{cid} — Local-First OpLog Chat"));
+                                dbtn.set_visible(cid != "general");
+                                dbar.set_visible(false);
                                 let _ = tx.send(DaemonCmd::Refresh {
                                     channel_id: cid.clone(),
                                     search_query: se.text().to_string(),
@@ -779,6 +865,7 @@ mod wayland_app {
                             });
                             ch_list.append(&b);
                         }
+                        del_ch_btn_ui.set_visible(cur_ch != "general");
 
                         clear_listbox(&peer_list);
                         for p in peers {
@@ -976,12 +1063,17 @@ mod wayland_app {
         } else {
             ""
         };
-        let hdr = gtk4::Label::new(Some(&format!("{}{tag}", m.sender_name)));
+        let ts = if m.display_time.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", m.display_time)
+        };
+        let hdr = gtk4::Label::new(Some(&format!("{}{ts}{tag}", m.sender_name)));
         hdr.set_halign(gtk4::Align::Start);
         hdr.set_hexpand(true);
         top.append(&hdr);
 
-        if !m.is_deleted {
+        if m.is_self && !m.is_deleted {
             let edit_btn = gtk4::Button::with_label("Edit");
             let del_btn = gtk4::Button::with_label("Del");
             let eid = m.event_id.clone();
@@ -1092,6 +1184,29 @@ mod wayland_app {
                                     }
                                 }
                             }
+                            DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
+                                current_channel = "general".into();
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
+                                        channel_id: channel_id.clone(),
+                                        move_messages_to_general,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
+                                        let note = if move_messages_to_general {
+                                            format!("Deleted #{channel_id} ({} msgs moved -> #general)", dc.affected_messages)
+                                        } else {
+                                            format!("Deleted #{channel_id} ({} msgs purged)", dc.affected_messages)
+                                        };
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(note));
+                                    } else if let Some(err) = r.error {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
+                                        let _ = upd_tx.send(snap);
+                                    }
+                                }
+                            }
                             DaemonCmd::SendMessage { channel_id, body } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::SendMessage(SendMessageRequest {
@@ -1147,6 +1262,29 @@ mod wayland_app {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(format!("Upload failed: {}", err.message)));
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
+                                        let _ = upd_tx.send(snap);
+                                    }
+                                }
+                            }
+                            DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
+                                current_channel = "general".into();
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
+                                        channel_id: channel_id.clone(),
+                                        move_messages_to_general,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
+                                        let note = if move_messages_to_general {
+                                            format!("Deleted #{channel_id} ({} msgs moved -> #general)", dc.affected_messages)
+                                        } else {
+                                            format!("Deleted #{channel_id} ({} msgs purged)", dc.affected_messages)
+                                        };
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(note));
+                                    } else if let Some(err) = r.error {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
                                         let _ = upd_tx.send(snap);
                                     }
                                 }

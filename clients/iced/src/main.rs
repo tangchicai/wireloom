@@ -9,12 +9,12 @@ use iced::{
 use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
 use wireloom_proto::ipc::v1::{
-    self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteMessageRequest,
-    EditMessageRequest, FetchFileRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
-    ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
-    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, Request,
-    ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest, VoiceActionRequest,
-    event as ipc_event, request, response,
+    self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
+    DeleteMessageRequest, EditMessageRequest, FetchFileRequest, GetStatusRequest,
+    InitClusterRequest, JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest,
+    ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole, PutFileRequest,
+    ReconnectPeersRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
+    SendMessageRequest, VoiceActionRequest, event as ipc_event, request, response,
 };
 
 #[derive(Debug, Parser)]
@@ -82,9 +82,11 @@ struct MessageView {
     short_id: String,
     channel_id: String,
     sender: String,
+    timestamp: String,
     body: String,
     tag: String,
     is_deleted: bool,
+    is_self: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +152,10 @@ enum DaemonCmd {
     CreateChannel {
         channel_id: String,
     },
+    DeleteChannel {
+        channel_id: String,
+        move_messages_to_general: bool,
+    },
     SendMessage {
         channel_id: String,
         body: String,
@@ -195,6 +201,11 @@ enum Message {
     SelectChannel(String),
     NewChannelChanged(String),
     CreateChannel,
+    PromptDeleteChannel,
+    CancelDeleteChannel,
+    ConfirmDeleteChannel {
+        move_messages_to_general: bool,
+    },
     SearchChanged(String),
     SearchSubmit,
     ComposerChanged(String),
@@ -246,6 +257,7 @@ struct App {
     search_query: String,
     composer_text: String,
     editing_target: Option<(Vec<u8>, String)>,
+    confirm_delete_channel: bool,
     upload_path_input: String,
     chunk_progress: String,
     invite_input: String,
@@ -286,6 +298,7 @@ impl App {
             search_query: String::new(),
             composer_text: String::new(),
             editing_target: None,
+            confirm_delete_channel: false,
             upload_path_input: String::new(),
             chunk_progress: String::new(),
             invite_input: String::new(),
@@ -408,6 +421,7 @@ impl App {
             Message::SelectChannel(ch) => {
                 self.active_channel = ch;
                 self.editing_target = None;
+                self.confirm_delete_channel = false;
                 self.refresh_now(false);
             }
             Message::NewChannelChanged(s) => self.new_channel_input = s,
@@ -416,8 +430,29 @@ impl App {
                 if !raw.is_empty() {
                     let id = raw.to_ascii_lowercase().replace(' ', "-");
                     self.active_channel = id.clone();
+                    self.confirm_delete_channel = false;
                     self.new_channel_input.clear();
                     self.send_cmd(DaemonCmd::CreateChannel { channel_id: id });
+                }
+            }
+            Message::PromptDeleteChannel => {
+                if self.active_channel != "general" {
+                    self.confirm_delete_channel = true;
+                }
+            }
+            Message::CancelDeleteChannel => self.confirm_delete_channel = false,
+            Message::ConfirmDeleteChannel {
+                move_messages_to_general,
+            } => {
+                let ch = self.active_channel.clone();
+                self.confirm_delete_channel = false;
+                if ch != "general" {
+                    self.active_channel = "general".into();
+                    self.editing_target = None;
+                    self.send_cmd(DaemonCmd::DeleteChannel {
+                        channel_id: ch,
+                        move_messages_to_general,
+                    });
                 }
             }
             Message::SearchChanged(q) => self.search_query = q,
@@ -656,13 +691,16 @@ impl App {
                 text(&m.sender)
                     .size(13)
                     .color(Color::from_rgb(0.38, 0.65, 0.98)),
+                text(&m.timestamp)
+                    .size(11)
+                    .color(Color::from_rgb(0.45, 0.52, 0.63)),
                 text(&m.tag)
                     .size(11)
                     .color(Color::from_rgb(0.98, 0.75, 0.14)),
                 iced::widget::space::horizontal(),
             ]
             .spacing(6);
-            if !m.is_deleted {
+            if m.is_self && !m.is_deleted {
                 header = header
                     .push(button(text("Edit").size(10)).on_press(Message::StartEdit {
                         event_id: m.event_id.clone(),
@@ -677,20 +715,49 @@ impl App {
             msg_list = msg_list.push(column![header, text(&m.body).size(14)].spacing(2));
         }
 
-        let mut center_col = column![
-            row![
-                text(format!("#{} — Local-First OpLog Chat", self.active_channel)).size(14),
-                iced::widget::space::horizontal(),
+        let mut ch_hdr = row![
+            text(format!("#{} — Local-First OpLog Chat", self.active_channel)).size(14),
+            iced::widget::space::horizontal(),
+        ]
+        .spacing(6);
+        if self.active_channel != "general" {
+            ch_hdr = ch_hdr.push(
+                button(text("Del #ch").size(11)).on_press(Message::PromptDeleteChannel),
+            );
+        }
+        ch_hdr = ch_hdr
+            .push(
                 text_input("CJK FTS5 搜索...", &self.search_query)
                     .on_input(Message::SearchChanged)
                     .on_submit(Message::SearchSubmit)
-                    .width(Length::Fixed(210.0)),
-                button("Search").on_press(Message::SearchSubmit),
-            ]
-            .spacing(6),
-            scrollable(msg_list).height(Fill),
-        ]
-        .spacing(8);
+                    .width(Length::Fixed(190.0)),
+            )
+            .push(button("Search").on_press(Message::SearchSubmit));
+
+        let mut center_col = column![ch_hdr].spacing(8);
+        if self.confirm_delete_channel && self.active_channel != "general" {
+            center_col = center_col.push(
+                row![
+                    text(format!("Delete #{}?", self.active_channel))
+                        .size(12)
+                        .color(Color::from_rgb(0.98, 0.75, 0.14)),
+                    iced::widget::space::horizontal(),
+                    button(text("Keep -> #general").size(11)).on_press(
+                        Message::ConfirmDeleteChannel {
+                            move_messages_to_general: true,
+                        },
+                    ),
+                    button(text("Delete Messages").size(11)).on_press(
+                        Message::ConfirmDeleteChannel {
+                            move_messages_to_general: false,
+                        },
+                    ),
+                    button(text("Cancel").size(11)).on_press(Message::CancelDeleteChannel),
+                ]
+                .spacing(6),
+            );
+        }
+        center_col = center_col.push(scrollable(msg_list).height(Fill));
 
         if let Some((_, short_id)) = &self.editing_target {
             center_col = center_col.push(
@@ -1058,6 +1125,29 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
+                            DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
+                                current_channel = "general".into();
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
+                                        channel_id: channel_id.clone(),
+                                        move_messages_to_general,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
+                                        let note = if move_messages_to_general {
+                                            format!("Deleted #{channel_id} ({} msgs moved -> #general)", dc.affected_messages)
+                                        } else {
+                                            format!("Deleted #{channel_id} ({} msgs purged)", dc.affected_messages)
+                                        };
+                                        let _ = output.send(DaemonUpdate::Banner(note)).await;
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
                             DaemonCmd::SendMessage { channel_id, body } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::SendMessage(SendMessageRequest {
@@ -1114,6 +1204,29 @@ fn daemon_worker_stream(
                                         let _ = output.send(DaemonUpdate::Banner(format!("Upload failed: {}", err.message))).await;
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
+                            DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
+                                current_channel = "general".into();
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
+                                        channel_id: channel_id.clone(),
+                                        move_messages_to_general,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
+                                        let note = if move_messages_to_general {
+                                            format!("Deleted #{channel_id} ({} msgs moved -> #general)", dc.affected_messages)
+                                        } else {
+                                            format!("Deleted #{channel_id} ({} msgs purged)", dc.affected_messages)
+                                        };
+                                        let _ = output.send(DaemonUpdate::Banner(note)).await;
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
                                         let _ = output.send(snap).await;
                                     }
                                 }
@@ -1554,9 +1667,11 @@ fn to_msg_view(m: &ipc::ChatMessage) -> MessageView {
         short_id,
         channel_id: m.channel_id.clone(),
         sender: m.sender_name.clone(),
+        timestamp: m.display_time.clone(),
         body,
         tag,
         is_deleted: m.is_deleted,
+        is_self: m.is_self,
     }
 }
 

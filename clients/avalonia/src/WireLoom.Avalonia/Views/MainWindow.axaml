@@ -101,13 +101,24 @@
       <!-- Center: Chat + FTS5 Search + Edit/Delete + Composer -->
       <Border Grid.Column="1" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
         <DockPanel>
-          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-            <TextBlock DockPanel.Dock="Left" Text="{Binding ActiveChannelTitle}" FontWeight="SemiBold" VerticalAlignment="Center" />
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
-              <TextBox Width="210" Text="{Binding SearchQuery}" PlaceholderText="CJK FTS5 搜索..." />
-              <Button Content="Search" Command="{Binding RefreshMessagesCommand}" />
-            </StackPanel>
-          </DockPanel>
+          <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,8">
+            <DockPanel>
+              <TextBlock DockPanel.Dock="Left" Text="{Binding ActiveChannelTitle}" FontWeight="SemiBold" VerticalAlignment="Center" />
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
+                <Button Content="Del #ch" IsVisible="{Binding CanDeleteChannel}" Command="{Binding PromptDeleteChannelCommand}" />
+                <TextBox Width="190" Text="{Binding SearchQuery}" PlaceholderText="CJK FTS5 搜索..." />
+                <Button Content="Search" Command="{Binding RefreshMessagesCommand}" />
+              </StackPanel>
+            </DockPanel>
+            <DockPanel IsVisible="{Binding ConfirmDeleteChannel}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
+                <Button Content="Keep -&gt; #general" FontSize="11" Command="{Binding ConfirmDeleteChannelCommand}" CommandParameter="keep" />
+                <Button Content="Delete Messages" FontSize="11" Command="{Binding ConfirmDeleteChannelCommand}" CommandParameter="purge" />
+                <Button Content="Cancel" FontSize="11" Command="{Binding CancelDeleteChannelCommand}" />
+              </StackPanel>
+              <TextBlock Text="{Binding DeleteChannelPrompt}" Foreground="#FBBF24" FontSize="12" VerticalAlignment="Center" />
+            </DockPanel>
+          </StackPanel>
 
           <StackPanel DockPanel.Dock="Bottom" Spacing="6" Margin="0,8,0,0">
             <DockPanel IsVisible="{Binding IsEditing}">

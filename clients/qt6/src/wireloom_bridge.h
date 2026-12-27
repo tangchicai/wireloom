@@ -60,6 +60,7 @@ public:
     Q_INVOKABLE void refreshAll(const QString& searchQuery = QString(), bool refreshAdapters = false);
     Q_INVOKABLE void selectChannel(const QString& channelId);
     Q_INVOKABLE void createChannel(const QString& rawName);
+    Q_INVOKABLE void deleteChannel(const QString& channelId, bool moveMessagesToGeneral);
     Q_INVOKABLE void sendMessage(const QString& text);
     Q_INVOKABLE void editMessage(const QString& eventIdHex, const QString& newBody);
     Q_INVOKABLE void deleteMessage(const QString& eventIdHex);

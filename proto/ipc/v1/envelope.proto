@@ -77,6 +77,7 @@ message Request {
     DeleteMessageRequest delete_message = 23;
     CreateChannelRequest create_channel = 24;
     ListChannelsRequest list_channels = 25;
+    DeleteChannelRequest delete_channel = 26;
 
     // M2 Mini ChunkStore RPCs
     PutFileRequest put_file = 30;
@@ -113,6 +114,7 @@ message Response {
     DeleteMessageResponse delete_message = 33;
     CreateChannelResponse create_channel = 34;
     ListChannelsResponse list_channels = 35;
+    DeleteChannelResponse delete_channel = 36;
 
     // M2 Mini ChunkStore Responses
     PutFileResponse put_file = 40;

@@ -200,24 +200,44 @@ impl GpuPresenter {
         let info = adapter.get_info();
         let backend_label = format!("{:?}/{}", info.backend, info.name);
 
+        let phys = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        // Explicitly prefer standard 8-bit swapchain formats (zero extra device features required);
+        // avoids selecting Rgba16Unorm on modern HDR/10-bit/16-bit Wayland displays (e.g. Intel Xe/285K),
+        // which would require FeaturesWGPU::TEXTURE_FORMAT_16BIT_NORM.
+        const PREFERRED_FORMATS: &[wgpu::TextureFormat] = &[
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+        ];
+        let format = PREFERRED_FORMATS
+            .iter()
+            .copied()
+            .find(|f| caps.formats.contains(f))
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| "surface reported zero texture formats".to_string())?;
+
+        let mut required_features = wgpu::Features::empty();
+        if matches!(
+            format,
+            wgpu::TextureFormat::Rgba16Unorm | wgpu::TextureFormat::Rg16Unorm
+        ) && adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        {
+            required_features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        }
+
         let (device, queue) = pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("wireloom-viewer-device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::downlevel_webgl2_defaults()
                 .using_resolution(adapter.limits()),
             ..Default::default()
         }))
         .map_err(|e| format!("request_device failed: {e}"))?;
-
-        let phys = window.inner_size();
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .or_else(|| caps.formats.first().copied())
-            .ok_or_else(|| "surface reported zero texture formats".to_string())?;
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox
         } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {

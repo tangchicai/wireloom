@@ -270,10 +270,10 @@ impl Default for MediaPacerConfig {
     fn default() -> Self {
         Self {
             p2_target_bitrate_bps: 50_000_000,
-            p2_max_burst_bytes: 4 * 1380,
+            p2_max_burst_bytes: 64 * 1380,
             p0_queue_capacity: 128,
             p1_queue_capacity: 256,
-            p2_queue_capacity: 2048,
+            p2_queue_capacity: 4096,
         }
     }
 }
@@ -457,8 +457,8 @@ impl MediaPacer {
 fn pacer_worker_loop(shared: Arc<PacerShared>) {
     let mut last_tos = DSCP_EF_TOS;
     let mut last_refill = Instant::now();
-    let max_burst = shared.cfg.p2_max_burst_bytes.max(1500) as f64;
-    let mut p2_tokens_bytes: f64 = max_burst;
+    let min_burst = shared.cfg.p2_max_burst_bytes.max(1500) as f64;
+    let mut p2_tokens_bytes: f64 = min_burst;
 
     loop {
         let selected: Option<(MediaPriority, OutboundMediaPacket)> = {
@@ -475,13 +475,15 @@ fn pacer_worker_loop(shared: Arc<PacerShared>) {
                 if let Some(pkt) = q.p1_control.pop_front() {
                     break Some((MediaPriority::P1Control, pkt));
                 }
-                // 3. P2 Video / FEC: smooth token-bucket pacing with small micro-burst cap.
+                // 3. P2 Video / FEC: smooth token-bucket pacing; keep burst >= 16ms worth of bytes
+                //    so Windows's default 15.6ms Condvar tick never starves 50-80 Mbps streams.
                 if let Some(front) = q.p2_video.front() {
                     let now = Instant::now();
                     let dt = now.duration_since(last_refill).as_secs_f64();
                     last_refill = now;
                     let bytes_per_sec =
                         (shared.p2_bitrate_bps.load(Ordering::Relaxed) as f64) / 8.0;
+                    let max_burst = (bytes_per_sec * 0.018).max(min_burst);
                     p2_tokens_bytes = (p2_tokens_bytes + dt * bytes_per_sec).min(max_burst);
 
                     let needed = front.bytes.len() as f64;
