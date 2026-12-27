@@ -9,8 +9,8 @@ use clap::Parser;
 use iced::advanced::text::highlighter::{Format, Highlighter};
 use iced::keyboard::{Key, key::Named};
 use iced::widget::{
-    button, canvas, column, container, mouse_area, operation, row, rule, scrollable, stack, text,
-    text_editor, text_input,
+    button, canvas, column, container, image as iced_image, mouse_area, operation, row, rule,
+    scrollable, stack, text, text_editor, text_input,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Event as IcedEvent, Fill, Font, Length, Size,
@@ -28,7 +28,8 @@ use wireloom_proto::ipc::v1::{
 };
 use wireloom_ui_common::{
     ChannelScrollState, LanguagePref, MdBlock, OsNotifier, Strings, UiState, format_date_pill,
-    format_full_time, format_short_time, parse_markdown, spawn_forza_hud_process, spans_to_plain,
+    format_full_time, format_short_time, open_file_native, parse_markdown, pick_image_file,
+    spawn_forza_hud_process, spans_to_plain,
 };
 
 #[derive(Debug, Parser)]
@@ -251,11 +252,19 @@ struct MessageView {
     channel_id: String,
     sender: String,
     hlc_physical_ms: u64,
+    hlc_logical: u32,
     body: String,
     is_edited: bool,
     is_deleted: bool,
     is_self: bool,
+    attachment_file_id: Vec<u8>,
     attachment_short: String,
+    attachment_filename: String,
+    attachment_mime: String,
+    attachment_local_path: String,
+    attachment_ready: bool,
+    reply_to_sender: String,
+    reply_to_preview: String,
     blocks: Vec<RenderedBlock>,
 }
 
@@ -280,13 +289,35 @@ impl MessageView {
             channel_id: m.channel_id.clone(),
             sender: m.sender_name.clone(),
             hlc_physical_ms: m.hlc_physical_ms,
+            hlc_logical: m.hlc_logical,
             body,
             is_edited: m.is_edited,
             is_deleted: m.is_deleted,
             is_self: m.is_self,
+            attachment_file_id: m.attachment_file_id.clone(),
             attachment_short,
+            attachment_filename: m.attachment_filename.clone(),
+            attachment_mime: m.attachment_mime.clone(),
+            attachment_local_path: m.attachment_local_path.clone(),
+            attachment_ready: m.attachment_ready,
+            reply_to_sender: m.reply_to_sender.clone(),
+            reply_to_preview: m.reply_to_preview.clone(),
             blocks,
         }
+    }
+
+    fn is_image(&self) -> bool {
+        let m = self.attachment_mime.to_ascii_lowercase();
+        if m.starts_with("image/") {
+            return true;
+        }
+        let n = self.attachment_filename.to_ascii_lowercase();
+        n.ends_with(".png")
+            || n.ends_with(".jpg")
+            || n.ends_with(".jpeg")
+            || n.ends_with(".webp")
+            || n.ends_with(".gif")
+            || n.ends_with(".bmp")
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -398,11 +429,18 @@ enum DaemonUpdate {
     Disconnected(String),
     Snapshot {
         node_summary: String,
+        local_display_name: String,
         channels: Vec<ChannelView>,
         peers: Vec<PeerView>,
         messages: Vec<ipc::ChatMessage>,
+        has_more_messages: bool,
         files: Vec<FileView>,
         adapters: Vec<AdapterView>,
+    },
+    OlderMessages {
+        channel_id: String,
+        messages: Vec<ipc::ChatMessage>,
+        has_more: bool,
     },
     ChatReceived(ipc::ChatMessage),
     ChunkProgress(String),
@@ -426,6 +464,8 @@ enum DaemonUpdate {
         recording: bool,
         game_profile: String,
         shm_path: String,
+        udp_ports: Vec<u32>,
+        udp_packets_total: u64,
     },
     RouteDiag {
         lines: Vec<String>,
@@ -460,6 +500,17 @@ enum DaemonCmd {
     SendMessage {
         channel_id: String,
         body: String,
+        reply_to_event_id: Vec<u8>,
+        local_image_path: String,
+    },
+    LoadOlderMessages {
+        channel_id: String,
+        before_hlc_physical_ms: u64,
+        before_hlc_logical: u32,
+        before_event_id: Vec<u8>,
+    },
+    SetDisplayName {
+        display_name: String,
     },
     EditMessage {
         event_id: Vec<u8>,
@@ -535,6 +586,19 @@ enum Message {
         body: String,
     },
     CancelEdit,
+    StartReply {
+        event_id: Vec<u8>,
+        sender: String,
+        preview: String,
+    },
+    CancelReply,
+    PickImage,
+    ImagePicked(Option<String>),
+    ClearPendingImage,
+    OpenImage(String),
+    LoadOlderMessages,
+    DisplayNameInputChanged(String),
+    SaveDisplayName,
     DeleteChat(Vec<u8>),
     ToggleTimestamp(Vec<u8>),
     ChatScrolled(scrollable::Viewport),
@@ -604,6 +668,7 @@ struct App {
     new_channel_input: String,
     peers: Vec<PeerView>,
     messages: Vec<MessageView>,
+    has_older_messages: bool,
     expanded_timestamps: HashSet<Vec<u8>>,
     chat_scroll_id: iced::widget::Id,
     chat_at_bottom: bool,
@@ -618,6 +683,12 @@ struct App {
     search_query: String,
     composer_content: text_editor::Content,
     editing_target: Option<(Vec<u8>, String)>,
+    reply_target: Option<(Vec<u8>, String, String)>,
+    pending_image_path: Option<String>,
+    display_name_input: String,
+    local_display_name: String,
+    forza_udp_ports: Vec<u32>,
+    forza_packets_total: u64,
     confirm_delete_channel: bool,
     upload_path_input: String,
     chunk_progress: String,
@@ -676,6 +747,7 @@ impl App {
             new_channel_input: String::new(),
             peers: Vec::new(),
             messages: Vec::new(),
+            has_older_messages: false,
             expanded_timestamps: HashSet::new(),
             chat_scroll_id: iced::widget::Id::unique(),
             chat_at_bottom: true,
@@ -690,6 +762,12 @@ impl App {
             search_query: String::new(),
             composer_content: text_editor::Content::new(),
             editing_target: None,
+            reply_target: None,
+            pending_image_path: None,
+            display_name_input: String::new(),
+            local_display_name: String::new(),
+            forza_udp_ports: vec![5300, 5555],
+            forza_packets_total: 0,
             confirm_delete_channel: false,
             upload_path_input: String::new(),
             chunk_progress: String::new(),
@@ -802,18 +880,27 @@ impl App {
                 }
                 DaemonUpdate::Snapshot {
                     node_summary,
+                    local_display_name,
                     channels,
                     peers,
                     messages,
+                    has_more_messages,
                     files,
                     adapters,
                 } => {
                     self.node_summary = node_summary;
+                    if !local_display_name.is_empty() && self.local_display_name != local_display_name {
+                        self.local_display_name = local_display_name.clone();
+                        if self.display_name_input.trim().is_empty() {
+                            self.display_name_input = local_display_name;
+                        }
+                    }
                     if !channels.is_empty() {
                         self.channels = channels;
                     }
                     self.peers = peers;
                     self.messages = messages.iter().map(MessageView::from_proto).collect();
+                    self.has_older_messages = has_more_messages;
                     self.files = files;
                     self.adapters = adapters;
                     if self.chat_needs_initial_scroll {
@@ -825,13 +912,38 @@ impl App {
                         self.recompute_sticky_date();
                     }
                 }
+                DaemonUpdate::OlderMessages {
+                    channel_id,
+                    messages,
+                    has_more,
+                } => {
+                    if channel_id == self.active_channel {
+                        let mut existing_ids: HashSet<Vec<u8>> =
+                            self.messages.iter().map(|m| m.event_id.clone()).collect();
+                        let mut older_views: Vec<MessageView> = Vec::with_capacity(messages.len());
+                        for m in &messages {
+                            if existing_ids.insert(m.event_id.clone()) {
+                                older_views.push(MessageView::from_proto(m));
+                            }
+                        }
+                        older_views.append(&mut self.messages);
+                        self.messages = older_views;
+                        self.has_older_messages = has_more;
+                    }
+                }
                 DaemonUpdate::ChatReceived(raw_msg) => {
                     let is_remote_new = !raw_msg.is_self && !raw_msg.is_deleted && !raw_msg.is_edited;
-                    if is_remote_new {
+                    let already_seen = self.messages.iter().any(|x| x.event_id == raw_msg.event_id);
+                    if is_remote_new && !already_seen {
+                        let notify_body = if raw_msg.body_text.trim().is_empty() && !raw_msg.attachment_filename.is_empty() {
+                            format!("[Image] {}", raw_msg.attachment_filename)
+                        } else {
+                            raw_msg.body_text.clone()
+                        };
                         self.notifier.notify_message(
                             &raw_msg.sender_name,
                             &raw_msg.channel_id,
-                            &raw_msg.body_text,
+                            &notify_body,
                         );
                     }
                     let view = MessageView::from_proto(&raw_msg);
@@ -888,6 +1000,8 @@ impl App {
                     recording,
                     game_profile,
                     shm_path,
+                    udp_ports,
+                    udp_packets_total,
                 } => {
                     self.forza.streaming = active;
                     self.forza.udp_listening = udp_listening;
@@ -897,6 +1011,10 @@ impl App {
                     self.forza.use_imperial = use_imperial;
                     self.forza.recording = recording;
                     self.forza.game_profile = game_profile;
+                    if !udp_ports.is_empty() {
+                        self.forza_udp_ports = udp_ports;
+                    }
+                    self.forza_packets_total = udp_packets_total;
                     if !shm_path.is_empty() {
                         self.forza.shm_path = Some(shm_path);
                     }
@@ -947,6 +1065,7 @@ impl App {
                     self.save_current_channel_scroll();
                     self.active_channel = ch;
                     self.editing_target = None;
+                    self.reply_target = None;
                     self.confirm_delete_channel = false;
                     self.context_menu = None;
                     self.unread_below = 0;
@@ -1021,7 +1140,8 @@ impl App {
                 }
                 let raw = self.composer_content.text();
                 let trimmed = raw.trim().to_string();
-                if trimmed.is_empty() {
+                let img = self.pending_image_path.take().unwrap_or_default();
+                if trimmed.is_empty() && img.is_empty() {
                     return Task::none();
                 }
                 if let Some((target_id, _)) = self.editing_target.take() {
@@ -1030,9 +1150,16 @@ impl App {
                         new_body: trimmed,
                     });
                 } else {
+                    let reply_id = self
+                        .reply_target
+                        .take()
+                        .map(|(eid, _, _)| eid)
+                        .unwrap_or_default();
                     self.send_cmd(DaemonCmd::SendMessage {
                         channel_id: self.active_channel.clone(),
                         body: trimmed,
+                        reply_to_event_id: reply_id,
+                        local_image_path: img,
                     });
                 }
                 self.composer_content = text_editor::Content::new();
@@ -1043,12 +1170,64 @@ impl App {
                 body,
             } => {
                 self.context_menu = None;
+                self.reply_target = None;
                 self.editing_target = Some((event_id, short_id));
                 self.composer_content = text_editor::Content::with_text(&body);
             }
             Message::CancelEdit => {
                 self.editing_target = None;
                 self.composer_content = text_editor::Content::new();
+            }
+            Message::StartReply {
+                event_id,
+                sender,
+                preview,
+            } => {
+                self.context_menu = None;
+                self.editing_target = None;
+                self.reply_target = Some((event_id, sender, preview));
+            }
+            Message::CancelReply => {
+                self.reply_target = None;
+            }
+            Message::PickImage => {
+                self.context_menu = None;
+                return Task::perform(
+                    tokio::task::spawn_blocking(pick_image_file),
+                    |res| Message::ImagePicked(res.ok().flatten()),
+                );
+            }
+            Message::ImagePicked(path_opt) => {
+                if let Some(p) = path_opt
+                    && !p.trim().is_empty()
+                {
+                    self.pending_image_path = Some(p);
+                }
+            }
+            Message::ClearPendingImage => {
+                self.pending_image_path = None;
+            }
+            Message::OpenImage(path) => {
+                open_file_native(&path);
+            }
+            Message::LoadOlderMessages => {
+                if let Some(oldest) = self.messages.first() {
+                    self.send_cmd(DaemonCmd::LoadOlderMessages {
+                        channel_id: self.active_channel.clone(),
+                        before_hlc_physical_ms: oldest.hlc_physical_ms,
+                        before_hlc_logical: oldest.hlc_logical,
+                        before_event_id: oldest.event_id.clone(),
+                    });
+                }
+            }
+            Message::DisplayNameInputChanged(s) => {
+                self.display_name_input = s;
+            }
+            Message::SaveDisplayName => {
+                let name = self.display_name_input.trim().to_string();
+                if !name.is_empty() {
+                    self.send_cmd(DaemonCmd::SetDisplayName { display_name: name });
+                }
             }
             Message::DeleteChat(event_id) => {
                 self.context_menu = None;
@@ -1536,6 +1715,17 @@ impl App {
 
         // Center Pane: OpLog Chat + Timestamps + Sticky Date + Markdown + Selectable Text + Scroll FAB
         let mut msg_list = column![].spacing(10).padding([8, 10]);
+        if self.has_older_messages {
+            msg_list = msg_list.push(
+                container(
+                    button(text(format!("↑ {}", s.load_older_messages)).size(11))
+                        .padding([4, 14])
+                        .on_press(Message::LoadOlderMessages),
+                )
+                .width(Fill)
+                .align_x(Alignment::Center),
+            );
+        }
         for (msg_idx, m) in self.messages.iter().enumerate() {
             let expanded = self.expanded_timestamps.contains(&m.event_id);
             let ts_str = if expanded {
@@ -1581,6 +1771,24 @@ impl App {
             .align_y(Alignment::Center)
             .spacing(6);
 
+            if !m.is_deleted {
+                let preview: String = if !m.body.trim().is_empty() {
+                    m.body.replace('\n', " ").chars().take(60).collect()
+                } else if !m.attachment_filename.is_empty() {
+                    format!("[Image] {}", m.attachment_filename)
+                } else {
+                    String::new()
+                };
+                header = header.push(
+                    button(text(s.reply).size(10))
+                        .padding([2, 6])
+                        .on_press(Message::StartReply {
+                            event_id: m.event_id.clone(),
+                            sender: m.sender.clone(),
+                            preview,
+                        }),
+                );
+            }
             if m.is_self && !m.is_deleted {
                 header = header
                     .push(button(text(s.edit).size(10)).padding([2, 6]).on_press(
@@ -1598,6 +1806,65 @@ impl App {
             }
 
             let mut msg_col = column![header].spacing(4);
+            if !m.is_deleted && !m.reply_to_preview.is_empty() {
+                let reply_banner = container(
+                    text(format!("↩ {}: {}", m.reply_to_sender, m.reply_to_preview))
+                        .size(11)
+                        .color(Color::from_rgb(0.66, 0.78, 0.92)),
+                )
+                .padding([3, 8])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.08, 0.12, 0.18))),
+                    border: Border {
+                        color: Color::from_rgb(0.22, 0.54, 0.88),
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    ..Default::default()
+                });
+                msg_col = msg_col.push(reply_banner);
+            }
+            if !m.is_deleted && m.is_image() {
+                if m.attachment_ready && !m.attachment_local_path.is_empty() {
+                    let img_handle = iced_image::Handle::from_path(&m.attachment_local_path);
+                    let open_path = m.attachment_local_path.clone();
+                    let thumb = mouse_area(
+                        container(
+                            iced_image(img_handle)
+                                .width(Length::Fixed(320.0))
+                                .content_fit(iced::ContentFit::Contain),
+                        )
+                        .max_height(240.0)
+                        .padding(3)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb(0.05, 0.07, 0.11))),
+                            border: Border {
+                                color: Color::from_rgb(0.20, 0.28, 0.40),
+                                width: 1.0,
+                                radius: 6.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    )
+                    .on_press(Message::OpenImage(open_path));
+                    msg_col = msg_col.push(thumb);
+                } else if !m.attachment_file_id.is_empty() {
+                    msg_col = msg_col.push(
+                        row![
+                            text(format!("🖼 {} ({})", m.attachment_filename, s.image_loading))
+                                .size(11)
+                                .color(Color::from_rgb(0.65, 0.78, 0.92)),
+                            button(text(s.fetch).size(10))
+                                .padding([2, 8])
+                                .on_press(Message::FetchFile {
+                                    file_id: m.attachment_file_id.clone(),
+                                    filename: m.attachment_filename.clone(),
+                                }),
+                        ]
+                        .spacing(6),
+                    );
+                }
+            }
             if m.is_deleted {
                 msg_col = msg_col.push(
                     text(s.msg_deleted)
@@ -1867,6 +2134,34 @@ impl App {
                 .spacing(6),
             );
         }
+        if let Some((_, ref sender, ref preview)) = self.reply_target {
+            center_col = center_col.push(
+                row![
+                    text(format!("↩ {} {sender}: {preview}", s.replying_to))
+                        .size(12)
+                        .color(Color::from_rgb(0.38, 0.74, 0.98)),
+                    iced::widget::space::horizontal(),
+                    button(text(s.cancel_reply).size(11)).on_press(Message::CancelReply),
+                ]
+                .spacing(6),
+            );
+        }
+        if let Some(ref img_path) = self.pending_image_path {
+            let fname = std::path::Path::new(img_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(img_path);
+            center_col = center_col.push(
+                row![
+                    text(format!("🖼 {}: {fname}", s.image_attached_prefix))
+                        .size(12)
+                        .color(Color::from_rgb(0.53, 0.94, 0.67)),
+                    iced::widget::space::horizontal(),
+                    button(text("✕").size(11)).on_press(Message::ClearPendingImage),
+                ]
+                .spacing(6),
+            );
+        }
 
         // Context Menu Bar (shown cleanly right above composer when right-clicking chat/inputs)
         if let Some(target) = &self.context_menu {
@@ -1929,6 +2224,22 @@ impl App {
                             button(text(s.menu_toggle_timestamp).size(11))
                                 .on_press(Message::ToggleTimestamp(m.event_id.clone())),
                         );
+                        if !m.is_deleted {
+                            let preview: String = if !m.body.trim().is_empty() {
+                                m.body.replace('\n', " ").chars().take(60).collect()
+                            } else if !m.attachment_filename.is_empty() {
+                                format!("[Image] {}", m.attachment_filename)
+                            } else {
+                                String::new()
+                            };
+                            menu_row = menu_row.push(
+                                button(text(s.reply).size(11)).on_press(Message::StartReply {
+                                    event_id: m.event_id.clone(),
+                                    sender: m.sender.clone(),
+                                    preview,
+                                }),
+                            );
+                        }
                         if m.is_self && !m.is_deleted {
                             menu_row = menu_row
                                 .push(button(text(s.edit).size(11)).on_press(Message::StartEdit {
@@ -1992,6 +2303,9 @@ impl App {
         center_col = center_col.push(
             row![
                 composer,
+                button(text(format!("🖼 {}", s.send_image)).size(12))
+                    .height(Length::Fixed(48.0))
+                    .on_press(Message::PickImage),
                 button(text(submit_label).size(13))
                     .height(Length::Fixed(48.0))
                     .on_press(Message::SubmitChat),
@@ -2301,6 +2615,17 @@ impl App {
                 column![
                     text(s.settings_header).size(14),
                     rule::horizontal(1),
+                    text(s.display_name_label).size(13),
+                    row![
+                        text_input(s.display_name_placeholder, &self.display_name_input)
+                            .on_input(Message::DisplayNameInputChanged)
+                            .on_submit(Message::SaveDisplayName)
+                            .size(12),
+                        button(text(s.save_display_name).size(12))
+                            .on_press(Message::SaveDisplayName),
+                    ]
+                    .spacing(6),
+                    rule::horizontal(1),
                     text(s.language_label).size(13),
                     lbtn(LanguagePref::Auto, s.lang_auto),
                     lbtn(LanguagePref::EnUs, s.lang_en_us),
@@ -2396,14 +2721,23 @@ impl App {
             .width(Length::Fixed(52.0))
             .padding(4);
 
+            let ports_str = self
+                .forza_udp_ports
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             let live_badge = if self.forza.streaming {
                 format!(
-                    "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
+                    "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz ({})",
                     s.forza_live,
                     self.forza.rate.vsync_hz,
                     self.forza.rate.draw_hz,
-                    self.forza.hdr.udp_hz()
+                    self.forza.hdr.udp_hz(),
+                    self.forza.hdr.udp_packets_total.max(self.forza_packets_total)
                 )
+            } else if self.forza.udp_listening {
+                format!("○ {} | UDP {}", s.forza_idle, ports_str)
             } else {
                 format!("○ {}", s.forza_idle)
             };
@@ -2563,16 +2897,65 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
-                            DaemonCmd::SendMessage { channel_id, body } => {
+                            DaemonCmd::SendMessage {
+                                channel_id,
+                                body,
+                                reply_to_event_id,
+                                local_image_path,
+                            } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::SendMessage(SendMessageRequest {
                                         channel_id,
                                         body_text: body,
                                         attachment_file_id: vec![],
+                                        reply_to_event_id,
+                                        local_image_path,
                                     })),
                                 }).await && !r.ok {
                                     let msg = r.error.map(|e| e.message).unwrap_or_default();
                                     let _ = output.send(DaemonUpdate::Banner(msg)).await;
+                                }
+                            }
+                            DaemonCmd::LoadOlderMessages {
+                                channel_id,
+                                before_hlc_physical_ms,
+                                before_hlc_logical,
+                                before_event_id,
+                            } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::ListMessages(ListMessagesRequest {
+                                        channel_id: channel_id.clone(),
+                                        limit: 200,
+                                        search_query: String::new(),
+                                        before_hlc_physical_ms,
+                                        before_hlc_logical,
+                                        before_event_id,
+                                    })),
+                                }).await
+                                    && r.ok
+                                    && let Some(response::Payload::ListMessages(lm)) = r.payload
+                                {
+                                    let _ = output.send(DaemonUpdate::OlderMessages {
+                                        channel_id,
+                                        messages: lm.messages,
+                                        has_more: lm.has_more,
+                                    }).await;
+                                }
+                            }
+                            DaemonCmd::SetDisplayName { display_name } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::SetDisplayName(ipc::SetDisplayNameRequest {
+                                        display_name,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::SetDisplayName(sd)) = r.payload {
+                                        let _ = output.send(DaemonUpdate::Banner(format!("✓ {}", sd.display_name))).await;
+                                        if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                            let _ = output.send(snap).await;
+                                        }
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
                                 }
                             }
                             DaemonCmd::EditMessage { event_id, new_body } => {
@@ -2781,6 +3164,8 @@ fn daemon_worker_stream(
                                             recording: fz.recording,
                                             game_profile: fz.game_profile,
                                             shm_path: fz.shm_path,
+                                            udp_ports: fz.udp_ports,
+                                            udp_packets_total: fz.udp_packets_total,
                                         }).await;
                                     } else if let Some(e) = r.error {
                                         let _ = output.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message))).await;
@@ -2894,6 +3279,8 @@ fn daemon_worker_stream(
                                     recording: fz.recording,
                                     game_profile: fz.game_profile,
                                     shm_path: fz.shm_path,
+                                    udp_ports: fz.udp_ports,
+                                    udp_packets_total: fz.udp_packets_total,
                                 }).await;
                             }
                             _ => {}
@@ -2989,18 +3376,19 @@ async fn fetch_snapshot(
         })
         .collect();
 
-    let messages = client
+    let (messages, has_more_messages) = client
         .request(Request {
             payload: Some(request::Payload::ListMessages(ListMessagesRequest {
                 channel_id: channel_id.to_string(),
                 limit: 200,
                 search_query: search_query.to_string(),
+                ..Default::default()
             })),
         })
         .await
         .ok()
         .and_then(|r| match r.payload {
-            Some(response::Payload::ListMessages(lm)) => Some(lm.messages),
+            Some(response::Payload::ListMessages(lm)) => Some((lm.messages, lm.has_more)),
             _ => None,
         })
         .unwrap_or_default();
@@ -3068,9 +3456,11 @@ async fn fetch_snapshot(
 
     Some(DaemonUpdate::Snapshot {
         node_summary,
+        local_display_name: status.display_name,
         channels,
         peers,
         messages,
+        has_more_messages,
         files,
         adapters,
     })

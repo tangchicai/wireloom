@@ -6,7 +6,7 @@ package wireloom.ipc.v1;
 message ForzaActionRequest {
   // "get_state" | "start_udp" | "stop_udp" | "start_demo" | "start_demo_dual" | "stop_demo"
   // | "set_options" | "select_drivers" | "reset_stats" | "set_car_name" | "set_driver_alias"
-  // | "send_report"
+  // | "send_report" | "set_udp_ports"
   string action = 1;
   uint32 demo_hz = 2;              // 60 | 120 | 144 | 240
   string game_profile = 3;         // "auto" | "fh6" | "fh5" | "fh4" | "fm"
@@ -17,6 +17,7 @@ message ForzaActionRequest {
   int32 car_ordinal = 8;
   string custom_name = 9;
   string channel_id = 10;          // target channel for "send_report"
+  repeated uint32 udp_ports = 11;  // custom ports for "set_udp_ports"
 }
 
 message ForzaActionResponse {
@@ -31,6 +32,8 @@ message ForzaActionResponse {
   string shm_path = 9;
   repeated uint32 udp_ports = 10;
   uint32 driver_count = 11;
+  uint64 udp_packets_total = 12;
+  string last_source = 13;
 }
 
 // Edge-triggered IPC event emitted ONLY on active <-> idle / option transitions (never per frame).
@@ -45,4 +48,7 @@ message ForzaStateChanged {
   string game_profile = 8;
   string shm_path = 9;
   uint32 driver_count = 10;
+  repeated uint32 udp_ports = 11;
+  uint64 udp_packets_total = 12;
+  string last_source = 13;
 }

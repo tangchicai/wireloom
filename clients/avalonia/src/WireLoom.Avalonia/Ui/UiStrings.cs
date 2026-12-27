@@ -112,6 +112,16 @@ public sealed class UiStrings
     public string SettingsShortcutsNote { get; init; } = "";
     public string TelemetryIdle { get; init; } = "";
     public string NotifyNewMessage { get; init; } = "";
+    public string Reply { get; init; } = "";
+    public string ReplyingTo { get; init; } = "";
+    public string CancelReply { get; init; } = "";
+    public string LoadOlderMessages { get; init; } = "";
+    public string SendImage { get; init; } = "";
+    public string ImageAttachedPrefix { get; init; } = "";
+    public string ImageLoading { get; init; } = "";
+    public string DisplayNameLabel { get; init; } = "";
+    public string DisplayNamePlaceholder { get; init; } = "";
+    public string SaveDisplayName { get; init; } = "";
 
     public static readonly UiStrings EnUs = new()
     {
@@ -210,6 +220,16 @@ public sealed class UiStrings
         SettingsShortcutsNote = "Chat: Enter sends, Shift+Enter inserts newline, click timestamp to toggle full date/time.",
         TelemetryIdle = "Telemetry: Idle",
         NotifyNewMessage = "New message",
+        Reply = "Reply",
+        ReplyingTo = "Replying to",
+        CancelReply = "Cancel Reply",
+        LoadOlderMessages = "Load older messages",
+        SendImage = "Image",
+        ImageAttachedPrefix = "Image attached",
+        ImageLoading = "Loading image...",
+        DisplayNameLabel = "Display Name",
+        DisplayNamePlaceholder = "Enter new display name...",
+        SaveDisplayName = "Save Name",
     };
 
     public static readonly UiStrings ZhHans = new()
@@ -309,6 +329,16 @@ public sealed class UiStrings
         SettingsShortcutsNote = "聊天快捷键：Enter 发送，Shift+Enter 换行，点击消息时间切换完整时间戳。",
         TelemetryIdle = "遥测：空闲",
         NotifyNewMessage = "新消息",
+        Reply = "回复",
+        ReplyingTo = "正在回复",
+        CancelReply = "取消回复",
+        LoadOlderMessages = "加载更早消息",
+        SendImage = "发图片",
+        ImageAttachedPrefix = "已附加图片",
+        ImageLoading = "正在同步图片...",
+        DisplayNameLabel = "节点昵称",
+        DisplayNamePlaceholder = "输入新的显示名称...",
+        SaveDisplayName = "修改名字",
     };
 
     public static string ToCode(LanguagePref pref) => pref switch

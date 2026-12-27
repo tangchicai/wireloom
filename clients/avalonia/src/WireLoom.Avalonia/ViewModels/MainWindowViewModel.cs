@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -27,11 +28,19 @@ public sealed partial class MessageRow : ObservableObject
         string? firstCode,
         string tagText,
         ulong hlcPhysicalMs,
+        uint hlcLogical,
         string shortTime,
         string fullTime,
         string dateLabel,
         bool isDeleted,
-        bool isSelf)
+        bool isSelf,
+        string replyToSender,
+        string replyToPreview,
+        string attachmentFileIdHex,
+        string attachmentFilename,
+        string attachmentLocalPath,
+        bool isImage,
+        bool attachmentReady)
     {
         EventIdHex = eventIdHex;
         ShortId = shortId;
@@ -41,11 +50,23 @@ public sealed partial class MessageRow : ObservableObject
         FirstCode = firstCode ?? string.Empty;
         TagText = tagText;
         HlcPhysicalMs = hlcPhysicalMs;
+        HlcLogical = hlcLogical;
         ShortTime = shortTime;
         FullTime = fullTime;
         DateLabel = dateLabel;
         IsDeleted = isDeleted;
         IsSelf = isSelf;
+        ReplyToSender = replyToSender;
+        ReplyToPreview = replyToPreview;
+        AttachmentFileIdHex = attachmentFileIdHex;
+        AttachmentFilename = attachmentFilename;
+        AttachmentLocalPath = attachmentLocalPath;
+        IsImage = isImage;
+        AttachmentReady = attachmentReady;
+        if (!isDeleted && isImage && attachmentReady && !string.IsNullOrEmpty(attachmentLocalPath) && File.Exists(attachmentLocalPath))
+        {
+            try { AttachmentBitmap = new Bitmap(attachmentLocalPath); } catch { }
+        }
     }
 
     public string EventIdHex { get; }
@@ -57,12 +78,26 @@ public sealed partial class MessageRow : ObservableObject
     public bool HasCodeBlock => !string.IsNullOrEmpty(FirstCode);
     public string TagText { get; }
     public ulong HlcPhysicalMs { get; }
+    public uint HlcLogical { get; }
     public string ShortTime { get; }
     public string FullTime { get; }
     public string DateLabel { get; private set; }
     public bool IsDeleted { get; }
     public bool IsSelf { get; }
     public bool CanMutate => IsSelf && !IsDeleted;
+    public bool CanReply => !IsDeleted;
+    public string ReplyToSender { get; }
+    public string ReplyToPreview { get; }
+    public bool HasReplyQuote => !IsDeleted && !string.IsNullOrEmpty(ReplyToPreview);
+    public string ReplyQuoteText => $"↩ {ReplyToSender}: {ReplyToPreview}";
+    public string AttachmentFileIdHex { get; }
+    public string AttachmentFilename { get; }
+    public string AttachmentLocalPath { get; }
+    public bool IsImage { get; }
+    public bool AttachmentReady { get; }
+    public Bitmap? AttachmentBitmap { get; }
+    public bool ShowInlineImage => AttachmentBitmap is not null;
+    public bool ShowImageLoading => !IsDeleted && IsImage && !AttachmentReady && !string.IsNullOrEmpty(AttachmentFileIdHex);
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(DisplayTimestamp))]
@@ -102,6 +137,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _composerText = string.Empty;
     [ObservableProperty] private string _editingEventIdHex = string.Empty;
     [ObservableProperty] private string _editingShortId = string.Empty;
+    [ObservableProperty] private string _replyEventIdHex = string.Empty;
+    [ObservableProperty] private string _replySender = string.Empty;
+    [ObservableProperty] private string _replyPreview = string.Empty;
+    [ObservableProperty] private string _pendingImagePath = string.Empty;
+    [ObservableProperty] private bool _hasMoreMessages;
+    [ObservableProperty] private string _localDisplayName = string.Empty;
+    [ObservableProperty] private string _displayNameInput = string.Empty;
+    [ObservableProperty] private string _forzaUdpPortsText = "5300,5555";
     [ObservableProperty] private bool _confirmDeleteChannel;
     [ObservableProperty] private string _uploadPathInput = string.Empty;
     [ObservableProperty] private string _inviteInput = string.Empty;
@@ -124,6 +167,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     public bool IsEditing => !string.IsNullOrEmpty(EditingEventIdHex);
     public string EditingBanner => IsEditing ? $"{Str.EditingPrefix} {EditingShortId}" : string.Empty;
+    public bool IsReplying => !string.IsNullOrEmpty(ReplyEventIdHex);
+    public string ReplyBanner => IsReplying ? $"↩ {Str.ReplyingTo} {ReplySender}: {ReplyPreview}" : string.Empty;
+    public bool HasPendingImage => !string.IsNullOrEmpty(PendingImagePath);
+    public string PendingImageBanner => HasPendingImage ? $"🖼 {Str.ImageAttachedPrefix}: {Path.GetFileName(PendingImagePath)}" : string.Empty;
+    public string LoadOlderLabel => $"↑ {Str.LoadOlderMessages}";
+    public string SendImageLabel => $"🖼 {Str.SendImage}";
     public bool CanDeleteChannel => !string.Equals(ActiveChannel, "general", StringComparison.OrdinalIgnoreCase);
     public string DeleteChannelPrompt => $"{Str.DeleteChannelPromptPrefix} #{ActiveChannel}?";
     public string ActiveChannelTitle => $"#{ActiveChannel} — {Str.ChatHeaderSuffix}";
@@ -162,6 +211,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     partial void OnEditingShortIdChanged(string value) => OnPropertyChanged(nameof(EditingBanner));
+    partial void OnReplyEventIdHexChanged(string value) { OnPropertyChanged(nameof(IsReplying)); OnPropertyChanged(nameof(ReplyBanner)); }
+    partial void OnReplySenderChanged(string value) => OnPropertyChanged(nameof(ReplyBanner));
+    partial void OnReplyPreviewChanged(string value) => OnPropertyChanged(nameof(ReplyBanner));
+    partial void OnPendingImagePathChanged(string value) { OnPropertyChanged(nameof(HasPendingImage)); OnPropertyChanged(nameof(PendingImageBanner)); }
 
     partial void OnVoiceActiveChanged(bool value)
     {
@@ -313,7 +366,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         Response resp = await _client.RequestAsync(new Request { ForzaAction = fzReq });
         if (resp.Ok && resp.ForzaAction is { } fz)
         {
-            ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.ShmPath);
+            ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.ShmPath, fz.UdpPorts);
         }
     }
 
@@ -334,13 +387,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
     }
 
-    private void ApplyForzaState(bool active, bool udp, bool demo, bool dual, bool imperial, string shmPath)
+    private void ApplyForzaState(bool active, bool udp, bool demo, bool dual, bool imperial, string shmPath, IEnumerable<uint>? udpPorts = null)
     {
         ForzaStreaming = active;
         ForzaUdpListening = udp;
         ForzaDemoActive = demo;
         ForzaDemoDual = dual;
         ForzaUseImperial = imperial;
+        if (udpPorts is not null)
+        {
+            string joined = string.Join(",", udpPorts);
+            if (!string.IsNullOrEmpty(joined)) ForzaUdpPortsText = joined;
+        }
+        if (!active)
+        {
+            ForzaLiveBadge = udp ? $"IDLE | UDP {ForzaUdpPortsText}" : "IDLE";
+        }
         if (!string.IsNullOrEmpty(shmPath)) ForzaShmPath = shmPath;
         ForzaShmUpdated?.Invoke(ForzaShmPath, active && ForzaMode);
     }
@@ -414,6 +476,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(LangAutoButtonLabel));
         OnPropertyChanged(nameof(LangEnUsButtonLabel));
         OnPropertyChanged(nameof(LangZhHansButtonLabel));
+        OnPropertyChanged(nameof(ReplyBanner));
+        OnPropertyChanged(nameof(PendingImageBanner));
+        OnPropertyChanged(nameof(LoadOlderLabel));
+        OnPropertyChanged(nameof(SendImageLabel));
     }
 
     public void UpdateScrollTelemetry(bool atBottom, string topVisibleDateLabel)
@@ -520,6 +586,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             Response statusResp = await _client.RequestAsync(new Request { GetStatus = new GetStatusRequest() });
             if (statusResp.Ok && statusResp.GetStatus is { } st)
             {
+                if (!string.IsNullOrEmpty(st.DisplayName) && LocalDisplayName != st.DisplayName)
+                {
+                    LocalDisplayName = st.DisplayName;
+                    if (string.IsNullOrWhiteSpace(DisplayNameInput))
+                    {
+                        DisplayNameInput = st.DisplayName;
+                    }
+                }
                 string role = st.Role == NodeRole.Light ? Str.RoleLight : Str.RoleFull;
                 NodeSummary = $"{st.DisplayName} ({st.Fingerprint}) | {role} | MTU {st.EffectiveMtu} | Peers {st.OnlinePeerCount}/{st.TotalPeerCount} | IPC: {st.ConnectedIpcClients}";
             }
@@ -698,6 +772,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         });
         if (msgResp.Ok && msgResp.ListMessages is { } lm)
         {
+            HasMoreMessages = lm.HasMore;
             Messages.Clear();
             foreach (ChatMessage m in lm.Messages)
             {
@@ -717,12 +792,114 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
+    private async Task LoadOlderMessagesAsync()
+    {
+        if (_client is null || Messages.Count == 0) return;
+        MessageRow oldest = Messages[0];
+        Response resp = await _client.RequestAsync(new Request
+        {
+            ListMessages = new ListMessagesRequest
+            {
+                ChannelId = ActiveChannel,
+                Limit = 200,
+                BeforeHlcPhysicalMs = oldest.HlcPhysicalMs,
+                BeforeHlcLogical = oldest.HlcLogical,
+                BeforeEventId = ByteString.CopyFrom(Convert.FromHexString(oldest.EventIdHex))
+            }
+        });
+        if (resp.Ok && resp.ListMessages is { } lm)
+        {
+            HasMoreMessages = lm.HasMore;
+            var existing = new HashSet<string>(Messages.Select(x => x.EventIdHex), StringComparer.Ordinal);
+            int insertIdx = 0;
+            foreach (ChatMessage m in lm.Messages)
+            {
+                MessageRow row = ToMessageRow(m);
+                if (existing.Add(row.EventIdHex))
+                {
+                    Messages.Insert(insertIdx++, row);
+                }
+            }
+        }
+    }
+
+    [RelayCommand]
+    private async Task SaveDisplayNameAsync()
+    {
+        if (_client is null || string.IsNullOrWhiteSpace(DisplayNameInput)) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            SetDisplayName = new SetDisplayNameRequest { DisplayName = DisplayNameInput.Trim() }
+        });
+        if (resp.Ok && resp.SetDisplayName is { } sd)
+        {
+            LocalDisplayName = sd.DisplayName;
+            ActionBanner = $"✓ {sd.DisplayName}";
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
+        }
+        else
+        {
+            ActionBanner = $"{resp.Error?.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private void StartReply(MessageRow? row)
+    {
+        if (row is null || row.IsDeleted) return;
+        EditingEventIdHex = string.Empty;
+        EditingShortId = string.Empty;
+        ReplyEventIdHex = row.EventIdHex;
+        ReplySender = row.Sender;
+        string raw = string.IsNullOrWhiteSpace(row.Body) && !string.IsNullOrEmpty(row.AttachmentFilename)
+            ? $"[Image] {row.AttachmentFilename}"
+            : row.Body.Replace("\r", "").Replace("\n", " ").Trim();
+        ReplyPreview = raw.Length > 60 ? raw[..60] + "…" : raw;
+    }
+
+    [RelayCommand]
+    private void CancelReply()
+    {
+        ReplyEventIdHex = string.Empty;
+        ReplySender = string.Empty;
+        ReplyPreview = string.Empty;
+    }
+
+    [RelayCommand]
+    private void ClearPendingImage()
+    {
+        PendingImagePath = string.Empty;
+    }
+
+    [RelayCommand]
+    private void OpenImage(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
+        try
+        {
+            if (OperatingSystem.IsLinux())
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("xdg-open", path) { UseShellExecute = false });
+            else
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    [RelayCommand]
+    private async Task FetchMessageAttachmentAsync(MessageRow? row)
+    {
+        if (row is null || string.IsNullOrEmpty(row.AttachmentFileIdHex)) return;
+        await FetchFileAsync(new FileRow(row.AttachmentFileIdHex, row.AttachmentFileIdHex[..Math.Min(8, row.AttachmentFileIdHex.Length)], row.AttachmentFilename, string.Empty));
+    }
+
+    [RelayCommand]
     private async Task SendMessageAsync()
     {
-        if (_client is null || string.IsNullOrWhiteSpace(ComposerText)) return;
+        if (_client is null) return;
 
-        string text = ComposerText.TrimEnd('\r', '\n');
-        if (string.IsNullOrWhiteSpace(text)) return;
+        string text = (ComposerText ?? string.Empty).TrimEnd('\r', '\n');
+        string imgPath = PendingImagePath?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(text) && string.IsNullOrEmpty(imgPath)) return;
 
         try
         {
@@ -751,17 +928,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 return;
             }
 
-            Response sendResp = await _client.RequestAsync(new Request
+            var smReq = new SendMessageRequest
             {
-                SendMessage = new SendMessageRequest
-                {
-                    ChannelId = ActiveChannel,
-                    BodyText = text
-                }
-            });
+                ChannelId = ActiveChannel,
+                BodyText = text,
+                LocalImagePath = imgPath
+            };
+            if (!string.IsNullOrEmpty(ReplyEventIdHex))
+            {
+                smReq.ReplyToEventId = ByteString.CopyFrom(Convert.FromHexString(ReplyEventIdHex));
+            }
+            Response sendResp = await _client.RequestAsync(new Request { SendMessage = smReq });
             if (sendResp.Ok)
             {
                 ComposerText = string.Empty;
+                PendingImagePath = string.Empty;
+                CancelReply();
                 IsAtBottom = true;
                 UnreadBelowCount = 0;
                 ScrollToBottomRequested?.Invoke();
@@ -1080,11 +1262,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     _ = RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
                     break;
                 case Event.PayloadOneofCase.ChatMessageReceived when ev.ChatMessageReceived.Message is { } msg:
-                    if (!msg.IsSelf && !msg.IsDeleted && !msg.IsEdited)
+                    string msgHex = Convert.ToHexString(msg.EventId.Span).ToLowerInvariant();
+                    bool alreadyExists = Messages.Any(x => x.EventIdHex == msgHex);
+                    if (!msg.IsSelf && !msg.IsDeleted && !msg.IsEdited && !alreadyExists)
                     {
+                        string notifyBody = string.IsNullOrWhiteSpace(msg.BodyText) && !string.IsNullOrEmpty(msg.AttachmentFilename)
+                            ? $"[Image] {msg.AttachmentFilename}"
+                            : msg.BodyText;
                         NativeNotifier.Notify(
-                            $"WireLoom #{msg.ChannelId} — {msg.SenderName}",
-                            msg.BodyText);
+                            $"{msg.SenderName} · #{msg.ChannelId}",
+                            notifyBody);
                     }
                     if (msg.ChannelId != ActiveChannel) break;
                     if (string.IsNullOrWhiteSpace(SearchQuery))
@@ -1113,7 +1300,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     ChunkProgress = $"{shortId}: {p.CompletedChunks}/{p.TotalChunks} ({p.BytesPerSec / 1024} KB/s, {p.ActiveSources} src)";
                     break;
                 case Event.PayloadOneofCase.ForzaStateChanged when ev.ForzaStateChanged is { } fz:
-                    ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.ShmPath);
+                    ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.ShmPath, fz.UdpPorts);
                     break;
                 case Event.PayloadOneofCase.MediaTelemetry when ev.MediaTelemetry is { } t:
                     if (t.VoiceLevelDb <= -119.0f && t.VideoBitrateKbps == 0 && t.VideoFps <= 0.01f && !VoiceActive && !ScreenSharing)
@@ -1184,10 +1371,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string body = m.IsDeleted ? Str.MsgDeleted : m.BodyText;
         string? firstCode = m.IsDeleted ? null : MarkdownRenderer.ExtractFirstCodeBlock(m.BodyText);
         string tag = m.IsDeleted ? Str.TagDeleted : m.IsEdited ? Str.TagEdited : string.Empty;
-        if (!m.AttachmentFileId.IsEmpty)
+        string attFileIdHex = m.AttachmentFileId.IsEmpty ? string.Empty : Convert.ToHexString(m.AttachmentFileId.Span).ToLowerInvariant();
+        string attMime = m.AttachmentMime ?? string.Empty;
+        string attName = m.AttachmentFilename ?? string.Empty;
+        string attLower = attName.ToLowerInvariant();
+        bool isImg = attMime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+            || attLower.EndsWith(".png") || attLower.EndsWith(".jpg") || attLower.EndsWith(".jpeg")
+            || attLower.EndsWith(".webp") || attLower.EndsWith(".gif") || attLower.EndsWith(".bmp");
+        if (!string.IsNullOrEmpty(attFileIdHex) && !isImg)
         {
-            string fhex = Convert.ToHexString(m.AttachmentFileId.Span).ToLowerInvariant();
-            string fshort = fhex.Length >= 8 ? fhex[..8] : fhex;
+            string fshort = attFileIdHex.Length >= 8 ? attFileIdHex[..8] : attFileIdHex;
             tag = string.IsNullOrEmpty(tag) ? $"[file:{fshort}]" : $"{tag} [file:{fshort}]";
         }
         string shortTs = UiStrings.FormatShortTime(m.HlcPhysicalMs);
@@ -1195,7 +1388,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string dateLabel = UiStrings.FormatDatePill(m.HlcPhysicalMs, Str.Locale);
         var row = new MessageRow(
             hex, shortId, m.ChannelId, m.SenderName, body, firstCode, tag,
-            m.HlcPhysicalMs, shortTs, fullTs, dateLabel, m.IsDeleted, m.IsSelf)
+            m.HlcPhysicalMs, m.HlcLogical, shortTs, fullTs, dateLabel, m.IsDeleted, m.IsSelf,
+            m.ReplyToSender ?? string.Empty, m.ReplyToPreview ?? string.Empty,
+            attFileIdHex, attName, m.AttachmentLocalPath ?? string.Empty, isImg, m.AttachmentReady)
         {
             ShowFullTimestamp = _expandedTimestamps.Contains(hex)
         };

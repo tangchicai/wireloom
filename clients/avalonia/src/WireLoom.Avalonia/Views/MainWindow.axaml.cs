@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using WireLoom.Avalonia.Ui;
@@ -92,12 +93,41 @@ public partial class MainWindow : Window
 
         if (e.Key == Key.Enter && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
         {
-            if (ComposerBox.Text is { Length: > 0 })
+            if ((ComposerBox.Text is { Length: > 0 }) || _boundVm.HasPendingImage)
             {
                 e.Handled = true;
                 _ = _boundVm.SendMessageCommand.ExecuteAsync(null);
             }
         }
+    }
+
+    private async void OnPickImageClicked(object? sender, RoutedEventArgs e)
+    {
+        if (_boundVm is null || StorageProvider is null) return;
+        try
+        {
+            IReadOnlyList<IStorageFile> files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = _boundVm.Str.SendImage,
+                AllowMultiple = false,
+                FileTypeFilter =
+                [
+                    new FilePickerFileType("Images")
+                    {
+                        Patterns = ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif", "*.bmp"]
+                    }
+                ]
+            });
+            if (files.Count > 0)
+            {
+                string? localPath = files[0].TryGetLocalPath();
+                if (!string.IsNullOrEmpty(localPath))
+                {
+                    _boundVm.PendingImagePath = localPath;
+                }
+            }
+        }
+        catch { }
     }
 
     private void AttachTextBoxContextMenu(TextBox box, bool readOnly)
@@ -164,6 +194,13 @@ public partial class MainWindow : Window
             var toggleTs = new MenuItem { Header = s.MenuToggleTimestamp };
             toggleTs.Click += (_, _) => _boundVm?.ToggleTimestampCommand.Execute(row);
             menu.Items.Add(toggleTs);
+
+            if (row.CanReply)
+            {
+                var replyItem = new MenuItem { Header = s.Reply };
+                replyItem.Click += (_, _) => _boundVm?.StartReplyCommand.Execute(row);
+                menu.Items.Add(replyItem);
+            }
 
             if (row.CanMutate)
             {

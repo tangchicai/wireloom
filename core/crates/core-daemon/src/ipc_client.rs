@@ -321,7 +321,7 @@ mod tests {
                     wireloom_proto::ipc::v1::SendMessageRequest {
                         channel_id: "general".into(),
                         body_text: "多端同屏测试 50Mbps 超高清投屏".into(),
-                        attachment_file_id: vec![],
+                        ..Default::default()
                     },
                 )),
             })
@@ -346,6 +346,7 @@ mod tests {
                         channel_id: "general".into(),
                         limit: 20,
                         search_query: "投屏".into(),
+                        ..Default::default()
                     },
                 )),
             })

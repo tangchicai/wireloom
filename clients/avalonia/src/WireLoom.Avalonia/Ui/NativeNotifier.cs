@@ -5,19 +5,21 @@ namespace WireLoom.Avalonia.Ui;
 
 /// <summary>
 /// Strictly native OS notification publisher.
-/// - Linux Wayland: Freedesktop `org.freedesktop.Notifications.Notify` via D-Bus (`gdbus`, fallback `notify-send`).
-/// - Windows: Native Win32 Shell notification (`Shell_NotifyIconW` / Action Center balloon).
+/// - Linux Wayland: Freedesktop `org.freedesktop.Notifications.Notify` via D-Bus (`gdbus` with proper GVariant quoting, fallback `notify-send`).
+/// - Windows: Native Win32 Shell notification (`Shell_NotifyIconW` using a process-owned hidden message-only HWND).
 /// Never displays custom popups and never plays custom sounds outside the OS notification API.
 /// </summary>
 public static partial class NativeNotifier
 {
     private static readonly object WinLock = new();
+    private static nint _winNotifyHwnd;
     private static bool _winIconCreated;
 
     public static void Notify(string title, string body)
     {
         string cleanTitle = TrimSummary(title, 96);
         string cleanBody = TrimSummary(body, 220);
+        if (string.IsNullOrEmpty(cleanBody)) cleanBody = "[Image]";
 
         if (OperatingSystem.IsLinux())
         {
@@ -34,6 +36,9 @@ public static partial class NativeNotifier
         string single = text.Replace("\r", " ").Replace("\n", " ").Trim();
         return single.Length > maxChars ? single[..maxChars] + "…" : single;
     }
+
+    private static string QuoteGVariantString(string s) =>
+        "'" + s.Replace("\\", "\\\\").Replace("'", "\\'") + "'";
 
     private static void NotifyLinuxFreedesktop(string title, string body)
     {
@@ -54,14 +59,14 @@ public static partial class NativeNotifier
             psi.ArgumentList.Add("/org/freedesktop/Notifications");
             psi.ArgumentList.Add("--method");
             psi.ArgumentList.Add("org.freedesktop.Notifications.Notify");
-            psi.ArgumentList.Add("WireLoom");
-            psi.ArgumentList.Add("0");
-            psi.ArgumentList.Add("wireloom");
-            psi.ArgumentList.Add(title);
-            psi.ArgumentList.Add(body);
-            psi.ArgumentList.Add("[]");
-            psi.ArgumentList.Add("{}");
-            psi.ArgumentList.Add("5000");
+            psi.ArgumentList.Add(QuoteGVariantString("WireLoom"));
+            psi.ArgumentList.Add("uint32 0");
+            psi.ArgumentList.Add("'wireloom'");
+            psi.ArgumentList.Add(QuoteGVariantString(title));
+            psi.ArgumentList.Add(QuoteGVariantString(body));
+            psi.ArgumentList.Add("@as []");
+            psi.ArgumentList.Add("@a{sv} {'category': <'im.received'>, 'desktop-entry': <'org.wireloom.ui.avalonia'>, 'urgency': <byte 1>}");
+            psi.ArgumentList.Add("int32 5000");
 
             using Process? p = Process.Start(psi);
             if (p is not null && p.WaitForExit(1500) && p.ExitCode == 0)
@@ -85,6 +90,9 @@ public static partial class NativeNotifier
             };
             psi.ArgumentList.Add("--app-name=WireLoom");
             psi.ArgumentList.Add("--icon=wireloom");
+            psi.ArgumentList.Add("--category=im.received");
+            psi.ArgumentList.Add("--hint=string:desktop-entry:org.wireloom.ui.avalonia");
+            psi.ArgumentList.Add("--expire-time=5000");
             psi.ArgumentList.Add("--");
             psi.ArgumentList.Add(title);
             psi.ArgumentList.Add(body);
@@ -104,10 +112,19 @@ public static partial class NativeNotifier
         {
             lock (WinLock)
             {
+                if (_winNotifyHwnd == 0)
+                {
+                    _winNotifyHwnd = CreateWindowExW(
+                        0, "STATIC", "WireLoomNotify", 0, 0, 0, 0, 0,
+                        new nint(-3), // HWND_MESSAGE
+                        0, GetModuleHandleW(null), 0);
+                }
+                if (_winNotifyHwnd == 0) return;
+
                 var nid = new NotifyIconDataW
                 {
                     cbSize = (uint)Marshal.SizeOf<NotifyIconDataW>(),
-                    hWnd = GetConsoleOrDesktopWindow(),
+                    hWnd = _winNotifyHwnd,
                     uID = 0x574C4E54,
                     uFlags = NifInfo | NifTip,
                     dwInfoFlags = NiifInfo,
@@ -162,8 +179,11 @@ public static partial class NativeNotifier
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool Shell_NotifyIconW(uint dwMessage, ref NotifyIconDataW lpData);
 
-    [DllImport("user32.dll")]
-    private static extern nint GetShellWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint CreateWindowExW(
+        uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
+        int x, int y, int nWidth, int nHeight, nint hWndParent, nint hMenu, nint hInstance, nint lpParam);
 
-    private static nint GetConsoleOrDesktopWindow() => GetShellWindow();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint GetModuleHandleW(string? lpModuleName);
 }

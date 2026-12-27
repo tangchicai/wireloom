@@ -17,6 +17,7 @@
 
 #if defined(Q_OS_LINUX)
 #include <QDBusConnection>
+#include <QDBusMessage>
 #include <QDBusInterface>
 #elif defined(Q_OS_WIN)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -352,6 +353,16 @@ QVariantMap WireLoomBridge::strings() const {
     put("settingsNotificationsNote", "Notifications use native OS APIs only (system sounds & focus mode apply).", "消息通知仅通过系统原生通知接口推送（遵循系统提示音与勿扰设置）。");
     put("settingsShortcutsNote", "Chat: Enter sends, Shift+Enter inserts newline, click timestamp to toggle full date/time.", "聊天快捷键：Enter 发送，Shift+Enter 换行，点击消息时间切换完整时间戳。");
     put("telemetryIdle", "Telemetry: Idle", "遥测：空闲");
+    put("reply", "Reply", "回复");
+    put("replyingTo", "Replying to", "正在回复");
+    put("cancelReply", "Cancel Reply", "取消回复");
+    put("loadOlderMessages", "Load older messages", "加载更早消息");
+    put("sendImage", "Image", "发图片");
+    put("imageAttachedPrefix", "Image attached", "已附加图片");
+    put("imageLoading", "Loading image...", "正在同步图片...");
+    put("displayNameLabel", "Display Name", "节点昵称");
+    put("displayNamePlaceholder", "Enter new display name...", "输入新的显示名称...");
+    put("saveDisplayName", "Save Name", "修改名字");
     return m;
 }
 
@@ -445,40 +456,67 @@ void WireLoomBridge::sendNativeNotification(const QString& sender, const QString
     preview.replace(QLatin1Char('\r'), QString());
     preview.replace(QLatin1Char('\n'), QLatin1Char(' '));
     preview = preview.trimmed();
+    if (preview.isEmpty()) preview = QStringLiteral("[Image]");
     if (preview.size() > 160) preview = preview.left(159) + QStringLiteral("…");
 
 #if defined(Q_OS_LINUX)
-    // Native FreeDesktop D-Bus notification API (NO custom popups, NO manual sound playback)
-    QDBusInterface iface(
-        QStringLiteral("org.freedesktop.Notifications"),
-        QStringLiteral("/org/freedesktop/Notifications"),
-        QStringLiteral("org.freedesktop.Notifications"),
-        QDBusConnection::sessionBus());
-    if (iface.isValid()) {
+    // Non-blocking direct FreeDesktop D-Bus call (exact signature `susssasa{sv}i`, NO blocking Introspect)
+    if (QDBusConnection::sessionBus().isConnected()) {
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.freedesktop.Notifications"),
+            QStringLiteral("/org/freedesktop/Notifications"),
+            QStringLiteral("org.freedesktop.Notifications"),
+            QStringLiteral("Notify"));
         QVariantMap hints;
         hints.insert(QStringLiteral("category"), QStringLiteral("im.received"));
         hints.insert(QStringLiteral("desktop-entry"), QStringLiteral("org.wireloom.ui.qt6"));
-        iface.asyncCall(
-            QStringLiteral("Notify"),
-            QStringLiteral("WireLoom"),
-            static_cast<uint>(0),
-            QStringLiteral("wireloom"),
+        hints.insert(QStringLiteral("urgency"), QVariant::fromValue(static_cast<uchar>(1)));
+        msg << QStringLiteral("WireLoom")
+            << static_cast<uint>(0)
+            << QStringLiteral("wireloom")
+            << title
+            << preview
+            << QStringList{}
+            << hints
+            << static_cast<int>(5000);
+        QDBusConnection::sessionBus().asyncCall(msg);
+        return;
+    }
+    QProcess::startDetached(
+        QStringLiteral("notify-send"),
+        QStringList{
+            QStringLiteral("--app-name=WireLoom"),
+            QStringLiteral("--icon=wireloom"),
+            QStringLiteral("--category=im.received"),
+            QStringLiteral("--hint=string:desktop-entry:org.wireloom.ui.qt6"),
+            QStringLiteral("--expire-time=5000"),
+            QStringLiteral("--"),
             title,
             preview,
-            QStringList{},
-            hints,
-            5000);
-    }
+        });
 #elif defined(Q_OS_WIN)
-    // Native Windows Shell notification bridge (dispatches through Windows Notification Center)
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = sizeof(nid);
-    nid.uID = 1;
-    nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
-    wcsncpy_s(nid.szInfoTitle, title.toStdWString().c_str(), _TRUNCATE);
-    wcsncpy_s(nid.szInfo, preview.toStdWString().c_str(), _TRUNCATE);
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    // Native Windows Shell notification with process-owned message-only HWND
+    static HWND s_notifyHwnd = nullptr;
+    static bool s_iconAdded = false;
+    if (!s_notifyHwnd) {
+        s_notifyHwnd = CreateWindowExW(0, L"STATIC", L"WireLoomNotify", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    }
+    if (s_notifyHwnd) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = s_notifyHwnd;
+        nid.uID = 0x574C5154;
+        nid.uFlags = NIF_INFO | NIF_TIP;
+        nid.dwInfoFlags = NIIF_INFO;
+        wcsncpy_s(nid.szTip, L"WireLoom", _TRUNCATE);
+        wcsncpy_s(nid.szInfoTitle, title.toStdWString().c_str(), _TRUNCATE);
+        wcsncpy_s(nid.szInfo, preview.toStdWString().c_str(), _TRUNCATE);
+        if (!s_iconAdded) {
+            s_iconAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+        } else {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
 #else
     Q_UNUSED(title);
     Q_UNUSED(preview);
@@ -585,15 +623,61 @@ void WireLoomBridge::deleteChannel(const QString& channelId, bool moveMessagesTo
     sendRequest(req);
 }
 
-void WireLoomBridge::sendMessage(const QString& text) {
+void WireLoomBridge::sendMessage(const QString& text, const QString& replyToEventIdHex, const QString& localImagePath) {
     const QString trimmed = text.trimmed();
-    if (trimmed.isEmpty()) return;
+    QString cleanImg = localImagePath.trimmed();
+    if (cleanImg.startsWith(QStringLiteral("file://"))) {
+        cleanImg = QUrl(cleanImg).toLocalFile();
+    }
+    if (trimmed.isEmpty() && cleanImg.isEmpty()) return;
 
     Request req;
     auto* sm = req.mutable_send_message();
     sm->set_channel_id(m_activeChannel.toStdString());
     sm->set_body_text(trimmed.toStdString());
+    if (!replyToEventIdHex.isEmpty()) {
+        sm->set_reply_to_event_id(fromHex(replyToEventIdHex));
+    }
+    if (!cleanImg.isEmpty()) {
+        sm->set_local_image_path(cleanImg.toStdString());
+    }
     sendRequest(req);
+}
+
+void WireLoomBridge::loadOlderMessages() {
+    if (m_messages.isEmpty()) return;
+    const QVariantMap oldest = m_messages.first().toMap();
+    const uint64_t bp = oldest.value(QStringLiteral("hlcPhysicalMs")).toULongLong();
+    const uint32_t bl = oldest.value(QStringLiteral("hlcLogical")).toUInt();
+    const QString beid = oldest.value(QStringLiteral("eventIdHex")).toString();
+    if (bp == 0) return;
+
+    m_loadingOlder = true;
+    Request req;
+    auto* lm = req.mutable_list_messages();
+    lm->set_channel_id(m_activeChannel.toStdString());
+    lm->set_limit(200);
+    lm->set_before_hlc_physical_ms(bp);
+    lm->set_before_hlc_logical(bl);
+    lm->set_before_event_id(fromHex(beid));
+    sendRequest(req);
+}
+
+void WireLoomBridge::setDisplayName(const QString& displayName) {
+    const QString trimmed = displayName.trimmed();
+    if (trimmed.isEmpty()) return;
+    Request req;
+    req.mutable_set_display_name()->set_display_name(trimmed.toStdString());
+    sendRequest(req);
+}
+
+void WireLoomBridge::openLocalFile(const QString& path) const {
+    if (path.trimmed().isEmpty()) return;
+#if defined(Q_OS_LINUX)
+    QProcess::startDetached(QStringLiteral("xdg-open"), QStringList{path});
+#elif defined(Q_OS_WIN)
+    QProcess::startDetached(QStringLiteral("cmd"), QStringList{QStringLiteral("/C"), QStringLiteral("start"), QString(), path});
+#endif
 }
 
 void WireLoomBridge::editMessage(const QString& eventIdHex, const QString& newBody) {
@@ -765,9 +849,10 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     switch (resp.payload_case()) {
     case Response::kGetStatus: {
         const auto& st = resp.get_status();
+        m_localDisplayName = QString::fromStdString(st.display_name());
         const QString role = (st.role() == NODE_ROLE_LIGHT) ? QStringLiteral("LIGHT") : QStringLiteral("FULL");
         m_nodeSummary = QStringLiteral("%1 (%2) | %3 | MTU %4 | %5/%6 | IPC: %7")
-            .arg(QString::fromStdString(st.display_name()))
+            .arg(m_localDisplayName)
             .arg(QString::fromStdString(st.fingerprint()))
             .arg(role)
             .arg(st.effective_mtu())
@@ -775,6 +860,13 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             .arg(st.total_peer_count())
             .arg(st.connected_ipc_clients());
         Q_EMIT stateChanged();
+        break;
+    }
+    case Response::kSetDisplayName: {
+        m_localDisplayName = QString::fromStdString(resp.set_display_name().display_name());
+        m_actionBanner = QStringLiteral("✓ %1").arg(m_localDisplayName);
+        Q_EMIT stateChanged();
+        refreshAll(m_activeSearchQuery, false);
         break;
     }
     case Response::kListChannels: {
@@ -814,12 +906,35 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         break;
     }
     case Response::kListMessages: {
-        m_messages.clear();
-        for (const auto& m : resp.list_messages().messages()) {
-            m_messages.append(messageToVariant(m));
+        const auto& lm = resp.list_messages();
+        m_hasMoreMessages = lm.has_more();
+        if (m_loadingOlder) {
+            m_loadingOlder = false;
+            QSet<QString> existing;
+            for (const auto& item : m_messages) {
+                existing.insert(item.toMap().value(QStringLiteral("eventIdHex")).toString());
+            }
+            QVariantList prepended;
+            for (const auto& m : lm.messages()) {
+                const QVariantMap row = messageToVariant(m);
+                const QString id = row.value(QStringLiteral("eventIdHex")).toString();
+                if (!existing.contains(id)) {
+                    prepended.append(row);
+                }
+            }
+            for (const auto& item : m_messages) {
+                prepended.append(item);
+            }
+            m_messages = prepended;
+            Q_EMIT messagesChanged();
+        } else {
+            m_messages.clear();
+            for (const auto& m : lm.messages()) {
+                m_messages.append(messageToVariant(m));
+            }
+            Q_EMIT messagesChanged();
+            Q_EMIT messagesReset();
         }
-        Q_EMIT messagesChanged();
-        Q_EMIT messagesReset();
         break;
     }
     case Response::kListFiles: {
@@ -949,6 +1064,11 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         m_forzaDemoDual = fz.demo_dual();
         m_forzaUseImperial = fz.use_imperial();
         if (!fz.shm_path().empty()) m_forzaShmPath = QString::fromStdString(fz.shm_path());
+        if (fz.udp_ports_size() > 0) {
+            QStringList ps;
+            for (int i = 0; i < fz.udp_ports_size(); ++i) ps.append(QString::number(fz.udp_ports(i)));
+            m_forzaUdpPortsText = ps.join(QStringLiteral(","));
+        }
         Q_EMIT forzaStateChanged();
         break;
     }
@@ -999,19 +1119,30 @@ void WireLoomBridge::handleEvent(const Event& ev) {
         break;
     case Event::kChatMessageReceived: {
         const auto& msg = ev.chat_message_received().message();
-        if (!msg.is_self() && !msg.is_deleted() && !msg.is_edited()) {
+        const QVariantMap row = messageToVariant(msg);
+        const QString id = row.value(QStringLiteral("eventIdHex")).toString();
+        bool alreadySeen = false;
+        for (int i = 0; i < m_messages.size(); ++i) {
+            if (m_messages[i].toMap().value(QStringLiteral("eventIdHex")).toString() == id) {
+                alreadySeen = true;
+                break;
+            }
+        }
+        if (!msg.is_self() && !msg.is_deleted() && !msg.is_edited() && !alreadySeen) {
+            QString bodyStr = QString::fromStdString(msg.body_text());
+            if (bodyStr.trimmed().isEmpty() && !msg.attachment_filename().empty()) {
+                bodyStr = QStringLiteral("[Image] %1").arg(QString::fromStdString(msg.attachment_filename()));
+            }
             sendNativeNotification(
                 QString::fromStdString(msg.sender_name()),
                 QString::fromStdString(msg.channel_id()),
-                QString::fromStdString(msg.body_text()));
+                bodyStr);
         }
         if (QString::fromStdString(msg.channel_id()) != m_activeChannel) break;
         if (!m_activeSearchQuery.trimmed().isEmpty()) {
             refreshAll(m_activeSearchQuery, false);
             break;
         }
-        const QVariantMap row = messageToVariant(msg);
-        const QString id = row.value(QStringLiteral("eventIdHex")).toString();
         bool replaced = false;
         for (int i = 0; i < m_messages.size(); ++i) {
             if (m_messages[i].toMap().value(QStringLiteral("eventIdHex")).toString() == id) {
@@ -1046,6 +1177,11 @@ void WireLoomBridge::handleEvent(const Event& ev) {
         m_forzaDemoDual = fz.demo_dual();
         m_forzaUseImperial = fz.use_imperial();
         if (!fz.shm_path().empty()) m_forzaShmPath = QString::fromStdString(fz.shm_path());
+        if (fz.udp_ports_size() > 0) {
+            QStringList ps;
+            for (int i = 0; i < fz.udp_ports_size(); ++i) ps.append(QString::number(fz.udp_ports(i)));
+            m_forzaUdpPortsText = ps.join(QStringLiteral(","));
+        }
         Q_EMIT forzaStateChanged();
         break;
     }
@@ -1081,6 +1217,24 @@ QVariantMap WireLoomBridge::messageToVariant(const ChatMessage& m) const {
     row.insert(QStringLiteral("eventIdHex"), hex);
     row.insert(QStringLiteral("shortId"), hex.left(12));
     row.insert(QStringLiteral("sender"), QString::fromStdString(m.sender_name()));
+    row.insert(QStringLiteral("hlcPhysicalMs"), static_cast<qulonglong>(m.hlc_physical_ms()));
+    row.insert(QStringLiteral("hlcLogical"), static_cast<uint>(m.hlc_logical()));
+    row.insert(QStringLiteral("replyToSender"), QString::fromStdString(m.reply_to_sender()));
+    row.insert(QStringLiteral("replyToPreview"), QString::fromStdString(m.reply_to_preview()));
+    const QString attMime = QString::fromStdString(m.attachment_mime());
+    const QString attName = QString::fromStdString(m.attachment_filename());
+    const QString attLower = attName.toLower();
+    const bool isImg = attMime.toLower().startsWith(QStringLiteral("image/"))
+        || attLower.endsWith(QStringLiteral(".png"))
+        || attLower.endsWith(QStringLiteral(".jpg"))
+        || attLower.endsWith(QStringLiteral(".jpeg"))
+        || attLower.endsWith(QStringLiteral(".webp"))
+        || attLower.endsWith(QStringLiteral(".gif"));
+    row.insert(QStringLiteral("isImage"), isImg);
+    row.insert(QStringLiteral("attachmentFileIdHex"), toHexFull(m.attachment_file_id()));
+    row.insert(QStringLiteral("attachmentFilename"), attName);
+    row.insert(QStringLiteral("attachmentLocalPath"), QString::fromStdString(m.attachment_local_path()));
+    row.insert(QStringLiteral("attachmentReady"), m.attachment_ready());
 
     const QDateTime dt = QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(m.hlc_physical_ms())).toLocalTime();
     row.insert(QStringLiteral("shortTime"), m.hlc_physical_ms() > 0 ? dt.toString(QStringLiteral("HH:mm")) : QString());

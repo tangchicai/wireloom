@@ -36,6 +36,8 @@ use wireloom_video::{
 
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SETTING_PREFERRED_BIND_ADAPTER: &str = "preferred_bind_adapter";
+const SETTING_FORZA_UDP_PORTS: &str = "forza_udp_ports";
+const AUTO_FETCH_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Bitmask capability flags advertised in `PexPeerCard` and `PresencePing/Pong`.
 pub mod capabilities {
@@ -156,6 +158,8 @@ pub struct WireLoomCore {
     voice: VoiceEngine,
     video: VideoEngine,
     forza: ForzaHub,
+    peer_media_ports: Arc<RwLock<std::collections::HashMap<NodeId, u16>>>,
+    image_cache_dir: PathBuf,
     adapter_settings: Arc<RwLock<AdapterSettings>>,
     adapters_cache: Arc<RwLock<Vec<AdapterInfo>>>,
     events_tx: broadcast::Sender<Event>,
@@ -361,13 +365,37 @@ impl WireLoomCore {
                     .join("custom_cars.json"),
             )
         };
+        let image_cache_dir = if let Some(tmp) = &ephemeral_dir {
+            tmp.path().join("image-cache")
+        } else {
+            config
+                .data_dir
+                .clone()
+                .unwrap_or_else(default_data_dir)
+                .join("image-cache")
+        };
+        let saved_forza_ports: Vec<u16> = store
+            .get_setting(SETTING_FORZA_UDP_PORTS)
+            .ok()
+            .flatten()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|p| p.trim().parse::<u16>().ok())
+                    .filter(|&p| p >= 1024)
+                    .collect::<Vec<u16>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![5300, 5555]);
+
         let forza = ForzaHub::new(ForzaHubConfig {
             shm_path: forza_shm_path,
-            udp_ports: vec![5300, 5555],
+            udp_ports: saved_forza_ports,
             custom_cars_path: forza_custom_cars,
             recordings_dir: None,
-            local_driver_name: config.display_name.clone(),
+            local_driver_name: local_state.display_name.clone(),
             bind_ip: Ipv4Addr::UNSPECIFIED,
+            // Auto-start zero-idle blocking UDP listeners in production daemon (0% CPU, 0 B idle disk writes)
+            auto_start_udp: !config.in_memory,
         });
 
         let (events_tx, _) = broadcast::channel(512);
@@ -381,6 +409,8 @@ impl WireLoomCore {
             voice,
             video,
             forza,
+            peer_media_ports: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            image_cache_dir,
             adapter_settings: Arc::new(RwLock::new(settings)),
             adapters_cache: Arc::new(RwLock::new(adapters)),
             events_tx,
@@ -404,23 +434,33 @@ impl WireLoomCore {
                     game_profile: st.game_profile.as_str().to_string(),
                     shm_path: st.shm_path.to_string_lossy().to_string(),
                     driver_count: st.driver_count,
+                    udp_ports: st.udp_ports.into_iter().map(|p| p as u32).collect(),
+                    udp_packets_total: st.udp_packets_total,
+                    last_source: st.last_source,
                 },
             ));
         }));
 
-        // Forward local Forza UDP packets to online WireGuard cluster peers at P2 priority.
+        // Forward local Forza UDP packets to online WireGuard cluster peers' real media UDP ports at P2 priority.
+        // Capture Tokio runtime handle because `wl-forza-hub` is a dedicated std::thread (not a Tokio worker).
         let core_for_forza_tx = core.clone();
+        let forza_rt = tokio::runtime::Handle::current();
         let local_short = node_short_id(&local_state.identity.node_id());
         let forza_tx_seq = Arc::new(AtomicU64::new(1));
         core.forza.set_outbound_callback(Arc::new(move |raw: &[u8]| {
             let core_tx = core_for_forza_tx.clone();
             let seq = forza_tx_seq.fetch_add(1, Ordering::Relaxed) as u32;
             let payload = raw.to_vec();
-            tokio::spawn(async move {
+            forza_rt.spawn(async move {
                 let peers = core_tx.mesh.live_peer_snapshots().await;
                 if peers.is_empty() {
                     return;
                 }
+                let media_ports = core_tx
+                    .peer_media_ports
+                    .read()
+                    .expect("peer_media_ports rwlock")
+                    .clone();
                 let hdr = MediaPacketHeader {
                     kind: MediaPacketKind::ForzaTelemetry,
                     flags: 0,
@@ -431,9 +471,17 @@ impl WireLoomCore {
                     timestamp: 0,
                     sent_at_us: now_unix_ms().saturating_mul(1000),
                 };
-                for (_nid, snap) in peers {
-                    if let Ok(dest) = snap.active_endpoint.parse::<SocketAddr>() {
-                        let _ = core_tx.media_transport.send_packet(dest, hdr, &payload);
+                for (nid, snap) in peers {
+                    if snap.state != PeerConnState::Online {
+                        continue;
+                    }
+                    if let Ok(quic_dest) = snap.active_endpoint.parse::<SocketAddr>() {
+                        let udp_port = media_ports
+                            .get(&nid)
+                            .copied()
+                            .unwrap_or_else(|| quic_dest.port().saturating_add(1));
+                        let media_dest = SocketAddr::new(quic_dest.ip(), udp_port);
+                        let _ = core_tx.media_transport.send_packet(media_dest, hdr, &payload);
                     }
                 }
             });
@@ -574,8 +622,28 @@ impl WireLoomCore {
                             PeerConnState::Offline => {
                                 core.voice.remove_peer(&snap.node_id);
                                 core.video.remove_peer(&snap.node_id);
+                                core.peer_media_ports
+                                    .write()
+                                    .expect("peer_media_ports rwlock")
+                                    .remove(&snap.node_id);
                             }
                             PeerConnState::Online => {
+                                // Announce our actual UDP media port immediately so Forza/Voice/Video
+                                // always reach the peer's MediaTransport socket (not its QUIC port!).
+                                let hello = MediaSessionControl {
+                                    action: "media_port_hello".to_string(),
+                                    target_bitrate_kbps: 0,
+                                    max_udp_payload: core.media_transport.max_udp_payload_bytes() as u32,
+                                    codec: String::new(),
+                                    room_id: String::new(),
+                                    media_udp_port: core.media_transport.local_addr().port() as u32,
+                                    frame_duration_ms: 0,
+                                    target_fps: 0,
+                                    width: 0,
+                                    height: 0,
+                                };
+                                let _ = core.mesh.send_media_control(snap.node_id, hello).await;
+
                                 let vst = core.voice.status();
                                 if vst.active {
                                     let ctrl = core.build_voice_control("voice_join", &vst.room_id);
@@ -618,11 +686,39 @@ impl WireLoomCore {
                         }
                         for mid in message_ids {
                             if let Ok(Some(msg)) = core.store.get_message(&mid) {
+                                let local_img = core.ensure_cached_image_path(&msg);
                                 core.emit_event(event::Payload::ChatMessageReceived(
                                     ipc::ChatMessageReceived {
-                                        message: Some(message_to_proto(&msg, true, local_id)),
+                                        message: Some(message_to_proto(&msg, true, local_id, local_img)),
                                     },
                                 ));
+                                // If this is a remote image message whose chunks aren't local yet (<= 20 MiB),
+                                // auto-fetch chunks in background and re-emit ChatMessageReceived once ready.
+                                if !msg.attachment_ready
+                                    && let Some(fid) = msg.attachment_file_id
+                                    && is_image_attachment(&msg.attachment_mime, &msg.attachment_filename)
+                                    && msg.attachment_bytes <= AUTO_FETCH_IMAGE_MAX_BYTES
+                                {
+                                    let core_img = core.clone();
+                                    tokio::spawn(async move {
+                                        let pinned = core_img
+                                            .store
+                                            .load_local_state()
+                                            .map(|s| s.role == WireNodeRole::Full)
+                                            .unwrap_or(false);
+                                        if core_img.mesh.fetch_file_chunks(fid, pinned).await.is_ok()
+                                            && let Ok(Some(updated)) = core_img.store.get_message(&mid)
+                                        {
+                                            let path = core_img.ensure_cached_image_path(&updated);
+                                            let lid = core_img.local_node_id();
+                                            core_img.emit_event(event::Payload::ChatMessageReceived(
+                                                ipc::ChatMessageReceived {
+                                                    message: Some(message_to_proto(&updated, true, lid, path)),
+                                                },
+                                            ));
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -648,12 +744,19 @@ impl WireLoomCore {
                         peer_remote_addr,
                         control,
                     } => {
+                        if control.media_udp_port > 0 && control.media_udp_port <= u16::MAX as u32 {
+                            core.peer_media_ports
+                                .write()
+                                .expect("peer_media_ports rwlock")
+                                .insert(peer_id, control.media_udp_port as u16);
+                        }
                         let room = if control.room_id.trim().is_empty() {
                             "general".to_string()
                         } else {
                             control.room_id.clone()
                         };
                         match control.action.as_str() {
+                            "media_port_hello" => {}
                             "voice_join" | "voice_offer" | "voice_answer" => {
                                 let udp_port = if control.media_udp_port > 0
                                     && control.media_udp_port <= u16::MAX as u32
@@ -1066,6 +1169,20 @@ impl WireLoomCore {
         })
     }
 
+    pub async fn set_display_name(
+        &self,
+        req: ipc::SetDisplayNameRequest,
+    ) -> Result<ipc::SetDisplayNameResponse, CoreError> {
+        let (state, card) = self.store.set_local_display_name(&req.display_name)?;
+        self.forza.set_local_driver_name(&state.display_name);
+        self.mesh.broadcast_endpoint_update(card, 0, None).await;
+        self.emit_cluster_state_changed();
+        Ok(ipc::SetDisplayNameResponse {
+            display_name: state.display_name,
+            new_endpoint_seq: state.endpoint_seq,
+        })
+    }
+
     pub fn set_adapter_override(
         &self,
         req: ipc::SetAdapterOverrideRequest,
@@ -1279,18 +1396,76 @@ impl WireLoomCore {
         self.store.load_local_state().ok().map(|s| s.identity.node_id())
     }
 
+    fn ensure_cached_image_path(&self, msg: &StoredMessage) -> String {
+        if !msg.attachment_ready {
+            return String::new();
+        }
+        let Some(fid) = msg.attachment_file_id else {
+            return String::new();
+        };
+        if !is_image_attachment(&msg.attachment_mime, &msg.attachment_filename) {
+            return String::new();
+        }
+        let ext = image_extension_for(&msg.attachment_mime, &msg.attachment_filename);
+        let hex = wireloom_crypto::encode_hex(&fid);
+        let dest = self.image_cache_dir.join(format!("{hex}.{ext}"));
+        if dest.is_file() {
+            return dest.to_string_lossy().into_owned();
+        }
+        if std::fs::create_dir_all(&self.image_cache_dir).is_ok()
+            && self.chunks.export_file(&fid, &dest).is_ok()
+        {
+            return dest.to_string_lossy().into_owned();
+        }
+        String::new()
+    }
+
     pub async fn send_message(
         &self,
         req: ipc::SendMessageRequest,
     ) -> Result<ipc::SendMessageResponse, CoreError> {
-        let att = parse_opt_32(&req.attachment_file_id)?;
-        let (entry, msg) = self
-            .store
-            .append_send_message(&req.channel_id, &req.body_text, att)?;
+        let mut att = parse_opt_32(&req.attachment_file_id)?;
+        let reply_to = parse_opt_32(&req.reply_to_event_id)?;
+
+        // Convenience atomic flow: if `local_image_path` is provided, chunk & register via Mini ChunkStore first.
+        let img_path_str = req.local_image_path.trim().to_string();
+        if att.is_none() && !img_path_str.is_empty() {
+            let p = PathBuf::from(&img_path_str);
+            if !p.is_file() {
+                return Err(CoreError::InvalidArgument(format!(
+                    "image file not found: {img_path_str}"
+                )));
+            }
+            let mime = detect_image_mime(&p).to_string();
+            let put_resp = self
+                .put_file(ipc::PutFileRequest {
+                    local_path: img_path_str,
+                    channel_id: req.channel_id.clone(),
+                    mime_type: mime,
+                })
+                .await?;
+            if let Some(mf) = put_resp.manifest {
+                att = parse_opt_32(&mf.file_id)?;
+            }
+        }
+
+        if req.body_text.trim().is_empty() && att.is_none() {
+            return Err(CoreError::InvalidArgument(
+                "message body_text or attachment is required".into(),
+            ));
+        }
+
+        let (entry, msg) = self.store.append_send_message_with_reply(
+            &req.channel_id,
+            &req.body_text,
+            att,
+            reply_to,
+        )?;
         let synced = !self.mesh.live_peer_snapshots().await.is_empty();
         self.mesh.broadcast_oplog_entries(vec![entry], None).await;
 
-        let proto = message_to_proto(&msg, synced, self.local_node_id());
+        let local_img = self.ensure_cached_image_path(&msg);
+        let proto = message_to_proto(&msg, synced, self.local_node_id(), local_img);
         self.emit_event(event::Payload::ChatMessageReceived(
             ipc::ChatMessageReceived {
                 message: Some(proto.clone()),
@@ -1311,7 +1486,10 @@ impl WireLoomCore {
         self.mesh.broadcast_oplog_entries(vec![entry], None).await;
 
         let local_id = self.local_node_id();
-        let proto = msg_opt.map(|m| message_to_proto(&m, synced, local_id));
+        let proto = msg_opt.map(|m| {
+            let local_img = self.ensure_cached_image_path(&m);
+            message_to_proto(&m, synced, local_id, local_img)
+        });
         if let Some(p) = &proto {
             self.emit_event(event::Payload::ChatMessageReceived(
                 ipc::ChatMessageReceived {
@@ -1335,7 +1513,7 @@ impl WireLoomCore {
         if let Ok(Some(msg)) = self.store.get_message(&target) {
             self.emit_event(event::Payload::ChatMessageReceived(
                 ipc::ChatMessageReceived {
-                    message: Some(message_to_proto(&msg, synced, local_id)),
+                    message: Some(message_to_proto(&msg, synced, local_id, String::new())),
                 },
             ));
         }
@@ -1347,13 +1525,30 @@ impl WireLoomCore {
         req: ipc::ListMessagesRequest,
     ) -> Result<ipc::ListMessagesResponse, CoreError> {
         let local_id = self.local_node_id();
-        let msgs = self
-            .store
-            .list_messages(&req.channel_id, req.limit, &req.search_query)?
+        let before = if req.before_hlc_physical_ms > 0 {
+            let beid = parse_opt_32(&req.before_event_id)?;
+            Some((req.before_hlc_physical_ms, req.before_hlc_logical, beid))
+        } else {
+            None
+        };
+        let (rows, has_more, total_count) = self.store.list_messages_page(
+            &req.channel_id,
+            req.limit,
+            &req.search_query,
+            before,
+        )?;
+        let msgs = rows
             .iter()
-            .map(|m| message_to_proto(m, true, local_id))
+            .map(|m| {
+                let local_img = self.ensure_cached_image_path(m);
+                message_to_proto(m, true, local_id, local_img)
+            })
             .collect();
-        Ok(ipc::ListMessagesResponse { messages: msgs })
+        Ok(ipc::ListMessagesResponse {
+            messages: msgs,
+            has_more,
+            total_count,
+        })
     }
 
     // --- M2 Mini ChunkStore Methods ---
@@ -1587,6 +1782,23 @@ impl WireLoomCore {
                     .set_driver_alias(&req.primary_driver_id, &req.custom_name);
                 self.forza.edge_state()
             }
+            "set_udp_ports" => {
+                let ports: Vec<u16> = req
+                    .udp_ports
+                    .iter()
+                    .filter_map(|&p| u16::try_from(p).ok())
+                    .filter(|&p| p >= 1024)
+                    .collect();
+                let st = self.forza.set_udp_ports(ports);
+                let joined = st
+                    .udp_ports
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let _ = self.store.set_setting(SETTING_FORZA_UDP_PORTS, Some(&joined));
+                st
+            }
             "send_report" => {
                 let channel_id = if req.channel_id.trim().is_empty() {
                     "general".to_string()
@@ -1606,7 +1818,7 @@ impl WireLoomCore {
                             .send_message(ipc::SendMessageRequest {
                                 channel_id,
                                 body_text: md,
-                                attachment_file_id: Vec::new(),
+                                ..Default::default()
                             })
                             .await;
                     }
@@ -1632,6 +1844,8 @@ impl WireLoomCore {
             shm_path: st.shm_path.to_string_lossy().to_string(),
             udp_ports: st.udp_ports.into_iter().map(|p| p as u32).collect(),
             driver_count: st.driver_count,
+            udp_packets_total: st.udp_packets_total,
+            last_source: st.last_source,
         })
     }
 
@@ -1960,6 +2174,10 @@ impl WireLoomCore {
                 .select_bind_adapter(r)
                 .await
                 .map(response::Payload::SelectBindAdapter),
+            request::Payload::SetDisplayName(r) => self
+                .set_display_name(r)
+                .await
+                .map(response::Payload::SetDisplayName),
 
             // M2 Chat & OpLog
             request::Payload::CreateChannel(r) => self
@@ -2128,10 +2346,71 @@ fn channel_to_proto(ch: &StoredChannel) -> ipc::ChannelInfo {
     }
 }
 
+fn is_image_attachment(mime: &str, filename: &str) -> bool {
+    if mime.trim().to_ascii_lowercase().starts_with("image/") {
+        return true;
+    }
+    let lower = filename.trim().to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".bmp")
+}
+
+fn detect_image_mime(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => "image/png",
+    }
+}
+
+fn image_extension_for(mime: &str, filename: &str) -> &'static str {
+    let m = mime.trim().to_ascii_lowercase();
+    if m.contains("jpeg") || m.contains("jpg") {
+        return "jpg";
+    }
+    if m.contains("webp") {
+        return "webp";
+    }
+    if m.contains("gif") {
+        return "gif";
+    }
+    if m.contains("bmp") {
+        return "bmp";
+    }
+    if m.contains("png") {
+        return "png";
+    }
+    let lower = filename.trim().to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "jpg"
+    } else if lower.ends_with(".webp") {
+        "webp"
+    } else if lower.ends_with(".gif") {
+        "gif"
+    } else if lower.ends_with(".bmp") {
+        "bmp"
+    } else {
+        "png"
+    }
+}
+
 fn message_to_proto(
     msg: &StoredMessage,
     synced: bool,
     local_node_id: Option<NodeId>,
+    attachment_local_path: String,
 ) -> ipc::ChatMessage {
     ipc::ChatMessage {
         event_id: msg.event_id.to_vec(),
@@ -2150,6 +2429,17 @@ fn message_to_proto(
         is_edited: msg.is_edited,
         is_self: local_node_id.is_some_and(|id| id == msg.sender_node_id),
         display_time: format_local_timestamp_ms(msg.hlc_physical_ms),
+        reply_to_event_id: msg
+            .reply_to_event_id
+            .map(|id| id.to_vec())
+            .unwrap_or_default(),
+        reply_to_sender: msg.reply_to_sender.clone(),
+        reply_to_preview: msg.reply_to_preview.clone(),
+        attachment_filename: msg.attachment_filename.clone(),
+        attachment_mime: msg.attachment_mime.clone(),
+        attachment_bytes: msg.attachment_bytes,
+        attachment_local_path,
+        attachment_ready: msg.attachment_ready,
     }
 }
 
@@ -2675,7 +2965,7 @@ mod tests {
                         payload: Some(request::Payload::SendMessage(ipc::SendMessageRequest {
                             channel_id: ch.into(),
                             body_text: format!("msg in {ch}"),
-                            attachment_file_id: vec![],
+                            ..Default::default()
                         })),
                     },
                     1,
@@ -2725,6 +3015,7 @@ mod tests {
                 channel_id: "general".into(),
                 limit: 50,
                 search_query: String::new(),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(gen_msgs.messages.len(), 1);
@@ -2848,6 +3139,274 @@ mod tests {
         assert_eq!(
             before_b, after_b,
             "idle node B modified SQLite/WAL/SHM on disk during idle window!"
+        );
+
+        core_a.shutdown().await;
+        core_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_messages_more_than_200_returns_newest_and_paginates() {
+        let core = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "pager-node".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            voice_virtual_io: true,
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for i in 1..=250u32 {
+            core.send_message(ipc::SendMessageRequest {
+                channel_id: "general".into(),
+                body_text: format!("message #{i}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        // Default page (limit=0 -> 200) MUST return the NEWEST 200 (#51..=#250), NOT oldest #1..=#200!
+        let latest = core
+            .list_messages(ipc::ListMessagesRequest {
+                channel_id: "general".into(),
+                limit: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(latest.messages.len(), 200);
+        assert!(latest.has_more);
+        assert_eq!(latest.total_count, 250);
+        assert_eq!(latest.messages.first().unwrap().body_text, "message #51");
+        assert_eq!(latest.messages.last().unwrap().body_text, "message #250");
+
+        // Load older page using cursor of messages[0] -> must return #1..=#50 with has_more=false
+        let oldest_shown = latest.messages.first().unwrap();
+        let older = core
+            .list_messages(ipc::ListMessagesRequest {
+                channel_id: "general".into(),
+                limit: 200,
+                before_hlc_physical_ms: oldest_shown.hlc_physical_ms,
+                before_hlc_logical: oldest_shown.hlc_logical,
+                before_event_id: oldest_shown.event_id.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(older.messages.len(), 50);
+        assert!(!older.has_more);
+        assert_eq!(older.messages.first().unwrap().body_text, "message #1");
+        assert_eq!(older.messages.last().unwrap().body_text, "message #50");
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn two_node_reply_rename_image_and_forza_forwarding_roundtrip() {
+        let core_a = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "alice-old".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let core_b = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "bob".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let init = core_a
+            .init_cluster(ipc::InitClusterRequest {
+                display_name: "alice-old".into(),
+                role: ipc::NodeRole::Full as i32,
+                advertise_endpoints: vec![],
+            })
+            .await
+            .unwrap();
+        core_b
+            .join_cluster(ipc::JoinClusterRequest {
+                invite_code: init.invite_code,
+                display_name: "bob".into(),
+                role: ipc::NodeRole::Full as i32,
+                advertise_endpoints: vec![],
+            })
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if core_a.get_status(1).await.unwrap().online_peer_count >= 1
+                && core_b.get_status(1).await.unwrap().online_peer_count >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(core_a.get_status(1).await.unwrap().online_peer_count >= 1);
+
+        // 1. Rename Alice -> "AliceRenamed" and verify signed PexPeerCard propagates to Bob
+        let ren = core_a
+            .set_display_name(ipc::SetDisplayNameRequest {
+                display_name: "AliceRenamed".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ren.display_name, "AliceRenamed");
+
+        let ren_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut bob_sees_new_name = false;
+        while tokio::time::Instant::now() < ren_deadline {
+            let peers_b = core_b.list_peers().await.unwrap();
+            if peers_b.iter().any(|p| p.display_name == "AliceRenamed") {
+                bob_sees_new_name = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(bob_sees_new_name, "Bob must receive Alice's renamed display_name via PEX gossip");
+
+        // 2. Send a message + image from Alice, then Bob replies to it
+        let tmp_img_dir = tempfile::tempdir().unwrap();
+        let img_path = tmp_img_dir.path().join("shot.png");
+        // Valid minimal 1x1 PNG bytes
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&img_path, png_bytes).unwrap();
+
+        let sent = core_a
+            .send_message(ipc::SendMessageRequest {
+                channel_id: "general".into(),
+                body_text: "Look at this lap!".into(),
+                local_image_path: img_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .message
+            .unwrap();
+        assert!(sent.attachment_ready);
+        assert_eq!(sent.attachment_mime, "image/png");
+        assert!(Path::new(&sent.attachment_local_path).is_file());
+
+        // Wait until Bob receives the message AND auto-fetches the image into Bob's image-cache!
+        let img_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut bob_got_img = false;
+        while tokio::time::Instant::now() < img_deadline {
+            let list_b = core_b
+                .list_messages(ipc::ListMessagesRequest {
+                    channel_id: "general".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            if let Some(m) = list_b.messages.iter().find(|m| m.event_id == sent.event_id)
+                && m.attachment_ready
+                && !m.attachment_local_path.is_empty()
+                && Path::new(&m.attachment_local_path).is_file()
+            {
+                assert_eq!(m.sender_name, "AliceRenamed");
+                bob_got_img = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(bob_got_img, "Bob must auto-fetch Alice's image attachment and populate attachment_local_path");
+
+        // Bob replies to Alice's message
+        let reply = core_b
+            .send_message(ipc::SendMessageRequest {
+                channel_id: "general".into(),
+                body_text: "Nice lap time!".into(),
+                reply_to_event_id: sent.event_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .message
+            .unwrap();
+        assert_eq!(reply.reply_to_event_id, sent.event_id);
+        assert_eq!(reply.reply_to_sender, "AliceRenamed");
+        assert_eq!(reply.reply_to_preview, "Look at this lap!");
+
+        // 3. Forza real UDP packet received on Node A -> forwarded over encrypted media_transport to Node B!
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fz_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        core_a
+            .forza_action(ipc::ForzaActionRequest {
+                action: "set_udp_ports".into(),
+                udp_ports: vec![fz_port as u32],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        core_a
+            .forza_action(ipc::ForzaActionRequest {
+                action: "start_udp".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Allow media_port_hello to settle
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut pkt = [0u8; 324];
+        pkt[0..4].copy_from_slice(&1i32.to_le_bytes());
+        pkt[8..12].copy_from_slice(&9000.0f32.to_le_bytes());
+        pkt[16..20].copy_from_slice(&8100.0f32.to_le_bytes());
+        pkt[212..216].copy_from_slice(&3781i32.to_le_bytes());
+        pkt[216..220].copy_from_slice(&6i32.to_le_bytes());
+        pkt[220..224].copy_from_slice(&975i32.to_le_bytes());
+        pkt[244 + 12..244 + 16].copy_from_slice(&85.0f32.to_le_bytes());
+        pkt[244 + 75] = 5;
+
+        let tx = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for _ in 0..5 {
+            tx.send_to(&pkt, (Ipv4Addr::LOCALHOST, fz_port)).unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let fz_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut bob_got_forza = false;
+        while tokio::time::Instant::now() < fz_deadline {
+            let st_b = core_b
+                .forza_action(ipc::ForzaActionRequest {
+                    action: "get_state".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if st_b.active && st_b.udp_packets_total >= 1 {
+                bob_got_forza = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            bob_got_forza,
+            "Node B must receive Node A's forwarded FH6 telemetry over media_transport UDP"
         );
 
         core_a.shutdown().await;

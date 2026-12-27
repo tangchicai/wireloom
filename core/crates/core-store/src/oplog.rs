@@ -30,6 +30,13 @@ pub struct StoredMessage {
     pub is_deleted: bool,
     pub is_edited: bool,
     pub attachment_file_id: Option<[u8; 32]>,
+    pub reply_to_event_id: Option<[u8; 32]>,
+    pub reply_to_sender: String,
+    pub reply_to_preview: String,
+    pub attachment_filename: String,
+    pub attachment_mime: String,
+    pub attachment_bytes: u64,
+    pub attachment_ready: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -110,6 +117,16 @@ impl CoreStore {
         body_text: &str,
         attachment_file_id: Option<[u8; 32]>,
     ) -> Result<(OpLogWireEntry, StoredMessage), StoreError> {
+        self.append_send_message_with_reply(channel_id, body_text, attachment_file_id, None)
+    }
+
+    pub fn append_send_message_with_reply(
+        &self,
+        channel_id: &str,
+        body_text: &str,
+        attachment_file_id: Option<[u8; 32]>,
+        reply_to_event_id: Option<[u8; 32]>,
+    ) -> Result<(OpLogWireEntry, StoredMessage), StoreError> {
         let ch_id = if channel_id.trim().is_empty() {
             "general"
         } else {
@@ -120,6 +137,7 @@ impl CoreStore {
                 channel_id: ch_id.to_string(),
                 body_text: body_text.to_string(),
                 attachment_file_id: attachment_file_id.map(|id| id.to_vec()).unwrap_or_default(),
+                reply_to_event_id: reply_to_event_id.map(|id| id.to_vec()).unwrap_or_default(),
             })),
         };
         let entry = self.append_local_op(OpKind::SendMessage, &payload)?;
@@ -380,9 +398,17 @@ impl CoreStore {
         let row = conn
             .query_row(
                 r#"
-                SELECT event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
-                       body_text, is_deleted, is_edited, attachment_file_id
-                FROM messages WHERE event_id = ?1
+                SELECT m.event_id, m.channel_id, m.sender_node_id, m.hlc_physical_ms, m.hlc_logical,
+                       m.body_text, m.is_deleted, m.is_edited, m.attachment_file_id, m.reply_to_event_id,
+                       r.sender_node_id, r.body_text, r.is_deleted, r.attachment_file_id,
+                       fm.filename, fm.mime_type, fm.total_bytes, fm.chunk_count,
+                       (SELECT COUNT(*) FROM file_chunks fc
+                        JOIN local_chunks lc ON lc.chunk_hash = fc.chunk_hash
+                        WHERE fc.file_id = m.attachment_file_id)
+                FROM messages m
+                LEFT JOIN messages r ON r.event_id = m.reply_to_event_id
+                LEFT JOIN file_manifests fm ON fm.file_id = m.attachment_file_id
+                WHERE m.event_id = ?1
                 "#,
                 params![event_id.as_slice()],
                 |r| parse_message_row(r, &name_map),
@@ -394,93 +420,222 @@ impl CoreStore {
         }
     }
 
-    /// Lists messages in deterministic HLC order; if `search_query` is non-empty, performs CJK-aware FTS5 search.
+    /// Lists messages in deterministic chronological HLC order (returning the NEWEST `limit` messages
+    /// by default so channels with >200 messages always show the latest history).
     pub fn list_messages(
         &self,
         channel_id: &str,
         limit: u32,
         search_query: &str,
     ) -> Result<Vec<StoredMessage>, StoreError> {
+        let (msgs, _, _) = self.list_messages_page(channel_id, limit, search_query, None)?;
+        Ok(msgs)
+    }
+
+    /// Cursor-paginated message listing: returns `(messages_in_asc_order, has_more_older, total_count)`.
+    /// When `before` is `None`, returns the newest `limit` messages (fixing the >200 truncation bug).
+    /// When `before` is `Some((hlc_phys, hlc_log, opt_event_id))`, returns up to `limit` messages
+    /// strictly older than that cursor, also ordered ascending.
+    pub fn list_messages_page(
+        &self,
+        channel_id: &str,
+        limit: u32,
+        search_query: &str,
+        before: Option<(u64, u32, Option<[u8; 32]>)>,
+    ) -> Result<(Vec<StoredMessage>, bool, u64), StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let name_map = load_display_name_map(&conn)?;
-        let lim = if limit == 0 { 200 } else { limit.min(1000) } as i64;
+        let lim = if limit == 0 { 200 } else { limit.min(5000) } as usize;
+        let fetch_lim = (lim + 1) as i64;
         let trimmed_channel = channel_id.trim();
 
+        const SELECT_COLS: &str = r#"
+            SELECT m.event_id, m.channel_id, m.sender_node_id, m.hlc_physical_ms, m.hlc_logical,
+                   m.body_text, m.is_deleted, m.is_edited, m.attachment_file_id, m.reply_to_event_id,
+                   r.sender_node_id, r.body_text, r.is_deleted, r.attachment_file_id,
+                   fm.filename, fm.mime_type, fm.total_bytes, fm.chunk_count,
+                   (SELECT COUNT(*) FROM file_chunks fc
+                    JOIN local_chunks lc ON lc.chunk_hash = fc.chunk_hash
+                    WHERE fc.file_id = m.attachment_file_id)
+        "#;
+        const JOINS: &str = r#"
+            LEFT JOIN messages r ON r.event_id = m.reply_to_event_id
+            LEFT JOIN file_manifests fm ON fm.file_id = m.attachment_file_id
+        "#;
+
         let mut out = Vec::new();
+        let total_count: u64;
+
         if let Some(fts_q) = build_fts_match_query(search_query) {
             if trimmed_channel.is_empty() {
-                let mut stmt = conn.prepare(
+                total_count = conn.query_row(
                     r#"
-                    SELECT m.event_id, m.channel_id, m.sender_node_id, m.hlc_physical_ms, m.hlc_logical,
-                           m.body_text, m.is_deleted, m.is_edited, m.attachment_file_id
-                    FROM messages_fts f
+                    SELECT COUNT(*) FROM messages_fts f
                     JOIN messages m ON m.event_id = f.event_id
                     WHERE messages_fts MATCH ?1 AND m.is_deleted = 0
-                    ORDER BY m.hlc_physical_ms ASC, m.hlc_logical ASC, m.event_id ASC
-                    LIMIT ?2
                     "#,
-                )?;
+                    params![fts_q],
+                    |r| r.get::<_, i64>(0),
+                )? as u64;
+                let sql = format!(
+                    "{SELECT_COLS} FROM messages_fts f JOIN messages m ON m.event_id = f.event_id {JOINS} \
+                     WHERE messages_fts MATCH ?1 AND m.is_deleted = 0 \
+                     ORDER BY m.hlc_physical_ms DESC, m.hlc_logical DESC, m.event_id DESC LIMIT ?2"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 let rows =
-                    stmt.query_map(params![fts_q, lim], |r| parse_message_row(r, &name_map))?;
+                    stmt.query_map(params![fts_q, fetch_lim], |r| parse_message_row(r, &name_map))?;
                 for r in rows {
                     out.push(r??);
                 }
             } else {
-                let mut stmt = conn.prepare(
+                total_count = conn.query_row(
                     r#"
-                    SELECT m.event_id, m.channel_id, m.sender_node_id, m.hlc_physical_ms, m.hlc_logical,
-                           m.body_text, m.is_deleted, m.is_edited, m.attachment_file_id
-                    FROM messages_fts f
+                    SELECT COUNT(*) FROM messages_fts f
                     JOIN messages m ON m.event_id = f.event_id
                     WHERE messages_fts MATCH ?1 AND m.channel_id = ?2 AND m.is_deleted = 0
-                    ORDER BY m.hlc_physical_ms ASC, m.hlc_logical ASC, m.event_id ASC
-                    LIMIT ?3
                     "#,
-                )?;
-                let rows = stmt.query_map(params![fts_q, trimmed_channel, lim], |r| {
+                    params![fts_q, trimmed_channel],
+                    |r| r.get::<_, i64>(0),
+                )? as u64;
+                let sql = format!(
+                    "{SELECT_COLS} FROM messages_fts f JOIN messages m ON m.event_id = f.event_id {JOINS} \
+                     WHERE messages_fts MATCH ?1 AND m.channel_id = ?2 AND m.is_deleted = 0 \
+                     ORDER BY m.hlc_physical_ms DESC, m.hlc_logical DESC, m.event_id DESC LIMIT ?3"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params![fts_q, trimmed_channel, fetch_lim], |r| {
                     parse_message_row(r, &name_map)
                 })?;
                 for r in rows {
                     out.push(r??);
                 }
             }
-            return Ok(out);
+            let has_more = out.len() > lim;
+            if has_more {
+                out.truncate(lim);
+            }
+            out.reverse();
+            return Ok((out, has_more, total_count));
         }
 
         if trimmed_channel.is_empty() {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
-                       body_text, is_deleted, is_edited, attachment_file_id
-                FROM messages
-                ORDER BY hlc_physical_ms ASC, hlc_logical ASC, event_id ASC
-                LIMIT ?1
-                "#,
-            )?;
-            let rows = stmt.query_map(params![lim], |r| parse_message_row(r, &name_map))?;
-            for r in rows {
-                out.push(r??);
+            total_count = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| {
+                r.get::<_, i64>(0)
+            })? as u64;
+            match before {
+                Some((bp, bl, Some(beid))) => {
+                    let sql = format!(
+                        "{SELECT_COLS} FROM messages m {JOINS} \
+                         WHERE (m.hlc_physical_ms < ?1 \
+                                OR (m.hlc_physical_ms = ?1 AND m.hlc_logical < ?2) \
+                                OR (m.hlc_physical_ms = ?1 AND m.hlc_logical = ?2 AND m.event_id < ?3)) \
+                         ORDER BY m.hlc_physical_ms DESC, m.hlc_logical DESC, m.event_id DESC LIMIT ?4"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(
+                        params![bp as i64, bl as i64, beid.as_slice(), fetch_lim],
+                        |r| parse_message_row(r, &name_map),
+                    )?;
+                    for r in rows {
+                        out.push(r??);
+                    }
+                }
+                Some((bp, bl, None)) => {
+                    let sql = format!(
+                        "{SELECT_COLS} FROM messages m {JOINS} \
+                         WHERE (m.hlc_physical_ms < ?1 OR (m.hlc_physical_ms = ?1 AND m.hlc_logical < ?2)) \
+                         ORDER BY m.hlc_physical_ms DESC, m.hlc_logical DESC, m.event_id DESC LIMIT ?3"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(params![bp as i64, bl as i64, fetch_lim], |r| {
+                        parse_message_row(r, &name_map)
+                    })?;
+                    for r in rows {
+                        out.push(r??);
+                    }
+                }
+                None => {
+                    let sql = format!(
+                        "{SELECT_COLS} FROM messages m {JOINS} \
+                         ORDER BY m.hlc_physical_ms DESC, m.hlc_logical DESC, m.event_id DESC LIMIT ?1"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows =
+                        stmt.query_map(params![fetch_lim], |r| parse_message_row(r, &name_map))?;
+                    for r in rows {
+                        out.push(r??);
+                    }
+                }
             }
         } else {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
-                       body_text, is_deleted, is_edited, attachment_file_id
-                FROM messages
-                WHERE channel_id = ?1
-                ORDER BY hlc_physical_ms ASC, hlc_logical ASC, event_id ASC
-                LIMIT ?2
-                "#,
-            )?;
-            let rows = stmt.query_map(params![trimmed_channel, lim], |r| {
-                parse_message_row(r, &name_map)
-            })?;
-            for r in rows {
-                out.push(r??);
+            total_count = conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+                params![trimmed_channel],
+                |r| r.get::<_, i64>(0),
+            )? as u64;
+            match before {
+                Some((bp, bl, Some(beid))) => {
+                    let sql = format!(
+                        "{SELECT_COLS} FROM messages m {JOINS} \
+                         WHERE m.channel_id = ?1 AND (m.hlc_physical_ms < ?2 \
+                                OR (m.hlc_physical_ms = ?2 AND m.hlc_logical < ?3) \
+                                OR (m.hlc_physical_ms = ?2 AND m.hlc_logical = ?3 AND m.event_id < ?4)) \
+                         ORDER BY m.hlc_physical_ms DESC, m.hlc_logical DESC, m.event_id DESC LIMIT ?5"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(
+                        params![
+                            trimmed_channel,
+                            bp as i64,
+                            bl as i64,
+                            beid.as_slice(),
+                            fetch_lim
+                        ],
+                        |r| parse_message_row(r, &name_map),
+                    )?;
+                    for r in rows {
+                        out.push(r??);
+                    }
+                }
+                Some((bp, bl, None)) => {
+                    let sql = format!(
+                        "{SELECT_COLS} FROM messages m {JOINS} \
+                         WHERE m.channel_id = ?1 AND (m.hlc_physical_ms < ?2 OR (m.hlc_physical_ms = ?2 AND m.hlc_logical < ?3)) \
+                         ORDER BY m.hlc_physical_ms DESC, m.hlc_logical DESC, m.event_id DESC LIMIT ?4"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(
+                        params![trimmed_channel, bp as i64, bl as i64, fetch_lim],
+                        |r| parse_message_row(r, &name_map),
+                    )?;
+                    for r in rows {
+                        out.push(r??);
+                    }
+                }
+                None => {
+                    let sql = format!(
+                        "{SELECT_COLS} FROM messages m {JOINS} \
+                         WHERE m.channel_id = ?1 \
+                         ORDER BY m.hlc_physical_ms DESC, m.hlc_logical DESC, m.event_id DESC LIMIT ?2"
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(params![trimmed_channel, fetch_lim], |r| {
+                        parse_message_row(r, &name_map)
+                    })?;
+                    for r in rows {
+                        out.push(r??);
+                    }
+                }
             }
         }
 
-        Ok(out)
+        let has_more = out.len() > lim;
+        if has_more {
+            out.truncate(lim);
+        }
+        out.reverse();
+        Ok((out, has_more, total_count))
     }
 }
 
@@ -598,12 +753,14 @@ fn insert_and_project_entry(
             )?;
             let att: Option<&[u8]> =
                 (msg.attachment_file_id.len() == 32).then_some(msg.attachment_file_id.as_slice());
+            let reply_to: Option<&[u8]> =
+                (msg.reply_to_event_id.len() == 32).then_some(msg.reply_to_event_id.as_slice());
             tx.execute(
                 r#"
                 INSERT OR IGNORE INTO message_bases (
                     event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
-                    initial_body, attachment_file_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    initial_body, attachment_file_id, reply_to_event_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                 "#,
                 params![
                     entry.event_id.as_slice(),
@@ -613,6 +770,7 @@ fn insert_and_project_entry(
                     entry.hlc_logical as i64,
                     msg.body_text,
                     att,
+                    reply_to,
                 ],
             )?;
             reproject_message(tx, &eid)?;
@@ -895,6 +1053,7 @@ struct MessageBaseRow {
     hlc_log: i64,
     initial_body: String,
     attachment_file_id: Option<Vec<u8>>,
+    reply_to_event_id: Option<Vec<u8>>,
 }
 
 /// Deterministically materializes a single message from its base + all edits + tombstones.
@@ -903,7 +1062,7 @@ fn reproject_message(tx: &Connection, target_event_id: &[u8; 32]) -> Result<bool
     let base: Option<MessageBaseRow> = tx
         .query_row(
             r#"
-            SELECT channel_id, sender_node_id, hlc_physical_ms, hlc_logical, initial_body, attachment_file_id
+            SELECT channel_id, sender_node_id, hlc_physical_ms, hlc_logical, initial_body, attachment_file_id, reply_to_event_id
             FROM message_bases WHERE event_id = ?1
             "#,
             params![target_event_id.as_slice()],
@@ -915,6 +1074,7 @@ fn reproject_message(tx: &Connection, target_event_id: &[u8; 32]) -> Result<bool
                     hlc_log: r.get(3)?,
                     initial_body: r.get(4)?,
                     attachment_file_id: r.get(5)?,
+                    reply_to_event_id: r.get(6)?,
                 })
             },
         )
@@ -927,6 +1087,7 @@ fn reproject_message(tx: &Connection, target_event_id: &[u8; 32]) -> Result<bool
         hlc_log,
         initial_body,
         attachment_file_id,
+        reply_to_event_id,
     }) = base
     else {
         return Ok(false);
@@ -972,8 +1133,8 @@ fn reproject_message(tx: &Connection, target_event_id: &[u8; 32]) -> Result<bool
         r#"
         INSERT OR REPLACE INTO messages (
             event_id, channel_id, sender_node_id, hlc_physical_ms, hlc_logical,
-            body_text, is_deleted, is_edited, attachment_file_id
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            body_text, is_deleted, is_edited, attachment_file_id, reply_to_event_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
         "#,
         params![
             target_event_id.as_slice(),
@@ -985,6 +1146,7 @@ fn reproject_message(tx: &Connection, target_event_id: &[u8; 32]) -> Result<bool
             i32::from(is_deleted),
             i32::from(is_edited),
             attachment_file_id.as_deref(),
+            reply_to_event_id.as_deref(),
         ],
     )?;
 
@@ -1047,6 +1209,16 @@ fn parse_message_row(
     let is_deleted: i32 = row.get(6)?;
     let is_edited: i32 = row.get(7)?;
     let att_raw: Option<Vec<u8>> = row.get(8)?;
+    let reply_raw: Option<Vec<u8>> = row.get(9)?;
+    let reply_sender_raw: Option<Vec<u8>> = row.get(10)?;
+    let reply_body_raw: Option<String> = row.get(11)?;
+    let reply_deleted_raw: Option<i32> = row.get(12)?;
+    let reply_att_raw: Option<Vec<u8>> = row.get(13)?;
+    let att_filename: Option<String> = row.get(14)?;
+    let att_mime: Option<String> = row.get(15)?;
+    let att_bytes: Option<i64> = row.get(16)?;
+    let att_chunk_count: Option<i64> = row.get(17)?;
+    let att_local_chunks: Option<i64> = row.get(18)?;
 
     let res = (|| -> Result<StoredMessage, StoreError> {
         if eid_raw.len() != 32 {
@@ -1068,6 +1240,54 @@ fn parse_message_row(
                 None
             }
         });
+        let reply_to_event_id = reply_raw.and_then(|v| {
+            if v.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&v);
+                Some(arr)
+            } else {
+                None
+            }
+        });
+        let reply_to_sender = reply_sender_raw
+            .as_deref()
+            .and_then(|b| NodeId::from_slice(b).ok())
+            .map(|id| {
+                names
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| id.fingerprint())
+            })
+            .unwrap_or_default();
+        let reply_to_preview = if reply_to_event_id.is_some() {
+            if reply_deleted_raw.unwrap_or(0) != 0 {
+                "<deleted>".to_string()
+            } else {
+                let txt = reply_body_raw.unwrap_or_default();
+                let single = txt.replace('\r', "").replace('\n', " ");
+                let trimmed = single.trim();
+                if !trimmed.is_empty() {
+                    if trimmed.chars().count() > 80 {
+                        let mut s: String = trimmed.chars().take(79).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        trimmed.to_string()
+                    }
+                } else if reply_att_raw.as_ref().is_some_and(|v| v.len() == 32) {
+                    "[Image]".to_string()
+                } else {
+                    String::new()
+                }
+            }
+        } else {
+            String::new()
+        };
+        let chunk_cnt = att_chunk_count.unwrap_or(0).max(0);
+        let local_cnt = att_local_chunks.unwrap_or(0).max(0);
+        let attachment_ready =
+            attachment_file_id.is_some() && chunk_cnt > 0 && local_cnt >= chunk_cnt;
+
         Ok(StoredMessage {
             event_id,
             channel_id,
@@ -1079,6 +1299,13 @@ fn parse_message_row(
             is_deleted: is_deleted != 0,
             is_edited: is_edited != 0,
             attachment_file_id,
+            reply_to_event_id,
+            reply_to_sender,
+            reply_to_preview,
+            attachment_filename: att_filename.unwrap_or_default(),
+            attachment_mime: att_mime.unwrap_or_default(),
+            attachment_bytes: att_bytes.unwrap_or(0).max(0) as u64,
+            attachment_ready,
         })
     })();
     Ok(res)

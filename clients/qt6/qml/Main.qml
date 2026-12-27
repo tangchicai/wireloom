@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import WireLoom 1.0
 
@@ -13,6 +14,10 @@ ApplicationWindow {
 
     property string editingEventId: ""
     property string editingShortId: ""
+    property string replyEventId: ""
+    property string replySender: ""
+    property string replyPreview: ""
+    property string pendingImagePath: ""
     property int shareBitrateMbps: 50
     property int shareFps: 60
     property var expandedTimestamps: ({})
@@ -273,7 +278,11 @@ ApplicationWindow {
                         spacing: 6
                         Label { text: forzaDash.carBadge; color: "#f1f5f9"; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
                         Button { text: forzaDash.dualPkMode ? "Single" : "Dual PK"; onClicked: forzaDash.dualPkMode = !forzaDash.dualPkMode }
-                        Label { text: forzaDash.liveBadge; color: wireloom.forzaStreaming ? "#23e685" : "#94a3b8"; font.pixelSize: 11 }
+                        Label {
+                            text: wireloom.forzaStreaming ? forzaDash.liveBadge : (wireloom.forzaUdpListening ? ("IDLE | UDP " + wireloom.forzaUdpPortsText) : forzaDash.liveBadge)
+                            color: wireloom.forzaStreaming ? "#23e685" : "#94a3b8"
+                            font.pixelSize: 11
+                        }
                         Button { text: "Report"; onClicked: wireloom.forzaAction("send_report", 120) }
                         Button { text: "HUD"; onClicked: wireloom.launchForzaHud() }
                         Button { text: "Controls"; onClicked: root.forzaControlsOpen = !root.forzaControlsOpen }
@@ -387,6 +396,17 @@ ApplicationWindow {
                             spacing: 10
                             model: wireloom.messages
                             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                            header: Item {
+                                width: chatList.width
+                                height: wireloom.hasMoreMessages ? 36 : 0
+                                visible: wireloom.hasMoreMessages
+                                Button {
+                                    anchors.centerIn: parent
+                                    text: "↑ " + wireloom.tr.loadOlderMessages
+                                    font.pixelSize: 11
+                                    onClicked: wireloom.loadOlderMessages()
+                                }
+                            }
 
                             onAtYEndChanged: {
                                 if (atYEnd) root.unreadBelow = 0
@@ -422,6 +442,17 @@ ApplicationWindow {
                                     Label { text: modelData.tag; color: "#fbbf24"; font.pixelSize: 11 }
                                     Item { Layout.fillWidth: true }
                                     Button {
+                                        visible: !modelData.isDeleted
+                                        text: wireloom.tr.reply
+                                        font.pixelSize: 10
+                                        onClicked: {
+                                            root.editingEventId = ""
+                                            root.replyEventId = modelData.eventIdHex
+                                            root.replySender = modelData.sender
+                                            root.replyPreview = modelData.body.length > 0 ? modelData.body.replace(/\n/g, " ").slice(0, 60) : ("[Image] " + modelData.attachmentFilename)
+                                        }
+                                    }
+                                    Button {
                                         visible: modelData.firstCode && modelData.firstCode.length > 0
                                         text: wireloom.tr.menuCopyCode
                                         font.pixelSize: 10
@@ -445,8 +476,56 @@ ApplicationWindow {
                                     }
                                 }
 
+                                Rectangle {
+                                    visible: !modelData.isDeleted && modelData.replyToPreview && modelData.replyToPreview.length > 0
+                                    Layout.fillWidth: true
+                                    implicitHeight: replyQText.implicitHeight + 8
+                                    radius: 4
+                                    color: "#132035"
+                                    border.color: "#38bdf8"
+                                    border.width: 1
+                                    Label {
+                                        id: replyQText
+                                        anchors.fill: parent
+                                        anchors.margins: 4
+                                        text: "↩ " + modelData.replyToSender + ": " + modelData.replyToPreview
+                                        color: "#93c5fd"
+                                        font.pixelSize: 11
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                Item {
+                                    visible: !modelData.isDeleted && modelData.isImage && modelData.attachmentReady && modelData.attachmentLocalPath.length > 0
+                                    Layout.preferredWidth: 320
+                                    Layout.preferredHeight: 220
+                                    Image {
+                                        anchors.fill: parent
+                                        source: modelData.attachmentLocalPath.length > 0 ? ("file://" + modelData.attachmentLocalPath) : ""
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: true
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: wireloom.openLocalFile(modelData.attachmentLocalPath)
+                                    }
+                                }
+
+                                RowLayout {
+                                    visible: !modelData.isDeleted && modelData.isImage && !modelData.attachmentReady && modelData.attachmentFileIdHex.length > 0
+                                    Label { text: "🖼 " + modelData.attachmentFilename + " (" + wireloom.tr.imageLoading + ")"; color: "#94a3b8"; font.pixelSize: 11 }
+                                    Button {
+                                        text: wireloom.tr.fetch
+                                        font.pixelSize: 10
+                                        onClicked: wireloom.fetchFile(modelData.attachmentFileIdHex, modelData.attachmentFilename)
+                                    }
+                                }
+
                                 TextEdit {
                                     id: msgBodyEdit
+                                    visible: modelData.body.length > 0 || modelData.isDeleted
                                     Layout.fillWidth: true
                                     readOnly: true
                                     selectByMouse: true
@@ -562,6 +641,36 @@ ApplicationWindow {
 
                     RowLayout {
                         Layout.fillWidth: true
+                        visible: root.replyEventId.length > 0
+                        Label { text: "↩ " + wireloom.tr.replyingTo + " " + root.replySender + ": " + root.replyPreview; color: "#38bdf8"; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Button {
+                            text: wireloom.tr.cancelReply
+                            onClicked: {
+                                root.replyEventId = ""
+                                root.replySender = ""
+                                root.replyPreview = ""
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        visible: root.pendingImagePath.length > 0
+                        Label { text: "🖼 " + wireloom.tr.imageAttachedPrefix + ": " + root.pendingImagePath; color: "#86efac"; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideMiddle }
+                        Button { text: "✕"; onClicked: root.pendingImagePath = "" }
+                    }
+
+                    FileDialog {
+                        id: imagePickerDialog
+                        title: wireloom.tr.sendImage
+                        nameFilters: ["Image files (*.png *.jpg *.jpeg *.webp *.gif *.bmp)"]
+                        onAccepted: {
+                            root.pendingImagePath = selectedFile.toString()
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
                         Layout.preferredHeight: 68
                         Layout.maximumHeight: 110
                         ScrollView {
@@ -597,11 +706,20 @@ ApplicationWindow {
                                         wireloom.editMessage(root.editingEventId, composer.text)
                                         root.editingEventId = ""
                                     } else {
-                                        wireloom.sendMessage(composer.text)
+                                        wireloom.sendMessage(composer.text, root.replyEventId, root.pendingImagePath)
+                                        root.replyEventId = ""
+                                        root.replySender = ""
+                                        root.replyPreview = ""
+                                        root.pendingImagePath = ""
                                     }
                                     composer.text = ""
                                 }
                             }
+                        }
+                        Button {
+                            text: "🖼 " + wireloom.tr.sendImage
+                            Layout.fillHeight: true
+                            onClicked: imagePickerDialog.open()
                         }
                         Button {
                             text: root.editingEventId.length > 0 ? wireloom.tr.save : wireloom.tr.send
@@ -612,7 +730,11 @@ ApplicationWindow {
                                     wireloom.editMessage(root.editingEventId, composer.text)
                                     root.editingEventId = ""
                                 } else {
-                                    wireloom.sendMessage(composer.text)
+                                    wireloom.sendMessage(composer.text, root.replyEventId, root.pendingImagePath)
+                                    root.replyEventId = ""
+                                    root.replySender = ""
+                                    root.replyPreview = ""
+                                    root.pendingImagePath = ""
                                 }
                                 composer.text = ""
                             }
@@ -799,10 +921,27 @@ ApplicationWindow {
                             }
                         }
 
-                        // Tab 3: Settings (Language Switcher)
+                        // Tab 3: Settings (Display Name + Language Switcher + Route Diagnostics)
                         ColumnLayout {
                             spacing: 8
                             Label { text: wireloom.tr.settingsHeader; color: "#f1f5f9"; font.bold: true }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
+                            Label { text: wireloom.tr.displayNameLabel + ": " + wireloom.localDisplayName; color: "#cbd5e1"; font.pixelSize: 12 }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                TextField {
+                                    id: displayNameField
+                                    Layout.fillWidth: true
+                                    placeholderText: wireloom.tr.displayNamePlaceholder
+                                    text: wireloom.localDisplayName
+                                    font.pixelSize: 12
+                                    onAccepted: wireloom.setDisplayName(text)
+                                }
+                                Button {
+                                    text: wireloom.tr.saveDisplayName
+                                    onClicked: wireloom.setDisplayName(displayNameField.text)
+                                }
+                            }
                             Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
                             Label { text: wireloom.tr.languageLabel; color: "#cbd5e1"; font.pixelSize: 12 }
                             Button {

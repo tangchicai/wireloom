@@ -18,6 +18,7 @@ pub use oplog::{OpLogApplyReport, StoredChannel, StoredMessage};
 
 const SCHEMA_VERSION_M1: i64 = 1;
 const SCHEMA_VERSION_M2: i64 = 2;
+const SCHEMA_VERSION_M3: i64 = 3;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -327,6 +328,15 @@ impl CoreStore {
             )?;
         }
 
+        if current_version < SCHEMA_VERSION_M3 {
+            ensure_column(&conn, "message_bases", "reply_to_event_id", "BLOB NULL")?;
+            ensure_column(&conn, "messages", "reply_to_event_id", "BLOB NULL")?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_M3, now_unix_ms() as i64],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -509,6 +519,42 @@ impl CoreStore {
             params![
                 state.endpoint_seq as i64,
                 endpoints_json,
+                state.updated_at_ms as i64,
+            ],
+        )?;
+        let card = state.build_signed_card();
+        Ok((state, card))
+    }
+
+    /// Updates local node's display name, increments `endpoint_seq`, and returns a freshly signed `PexPeerCard`.
+    pub fn set_local_display_name(
+        &self,
+        new_name: &str,
+    ) -> Result<(LocalNodeState, PexPeerCard), StoreError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidData(
+                "display_name cannot be empty".into(),
+            ));
+        }
+        let cleaned: String = trimmed.chars().take(64).collect();
+        let mut state = self.load_local_state()?;
+        state.display_name = cleaned;
+        state.endpoint_seq = state.endpoint_seq.saturating_add(1);
+        state.updated_at_ms = now_unix_ms();
+
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            r#"
+            UPDATE local_state
+            SET display_name = ?1,
+                endpoint_seq = ?2,
+                updated_at_ms = ?3
+            WHERE id = 1
+            "#,
+            params![
+                state.display_name,
+                state.endpoint_seq as i64,
                 state.updated_at_ms as i64,
             ],
         )?;
@@ -743,6 +789,25 @@ impl CoreStore {
         }
         Ok(())
     }
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    col_type: &str,
+) -> Result<(), StoreError> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name.eq_ignore_ascii_case(column));
+    if !exists {
+        let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}");
+        conn.execute(&alter, [])?;
+    }
+    Ok(())
 }
 
 fn parse_peer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredPeer, StoreError>> {

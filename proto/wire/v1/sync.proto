@@ -63,6 +63,7 @@ message OpSendMessage {
   string channel_id = 1;
   string body_text = 2;
   bytes attachment_file_id = 3;
+  bytes reply_to_event_id = 4;
 }
 
 message OpEditMessage {

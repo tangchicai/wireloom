@@ -21,6 +21,7 @@ class WireLoomBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString connectionStatus READ connectionStatus NOTIFY stateChanged)
     Q_PROPERTY(QString nodeSummary READ nodeSummary NOTIFY stateChanged)
+    Q_PROPERTY(QString localDisplayName READ localDisplayName NOTIFY stateChanged)
     Q_PROPERTY(QString telemetrySummary READ telemetrySummary NOTIFY stateChanged)
     Q_PROPERTY(QString actionBanner READ actionBanner NOTIFY stateChanged)
     Q_PROPERTY(QString chunkProgress READ chunkProgress NOTIFY stateChanged)
@@ -29,6 +30,7 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(QVariantList channels READ channels NOTIFY channelsChanged)
     Q_PROPERTY(QVariantList peers READ peers NOTIFY peersChanged)
     Q_PROPERTY(QVariantList messages READ messages NOTIFY messagesChanged)
+    Q_PROPERTY(bool hasMoreMessages READ hasMoreMessages NOTIFY messagesChanged)
     Q_PROPERTY(QVariantList files READ files NOTIFY filesChanged)
     Q_PROPERTY(QVariantList adapters READ adapters NOTIFY adaptersChanged)
     Q_PROPERTY(bool voiceActive READ voiceActive NOTIFY mediaStateChanged)
@@ -41,6 +43,7 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(bool forzaDemoDual READ forzaDemoDual NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaUseImperial READ forzaUseImperial NOTIFY forzaStateChanged)
     Q_PROPERTY(QString forzaShmPath READ forzaShmPath NOTIFY forzaStateChanged)
+    Q_PROPERTY(QString forzaUdpPortsText READ forzaUdpPortsText NOTIFY forzaStateChanged)
     Q_PROPERTY(QString routeDiagSummary READ routeDiagSummary NOTIFY routeDiagChanged)
     Q_PROPERTY(QString routeDiagJson READ routeDiagJson NOTIFY routeDiagChanged)
     Q_PROPERTY(bool routeHasHijack READ routeHasHijack NOTIFY routeDiagChanged)
@@ -54,6 +57,7 @@ public:
 
     QString connectionStatus() const;
     QString nodeSummary() const;
+    QString localDisplayName() const { return m_localDisplayName; }
     QString telemetrySummary() const;
     QString actionBanner() const { return m_actionBanner; }
     QString chunkProgress() const { return m_chunkProgress; }
@@ -62,6 +66,7 @@ public:
     QVariantList channels() const { return m_channels; }
     QVariantList peers() const { return m_peers; }
     QVariantList messages() const { return m_messages; }
+    bool hasMoreMessages() const { return m_hasMoreMessages; }
     QVariantList files() const { return m_files; }
     QVariantList adapters() const { return m_adapters; }
     bool voiceActive() const { return m_voiceActive; }
@@ -74,6 +79,7 @@ public:
     bool forzaDemoDual() const { return m_forzaDemoDual; }
     bool forzaUseImperial() const { return m_forzaUseImperial; }
     QString forzaShmPath() const { return m_forzaShmPath; }
+    QString forzaUdpPortsText() const { return m_forzaUdpPortsText; }
     QString routeDiagSummary() const { return m_routeDiagSummary; }
     QString routeDiagJson() const { return m_routeDiagJson; }
     bool routeHasHijack() const { return m_routeHasHijack; }
@@ -89,7 +95,10 @@ public:
     Q_INVOKABLE void selectChannel(const QString& channelId);
     Q_INVOKABLE void createChannel(const QString& rawName);
     Q_INVOKABLE void deleteChannel(const QString& channelId, bool moveMessagesToGeneral);
-    Q_INVOKABLE void sendMessage(const QString& text);
+    Q_INVOKABLE void sendMessage(const QString& text, const QString& replyToEventIdHex = QString(), const QString& localImagePath = QString());
+    Q_INVOKABLE void loadOlderMessages();
+    Q_INVOKABLE void setDisplayName(const QString& displayName);
+    Q_INVOKABLE void openLocalFile(const QString& path) const;
     Q_INVOKABLE void editMessage(const QString& eventIdHex, const QString& newBody);
     Q_INVOKABLE void deleteMessage(const QString& eventIdHex);
     Q_INVOKABLE void putFile(const QString& localPath);
@@ -146,6 +155,7 @@ private:
     QString m_connectedVersion;
     QString m_offlineReason;
     QString m_nodeSummary;
+    QString m_localDisplayName;
     QString m_telemetrySummary;
     QString m_actionBanner;
     QString m_chunkProgress;
@@ -155,6 +165,8 @@ private:
     QVariantList m_channels;
     QVariantList m_peers;
     QVariantList m_messages;
+    bool m_hasMoreMessages = false;
+    bool m_loadingOlder = false;
     QVariantList m_files;
     QVariantList m_adapters;
     bool m_voiceActive = false;
@@ -170,6 +182,7 @@ private:
     bool m_forzaDemoDual = false;
     bool m_forzaUseImperial = false;
     QString m_forzaShmPath;
+    QString m_forzaUdpPortsText = QStringLiteral("5300,5555");
     QString m_routeDiagSummary;
     QString m_routeDiagJson;
     bool m_routeHasHijack = false;

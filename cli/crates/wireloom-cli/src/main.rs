@@ -891,6 +891,7 @@ async fn handle_rpc_command(client: IpcClient, cmd: Commands, as_json: bool) -> 
                             channel_id: channel,
                             body_text: text,
                             attachment_file_id,
+                            ..Default::default()
                         })),
                     },
                 )
@@ -971,6 +972,7 @@ async fn handle_rpc_command(client: IpcClient, cmd: Commands, as_json: bool) -> 
                             channel_id: channel,
                             limit,
                             search_query: search,
+                            ..Default::default()
                         })),
                     },
                 )

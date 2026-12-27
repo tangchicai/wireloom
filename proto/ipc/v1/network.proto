@@ -169,6 +169,15 @@ message SelectBindAdapterResponse {
   repeated NetworkAdapterInfo adapters = 4;
 }
 
+message SetDisplayNameRequest {
+  string display_name = 1;
+}
+
+message SetDisplayNameResponse {
+  string display_name = 1;
+  uint64 new_endpoint_seq = 2;
+}
+
 message RouteDiagnosisEntry {
   string target_label = 1;
   string target_ip = 2;

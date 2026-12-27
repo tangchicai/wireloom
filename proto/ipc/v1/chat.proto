@@ -21,6 +21,14 @@ message ChatMessage {
   bool is_edited = 11;
   bool is_self = 12;
   string display_time = 13;
+  bytes reply_to_event_id = 14;
+  string reply_to_sender = 15;
+  string reply_to_preview = 16;
+  string attachment_filename = 17;
+  string attachment_mime = 18;
+  uint64 attachment_bytes = 19;
+  string attachment_local_path = 20;
+  bool attachment_ready = 21;
 }
 
 message CreateChannelRequest {
@@ -53,6 +61,8 @@ message SendMessageRequest {
   string channel_id = 1;
   string body_text = 2;
   bytes attachment_file_id = 3;
+  bytes reply_to_event_id = 4;
+  string local_image_path = 5;
 }
 
 message SendMessageResponse {
@@ -80,10 +90,15 @@ message ListMessagesRequest {
   string channel_id = 1;
   uint32 limit = 2;
   string search_query = 3;
+  uint64 before_hlc_physical_ms = 4;
+  uint32 before_hlc_logical = 5;
+  bytes before_event_id = 6;
 }
 
 message ListMessagesResponse {
   repeated ChatMessage messages = 1;
+  bool has_more = 2;
+  uint64 total_count = 3;
 }
 
 message ChatMessageReceived {

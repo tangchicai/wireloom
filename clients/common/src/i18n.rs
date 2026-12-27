@@ -278,6 +278,21 @@ pub struct Strings {
     pub forza_peak_g: &'static str,
     pub forza_best_lap: &'static str,
     pub forza_gap: &'static str,
+    // Reply, Rename, Images, History Pagination & Forza Live Status
+    pub reply: &'static str,
+    pub replying_to: &'static str,
+    pub cancel_reply: &'static str,
+    pub load_older_messages: &'static str,
+    pub send_image: &'static str,
+    pub image_attached_prefix: &'static str,
+    pub image_loading: &'static str,
+    pub open_image: &'static str,
+    pub display_name_label: &'static str,
+    pub display_name_placeholder: &'static str,
+    pub save_display_name: &'static str,
+    pub display_name_saved: &'static str,
+    pub forza_udp_ports_label: &'static str,
+    pub forza_packets_label: &'static str,
 }
 
 pub const EN_US: Strings = Strings {
@@ -434,6 +449,20 @@ pub const EN_US: Strings = Strings {
     forza_peak_g: "Peak G",
     forza_best_lap: "Best Lap",
     forza_gap: "Gap",
+    reply: "Reply",
+    replying_to: "Replying to",
+    cancel_reply: "Cancel Reply",
+    load_older_messages: "Load older messages",
+    send_image: "Image",
+    image_attached_prefix: "Image attached",
+    image_loading: "Loading image...",
+    open_image: "Open Image",
+    display_name_label: "Display Name",
+    display_name_placeholder: "Enter new display name...",
+    save_display_name: "Save Name",
+    display_name_saved: "Display name updated",
+    forza_udp_ports_label: "UDP Ports",
+    forza_packets_label: "Packets",
 };
 
 pub const ZH_HANS: Strings = Strings {
@@ -590,6 +619,20 @@ pub const ZH_HANS: Strings = Strings {
     forza_peak_g: "峰值 G",
     forza_best_lap: "最佳圈速",
     forza_gap: "间距",
+    reply: "回复",
+    replying_to: "正在回复",
+    cancel_reply: "取消回复",
+    load_older_messages: "加载更早消息",
+    send_image: "发图片",
+    image_attached_prefix: "已附加图片",
+    image_loading: "正在同步图片...",
+    open_image: "查看原图",
+    display_name_label: "节点昵称",
+    display_name_placeholder: "输入新的显示名称...",
+    save_display_name: "修改名字",
+    display_name_saved: "名字已修改并广播",
+    forza_udp_ports_label: "UDP 端口",
+    forza_packets_label: "已收包",
 };
 
 impl Strings {

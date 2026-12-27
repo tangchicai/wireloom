@@ -31,13 +31,14 @@ mod wayland_app {
         SendMessageRequest, VoiceActionRequest, event as ipc_event, request, response,
     };
     use wireloom_ui_common::{
-        ChannelScrollState, LanguagePref, MdBlock, Strings, UiState, format_date_pill,
-        format_full_time, format_short_time, parse_markdown, spawn_forza_hud_process,
-        spans_to_pango,
+        ChannelScrollState, LanguagePref, MdBlock, OsNotifier, Strings, UiState, format_date_pill,
+        format_full_time, format_short_time, open_file_native, parse_markdown,
+        spawn_forza_hud_process, spans_to_pango,
     };
     use super::forza_view;
 
     type EditTarget = Rc<RefCell<Option<(Vec<u8>, String)>>>;
+    type ReplyTarget = Rc<RefCell<Option<(Vec<u8>, String, String)>>>;
 
     const CUSTOM_CSS: &str = r#"
         .wl-date-pill {
@@ -124,6 +125,17 @@ mod wayland_app {
         SendMessage {
             channel_id: String,
             body: String,
+            reply_to_event_id: Vec<u8>,
+            local_image_path: String,
+        },
+        LoadOlderMessages {
+            channel_id: String,
+            before_hlc_physical_ms: u64,
+            before_hlc_logical: u32,
+            before_event_id: Vec<u8>,
+        },
+        SetDisplayName {
+            display_name: String,
         },
         EditMessage {
             event_id: Vec<u8>,
@@ -172,11 +184,18 @@ mod wayland_app {
         Disconnected(String),
         Snapshot {
             node_summary: String,
+            local_display_name: String,
             channels: Vec<ipc::ChannelInfo>,
             peers: Vec<ipc::PeerInfo>,
             messages: Vec<ipc::ChatMessage>,
+            has_more_messages: bool,
             files: Vec<ipc::FileManifestInfo>,
             adapters: Vec<ipc::NetworkAdapterInfo>,
+        },
+        OlderMessages {
+            channel_id: String,
+            messages: Vec<ipc::ChatMessage>,
+            has_more: bool,
         },
         ChatReceived(ipc::ChatMessage),
         ChunkProgress(String),
@@ -193,6 +212,9 @@ mod wayland_app {
             use_imperial: bool,
             recording: bool,
             shm_path: String,
+            udp_ports: Vec<u32>,
+            #[allow(dead_code)]
+            udp_packets_total: u64,
         },
         RouteDiag {
             summary: String,
@@ -460,6 +482,29 @@ mod wayland_app {
         edit_bar.set_visible(false);
         center_box.append(&edit_bar);
 
+        let reply_target: ReplyTarget = Rc::new(RefCell::new(None));
+        let reply_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let reply_label = gtk4::Label::new(None);
+        reply_label.set_halign(gtk4::Align::Start);
+        reply_label.set_hexpand(true);
+        reply_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let cancel_reply_btn = gtk4::Button::with_label(s0.cancel_reply);
+        reply_bar.append(&reply_label);
+        reply_bar.append(&cancel_reply_btn);
+        reply_bar.set_visible(false);
+        center_box.append(&reply_bar);
+
+        let pending_image_path: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let img_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let img_label = gtk4::Label::new(None);
+        img_label.set_halign(gtk4::Align::Start);
+        img_label.set_hexpand(true);
+        let cancel_img_btn = gtk4::Button::with_label("✕");
+        img_bar.append(&img_label);
+        img_bar.append(&cancel_img_btn);
+        img_bar.set_visible(false);
+        center_box.append(&img_bar);
+
         // Multiline GTK4 TextView Composer (native right-click menu + Shift+Enter newline + Enter send!)
         let composer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let composer_view = gtk4::TextView::new();
@@ -473,9 +518,12 @@ mod wayland_app {
             .max_content_height(130)
             .child(&composer_view)
             .build();
+        let img_pick_btn = gtk4::Button::with_label(&format!("🖼 {}", s0.send_image));
+        img_pick_btn.set_valign(gtk4::Align::End);
         let send_btn = gtk4::Button::with_label(s0.send);
         send_btn.set_valign(gtk4::Align::End);
         composer_row.append(&composer_scroll);
+        composer_row.append(&img_pick_btn);
         composer_row.append(&send_btn);
         center_box.append(&composer_row);
 
@@ -618,10 +666,20 @@ mod wayland_app {
         net_tab.append(&ad_scroll);
         let net_page = right_stack.add_titled(&net_tab, Some("network"), s0.tab_network);
 
-        // Tab 4: Settings (Language Switcher)
+        // Tab 4: Settings (Display Name + Language Switcher + Route Diagnostics)
         let settings_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         let settings_title = gtk4::Label::new(Some(s0.settings_header));
         settings_title.set_halign(gtk4::Align::Start);
+        let name_lbl = gtk4::Label::new(Some(s0.display_name_label));
+        name_lbl.set_halign(gtk4::Align::Start);
+        let name_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let name_entry = gtk4::Entry::builder()
+            .placeholder_text(s0.display_name_placeholder)
+            .hexpand(true)
+            .build();
+        let name_save_btn = gtk4::Button::with_label(s0.save_display_name);
+        name_row.append(&name_entry);
+        name_row.append(&name_save_btn);
         let lang_lbl = gtk4::Label::new(Some(s0.language_label));
         lang_lbl.set_halign(gtk4::Align::Start);
         let lang_auto_btn = gtk4::Button::with_label(s0.lang_auto);
@@ -634,6 +692,9 @@ mod wayland_app {
         shortcuts_note_lbl.set_halign(gtk4::Align::Start);
         shortcuts_note_lbl.set_wrap(true);
         settings_tab.append(&settings_title);
+        settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        settings_tab.append(&name_lbl);
+        settings_tab.append(&name_row);
         settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         settings_tab.append(&lang_lbl);
         settings_tab.append(&lang_auto_btn);
@@ -1237,7 +1298,11 @@ mod wayland_app {
             let tx = cmd_tx.clone();
             let ch = active_channel.clone();
             let edit_tgt = editing_target.clone();
+            let reply_tgt = reply_target.clone();
+            let pend_img = pending_image_path.clone();
             let eb = edit_bar.clone();
+            let rb = reply_bar.clone();
+            let ib = img_bar.clone();
             let sb = send_btn.clone();
             let cv = composer_view.clone();
             let ui_st = ui_state.clone();
@@ -1245,7 +1310,9 @@ mod wayland_app {
                 let buf = cv.buffer();
                 let (start, end) = buf.bounds();
                 let txt = buf.text(&start, &end, false).trim().to_string();
-                if txt.is_empty() {
+                let img = pend_img.borrow_mut().take().unwrap_or_default();
+                ib.set_visible(false);
+                if txt.is_empty() && img.is_empty() {
                     return;
                 }
                 let s = Strings::for_pref(ui_st.borrow().language);
@@ -1257,14 +1324,90 @@ mod wayland_app {
                         new_body: txt,
                     });
                 } else {
+                    let reply_id = reply_tgt
+                        .borrow_mut()
+                        .take()
+                        .map(|(eid, _, _)| eid)
+                        .unwrap_or_default();
+                    rb.set_visible(false);
                     let _ = tx.send(DaemonCmd::SendMessage {
                         channel_id: ch.borrow().clone(),
                         body: txt,
+                        reply_to_event_id: reply_id,
+                        local_image_path: img,
                     });
                 }
                 buf.set_text("");
             })
         };
+        {
+            let reply_tgt = reply_target.clone();
+            let rb = reply_bar.clone();
+            cancel_reply_btn.connect_clicked(move |_| {
+                *reply_tgt.borrow_mut() = None;
+                rb.set_visible(false);
+            });
+        }
+        {
+            let pend_img = pending_image_path.clone();
+            let ib = img_bar.clone();
+            cancel_img_btn.connect_clicked(move |_| {
+                *pend_img.borrow_mut() = None;
+                ib.set_visible(false);
+            });
+        }
+        {
+            let win = window.clone();
+            let pend_img = pending_image_path.clone();
+            let ib = img_bar.clone();
+            let il = img_label.clone();
+            let ui_st = ui_state.clone();
+            img_pick_btn.connect_clicked(move |_| {
+                let filter = gtk4::FileFilter::new();
+                filter.set_name(Some("Images"));
+                for mime in ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"] {
+                    filter.add_mime_type(mime);
+                }
+                let filters = gio::ListStore::new::<gtk4::FileFilter>();
+                filters.append(&filter);
+                let dialog = gtk4::FileDialog::builder()
+                    .title("Select Image")
+                    .filters(&filters)
+                    .build();
+                let p_ref = pend_img.clone();
+                let ib_ref = ib.clone();
+                let il_ref = il.clone();
+                let ui_ref = ui_st.clone();
+                dialog.open(Some(&win), gio::Cancellable::NONE, move |res| {
+                    if let Ok(file) = res
+                        && let Some(path) = file.path()
+                    {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        let s = Strings::for_pref(ui_ref.borrow().language);
+                        il_ref.set_text(&format!("🖼 {}: {fname}", s.image_attached_prefix));
+                        ib_ref.set_visible(true);
+                        *p_ref.borrow_mut() = Some(path.to_string_lossy().into_owned());
+                    }
+                });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let ne = name_entry.clone();
+            let save_name_fn = Rc::new(move || {
+                let name = ne.text().trim().to_string();
+                if !name.is_empty() {
+                    let _ = tx.send(DaemonCmd::SetDisplayName { display_name: name });
+                }
+            });
+            let f1 = save_name_fn.clone();
+            name_save_btn.connect_clicked(move |_| f1());
+            name_entry.connect_activate(move |_| save_name_fn());
+        }
         {
             let s1 = submit_composer.clone();
             send_btn.connect_clicked(move |_| s1());
@@ -1564,19 +1707,27 @@ mod wayland_app {
         }
 
         // ZERO-IDLE EVENT-DRIVEN DAEMON RECEIVER ON GLIB MAIN CONTEXT (0 wakeups/sec when idle!)
-        let app_clone = app.clone();
+        let _app_clone = app.clone();
+        let os_notifier = OsNotifier::new("org.wireloom.ui.gtk4");
+        let loaded_messages: Rc<RefCell<Vec<ipc::ChatMessage>>> = Rc::new(RefCell::new(Vec::new()));
+        let has_older_messages = Rc::new(Cell::new(false));
+        let local_display_name_seen: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
         let cmd_for_ui = cmd_tx.clone();
         let ch_for_ui = active_channel.clone();
         let search_for_ui = search_entry.clone();
         let edit_tgt_ui = editing_target.clone();
         let edit_bar_ui = edit_bar.clone();
         let edit_lbl_ui = edit_label.clone();
+        let reply_tgt_ui = reply_target.clone();
+        let reply_bar_ui = reply_bar.clone();
+        let reply_lbl_ui = reply_label.clone();
         let send_btn_ui = send_btn.clone();
         let comp_ui = composer_view.clone();
         let chat_title_ui = chat_title.clone();
         let del_ch_btn_ui = del_ch_btn.clone();
         let del_ch_bar_ui = del_ch_bar.clone();
         let banner_ui = banner_lbl.clone();
+        let name_entry_ui = name_entry.clone();
 
         glib::MainContext::default().spawn_local(async move {
             while let Some(upd) = upd_rx.recv().await {
@@ -1590,13 +1741,23 @@ mod wayland_app {
                     }
                     DaemonUpdate::Snapshot {
                         node_summary,
+                        local_display_name,
                         channels,
                         peers,
                         messages,
+                        has_more_messages,
                         files,
                         adapters,
                     } => {
                         node_label.set_text(&node_summary);
+                        if !local_display_name.is_empty()
+                            && *local_display_name_seen.borrow() != local_display_name
+                        {
+                            *local_display_name_seen.borrow_mut() = local_display_name.clone();
+                            if name_entry_ui.text().trim().is_empty() {
+                                name_entry_ui.set_text(&local_display_name);
+                            }
+                        }
                         clear_listbox(&ch_list);
                         let cur_ch = ch_for_ui.borrow().clone();
                         for c in channels {
@@ -1667,23 +1828,26 @@ mod wayland_app {
                             peer_list.append(&lbl);
                         }
 
-                        clear_listbox(&msg_list);
-                        msg_timestamps.borrow_mut().clear();
-                        for m in &messages {
-                            msg_timestamps.borrow_mut().push(m.hlc_physical_ms);
-                            append_msg_row(
-                                &msg_list,
-                                m,
-                                s,
-                                &cmd_for_ui,
-                                &edit_tgt_ui,
-                                &edit_bar_ui,
-                                &edit_lbl_ui,
-                                &send_btn_ui,
-                                &comp_ui,
-                                &banner_ui,
-                            );
-                        }
+                        *loaded_messages.borrow_mut() = messages.clone();
+                        has_older_messages.set(has_more_messages);
+                        rebuild_msg_list(
+                            &msg_list,
+                            &loaded_messages.borrow(),
+                            has_older_messages.get(),
+                            &cur_ch,
+                            &msg_timestamps,
+                            s,
+                            &cmd_for_ui,
+                            &edit_tgt_ui,
+                            &edit_bar_ui,
+                            &edit_lbl_ui,
+                            &reply_tgt_ui,
+                            &reply_bar_ui,
+                            &reply_lbl_ui,
+                            &send_btn_ui,
+                            &comp_ui,
+                            &banner_ui,
+                        );
 
                         if chat_needs_initial_scroll.get() {
                             chat_needs_initial_scroll.set(false);
@@ -1785,42 +1949,115 @@ mod wayland_app {
                             ad_list.append(&row);
                         }
                     }
-                    DaemonUpdate::ChatReceived(m) => {
-                        // Native OS Notification ONLY (via gio::Notification -> Wayland/D-Bus Portal)
-                        if !m.is_self && !m.is_deleted && !m.is_edited {
-                            let notif = gio::Notification::new(&format!(
-                                "{} · #{}",
-                                m.sender_name, m.channel_id
-                            ));
-                            let preview = m.body_text.replace('\n', " ");
-                            notif.set_body(Some(&preview));
-                            let id = format!("wl-msg-{}", encode_hex(&m.event_id));
-                            app_clone.send_notification(Some(&id), &notif);
-                        }
-                        if m.channel_id == *ch_for_ui.borrow() {
-                            let was_at_bottom = chat_at_bottom.get();
-                            msg_timestamps.borrow_mut().push(m.hlc_physical_ms);
-                            append_msg_row(
+                    DaemonUpdate::OlderMessages {
+                        channel_id,
+                        messages,
+                        has_more,
+                    } => {
+                        if channel_id == *ch_for_ui.borrow() {
+                            let mut cur = loaded_messages.borrow_mut();
+                            let existing_ids: std::collections::HashSet<Vec<u8>> =
+                                cur.iter().map(|m| m.event_id.clone()).collect();
+                            let mut merged: Vec<ipc::ChatMessage> = messages
+                                .into_iter()
+                                .filter(|m| !existing_ids.contains(&m.event_id))
+                                .collect();
+                            merged.append(&mut cur);
+                            *cur = merged;
+                            has_older_messages.set(has_more);
+                            rebuild_msg_list(
                                 &msg_list,
-                                &m,
+                                &cur,
+                                has_more,
+                                &channel_id,
+                                &msg_timestamps,
                                 s,
                                 &cmd_for_ui,
                                 &edit_tgt_ui,
                                 &edit_bar_ui,
                                 &edit_lbl_ui,
+                                &reply_tgt_ui,
+                                &reply_bar_ui,
+                                &reply_lbl_ui,
                                 &send_btn_ui,
                                 &comp_ui,
                                 &banner_ui,
                             );
-                            if was_at_bottom || m.is_self {
-                                let adj = msg_scroll.vadjustment();
-                                glib::idle_add_local_once(move || {
-                                    let max_v = (adj.upper() - adj.page_size()).max(0.0);
-                                    adj.set_value(max_v);
-                                });
+                        }
+                    }
+                    DaemonUpdate::ChatReceived(m) => {
+                        // Native OS Notification ONLY via standard Freedesktop org.freedesktop.Notifications D-Bus
+                        let already_seen = loaded_messages
+                            .borrow()
+                            .iter()
+                            .any(|x| x.event_id == m.event_id);
+                        if !m.is_self && !m.is_deleted && !m.is_edited && !already_seen {
+                            let notify_body = if m.body_text.trim().is_empty() && !m.attachment_filename.is_empty() {
+                                format!("[Image] {}", m.attachment_filename)
                             } else {
-                                unread_below.set(unread_below.get().saturating_add(1));
-                                update_jump_fab();
+                                m.body_text.clone()
+                            };
+                            os_notifier.notify_message(&m.sender_name, &m.channel_id, &notify_body);
+                        }
+                        if m.channel_id == *ch_for_ui.borrow() {
+                            let was_at_bottom = chat_at_bottom.get();
+                            let replaced = {
+                                let mut cur = loaded_messages.borrow_mut();
+                                if let Some(slot) = cur.iter_mut().find(|x| x.event_id == m.event_id) {
+                                    *slot = m.clone();
+                                    true
+                                } else {
+                                    cur.push(m.clone());
+                                    false
+                                }
+                            };
+                            if replaced {
+                                let cur_ch = ch_for_ui.borrow().clone();
+                                rebuild_msg_list(
+                                    &msg_list,
+                                    &loaded_messages.borrow(),
+                                    has_older_messages.get(),
+                                    &cur_ch,
+                                    &msg_timestamps,
+                                    s,
+                                    &cmd_for_ui,
+                                    &edit_tgt_ui,
+                                    &edit_bar_ui,
+                                    &edit_lbl_ui,
+                                    &reply_tgt_ui,
+                                    &reply_bar_ui,
+                                    &reply_lbl_ui,
+                                    &send_btn_ui,
+                                    &comp_ui,
+                                    &banner_ui,
+                                );
+                            } else {
+                                msg_timestamps.borrow_mut().push(m.hlc_physical_ms);
+                                append_msg_row(
+                                    &msg_list,
+                                    &m,
+                                    s,
+                                    &cmd_for_ui,
+                                    &edit_tgt_ui,
+                                    &edit_bar_ui,
+                                    &edit_lbl_ui,
+                                    &reply_tgt_ui,
+                                    &reply_bar_ui,
+                                    &reply_lbl_ui,
+                                    &send_btn_ui,
+                                    &comp_ui,
+                                    &banner_ui,
+                                );
+                                if was_at_bottom || m.is_self {
+                                    let adj = msg_scroll.vadjustment();
+                                    glib::idle_add_local_once(move || {
+                                        let max_v = (adj.upper() - adj.page_size()).max(0.0);
+                                        adj.set_value(max_v);
+                                    });
+                                } else {
+                                    unread_below.set(unread_below.get().saturating_add(1));
+                                    update_jump_fab();
+                                }
                             }
                         }
                     }
@@ -1839,6 +2076,8 @@ mod wayland_app {
                         use_imperial,
                         recording,
                         shm_path,
+                        udp_ports,
+                        udp_packets_total: _,
                     } => {
                         {
                             let mut g = forza_state.borrow_mut();
@@ -1854,6 +2093,18 @@ mod wayland_app {
                             }
                             g.last_gen = 0;
                             let _ = g.poll_shm();
+                        }
+                        if !active {
+                            let ports_str = udp_ports
+                                .iter()
+                                .map(|p| p.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            if udp_listening && !ports_str.is_empty() {
+                                forza_badge_lbl.set_label(&format!("○ {} | UDP {ports_str}", s.forza_idle));
+                            } else {
+                                forza_badge_lbl.set_label(&format!("○ {}", s.forza_idle));
+                            }
                         }
                         fz_udp_btn.set_label(if udp_listening { s.forza_udp_stop } else { s.forza_udp_start });
                         fz_demo_btn.set_label(if demo_active && !demo_dual { s.forza_demo_stop } else { s.forza_demo_single });
@@ -1919,6 +2170,67 @@ mod wayland_app {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn rebuild_msg_list(
+        msg_list: &gtk4::ListBox,
+        messages: &[ipc::ChatMessage],
+        has_more: bool,
+        cur_ch: &str,
+        msg_timestamps: &Rc<RefCell<Vec<u64>>>,
+        s: &'static Strings,
+        cmd_tx: &tokio_mpsc::UnboundedSender<DaemonCmd>,
+        edit_tgt: &EditTarget,
+        edit_bar: &gtk4::Box,
+        edit_lbl: &gtk4::Label,
+        reply_tgt: &ReplyTarget,
+        reply_bar: &gtk4::Box,
+        reply_lbl: &gtk4::Label,
+        send_btn: &gtk4::Button,
+        comp: &gtk4::TextView,
+        banner_lbl: &gtk4::Label,
+    ) {
+        clear_listbox(msg_list);
+        msg_timestamps.borrow_mut().clear();
+        if has_more
+            && let Some(oldest) = messages.first()
+        {
+            let load_btn = gtk4::Button::with_label(&format!("↑ {}", s.load_older_messages));
+            load_btn.set_halign(gtk4::Align::Center);
+            let tx = cmd_tx.clone();
+            let ch = cur_ch.to_string();
+            let bp = oldest.hlc_physical_ms;
+            let bl = oldest.hlc_logical;
+            let beid = oldest.event_id.clone();
+            load_btn.connect_clicked(move |_| {
+                let _ = tx.send(DaemonCmd::LoadOlderMessages {
+                    channel_id: ch.clone(),
+                    before_hlc_physical_ms: bp,
+                    before_hlc_logical: bl,
+                    before_event_id: beid.clone(),
+                });
+            });
+            msg_list.append(&load_btn);
+        }
+        for m in messages {
+            msg_timestamps.borrow_mut().push(m.hlc_physical_ms);
+            append_msg_row(
+                msg_list,
+                m,
+                s,
+                cmd_tx,
+                edit_tgt,
+                edit_bar,
+                edit_lbl,
+                reply_tgt,
+                reply_bar,
+                reply_lbl,
+                send_btn,
+                comp,
+                banner_lbl,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn append_msg_row(
         msg_list: &gtk4::ListBox,
         m: &ipc::ChatMessage,
@@ -1927,6 +2239,9 @@ mod wayland_app {
         edit_tgt: &EditTarget,
         edit_bar: &gtk4::Box,
         edit_lbl: &gtk4::Label,
+        reply_tgt: &ReplyTarget,
+        reply_bar: &gtk4::Box,
+        reply_lbl: &gtk4::Label,
         send_btn: &gtk4::Button,
         comp: &gtk4::TextView,
         banner_lbl: &gtk4::Label,
@@ -1988,6 +2303,32 @@ mod wayland_app {
         let copy_msg_btn = gtk4::Button::with_label(s.menu_copy);
         copy_msg_btn.add_css_class("flat");
         if !m.is_deleted {
+            let reply_btn = gtk4::Button::with_label(s.reply);
+            reply_btn.add_css_class("flat");
+            let eid = m.event_id.clone();
+            let sender = m.sender_name.clone();
+            let preview: String = if !m.body_text.trim().is_empty() {
+                m.body_text.replace('\n', " ").chars().take(60).collect()
+            } else if !m.attachment_filename.is_empty() {
+                format!("[Image] {}", m.attachment_filename)
+            } else {
+                String::new()
+            };
+            let rt = reply_tgt.clone();
+            let rb = reply_bar.clone();
+            let rl = reply_lbl.clone();
+            let et = edit_tgt.clone();
+            let eb = edit_bar.clone();
+            let replying_prefix = s.replying_to;
+            reply_btn.connect_clicked(move |_| {
+                *et.borrow_mut() = None;
+                eb.set_visible(false);
+                rl.set_text(&format!("↩ {replying_prefix} {sender}: {preview}"));
+                rb.set_visible(true);
+                *rt.borrow_mut() = Some((eid.clone(), sender.clone(), preview.clone()));
+            });
+            top.append(&reply_btn);
+
             let body_copy = m.body_text.clone();
             let b_lbl = banner_lbl.clone();
             let copied_txt = s.text_copied;
@@ -2032,12 +2373,65 @@ mod wayland_app {
         }
         box_row.append(&top);
 
-        // Render multiline + Markdown blocks (100% selectable + native GTK4 right-click menus!)
+        // Render quoted reply + inline image + multiline Markdown blocks
         if m.is_deleted {
             let del_lbl = gtk4::Label::new(Some(s.msg_deleted));
             del_lbl.set_halign(gtk4::Align::Start);
             box_row.append(&del_lbl);
         } else {
+            if !m.reply_to_preview.is_empty() {
+                let qbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+                qbox.add_css_class("wl-quote-box");
+                let qlbl = gtk4::Label::new(Some(&format!(
+                    "↩ {}: {}",
+                    m.reply_to_sender, m.reply_to_preview
+                )));
+                qlbl.set_halign(gtk4::Align::Start);
+                qlbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                qbox.append(&qlbl);
+                box_row.append(&qbox);
+            }
+            let is_img = m.attachment_mime.to_ascii_lowercase().starts_with("image/")
+                || m.attachment_filename.to_ascii_lowercase().ends_with(".png")
+                || m.attachment_filename.to_ascii_lowercase().ends_with(".jpg")
+                || m.attachment_filename.to_ascii_lowercase().ends_with(".jpeg")
+                || m.attachment_filename.to_ascii_lowercase().ends_with(".webp")
+                || m.attachment_filename.to_ascii_lowercase().ends_with(".gif");
+            if is_img {
+                if m.attachment_ready && !m.attachment_local_path.is_empty() {
+                    let pic = gtk4::Picture::for_filename(&m.attachment_local_path);
+                    pic.set_can_shrink(true);
+                    pic.set_content_fit(gtk4::ContentFit::Contain);
+                    pic.set_size_request(280, 180);
+                    pic.set_halign(gtk4::Align::Start);
+                    let click = gtk4::GestureClick::new();
+                    let open_p = m.attachment_local_path.clone();
+                    click.connect_released(move |_, _, _, _| {
+                        open_file_native(&open_p);
+                    });
+                    pic.add_controller(click);
+                    box_row.append(&pic);
+                } else if !m.attachment_file_id.is_empty() {
+                    let irow = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                    let ilbl = gtk4::Label::new(Some(&format!(
+                        "🖼 {} ({})",
+                        m.attachment_filename, s.image_loading
+                    )));
+                    let fbtn = gtk4::Button::with_label(s.fetch);
+                    let tx = cmd_tx.clone();
+                    let fid = m.attachment_file_id.clone();
+                    let fname = m.attachment_filename.clone();
+                    fbtn.connect_clicked(move |_| {
+                        let _ = tx.send(DaemonCmd::FetchFile {
+                            file_id: fid.clone(),
+                            filename: fname.clone(),
+                        });
+                    });
+                    irow.append(&ilbl);
+                    irow.append(&fbtn);
+                    box_row.append(&irow);
+                }
+            }
             for blk in parse_markdown(&m.body_text) {
                 match blk {
                     MdBlock::CodeBlock { lang, code } => {
@@ -2201,16 +2595,65 @@ mod wayland_app {
                                     }
                                 }
                             }
-                            DaemonCmd::SendMessage { channel_id, body } => {
+                            DaemonCmd::SendMessage {
+                                channel_id,
+                                body,
+                                reply_to_event_id,
+                                local_image_path,
+                            } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::SendMessage(SendMessageRequest {
                                         channel_id,
                                         body_text: body,
                                         attachment_file_id: vec![],
+                                        reply_to_event_id,
+                                        local_image_path,
                                     })),
                                 }).await && !r.ok {
                                     let msg = r.error.map(|e| e.message).unwrap_or_default();
                                     let _ = upd_tx.send(DaemonUpdate::Banner(msg));
+                                }
+                            }
+                            DaemonCmd::LoadOlderMessages {
+                                channel_id,
+                                before_hlc_physical_ms,
+                                before_hlc_logical,
+                                before_event_id,
+                            } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::ListMessages(ListMessagesRequest {
+                                        channel_id: channel_id.clone(),
+                                        limit: 200,
+                                        search_query: String::new(),
+                                        before_hlc_physical_ms,
+                                        before_hlc_logical,
+                                        before_event_id,
+                                    })),
+                                }).await
+                                    && r.ok
+                                    && let Some(response::Payload::ListMessages(lm)) = r.payload
+                                {
+                                    let _ = upd_tx.send(DaemonUpdate::OlderMessages {
+                                        channel_id,
+                                        messages: lm.messages,
+                                        has_more: lm.has_more,
+                                    });
+                                }
+                            }
+                            DaemonCmd::SetDisplayName { display_name } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::SetDisplayName(ipc::SetDisplayNameRequest {
+                                        display_name,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::SetDisplayName(sd)) = r.payload {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("✓ {}", sd.display_name)));
+                                        if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                            let _ = upd_tx.send(snap);
+                                        }
+                                    } else if let Some(err) = r.error {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                    }
                                 }
                             }
                             DaemonCmd::EditMessage { event_id, new_body } => {
@@ -2399,6 +2842,8 @@ mod wayland_app {
                                             use_imperial: fz.use_imperial,
                                             recording: fz.recording,
                                             shm_path: fz.shm_path,
+                                            udp_ports: fz.udp_ports,
+                                            udp_packets_total: fz.udp_packets_total,
                                         });
                                     }
                                 }
@@ -2508,6 +2953,8 @@ mod wayland_app {
                                     use_imperial: fz.use_imperial,
                                     recording: fz.recording,
                                     shm_path: fz.shm_path,
+                                    udp_ports: fz.udp_ports,
+                                    udp_packets_total: fz.udp_packets_total,
                                 });
                             }
                             _ => {}
@@ -2575,18 +3022,19 @@ mod wayland_app {
             })
             .unwrap_or_default();
 
-        let messages = client
+        let (messages, has_more_messages) = client
             .request(Request {
                 payload: Some(request::Payload::ListMessages(ListMessagesRequest {
                     channel_id: channel_id.to_string(),
                     limit: 200,
                     search_query: search_query.to_string(),
+                    ..Default::default()
                 })),
             })
             .await
             .ok()
             .and_then(|r| match r.payload {
-                Some(response::Payload::ListMessages(lm)) => Some(lm.messages),
+                Some(response::Payload::ListMessages(lm)) => Some((lm.messages, lm.has_more)),
                 _ => None,
             })
             .unwrap_or_default();
@@ -2621,9 +3069,11 @@ mod wayland_app {
 
         Some(DaemonUpdate::Snapshot {
             node_summary,
+            local_display_name: status.display_name,
             channels,
             peers,
             messages,
+            has_more_messages,
             files,
             adapters,
         })
