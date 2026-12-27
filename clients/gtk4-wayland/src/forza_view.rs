@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::f64::consts::PI;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gtk4::cairo;
 use gtk4::glib;
@@ -43,10 +44,15 @@ pub struct ForzaGtkState {
     pub g_trail_len: usize,
     pub rate: RefreshRateMeter,
     tick_active: bool,
+    last_badge_text: String,
+    last_car_text: String,
+    last_badge_at: Instant,
+    last_draw_at: Instant,
 }
 
 impl Default for ForzaGtkState {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             shm_path: None,
             reader: None,
@@ -77,6 +83,10 @@ impl Default for ForzaGtkState {
             g_trail_len: 0,
             rate: RefreshRateMeter::new(),
             tick_active: false,
+            last_badge_text: String::new(),
+            last_car_text: String::new(),
+            last_badge_at: now - Duration::from_secs(1),
+            last_draw_at: now - Duration::from_secs(1),
         }
     }
 }
@@ -164,24 +174,46 @@ pub fn ensure_tick_running(
     let car = car_lbl.clone();
     area.add_tick_callback(move |w, _clock| {
         let mut s_guard = st.borrow_mut();
-        if !s_guard.streaming || !w.is_visible() {
+        if !s_guard.streaming || !w.is_visible() || !w.is_mapped() {
             s_guard.tick_active = false;
             s_guard.rate.reset();
             let tr = strings_fn();
-            badge.set_label(&format!("○ {}", tr.forza_idle));
+            let idle_txt = format!("○ {}", tr.forza_idle);
+            if s_guard.last_badge_text != idle_txt {
+                s_guard.last_badge_text = idle_txt.clone();
+                badge.set_label(&idle_txt);
+            }
             w.queue_draw();
             return glib::ControlFlow::Break;
         }
-        let drew = s_guard.poll_shm();
-        let tr = strings_fn();
-        badge.set_label(&format!(
-            "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
-            tr.forza_live,
-            s_guard.rate.vsync_hz,
-            s_guard.rate.draw_hz,
-            s_guard.hdr.udp_hz()
-        ));
-        car.set_label(&s_guard.car_badge());
+        let now = Instant::now();
+        // Software Cairo on GTK DrawingArea: pace SHM poll + Cairo redraw cleanly (~60 Hz cap)
+        // and only touch GtkLabel text when it actually changes (>= 400 ms) so GTK never relayouts
+        // the entire window tree 120-240 times/sec!
+        let due_draw = now.duration_since(s_guard.last_draw_at) >= Duration::from_millis(16);
+        let drew = if due_draw { s_guard.poll_shm() } else { false };
+        if drew {
+            s_guard.last_draw_at = now;
+        }
+        if now.duration_since(s_guard.last_badge_at) >= Duration::from_millis(400) {
+            s_guard.last_badge_at = now;
+            let tr = strings_fn();
+            let new_badge = format!(
+                "● {} | Draw {:.0} | UDP {:.0} Hz",
+                tr.forza_live,
+                s_guard.rate.draw_hz,
+                s_guard.hdr.udp_hz()
+            );
+            if s_guard.last_badge_text != new_badge {
+                s_guard.last_badge_text = new_badge.clone();
+                badge.set_label(&new_badge);
+            }
+            let new_car = s_guard.car_badge();
+            if s_guard.last_car_text != new_car {
+                s_guard.last_car_text = new_car.clone();
+                car.set_label(&new_car);
+            }
+        }
         drop(s_guard);
         if drew {
             w.queue_draw();
@@ -196,6 +228,7 @@ pub fn attach_draw_func(
     strings_fn: Rc<dyn Fn() -> &'static Strings>,
 ) {
     area.set_draw_func(move |_w, cr, width, height| {
+        cr.set_antialias(cairo::Antialias::Fast);
         let w = width as f64;
         let h = height as f64;
         let st = state.borrow();
@@ -501,7 +534,8 @@ fn draw_track(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, st: &ForzaGtk
 
     cr.set_line_width(2.0);
     if dual { cr.set_source_rgb(0.22, 0.62, 1.0); } else { cr.set_source_rgb(0.0, 0.85, 0.96); }
-    for (i, p) in st.track_a[..st.track_a_len].iter().enumerate() {
+    let step_a = (st.track_a_len / 200).max(1);
+    for (i, p) in st.track_a[..st.track_a_len].iter().step_by(step_a).enumerate() {
         if i == 0 { cr.move_to(mx(p.x), mz(p.z)); } else { cr.line_to(mx(p.x), mz(p.z)); }
     }
     let _ = cr.stroke();
@@ -510,7 +544,8 @@ fn draw_track(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, st: &ForzaGtk
 
     if dual && st.has_secondary && st.track_b_len >= 2 {
         cr.set_source_rgb(1.0, 0.30, 0.36);
-        for (i, p) in st.track_b[..st.track_b_len].iter().enumerate() {
+        let step_b = (st.track_b_len / 200).max(1);
+        for (i, p) in st.track_b[..st.track_b_len].iter().step_by(step_b).enumerate() {
             if i == 0 { cr.move_to(mx(p.x), mz(p.z)); } else { cr.line_to(mx(p.x), mz(p.z)); }
         }
         let _ = cr.stroke();
@@ -532,22 +567,26 @@ fn draw_trace(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, trace: &[Forz
     let gh = h - 36.0;
     let max_spd = if imperial { 240.0 } else { 380.0 };
 
+    let step = (trace.len() / 180).max(1);
+    let denom = (trace.len() - 1) as f64;
     cr.set_line_width(1.5);
     cr.set_source_rgba(1.0, 0.72, 0.14, 0.7);
-    for (i, p) in trace.iter().enumerate() {
-        let px = gx + gw * (i as f64 / (trace.len() - 1) as f64);
+    let mut first = true;
+    for (i, p) in trace.iter().enumerate().step_by(step) {
+        let px = gx + gw * (i as f64 / denom);
         let py = gy + gh * (1.0 - p.rpm_norm.clamp(0.0, 1.0) as f64);
-        if i == 0 { cr.move_to(px, py); } else { cr.line_to(px, py); }
+        if first { cr.move_to(px, py); first = false; } else { cr.line_to(px, py); }
     }
     let _ = cr.stroke();
 
     cr.set_line_width(2.0);
     cr.set_source_rgb(0.0, 0.85, 0.96);
-    for (i, p) in trace.iter().enumerate() {
-        let px = gx + gw * (i as f64 / (trace.len() - 1) as f64);
+    first = true;
+    for (i, p) in trace.iter().enumerate().step_by(step) {
+        let px = gx + gw * (i as f64 / denom);
         let sv = if imperial { p.speed_kph * 0.621_371 } else { p.speed_kph };
         let py = gy + gh * (1.0 - (sv / max_spd).clamp(0.0, 1.0) as f64);
-        if i == 0 { cr.move_to(px, py); } else { cr.line_to(px, py); }
+        if first { cr.move_to(px, py); first = false; } else { cr.line_to(px, py); }
     }
     let _ = cr.stroke();
 }

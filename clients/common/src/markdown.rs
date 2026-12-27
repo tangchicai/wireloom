@@ -190,6 +190,32 @@ fn parse_inline_into(line: &str, out: &mut Vec<MdSpan>) {
                 continue;
             }
         }
+        // Bare HTTP/HTTPS URL auto-link
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let end_ws = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+                .unwrap_or(rest.len());
+            let mut candidate = &rest[..end_ws];
+            while let Some(last) = candidate.chars().last() {
+                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?')
+                    || (last == ')' && candidate.matches(')').count() > candidate.matches('(').count())
+                    || (last == ']' && candidate.matches(']').count() > candidate.matches('[').count())
+                {
+                    candidate = &candidate[..candidate.len() - last.len_utf8()];
+                } else {
+                    break;
+                }
+            }
+            if candidate.len() > "http://a".len() {
+                flush_text(&mut text_acc, out);
+                out.push(MdSpan::Link {
+                    label: candidate.to_string(),
+                    url: candidate.to_string(),
+                });
+                rest = &rest[candidate.len()..];
+                continue;
+            }
+        }
         let ch = rest.chars().next().expect("non-empty");
         text_acc.push(ch);
         rest = &rest[ch.len_utf8()..];
@@ -268,9 +294,9 @@ pub fn spans_to_pango(spans: &[MdSpan]) -> String {
             MdSpan::Link { label, url } => {
                 out.push_str("<a href=\"");
                 out.push_str(&escape_pango(url));
-                out.push_str("\">");
+                out.push_str("\"><span foreground=\"#38bdf8\" underline=\"single\">");
                 out.push_str(&escape_pango(label));
-                out.push_str("</a>");
+                out.push_str("</span></a>");
             }
             MdSpan::LineBreak => out.push('\n'),
         }
@@ -296,5 +322,28 @@ mod tests {
             }
         );
         assert!(matches!(blocks[2], MdBlock::ListItem { .. }));
+    }
+
+    #[test]
+    fn autolinks_bare_urls_and_strips_trailing_punctuation() {
+        let blocks = parse_markdown("See https://github.com/tangchicai/wireloom, and (https://example.com/a?b=1).");
+        assert_eq!(blocks.len(), 1);
+        let MdBlock::Paragraph(spans) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let links: Vec<&str> = spans
+            .iter()
+            .filter_map(|s| match s {
+                MdSpan::Link { url, .. } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            links,
+            vec![
+                "https://github.com/tangchicai/wireloom",
+                "https://example.com/a?b=1"
+            ]
+        );
     }
 }

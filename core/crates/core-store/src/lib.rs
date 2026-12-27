@@ -19,6 +19,7 @@ pub use oplog::{OpLogApplyReport, StoredChannel, StoredMessage};
 const SCHEMA_VERSION_M1: i64 = 1;
 const SCHEMA_VERSION_M2: i64 = 2;
 const SCHEMA_VERSION_M3: i64 = 3;
+const SCHEMA_VERSION_M4: i64 = 4;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -334,6 +335,21 @@ impl CoreStore {
             conn.execute(
                 "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
                 params![SCHEMA_VERSION_M3, now_unix_ms() as i64],
+            )?;
+        }
+
+        if current_version < SCHEMA_VERSION_M4 {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS deleted_files (
+                    file_id        BLOB PRIMARY KEY,
+                    deleted_hlc_ms INTEGER NOT NULL
+                );
+                "#,
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_M4, now_unix_ms() as i64],
             )?;
         }
 
@@ -700,6 +716,68 @@ impl CoreStore {
             Some(r) => Ok(Some(r?)),
             None => Ok(None),
         }
+    }
+
+    pub fn remove_peer(&self, node_id: &NodeId) -> Result<bool, StoreError> {
+        let local_id = self.load_local_state()?.identity.node_id();
+        if *node_id == local_id {
+            return Err(StoreError::InvalidData(
+                "cannot remove local self node from peer book".into(),
+            ));
+        }
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let affected = tx.execute(
+            "DELETE FROM peers WHERE node_id = ?1",
+            params![node_id.as_bytes().as_slice()],
+        )?;
+        tx.execute(
+            "DELETE FROM chunk_holders WHERE node_id = ?1",
+            params![node_id.as_bytes().as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Removes and returns local chunk hashes that are no longer referenced by any active file manifest.
+    pub fn prune_unreferenced_local_chunks(&self) -> Result<Vec<[u8; 32]>, StoreError> {
+        let local_id = self.load_local_state()?.identity.node_id();
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let orphaned: Vec<[u8; 32]> = {
+            let mut stmt = tx.prepare(
+                r#"
+                SELECT lc.chunk_hash
+                FROM local_chunks lc
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM file_chunks fc WHERE fc.chunk_hash = lc.chunk_hash
+                )
+                "#,
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                let raw = r?;
+                if raw.len() == 32 {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&raw);
+                    out.push(h);
+                }
+            }
+            out
+        };
+        for h in &orphaned {
+            tx.execute(
+                "DELETE FROM local_chunks WHERE chunk_hash = ?1",
+                params![h.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM chunk_holders WHERE chunk_hash = ?1 AND node_id = ?2",
+                params![h.as_slice(), local_id.as_bytes().as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(orphaned)
     }
 
     pub fn list_peers(&self) -> Result<Vec<StoredPeer>, StoreError> {

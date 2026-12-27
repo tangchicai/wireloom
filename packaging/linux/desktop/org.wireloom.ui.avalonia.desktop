@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=WireLoom (Avalonia)
+GenericName=WireGuard Mesh Chat & Voice
+Comment=Private WireGuard-mesh messaging, low-latency Opus voice, and 50Mbps screen sharing (Avalonia 12 .NET 11 head)
+Exec=wireloom-ui-avalonia
+Icon=wireloom
+Terminal=false
+Categories=Network;Chat;InstantMessaging;AudioVideo;
+StartupWMClass=WireLoom.Avalonia
+StartupNotify=true
+Keywords=wireguard;chat;voice;screenshare;p2p;local-first;avalonia;

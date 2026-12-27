@@ -20,16 +20,17 @@ use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
 use wireloom_proto::ipc::v1::{
     self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
-    DeleteMessageRequest, EditMessageRequest, FetchFileRequest, GetStatusRequest,
-    InitClusterRequest, JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest,
-    ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole, PutFileRequest,
-    ReconnectPeersRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
-    SendMessageRequest, VoiceActionRequest, event as ipc_event, request, response,
+    DeleteFileRequest, DeleteMessageRequest, EditMessageRequest, FetchFileRequest,
+    GetStatusRequest, InitClusterRequest, JoinClusterRequest, ListAdaptersRequest,
+    ListChannelsRequest, ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole,
+    PutFileRequest, ReconnectPeersRequest, RemovePeerRequest, Request, ScreenShareActionRequest,
+    SelectBindAdapterRequest, SendMessageRequest, VoiceActionRequest, event as ipc_event, request,
+    response,
 };
 use wireloom_ui_common::{
-    ChannelScrollState, LanguagePref, MdBlock, OsNotifier, Strings, UiState, format_date_pill,
-    format_full_time, format_short_time, open_file_native, parse_markdown, pick_image_file,
-    spawn_forza_hud_process, spans_to_plain,
+    ChannelScrollState, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings, UiState,
+    format_date_pill, format_full_time, format_short_time, open_file_native, open_url_native,
+    parse_markdown, pick_image_file, spawn_forza_hud_process, spans_to_plain,
 };
 
 #[derive(Debug, Parser)]
@@ -68,6 +69,7 @@ struct ChannelView {
 
 #[derive(Clone, Debug)]
 struct PeerView {
+    node_id: Vec<u8>,
     display_name: String,
     is_self: bool,
     is_light: bool,
@@ -110,6 +112,7 @@ struct MessageView {
     attachment_local_path: String,
     attachment_ready: bool,
     blocks: Vec<GpuiMdBlock>,
+    links: Vec<(String, String)>,
 }
 
 impl MessageView {
@@ -122,6 +125,17 @@ impl MessageView {
             m.body_text.clone()
         };
         let mut blocks = Vec::new();
+        let mut links = Vec::new();
+        let mut collect_links = |spans: &[MdSpan]| {
+            for sp in spans {
+                if let MdSpan::Link { label, url } = sp
+                    && (url.starts_with("https://") || url.starts_with("http://"))
+                    && !links.iter().any(|(_, u): &(String, String)| u == url)
+                {
+                    links.push((label.clone(), url.clone()));
+                }
+            }
+        };
         if !body.is_empty() {
             for blk in parse_markdown(&body) {
                 match blk {
@@ -135,6 +149,7 @@ impl MessageView {
                         });
                     }
                     MdBlock::Quote(spans) => {
+                        collect_links(&spans);
                         let txt = spans_to_plain(&spans);
                         let ent = cx.new(|cx| ImeInput::new_readonly(txt, false, cx));
                         blocks.push(GpuiMdBlock::Text {
@@ -144,6 +159,7 @@ impl MessageView {
                         });
                     }
                     MdBlock::ListItem { bullet, spans } => {
+                        collect_links(&spans);
                         let txt = spans_to_plain(&spans);
                         let ent = cx.new(|cx| ImeInput::new_readonly(txt, false, cx));
                         blocks.push(GpuiMdBlock::Text {
@@ -153,6 +169,7 @@ impl MessageView {
                         });
                     }
                     MdBlock::Paragraph(spans) => {
+                        collect_links(&spans);
                         let txt = spans_to_plain(&spans);
                         let ent = cx.new(|cx| ImeInput::new_readonly(txt, false, cx));
                         blocks.push(GpuiMdBlock::Text {
@@ -183,6 +200,7 @@ impl MessageView {
             attachment_local_path: m.attachment_local_path.clone(),
             attachment_ready: m.attachment_ready,
             blocks,
+            links,
         }
     }
 
@@ -287,6 +305,12 @@ enum DaemonCmd {
     FetchFile {
         file_id: Vec<u8>,
         filename: String,
+    },
+    DeleteFile {
+        file_id: Vec<u8>,
+    },
+    RemovePeer {
+        node_id: Vec<u8>,
     },
     InitCluster,
     CreateInvite,
@@ -494,6 +518,10 @@ impl WireLoomGpuiView {
                 }
                 ImeInputEvent::ContextMenu => {
                     this.context_menu = Some(ContextMenuTarget::Composer);
+                    cx.notify();
+                }
+                ImeInputEvent::PastedImage(path) => {
+                    this.pending_image_path = Some(path.clone());
                     cx.notify();
                 }
                 _ => {}
@@ -911,6 +939,8 @@ impl WireLoomGpuiView {
 fn btn(label: impl Into<SharedString>, id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(4.0))
@@ -1133,8 +1163,10 @@ impl Render for WireLoomGpuiView {
                         .gap(px(6.0))
                         .children(self.files.iter().enumerate().map(|(idx, f)| {
                             let fid = f.file_id.clone();
+                            let fid_del = f.file_id.clone();
                             let fname = f.filename.clone();
                             let tx = self.cmd_tx.clone();
+                            let tx_del = self.cmd_tx.clone();
                             div()
                                 .flex()
                                 .flex_col()
@@ -1145,16 +1177,40 @@ impl Render for WireLoomGpuiView {
                                         .flex_row()
                                         .justify_between()
                                         .items_center()
-                                        .child(div().text_size(px(12.0)).child(f.filename.clone()))
+                                        .gap(px(4.0))
                                         .child(
-                                            btn(s.fetch, ("btn-fetch", idx)).on_click(
-                                                move |_, _, _| {
-                                                    let _ = tx.send(DaemonCmd::FetchFile {
-                                                        file_id: fid.clone(),
-                                                        filename: fname.clone(),
-                                                    });
-                                                },
-                                            ),
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_size(px(12.0))
+                                                .child(f.filename.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    btn(s.fetch, ("btn-fetch", idx)).on_click(
+                                                        move |_, _, _| {
+                                                            let _ = tx.send(DaemonCmd::FetchFile {
+                                                                file_id: fid.clone(),
+                                                                filename: fname.clone(),
+                                                            });
+                                                        },
+                                                    ),
+                                                )
+                                                .child(
+                                                    btn(s.delete_file, ("btn-delfile", idx))
+                                                        .on_click(move |_, _, _| {
+                                                            let _ = tx_del.send(
+                                                                DaemonCmd::DeleteFile {
+                                                                    file_id: fid_del.clone(),
+                                                                },
+                                                            );
+                                                        }),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -1869,6 +1925,31 @@ impl Render for WireLoomGpuiView {
                             }
                         }
                     }
+                    if !m.links.is_empty() {
+                        let mut links_row = div().flex().flex_row().flex_wrap().gap(px(6.0)).pt(px(2.0));
+                        for (lidx, (lbl, url)) in m.links.iter().enumerate() {
+                            let url_open = url.clone();
+                            links_row = links_row.child(
+                                div()
+                                    .id(("msg-link", idx * 100 + lidx))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(0x0c2438))
+                                    .border_1()
+                                    .border_color(rgb(0x0284c7))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x38bdf8))
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(rgb(0x164e63)))
+                                    .on_click(move |_, _, _| {
+                                        open_url_native(&url_open);
+                                    })
+                                    .child(format!("↗ {lbl}")),
+                            );
+                        }
+                        body_col = body_col.child(links_row);
+                    }
                 }
 
                 div()
@@ -2290,50 +2371,82 @@ impl Render for WireLoomGpuiView {
                 .flex_row()
                 .items_end()
                 .gap(px(6.0))
-                .child(div().flex_1().child(self.composer_input.clone()))
-                .child(btn(format!("🖼 {}", s.send_image), "btn-pick-img").on_click(cx.listener(
-                    |_v, _, _, cx| {
-                        cx.spawn(async move |this, cx| {
-                            let picked = cx
-                                .background_executor()
-                                .spawn(async move { pick_image_file() })
-                                .await;
-                            if let Some(p) = picked {
-                                let _ = this.update(cx, |view, cx| {
-                                    view.pending_image_path = Some(p);
-                                    cx.notify();
-                                });
+                .child(
+                    div()
+                        .id("btn-pick-img")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(0x162235))
+                        .border_1()
+                        .border_color(rgb(0x334155))
+                        .text_size(px(12.0))
+                        .text_color(rgb(0x38bdf8))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(rgb(0x1e3a5f)))
+                        .on_click(cx.listener(|_v, _, _, cx| {
+                            cx.spawn(async move |this, cx| {
+                                let picked = cx
+                                    .background_executor()
+                                    .spawn(async move { pick_image_file() })
+                                    .await;
+                                if let Some(p) = picked {
+                                    let _ = this.update(cx, |view, cx| {
+                                        view.pending_image_path = Some(p);
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .detach();
+                        }))
+                        .child(format!("+ {}", s.send_image)),
+                )
+                .child(div().flex_1().min_w_0().child(self.composer_input.clone()))
+                .child(
+                    div()
+                        .id("btn-send-chat")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(0x2563eb))
+                        .border_1()
+                        .border_color(rgb(0x3b82f6))
+                        .text_size(px(12.0))
+                        .text_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(rgb(0x1d4ed8)))
+                        .on_click(cx.listener(|v, _, win, cx| {
+                            let trimmed = v.composer_input.read(cx).text().trim().to_string();
+                            let img = v.pending_image_path.take().unwrap_or_default();
+                            if !trimmed.is_empty() || !img.is_empty() {
+                                if let Some((eid, _)) = v.editing_target.take() {
+                                    let _ = v.cmd_tx.send(DaemonCmd::EditMessage {
+                                        event_id: eid,
+                                        new_body: trimmed,
+                                    });
+                                } else {
+                                    let reply_id = v
+                                        .reply_target
+                                        .take()
+                                        .map(|(eid, _, _)| eid)
+                                        .unwrap_or_default();
+                                    let _ = v.cmd_tx.send(DaemonCmd::SendMessage {
+                                        channel_id: v.active_channel.clone(),
+                                        body: trimmed,
+                                        reply_to_event_id: reply_id,
+                                        local_image_path: img,
+                                    });
+                                }
+                                v.composer_input.update(cx, |i, cx| i.clear(win, cx));
+                                cx.notify();
                             }
-                        })
-                        .detach();
-                    },
-                )))
-                .child(btn(s.send, "btn-send-chat").on_click(cx.listener(|v, _, win, cx| {
-                    let trimmed = v.composer_input.read(cx).text().trim().to_string();
-                    let img = v.pending_image_path.take().unwrap_or_default();
-                    if !trimmed.is_empty() || !img.is_empty() {
-                        if let Some((eid, _)) = v.editing_target.take() {
-                            let _ = v.cmd_tx.send(DaemonCmd::EditMessage {
-                                event_id: eid,
-                                new_body: trimmed,
-                            });
-                        } else {
-                            let reply_id = v
-                                .reply_target
-                                .take()
-                                .map(|(eid, _, _)| eid)
-                                .unwrap_or_default();
-                            let _ = v.cmd_tx.send(DaemonCmd::SendMessage {
-                                channel_id: v.active_channel.clone(),
-                                body: trimmed,
-                                reply_to_event_id: reply_id,
-                                local_image_path: img,
-                            });
-                        }
-                        v.composer_input.update(cx, |i, cx| i.clear(win, cx));
-                        cx.notify();
-                    }
-                }))),
+                        }))
+                        .child(s.send),
+                ),
         );
 
         let tab_label = |active: bool, txt: &str| -> String {
@@ -2507,13 +2620,15 @@ impl Render for WireLoomGpuiView {
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .gap(px(6.0))
-                                    .children(self.peers.iter().map(|p| {
+                                    .children(self.peers.iter().enumerate().map(|(pidx, p)| {
                                         let display = if p.is_self {
                                             format!("{} {}", p.display_name, s.self_suffix)
                                         } else {
                                             p.display_name.clone()
                                         };
                                         let role = if p.is_light { s.role_light } else { s.role_full };
+                                        let nid = p.node_id.clone();
+                                        let tx_rm = self.cmd_tx.clone();
                                         div()
                                             .flex()
                                             .flex_col()
@@ -2522,27 +2637,50 @@ impl Render for WireLoomGpuiView {
                                                 div()
                                                     .flex()
                                                     .flex_row()
-                                                    .gap(px(6.0))
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(4.0))
                                                     .child(
                                                         div()
-                                                            .text_color(if p.online {
-                                                                rgb(0x22c55e)
-                                                            } else {
-                                                                rgb(0x94a3b8)
-                                                            })
-                                                            .child(if p.online {
-                                                                "●"
-                                                            } else {
-                                                                "○"
-                                                            }),
+                                                            .flex()
+                                                            .flex_row()
+                                                            .gap(px(6.0))
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .text_color(if p.online {
+                                                                        rgb(0x22c55e)
+                                                                    } else {
+                                                                        rgb(0x94a3b8)
+                                                                    })
+                                                                    .child(if p.online {
+                                                                        "●"
+                                                                    } else {
+                                                                        "○"
+                                                                    }),
+                                                            )
+                                                            .child(div().text_size(px(13.0)).child(display))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(0x93c5fd))
+                                                                    .whitespace_nowrap()
+                                                                    .child(role),
+                                                            ),
                                                     )
-                                                    .child(div().text_size(px(13.0)).child(display))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.0))
-                                                            .text_color(rgb(0x93c5fd))
-                                                            .child(role),
-                                                    ),
+                                                    .when(!p.is_self, |row_el| {
+                                                        row_el.child(
+                                                            btn("✕", ("btn-rm-peer", pidx))
+                                                                .on_click(move |_, _, _| {
+                                                                    let _ = tx_rm.send(
+                                                                        DaemonCmd::RemovePeer {
+                                                                            node_id: nid.clone(),
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -2637,7 +2775,16 @@ impl Render for WireLoomGpuiView {
                                             .flex_row()
                                             .items_center()
                                             .gap(px(8.0))
-                                            .child(div().text_size(px(12.0)).text_color(rgb(0xe2e8f0)).child(self.forza.car_badge()))
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(0xe2e8f0))
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden()
+                                                    .child(self.forza.car_badge()),
+                                            )
                                             .child(btn(
                                                 if self.forza.dual_pk_mode { s.forza_single_view } else { s.forza_dual_pk_view },
                                                 "fz-pk",
@@ -2651,9 +2798,16 @@ impl Render for WireLoomGpuiView {
                                             .flex()
                                             .flex_row()
                                             .items_center()
+                                            .flex_shrink_0()
                                             .gap(px(6.0))
-                                            .child(div().text_size(px(11.0)).text_color(if self.forza.streaming { rgb(0x23e685) } else { rgb(0x94a3b8) }).child(live_txt))
-                                            .child(btn(format!("📸 {}", s.forza_send_report), "fz-report").on_click(cx.listener(|v, _, _, cx| {
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .whitespace_nowrap()
+                                                    .text_color(if self.forza.streaming { rgb(0x23e685) } else { rgb(0x94a3b8) })
+                                                    .child(live_txt),
+                                            )
+                                            .child(btn(s.forza_send_report, "fz-report").on_click(cx.listener(|v, _, _, cx| {
                                                 let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
                                                     action: "send_report".into(),
                                                     demo_hz: v.forza.demo_hz,
@@ -2666,7 +2820,7 @@ impl Render for WireLoomGpuiView {
                                             .child(btn(s.forza_hud, "fz-hud").on_click(cx.listener(|v, _, _, _| {
                                                 spawn_forza_hud_process(v.forza.shm_path.as_deref());
                                             })))
-                                            .child(btn(format!("⚙ {}", s.forza_controls), "fz-ctrl").on_click(cx.listener(|v, _, _, cx| {
+                                            .child(btn(s.forza_controls, "fz-ctrl").on_click(cx.listener(|v, _, _, cx| {
                                                 v.forza.show_controls = !v.forza.show_controls;
                                                 cx.notify();
                                             }))),
@@ -3259,6 +3413,30 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
+                        DaemonCmd::DeleteFile { file_id } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::DeleteFile(DeleteFileRequest { file_id })),
+                            }).await {
+                                if !r.ok && let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                    let _ = upd_tx.send(snap).await;
+                                }
+                            }
+                        }
+                        DaemonCmd::RemovePeer { node_id } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::RemovePeer(RemovePeerRequest { node_id })),
+                            }).await {
+                                if !r.ok && let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                    let _ = upd_tx.send(snap).await;
+                                }
+                            }
+                        }
                         DaemonCmd::InitCluster => {
                             let host = std::env::var("COMPUTERNAME")
                                 .or_else(|_| std::env::var("HOSTNAME"))
@@ -3563,6 +3741,7 @@ async fn fetch_snapshot(
         .unwrap_or_default()
         .into_iter()
         .map(|p| PeerView {
+            node_id: p.node_id,
             display_name: p.display_name,
             is_self: p.is_self,
             is_light: p.role == NodeRole::Light as i32,

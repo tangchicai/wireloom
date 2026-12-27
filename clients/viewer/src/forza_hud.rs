@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{CursorIcon, Window, WindowAttributes, WindowId, WindowLevel};
 use wireloom_forza::{ForzaDriverSlot, ForzaShmReader, default_forza_shm_path};
 
 /// Pure GPU vector motorsport HUD rendered in WGSL (zero font deps, crisp at 4K/HiDPI, 0 alloc/frame).
@@ -24,7 +25,7 @@ struct HudUniform {
     streaming: f32,
     flags: f32,       // bit0=abs, bit1=spin, bit2=air
     aspect: f32,
-    pad0: f32,
+    close_hover: f32,
 };
 
 @group(0) @binding(0) var<uniform> h: HudUniform;
@@ -98,9 +99,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         alpha = 0.9;
     }
 
-    // 24-LED shift bar across top
-    if (uv.y >= 0.06 && uv.y <= 0.16 && uv.x >= 0.03 && uv.x <= 0.97) {
-        let local_x = (uv.x - 0.03) / 0.94;
+    // 24-LED shift bar across top (leaving top-right corner clear for close button)
+    if (uv.y >= 0.06 && uv.y <= 0.16 && uv.x >= 0.03 && uv.x <= 0.895) {
+        let local_x = (uv.x - 0.03) / 0.865;
         let idx = floor(local_x * 24.0);
         let cell = fract(local_x * 24.0);
         if (cell > 0.12 && cell < 0.88) {
@@ -117,9 +118,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    // Top-right close button (X) so HUD can always be closed directly from UI
+    if (uv.x >= 0.915 && uv.x <= 0.985 && uv.y >= 0.04 && uv.y <= 0.24) {
+        let hovered = h.close_hover > 0.5;
+        col = select(vec3<f32>(0.15, 0.20, 0.28), vec3<f32>(0.88, 0.20, 0.26), hovered);
+        alpha = 0.96;
+        let lx = (uv.x - 0.950) / 0.035;
+        let ly = (uv.y - 0.140) / 0.100;
+        let in_glyph = abs(lx) <= 0.52 && abs(ly) <= 0.52;
+        if (in_glyph && (abs(lx - ly) < 0.18 || abs(lx + ly) < 0.18)) {
+            col = vec3<f32>(0.97, 0.98, 1.00);
+            alpha = 1.0;
+        }
+    }
+
     // RPM linear fill bar
-    if (uv.y >= 0.20 && uv.y <= 0.24 && uv.x >= 0.03 && uv.x <= 0.97) {
-        let lx = (uv.x - 0.03) / 0.94;
+    if (uv.y >= 0.20 && uv.y <= 0.24 && uv.x >= 0.03 && uv.x <= 0.895) {
+        let lx = (uv.x - 0.03) / 0.865;
         col = select(
             vec3<f32>(0.10, 0.14, 0.20),
             mix(vec3<f32>(0.0, 0.85, 0.95), vec3<f32>(1.0, 0.20, 0.28), smoothstep(0.75, 1.0, lx)),
@@ -219,7 +234,7 @@ struct HudUniform {
     streaming: f32,
     flags: f32,
     aspect: f32,
-    pad0: f32,
+    close_hover: f32,
 }
 
 impl HudUniform {
@@ -421,20 +436,38 @@ struct ForzaHudApp {
     slot_scratch: ForzaDriverSlot,
     last_gen: u64,
     was_streaming: bool,
+    close_hovered: bool,
 }
 
 impl ForzaHudApp {
+    fn is_in_close_rect(u: f32, v: f32) -> bool {
+        (0.905..=0.995).contains(&u) && (0.01..=0.27).contains(&v)
+    }
+
     fn sample_uniform(&mut self) -> (HudUniform, bool) {
         if self.reader.is_none() {
             self.reader = ForzaShmReader::open(&self.shm_path).ok();
         }
+        let close_hover = if self.close_hovered { 1.0 } else { 0.0 };
         let Some(reader) = self.reader.as_ref() else {
-            return (HudUniform::default(), false);
+            return (
+                HudUniform {
+                    close_hover,
+                    ..HudUniform::default()
+                },
+                false,
+            );
         };
         let hdr = reader.read_header();
         let streaming = hdr.is_streaming();
         if !reader.read_driver_into(hdr.primary_driver_idx as usize, &mut self.slot_scratch) {
-            return (HudUniform::default(), streaming);
+            return (
+                HudUniform {
+                    close_hover,
+                    ..HudUniform::default()
+                },
+                streaming,
+            );
         }
         let f = &self.slot_scratch.curr;
         let rpm_norm = if f.max_rpm > 1.0 {
@@ -464,7 +497,7 @@ impl ForzaHudApp {
             streaming: if streaming { 1.0 } else { 0.0 },
             flags: f.flags as f32,
             aspect: 3.0,
-            pad0: 0.0,
+            close_hover,
         };
         (u, streaming)
     }
@@ -496,13 +529,55 @@ impl ApplicationHandler for ForzaHudApp {
                     g.resize(size.width, size.height);
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(w) = &self.window {
+                    let sz = w.inner_size();
+                    let u = (position.x as f32) / (sz.width.max(1) as f32);
+                    let v = (position.y as f32) / (sz.height.max(1) as f32);
+                    let hovered = Self::is_in_close_rect(u, v);
+                    if hovered != self.close_hovered {
+                        self.close_hovered = hovered;
+                        w.set_cursor(if hovered {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Grab
+                        });
+                        w.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.close_hovered {
+                    self.close_hovered = false;
+                    if let Some(w) = &self.window {
+                        w.set_cursor(CursorIcon::Default);
+                        w.request_redraw();
+                    }
+                }
+            }
             WindowEvent::MouseInput {
-                state: winit::event::ElementState::Pressed,
+                state: ElementState::Pressed,
                 button: winit::event::MouseButton::Left,
                 ..
             } => {
-                if let Some(w) = &self.window {
+                if self.close_hovered {
+                    event_loop.exit();
+                } else if let Some(w) = &self.window {
                     let _ = w.drag_window();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: winit::event::MouseButton::Right,
+                ..
+            } => {
+                event_loop.exit();
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                    || matches!(event.logical_key.as_ref(), Key::Character("q" | "Q"))
+                {
+                    event_loop.exit();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -531,17 +606,17 @@ impl ApplicationHandler for ForzaHudApp {
                 (g != self.last_gen, r.read_header().is_streaming())
             })
             .unwrap_or((false, false));
-        if has_new || streaming || self.was_streaming != streaming {
+        if has_new || self.was_streaming != streaming {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(if streaming { 1 } else { 500 }),
+                Instant::now() + Duration::from_millis(if streaming { 4 } else { 500 }),
             ));
         } else {
-            // Idle zero-CPU sleep when Forza isn't streaming.
+            // Idle zero-CPU sleep when Forza isn't streaming (or 8ms paced wait while streaming with no new packet).
             event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(500),
+                Instant::now() + Duration::from_millis(if streaming { 8 } else { 500 }),
             ));
         }
     }
@@ -558,6 +633,7 @@ pub fn run_forza_hud(shm_path: Option<PathBuf>) {
         slot_scratch: ForzaDriverSlot::default(),
         last_gen: 0,
         was_streaming: false,
+        close_hovered: false,
     };
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("wireloom-viewer hud exited with error: {e}");

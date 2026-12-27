@@ -293,6 +293,9 @@ pub struct Strings {
     pub display_name_saved: &'static str,
     pub forza_udp_ports_label: &'static str,
     pub forza_packets_label: &'static str,
+    pub delete_file: &'static str,
+    pub remove_peer: &'static str,
+    pub paste_image_hint: &'static str,
 }
 
 pub const EN_US: Strings = Strings {
@@ -463,6 +466,9 @@ pub const EN_US: Strings = Strings {
     display_name_saved: "Display name updated",
     forza_udp_ports_label: "UDP Ports",
     forza_packets_label: "Packets",
+    delete_file: "Delete",
+    remove_peer: "Remove",
+    paste_image_hint: "Image / Ctrl+V",
 };
 
 pub const ZH_HANS: Strings = Strings {
@@ -633,6 +639,9 @@ pub const ZH_HANS: Strings = Strings {
     display_name_saved: "名字已修改并广播",
     forza_udp_ports_label: "UDP 端口",
     forza_packets_label: "已收包",
+    delete_file: "删除",
+    remove_peer: "删除节点",
+    paste_image_hint: "图片 / Ctrl+V",
 };
 
 impl Strings {

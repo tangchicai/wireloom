@@ -115,6 +115,10 @@ public:
     Q_INVOKABLE void diagnoseRoutes();
     Q_INVOKABLE void copyToClipboard(const QString& text, bool isCode = false);
     Q_INVOKABLE QString clipboardText() const;
+    Q_INVOKABLE QString pasteImageFromClipboard() const;
+    Q_INVOKABLE void openUrl(const QString& url) const;
+    Q_INVOKABLE void deleteFile(const QString& fileIdHex);
+    Q_INVOKABLE void removePeer(const QString& nodeIdHex);
     Q_INVOKABLE QVariantMap getChannelScroll(const QString& channelId) const;
     Q_INVOKABLE void saveChannelScroll(const QString& channelId, bool atBottom, double fraction);
 

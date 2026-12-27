@@ -4,8 +4,8 @@ use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 use wireloom_crypto::{NodeId, now_unix_ms, verify_oplog_entry};
 use wireloom_proto::wire::v1::{
-    OpCreateChannel, OpDeleteChannel, OpDeleteMessage, OpEditMessage, OpKind, OpLogWireEntry,
-    OpPayload, OpRegisterFileManifest, OpSendMessage, op_payload,
+    OpCreateChannel, OpDeleteChannel, OpDeleteFile, OpDeleteMessage, OpEditMessage, OpKind,
+    OpLogWireEntry, OpPayload, OpRegisterFileManifest, OpSendMessage, op_payload,
 };
 
 use crate::fts::{build_fts_match_query, tokenize_for_fts};
@@ -208,6 +208,15 @@ impl CoreStore {
             body: Some(op_payload::Body::RegisterFileManifest(manifest)),
         };
         self.append_local_op(OpKind::RegisterFileManifest, &payload)
+    }
+
+    pub fn append_delete_file(&self, file_id: [u8; 32]) -> Result<OpLogWireEntry, StoreError> {
+        let payload = OpPayload {
+            body: Some(op_payload::Body::DeleteFile(OpDeleteFile {
+                file_id: file_id.to_vec(),
+            })),
+        };
+        self.append_local_op(OpKind::DeleteFile, &payload)
     }
 
     fn append_local_op(
@@ -824,44 +833,69 @@ fn insert_and_project_entry(
         Some(op_payload::Body::RegisterFileManifest(mf)) if mf.file_id.len() == 32 => {
             let mut fid = [0u8; 32];
             fid.copy_from_slice(&mf.file_id);
-            tx.execute(
-                r#"
-                INSERT OR IGNORE INTO file_manifests (
-                    file_id, filename, mime_type, total_bytes, chunk_size, chunk_count,
-                    channel_id, created_hlc_ms, origin_node_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                "#,
-                params![
-                    fid.as_slice(),
-                    mf.filename,
-                    mf.mime_type,
-                    mf.total_bytes as i64,
-                    mf.chunk_size as i64,
-                    mf.chunks.len() as i64,
-                    mf.channel_id,
-                    entry.hlc_physical_ms as i64,
-                    entry.origin_node_id.as_slice(),
-                ],
+            let is_tombstoned: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM deleted_files WHERE file_id = ?1)",
+                params![fid.as_slice()],
+                |r| r.get(0),
             )?;
-            for ch in &mf.chunks {
-                if ch.chunk_hash.len() == 32 {
-                    tx.execute(
-                        r#"
-                        INSERT OR IGNORE INTO file_chunks (file_id, chunk_index, chunk_hash, chunk_len)
-                        VALUES (?1, ?2, ?3, ?4)
-                        "#,
-                        params![
-                            fid.as_slice(),
-                            ch.chunk_index as i64,
-                            ch.chunk_hash.as_slice(),
-                            ch.chunk_len as i64,
-                        ],
-                    )?;
+            if !is_tombstoned {
+                tx.execute(
+                    r#"
+                    INSERT OR IGNORE INTO file_manifests (
+                        file_id, filename, mime_type, total_bytes, chunk_size, chunk_count,
+                        channel_id, created_hlc_ms, origin_node_id
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    "#,
+                    params![
+                        fid.as_slice(),
+                        mf.filename,
+                        mf.mime_type,
+                        mf.total_bytes as i64,
+                        mf.chunk_size as i64,
+                        mf.chunks.len() as i64,
+                        mf.channel_id,
+                        entry.hlc_physical_ms as i64,
+                        entry.origin_node_id.as_slice(),
+                    ],
+                )?;
+                for ch in &mf.chunks {
+                    if ch.chunk_hash.len() == 32 {
+                        tx.execute(
+                            r#"
+                            INSERT OR IGNORE INTO file_chunks (file_id, chunk_index, chunk_hash, chunk_len)
+                            VALUES (?1, ?2, ?3, ?4)
+                            "#,
+                            params![
+                                fid.as_slice(),
+                                ch.chunk_index as i64,
+                                ch.chunk_hash.as_slice(),
+                                ch.chunk_len as i64,
+                            ],
+                        )?;
+                    }
                 }
+                report.affected_file_ids.push(fid);
             }
-            report.affected_file_ids.push(fid);
         }
         Some(op_payload::Body::RegisterFileManifest(_)) => {}
+        Some(op_payload::Body::DeleteFile(df)) if df.file_id.len() == 32 => {
+            let mut fid = [0u8; 32];
+            fid.copy_from_slice(&df.file_id);
+            tx.execute(
+                "INSERT OR REPLACE INTO deleted_files (file_id, deleted_hlc_ms) VALUES (?1, ?2)",
+                params![fid.as_slice(), entry.hlc_physical_ms as i64],
+            )?;
+            tx.execute(
+                "DELETE FROM file_chunks WHERE file_id = ?1",
+                params![fid.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM file_manifests WHERE file_id = ?1",
+                params![fid.as_slice()],
+            )?;
+            report.affected_file_ids.push(fid);
+        }
+        Some(op_payload::Body::DeleteFile(_)) => {}
         None => {}
     }
 

@@ -15,7 +15,7 @@ public sealed record ChannelRow(string Id, string Name, bool IsActive)
     public string DisplayLabel => IsActive ? $"▸ #{Name}" : $"  #{Name}";
 }
 
-public sealed record PeerRow(string Fingerprint, string Name, string StateText, string RoleText, string MetricsText, string EndpointsText, bool IsOnline);
+public sealed record PeerRow(string NodeIdHex, string Fingerprint, string Name, string StateText, string RoleText, string MetricsText, string EndpointsText, bool IsOnline, bool CanRemove);
 
 public sealed partial class MessageRow : ObservableObject
 {
@@ -172,7 +172,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public bool HasPendingImage => !string.IsNullOrEmpty(PendingImagePath);
     public string PendingImageBanner => HasPendingImage ? $"🖼 {Str.ImageAttachedPrefix}: {Path.GetFileName(PendingImagePath)}" : string.Empty;
     public string LoadOlderLabel => $"↑ {Str.LoadOlderMessages}";
-    public string SendImageLabel => $"🖼 {Str.SendImage}";
+    public string SendImageLabel => $"+ {Str.SendImage}";
     public bool CanDeleteChannel => !string.Equals(ActiveChannel, "general", StringComparison.OrdinalIgnoreCase);
     public string DeleteChannelPrompt => $"{Str.DeleteChannelPromptPrefix} #{ActiveChannel}?";
     public string ActiveChannelTitle => $"#{ActiveChannel} — {Str.ChatHeaderSuffix}";
@@ -1051,6 +1051,42 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
+    private async Task DeleteFileAsync(FileRow row)
+    {
+        if (_client is null) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            DeleteFile = new DeleteFileRequest
+            {
+                FileId = ByteString.CopyFrom(Convert.FromHexString(row.FileIdHex))
+            }
+        });
+        if (!resp.Ok)
+        {
+            ActionBanner = $"{resp.Error?.Message}";
+        }
+        await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
+    }
+
+    [RelayCommand]
+    private async Task RemovePeerAsync(PeerRow row)
+    {
+        if (_client is null || !row.CanRemove || string.IsNullOrEmpty(row.NodeIdHex)) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            RemovePeer = new RemovePeerRequest
+            {
+                NodeId = ByteString.CopyFrom(Convert.FromHexString(row.NodeIdHex))
+            }
+        });
+        if (!resp.Ok)
+        {
+            ActionBanner = $"{resp.Error?.Message}";
+        }
+        await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
+    }
+
+    [RelayCommand]
     private async Task SelectBindAdapterAsync(string? target)
     {
         if (_client is null) return;
@@ -1354,14 +1390,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             _ => "OTHER"
         };
         string display = p.IsSelf ? $"{p.DisplayName} {Str.SelfSuffix}" : p.DisplayName;
+        string nodeHex = Convert.ToHexString(p.NodeId.Span).ToLowerInvariant();
         return new PeerRow(
+            nodeHex,
             p.Fingerprint,
             display,
             state,
             role,
             $"{link} | {p.RttMs}ms | MTU {p.EffectiveMtu}",
             string.Join(", ", p.Endpoints),
-            p.State == PeerConnectionState.Online);
+            p.State == PeerConnectionState.Online,
+            !p.IsSelf);
     }
 
     private MessageRow ToMessageRow(ChatMessage m)

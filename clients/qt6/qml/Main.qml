@@ -200,10 +200,21 @@ ApplicationWindow {
                             width: ListView.view.width
                             spacing: 1
                             RowLayout {
+                                Layout.fillWidth: true
                                 spacing: 6
                                 Label { text: modelData.online ? "●" : "○"; color: modelData.online ? "#22c55e" : "#94a3b8" }
-                                Label { text: modelData.name; color: "#f8fafc"; font.bold: true }
+                                Label { text: modelData.name; color: "#f8fafc"; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
                                 Label { text: modelData.role; color: "#93c5fd"; font.pixelSize: 11 }
+                                Button {
+                                    visible: !modelData.isSelf
+                                    text: "✕"
+                                    font.pixelSize: 10
+                                    implicitWidth: 24
+                                    implicitHeight: 22
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: wireloom.tr.removePeer
+                                    onClicked: wireloom.removePeer(modelData.nodeIdHex)
+                                }
                             }
                             Label { text: modelData.metrics; color: "#94a3b8"; font.pixelSize: 11 }
                             Label { text: modelData.endpoints; color: "#64748b"; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
@@ -536,6 +547,10 @@ ApplicationWindow {
                                     selectedTextColor: "#0b0f17"
                                     font.pixelSize: 14
                                     wrapMode: TextEdit.Wrap
+                                    onLinkActivated: (link) => wireloom.openUrl(link)
+                                    HoverHandler {
+                                        cursorShape: msgBodyEdit.hoveredLink.length > 0 ? Qt.PointingHandCursor : Qt.IBeamCursor
+                                    }
                                     MouseArea {
                                         anchors.fill: parent
                                         acceptedButtons: Qt.RightButton
@@ -673,6 +688,17 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.preferredHeight: 68
                         Layout.maximumHeight: 110
+                        spacing: 6
+                        Button {
+                            text: "+"
+                            font.pixelSize: 18
+                            font.bold: true
+                            Layout.preferredWidth: 40
+                            Layout.fillHeight: true
+                            ToolTip.visible: hovered
+                            ToolTip.text: wireloom.tr.pasteImageHint
+                            onClicked: imagePickerDialog.open()
+                        }
                         ScrollView {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
@@ -689,8 +715,27 @@ ApplicationWindow {
                                     id: composerMenu
                                     MenuItem { text: wireloom.tr.menuCut; onTriggered: composer.cut() }
                                     MenuItem { text: wireloom.tr.menuCopy; onTriggered: composer.copy() }
-                                    MenuItem { text: wireloom.tr.menuPaste; onTriggered: composer.paste() }
+                                    MenuItem {
+                                        text: wireloom.tr.menuPaste
+                                        onTriggered: {
+                                            var pasted = wireloom.pasteImageFromClipboard()
+                                            if (pasted.length > 0) {
+                                                root.pendingImagePath = pasted
+                                            } else {
+                                                composer.paste()
+                                            }
+                                        }
+                                    }
                                     MenuItem { text: wireloom.tr.menuSelectAll; onTriggered: composer.selectAll() }
+                                }
+                                Keys.onPressed: (event) => {
+                                    if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
+                                        var pasted = wireloom.pasteImageFromClipboard()
+                                        if (pasted.length > 0) {
+                                            root.pendingImagePath = pasted
+                                            event.accepted = true
+                                        }
+                                    }
                                 }
                                 Keys.onReturnPressed: (event) => {
                                     if (preeditText.length > 0) {
@@ -715,11 +760,6 @@ ApplicationWindow {
                                     composer.text = ""
                                 }
                             }
-                        }
-                        Button {
-                            text: "🖼 " + wireloom.tr.sendImage
-                            Layout.fillHeight: true
-                            onClicked: imagePickerDialog.open()
                         }
                         Button {
                             text: root.editingEventId.length > 0 ? wireloom.tr.save : wireloom.tr.send
@@ -827,6 +867,11 @@ ApplicationWindow {
                                             text: wireloom.tr.fetch
                                             font.pixelSize: 11
                                             onClicked: wireloom.fetchFile(modelData.fileIdHex, modelData.filename)
+                                        }
+                                        Button {
+                                            text: wireloom.tr.deleteFile
+                                            font.pixelSize: 11
+                                            onClicked: wireloom.deleteFile(modelData.fileIdHex)
                                         }
                                     }
                                     Label { text: modelData.meta; color: "#94a3b8"; font.pixelSize: 11 }

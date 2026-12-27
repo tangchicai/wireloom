@@ -671,6 +671,14 @@ impl MeshEngine {
         })
     }
 
+    /// Immediately closes any active QUIC session to `node_id` so a removed peer stops communicating.
+    pub async fn disconnect_peer(&self, node_id: &NodeId) {
+        let mut sessions = self.shared.sessions.lock().await;
+        if let Some(sess) = sessions.remove(node_id) {
+            sess.conn.close(0u32.into(), b"peer removed");
+        }
+    }
+
     pub async fn shutdown(&self) {
         self.shared.shutdown.notify_waiters();
         let mut sessions = self.shared.sessions.lock().await;

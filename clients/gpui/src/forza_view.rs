@@ -1,5 +1,3 @@
-use std::f32::consts::PI;
-
 use gpui::{
     Bounds, PathBuilder, Pixels, Point, Rgba, Window, canvas, div, fill, point, prelude::*, px,
     rgb, rgba, size,
@@ -203,40 +201,34 @@ fn paint_circle_dot(window: &mut Window, cx: f32, cy: f32, r: f32, color: Rgba) 
 }
 
 pub fn render_forza_canvas(snap: ForzaPaintSnapshot) -> impl IntoElement {
-    let shift_snap = snap.clone();
     let f = &snap.primary.curr;
     let unit = if snap.imperial { "mph" } else { "km/h" };
     let spd_a = if snap.imperial { f.speed_mph } else { f.speed_kph };
     let spd_b = if snap.imperial { snap.secondary.curr.speed_mph } else { snap.secondary.curr.speed_kph };
     let top_a = if snap.imperial { snap.primary.top_speed_kph * 0.621_371 } else { snap.primary.top_speed_kph };
+    let rpm_norm = if f.max_rpm > 1.0 {
+        (f.rpm / f.max_rpm).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let race_on = f.is_race_on();
 
-    let vector_area = canvas(
-        move |_bounds, _window, _cx| shift_snap.clone(),
-        move |bounds, s, window, _cx| {
+    // 24-LED shift bar rendered via lightweight canvas strip
+    let shift_strip = canvas(
+        move |_bounds, _window, _cx| (rpm_norm, race_on),
+        move |bounds, (rn, active), window, _cx| {
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
             let w: f32 = bounds.size.width.into();
             let h: f32 = bounds.size.height.into();
-            if w < 80.0 || h < 60.0 {
+            if w < 40.0 || h < 6.0 {
                 return;
             }
-            paint_rect(window, ox, oy, w, h, rgb(0x090c13));
-
-            if !s.has_primary {
-                return;
-            }
-
-            // 24-LED shift bar
-            let rpm_norm = if s.primary.curr.max_rpm > 1.0 {
-                (s.primary.curr.rpm / s.primary.curr.max_rpm).clamp(0.0, 1.05)
-            } else {
-                0.0
-            };
             let gap = 4.0;
-            let cw = ((w - 20.0 - gap * 23.0) / 24.0).max(2.0);
+            let cw = ((w - gap * 23.0) / 24.0).max(2.0);
             for i in 0..24 {
                 let frac = (i as f32 + 0.5) / 24.0;
-                let col = if rpm_norm < frac || !s.primary.curr.is_race_on() {
+                let col = if rn < frac || !active {
                     rgb(0x1b2333)
                 } else if frac < 0.65 {
                     rgb(0x23e685)
@@ -245,104 +237,92 @@ pub fn render_forza_canvas(snap: ForzaPaintSnapshot) -> impl IntoElement {
                 } else {
                     rgb(0xff424d)
                 };
-                paint_rect(window, ox + 10.0 + i as f32 * (cw + gap), oy + 8.0, cw, 14.0, col);
+                paint_rect(window, ox + i as f32 * (cw + gap), oy, cw, h, col);
             }
+        },
+    )
+    .w_full()
+    .h(px(16.0));
 
-            // Middle row: RPM arc (left), 4-Tire thermals (center), G-Force radar (right)
-            let my = oy + 32.0;
-            let mh = (h * 0.50).max(90.0);
-            let col_w = (w - 36.0) / 3.0;
+    if !snap.has_primary {
+        return div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0x090c13))
+            .p(px(12.0))
+            .gap(px(10.0))
+            .child(shift_strip)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x101622))
+                    .border_1()
+                    .border_color(rgb(0x243347))
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .text_color(rgb(0x00d9f5))
+                            .whitespace_nowrap()
+                            .child("Forza Telemetry Idle (0% CPU)"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x94a3b8))
+                            .child("Listening on UDP 5300 / 5555 — Start game Data Out or launch Demo"),
+                    ),
+            );
+    }
 
-            // Arc gauge
-            let gcx = ox + 10.0 + col_w * 0.5;
-            let gcy = my + mh * 0.54;
-            let rad = (col_w.min(mh) * 0.40).max(24.0);
-            let steps = 32usize;
-            let a0 = 150.0 * PI / 180.0;
-            let sweep = 240.0 * PI / 180.0;
-            let mut bg_pts = Vec::with_capacity(steps + 1);
-            let mut fg_pts = Vec::with_capacity(steps + 1);
-            let active_n = ((steps as f32 * rpm_norm.min(1.0)).round() as usize).max(1);
-            for i in 0..=steps {
-                let a = a0 + sweep * (i as f32 / steps as f32);
-                let p = point(px(gcx + a.cos() * rad), px(gcy + a.sin() * rad));
-                bg_pts.push(p);
-                if i <= active_n {
-                    fg_pts.push(p);
-                }
+    // Bottom vector canvas: Track Map (left 48%) + Speed/RPM Trace (right 52%)
+    let bottom_snap = snap.clone();
+    let bottom_canvas = canvas(
+        move |_bounds, _window, _cx| bottom_snap.clone(),
+        move |bounds, s, window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w < 80.0 || h < 50.0 {
+                return;
             }
-            paint_stroke_poly(window, &bg_pts, 8.0, rgb(0x222c3d));
-            let arc_col = if rpm_norm > 0.88 {
-                rgb(0xff4c5c)
-            } else if rpm_norm > 0.72 {
-                rgb(0xffb824)
-            } else {
-                rgb(0x00d9f5)
-            };
-            paint_stroke_poly(window, &fg_pts, 8.0, arc_col);
+            let map_w = (w - 8.0) * 0.48;
+            let tr_w = (w - 8.0) - map_w;
+            paint_rect(window, ox, oy, map_w, h, rgb(0x101622));
+            paint_rect(window, ox + map_w + 8.0, oy, tr_w, h, rgb(0x101622));
 
-            // 4-Tire heatmap
-            let tx0 = ox + 18.0 + col_w;
-            let tw = (col_w - 8.0) * 0.5;
-            let th = (mh - 12.0) * 0.5;
-            for i in 0..4 {
-                let (r, g, b) = tire_temp_rgb(s.primary.curr.tire_temp_c[i]);
-                let hex = ((r * 255.0) as u32) << 16 | ((g * 255.0) as u32) << 8 | ((b * 255.0) as u32);
-                let rx = tx0 + (i % 2) as f32 * (tw + 8.0);
-                let ry = my + (i / 2) as f32 * (th + 8.0);
-                paint_rect(window, rx, ry, tw, th, rgba((hex << 8) | 0x44));
-                let sh = (th - 6.0) * s.primary.curr.tire_susp[i].clamp(0.0, 1.0);
-                paint_rect(window, rx + tw - 8.0, ry + th - 3.0 - sh, 5.0, sh, rgb(hex));
-            }
-
-            // G-Force radar
-            let rx0 = ox + 26.0 + col_w * 2.0;
-            let rcx = rx0 + col_w * 0.5;
-            let rcy = my + mh * 0.5;
-            let rr = (col_w.min(mh) * 0.38).max(20.0);
-            paint_rect(window, rcx - rr, rcy - 0.5, rr * 2.0, 1.0, rgb(0x28364a));
-            paint_rect(window, rcx - 0.5, rcy - rr, 1.0, rr * 2.0, rgb(0x28364a));
-            for (idx, gp) in s.g_trail.iter().enumerate() {
-                let px_g = rcx + (gp.g_lat / 2.5).clamp(-1.0, 1.0) * rr;
-                let py_g = rcy - (gp.g_long / 2.5).clamp(-1.0, 1.0) * rr;
-                let a = (((idx + 1) as f32 / s.g_trail.len().max(1) as f32) * 180.0) as u32;
-                paint_circle_dot(window, px_g, py_g, 2.0, rgba(0x00d9f500 | a));
-            }
-            let gx = rcx + (s.primary.curr.g_lat / 2.5).clamp(-1.0, 1.0) * rr;
-            let gy = rcy - (s.primary.curr.g_long / 2.5).clamp(-1.0, 1.0) * rr;
-            paint_circle_dot(window, gx, gy, 5.0, rgb(0xffb824));
-
-            // Bottom row: Track map (left 48%) + Speed/RPM Trace (right 52%)
-            let by = my + mh + 12.0;
-            let bh = (oy + h - by - 10.0).max(50.0);
-            let map_w = (w - 28.0) * 0.48;
-            let tr_w = (w - 28.0) - map_w;
-            paint_rect(window, ox + 10.0, by, map_w, bh, rgb(0x101622));
-            paint_rect(window, ox + 18.0 + map_w, by, tr_w, bh, rgb(0x101622));
-
-            let bounds = if s.dual_pk {
+            let tbounds = if s.dual_pk {
                 s.bounds_a.merge(&s.bounds_b)
             } else {
                 s.bounds_a
             };
-            if bounds.valid && s.track_a.len() >= 2 {
-                let sx = (bounds.max_x - bounds.min_x).max(10.0);
-                let sz = (bounds.max_z - bounds.min_z).max(10.0);
-                let sc = ((map_w - 20.0) / sx).min((bh - 20.0) / sz);
-                let midx = (bounds.min_x + bounds.max_x) * 0.5;
-                let midz = (bounds.min_z + bounds.max_z) * 0.5;
+            if tbounds.valid && s.track_a.len() >= 2 {
+                let sx = (tbounds.max_x - tbounds.min_x).max(10.0);
+                let sz = (tbounds.max_z - tbounds.min_z).max(10.0);
+                let sc = ((map_w - 24.0) / sx).min((h - 24.0) / sz);
+                let midx = (tbounds.min_x + tbounds.max_x) * 0.5;
+                let midz = (tbounds.min_z + tbounds.max_z) * 0.5;
                 let map_p = |x: f32, z: f32| {
                     point(
-                        px(ox + 10.0 + map_w * 0.5 + (x - midx) * sc),
-                        px(by + bh * 0.5 + (z - midz) * sc),
+                        px(ox + map_w * 0.5 + (x - midx) * sc),
+                        px(oy + h * 0.5 + (z - midz) * sc),
                     )
                 };
-                let pts_a: Vec<_> = s.track_a.iter().map(|p| map_p(p.x, p.z)).collect();
+                let step_a = (s.track_a.len() / 220).max(1);
+                let pts_a: Vec<_> = s.track_a.iter().step_by(step_a).map(|p| map_p(p.x, p.z)).collect();
                 paint_stroke_poly(window, &pts_a, 2.0, if s.dual_pk { rgb(0x389eff) } else { rgb(0x00d9f5) });
                 let ca = map_p(s.primary.curr.pos_x, s.primary.curr.pos_z);
                 paint_circle_dot(window, ca.x.into(), ca.y.into(), 4.5, rgb(0x23e685));
                 if s.dual_pk && s.track_b.len() >= 2 {
-                    let pts_b: Vec<_> = s.track_b.iter().map(|p| map_p(p.x, p.z)).collect();
+                    let step_b = (s.track_b.len() / 220).max(1);
+                    let pts_b: Vec<_> = s.track_b.iter().step_by(step_b).map(|p| map_p(p.x, p.z)).collect();
                     paint_stroke_poly(window, &pts_b, 2.0, rgb(0xff4c5c));
                     let cb = map_p(s.secondary.curr.pos_x, s.secondary.curr.pos_z);
                     paint_circle_dot(window, cb.x.into(), cb.y.into(), 4.5, rgb(0xff4c5c));
@@ -351,15 +331,17 @@ pub fn render_forza_canvas(snap: ForzaPaintSnapshot) -> impl IntoElement {
 
             if s.trace.len() >= 2 {
                 let max_spd = if s.imperial { 240.0 } else { 380.0 };
-                let tx = ox + 18.0 + map_w + 6.0;
-                let tw_i = tr_w - 12.0;
-                let mut spd_pts = Vec::with_capacity(s.trace.len());
-                let mut rpm_pts = Vec::with_capacity(s.trace.len());
-                for (i, p) in s.trace.iter().enumerate() {
-                    let px_t = tx + tw_i * (i as f32 / (s.trace.len() - 1) as f32);
+                let tx = ox + map_w + 14.0;
+                let tw_i = (tr_w - 12.0).max(10.0);
+                let step = (s.trace.len() / 180).max(1);
+                let denom = (s.trace.len() - 1) as f32;
+                let mut spd_pts = Vec::with_capacity(200);
+                let mut rpm_pts = Vec::with_capacity(200);
+                for (i, p) in s.trace.iter().enumerate().step_by(step) {
+                    let px_t = tx + tw_i * (i as f32 / denom);
                     let sv = if s.imperial { p.speed_kph * 0.621_371 } else { p.speed_kph };
-                    spd_pts.push(point(px(px_t), px(by + 6.0 + (bh - 12.0) * (1.0 - (sv / max_spd).clamp(0.0, 1.0)))));
-                    rpm_pts.push(point(px(px_t), px(by + 6.0 + (bh - 12.0) * (1.0 - p.rpm_norm.clamp(0.0, 1.0)))));
+                    spd_pts.push(point(px(px_t), px(oy + 8.0 + (h - 16.0) * (1.0 - (sv / max_spd).clamp(0.0, 1.0)))));
+                    rpm_pts.push(point(px(px_t), px(oy + 8.0 + (h - 16.0) * (1.0 - p.rpm_norm.clamp(0.0, 1.0)))));
                 }
                 paint_stroke_poly(window, &rpm_pts, 1.5, rgba(0xffb824aa));
                 paint_stroke_poly(window, &spd_pts, 2.0, rgb(0x00d9f5));
@@ -368,50 +350,406 @@ pub fn render_forza_canvas(snap: ForzaPaintSnapshot) -> impl IntoElement {
     )
     .size_full();
 
-    // Crisp native GPU text overlay bar at bottom of stage
-    let info_line = if !snap.has_primary {
-        "Forza Telemetry Idle (0% CPU) — Start UDP (5300/5555) or Demo".to_string()
-    } else if snap.dual_pk {
+    // Native GPUI card for RPM + Speed + Gear (crisp text, zero glyph garbling!)
+    let build_speed_card = |slot: &ForzaDriverSlot, spd: f32, accent: u32| {
+        let cf = &slot.curr;
+        let rn = if cf.max_rpm > 1.0 {
+            (cf.rpm / cf.max_rpm).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bar_col = if rn > 0.88 {
+            rgb(0xff4c5c)
+        } else if rn > 0.72 {
+            rgb(0xffb824)
+        } else {
+            rgb(accent)
+        };
+        let top = if snap.imperial {
+            slot.top_speed_kph * 0.621_371
+        } else {
+            slot.top_speed_kph
+        };
+        let rpm_bar = canvas(
+            move |_, _, _| rn,
+            move |b, norm, w, _| {
+                let ox: f32 = b.origin.x.into();
+                let oy: f32 = b.origin.y.into();
+                let bw: f32 = b.size.width.into();
+                let bh: f32 = b.size.height.into();
+                paint_rect(w, ox, oy, bw, bh, rgb(0x1b2333));
+                paint_rect(w, ox, oy, (bw * norm).max(1.0), bh, bar_col);
+            },
+        )
+        .w_full()
+        .h(px(10.0));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .p(px(10.0))
+            .gap(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgb(0x101622))
+            .border_1()
+            .border_color(rgb(0x243347))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0x94a3b8))
+                            .whitespace_nowrap()
+                            .child(slot.name_str().to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xffb824))
+                            .whitespace_nowrap()
+                            .child(format!("Top {top:.0} {unit}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .py(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(36.0))
+                            .text_color(rgb(0xf8fafc))
+                            .whitespace_nowrap()
+                            .child(format!("{spd:.0}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x94a3b8))
+                            .whitespace_nowrap()
+                            .child(unit),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(0x0b2533))
+                            .border_1()
+                            .border_color(rgb(accent))
+                            .text_size(px(20.0))
+                            .text_color(rgb(accent))
+                            .whitespace_nowrap()
+                            .child(format!("G{}", cf.gear_str())),
+                    ),
+            )
+            .child(rpm_bar)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0x94a3b8))
+                    .child(div().whitespace_nowrap().child(format!("RPM {:.0} / {:.0}", cf.rpm, cf.max_rpm)))
+                    .child(div().whitespace_nowrap().child(format!("{:.0} HP · {:.2} bar", cf.power_hp, cf.boost_bar))),
+            )
+    };
+
+    // Tire thermal 2x2 card
+    let tire_labels = ["FL", "FR", "RL", "RR"];
+    let make_tire_cell = |idx: usize| {
+        let (r, g, b) = tire_temp_rgb(f.tire_temp_c[idx]);
+        let hex = ((r * 255.0) as u32) << 16 | ((g * 255.0) as u32) << 8 | ((b * 255.0) as u32);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .p(px(6.0))
+            .gap(px(2.0))
+            .rounded(px(6.0))
+            .bg(rgba((hex << 8) | 0x33))
+            .border_1()
+            .border_color(rgb(hex))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(0xf8fafc))
+                    .whitespace_nowrap()
+                    .child(format!("{} {:.0}°C", tire_labels[idx], f.tire_temp_c[idx])),
+            )
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0xcbd5e1))
+                    .whitespace_nowrap()
+                    .child(format!("Slip {:.2} · Susp {:.0}%", f.tire_slip[idx], f.tire_susp[idx] * 100.0)),
+            )
+    };
+
+    let tires_card = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .p(px(10.0))
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .bg(rgb(0x101622))
+        .border_1()
+        .border_color(rgb(0x243347))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(0x94a3b8))
+                .whitespace_nowrap()
+                .child("Tires (Temp / Slip / Susp)"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .child(make_tire_cell(0))
+                .child(make_tire_cell(1)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .child(make_tire_cell(2))
+                .child(make_tire_cell(3)),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(0x00d9f5))
+                .whitespace_nowrap()
+                .child(format!(
+                    "{:.0} Nm · Fuel {:.0}% · Peak {:.2}G",
+                    f.torque_nm,
+                    f.fuel * 100.0,
+                    snap.primary.peak_g
+                )),
+        );
+
+    // G-Force radar + pedals card
+    let g_snap = snap.clone();
+    let g_radar = canvas(
+        move |_, _, _| g_snap.clone(),
+        move |b, s, w, _| {
+            let ox: f32 = b.origin.x.into();
+            let oy: f32 = b.origin.y.into();
+            let bw: f32 = b.size.width.into();
+            let bh: f32 = b.size.height.into();
+            if bw < 40.0 || bh < 40.0 {
+                return;
+            }
+            let rcx = ox + bw * 0.5;
+            let rcy = oy + bh * 0.5;
+            let rr = (bw.min(bh) * 0.42).max(16.0);
+            paint_rect(w, rcx - rr, rcy - 0.5, rr * 2.0, 1.0, rgb(0x28364a));
+            paint_rect(w, rcx - 0.5, rcy - rr, 1.0, rr * 2.0, rgb(0x28364a));
+            for (idx, gp) in s.g_trail.iter().enumerate() {
+                let px_g = rcx + (gp.g_lat / 2.5).clamp(-1.0, 1.0) * rr;
+                let py_g = rcy - (gp.g_long / 2.5).clamp(-1.0, 1.0) * rr;
+                let a = (((idx + 1) as f32 / s.g_trail.len().max(1) as f32) * 180.0) as u32;
+                paint_circle_dot(w, px_g, py_g, 2.0, rgba(0x00d9f500 | a));
+            }
+            let gx = rcx + (s.primary.curr.g_lat / 2.5).clamp(-1.0, 1.0) * rr;
+            let gy = rcy - (s.primary.curr.g_long / 2.5).clamp(-1.0, 1.0) * rr;
+            paint_circle_dot(w, gx, gy, 4.5, rgb(0xffb824));
+        },
+    )
+    .w_full()
+    .h(px(74.0));
+
+    let pedal_bar = |lbl: &'static str, val: f32, col: u32| {
+        let clamped = val.clamp(0.0, 1.0);
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w(px(14.0))
+                    .text_size(px(10.0))
+                    .text_color(rgb(0x94a3b8))
+                    .whitespace_nowrap()
+                    .child(lbl),
+            )
+            .child(
+                div().flex_1().h(px(8.0)).child(
+                    canvas(
+                        move |_, _, _| clamped,
+                        move |b, v, w, _| {
+                            let ox: f32 = b.origin.x.into();
+                            let oy: f32 = b.origin.y.into();
+                            let bw: f32 = b.size.width.into();
+                            let bh: f32 = b.size.height.into();
+                            paint_rect(w, ox, oy, bw, bh, rgb(0x1b2333));
+                            if v > 0.01 {
+                                paint_rect(w, ox, oy, bw * v, bh, rgb(col));
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+            .child(
+                div()
+                    .w(px(30.0))
+                    .text_size(px(10.0))
+                    .text_color(rgb(0xcbd5e1))
+                    .whitespace_nowrap()
+                    .child(format!("{:.0}%", clamped * 100.0)),
+            )
+    };
+
+    let dynamics_card = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .p(px(10.0))
+        .gap(px(4.0))
+        .rounded(px(8.0))
+        .bg(rgb(0x101622))
+        .border_1()
+        .border_color(rgb(0x243347))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .text_size(px(11.0))
+                .text_color(rgb(0x94a3b8))
+                .child(div().whitespace_nowrap().child("G-Force & Pedals"))
+                .child(
+                    div()
+                        .text_color(rgb(0xffb824))
+                        .whitespace_nowrap()
+                        .child(format!("{:+.2} / {:+.2}G", f.g_lat, f.g_long)),
+                ),
+        )
+        .child(g_radar)
+        .child(pedal_bar("T", f.throttle, 0x23e685))
+        .child(pedal_bar("B", f.brake, 0xff4c5c))
+        .child(pedal_bar("C", f.clutch, 0xffb824));
+
+    let middle_section = if snap.dual_pk {
         let dx = snap.primary.curr.pos_x - snap.secondary.curr.pos_x;
         let dz = snap.primary.curr.pos_z - snap.secondary.curr.pos_z;
         let dist = (dx * dx + dz * dz).sqrt();
-        format!(
-            "🔵 {} {spd_a:.0} {unit} [G{}]   |   Gap {dist:.1}m Δ{:+.1}   |   🔴 {} {spd_b:.0} {unit} [G{}]",
-            snap.primary.name_str(),
-            snap.primary.curr.gear_str(),
-            spd_a - spd_b,
-            snap.secondary.name_str(),
-            snap.secondary.curr.gear_str(),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x101622))
+                    .border_1()
+                    .border_color(rgb(0x243347))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x389eff))
+                            .whitespace_nowrap()
+                            .child(format!("A: {} ({spd_a:.0} {unit})", snap.primary.name_str())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xffb824))
+                            .whitespace_nowrap()
+                            .child(format!("Gap {dist:.1}m · Δ{:+.1} {unit}", spd_a - spd_b)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xff4c5c))
+                            .whitespace_nowrap()
+                            .child(format!("B: {} ({spd_b:.0} {unit})", snap.secondary.name_str())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(build_speed_card(&snap.primary, spd_a, 0x389eff))
+                    .child(build_speed_card(&snap.secondary, spd_b, 0xff4c5c)),
+            )
     } else {
-        format!(
-            "{spd_a:.0} {unit}  |  G{}  |  RPM {:.0}/{:.0}  |  {:.0} HP  {:.2} bar  |  T{:.0}% B{:.0}%  |  Top {top_a:.0}  |  Peak {:.2}G",
-            f.gear_str(),
-            f.rpm,
-            f.max_rpm,
-            f.power_hp,
-            f.boost_bar,
-            f.throttle * 100.0,
-            f.brake * 100.0,
-            snap.primary.peak_g,
-        )
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(8.0))
+            .child(build_speed_card(&snap.primary, spd_a, 0x00d9f5))
+            .child(tires_card)
+            .child(dynamics_card)
     };
+
+    let info_line = format!(
+        "{spd_a:.0} {unit}  |  G{}  |  RPM {:.0}/{:.0}  |  {:.0} HP  {:.2} bar  |  T {:.0}%  B {:.0}%  |  Top {top_a:.0}  |  Peak {:.2}G",
+        f.gear_str(),
+        f.rpm,
+        f.max_rpm,
+        f.power_hp,
+        f.boost_bar,
+        f.throttle * 100.0,
+        f.brake * 100.0,
+        snap.primary.peak_g,
+    );
 
     div()
         .flex()
         .flex_col()
         .size_full()
         .bg(rgb(0x090c13))
-        .child(div().flex_1().w_full().child(vector_area))
+        .p(px(10.0))
+        .gap(px(8.0))
+        .child(shift_strip)
+        .child(middle_section)
         .child(
             div()
-                .px_3()
-                .py_1()
+                .flex_1()
+                .w_full()
+                .min_h(px(120.0))
+                .child(bottom_canvas),
+        )
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
                 .bg(rgb(0x101622))
-                .border_t_1()
+                .border_1()
                 .border_color(rgb(0x243347))
-                .text_xs()
+                .text_size(px(11.0))
                 .text_color(rgb(0x00d9f5))
+                .whitespace_nowrap()
+                .overflow_hidden()
                 .child(info_line),
         )
 }

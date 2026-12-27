@@ -1,7 +1,10 @@
+using System.Diagnostics;
 using System.Text;
+using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Documents;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 
@@ -35,6 +38,56 @@ public static class MarkdownRenderer
     private static readonly IBrush CodeLangBrush = new SolidColorBrush(Color.Parse("#94A3B8"));
     private static readonly IBrush CodeTextBrush = new SolidColorBrush(Color.Parse("#A5F3FC"));
     private static readonly IBrush InlineCodeBg = new SolidColorBrush(Color.Parse("#1E293B"));
+    private static readonly IBrush LinkBrush = new SolidColorBrush(Color.Parse("#38BDF8"));
+    private static readonly IBrush LinkBg = new SolidColorBrush(Color.Parse("#0C2438"));
+    private static readonly IBrush LinkBorder = new SolidColorBrush(Color.Parse("#0284C7"));
+    private static readonly Regex UrlRegex = new(@"https?://[^\s<>""']+", RegexOptions.Compiled);
+    private static readonly Regex MdLinkRegex = new(@"\[([^\]]+)\]\((https?://[^\)]+)\)", RegexOptions.Compiled);
+
+    public static void OpenUrlNative(string url)
+    {
+        string trimmed = url.Trim();
+        if (!(trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+        try
+        {
+            if (OperatingSystem.IsLinux())
+            {
+                Process.Start(new ProcessStartInfo("xdg-open", trimmed) { UseShellExecute = false });
+            }
+            else
+            {
+                Process.Start(new ProcessStartInfo(trimmed) { UseShellExecute = true });
+            }
+        }
+        catch { }
+    }
+
+    public static List<(string Label, string Url)> ExtractLinks(string input)
+    {
+        List<(string Label, string Url)> result = [];
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        if (string.IsNullOrEmpty(input)) return result;
+
+        foreach (Match m in MdLinkRegex.Matches(input))
+        {
+            string lbl = m.Groups[1].Value;
+            string url = m.Groups[2].Value;
+            if (seen.Add(url)) result.Add((lbl, url));
+        }
+        foreach (Match m in UrlRegex.Matches(input))
+        {
+            string url = m.Value.TrimEnd('.', ',', ';', ':', '!', '?', ')', ']');
+            if (url.Length > 8 && seen.Add(url))
+            {
+                result.Add((url, url));
+            }
+        }
+        return result;
+    }
 
     public static List<MdBlock> Parse(string input)
     {
@@ -250,6 +303,31 @@ public static class MarkdownRenderer
                     break;
                 }
             }
+        }
+
+        List<(string Label, string Url)> links = ExtractLinks(body);
+        if (links.Count > 0)
+        {
+            var wrap = new WrapPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
+            foreach ((string lbl, string url) in links)
+            {
+                string capturedUrl = url;
+                var linkBtn = new Button
+                {
+                    Content = $"↗ {lbl}",
+                    FontSize = 11,
+                    Padding = new Thickness(7, 2),
+                    Margin = new Thickness(0, 2, 6, 2),
+                    Background = LinkBg,
+                    BorderBrush = LinkBorder,
+                    BorderThickness = new Thickness(1),
+                    Foreground = LinkBrush,
+                    Cursor = new Cursor(StandardCursorType.Hand)
+                };
+                linkBtn.Click += (_, _) => OpenUrlNative(capturedUrl);
+                wrap.Children.Add(linkBtn);
+            }
+            host.Children.Add(wrap);
         }
     }
 

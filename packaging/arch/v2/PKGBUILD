@@ -10,9 +10,10 @@ pkgname=(
   wireloom-ui-gtk4
   wireloom-ui-gpui
   wireloom-ui-qt6
+  wireloom-ui-avalonia
 )
 pkgver=0.1.0
-pkgrel=8
+pkgrel=9
 pkgdesc='Private WireGuard-mesh IM, low-latency Opus voice, 50Mbps screen share, and Local-First ChunkStore (x86-64-v2)'
 arch=('x86_64')
 url='https://github.com/tangchicai/wireloom'
@@ -34,6 +35,7 @@ makedepends=(
   'qt6-base'
   'qt6-declarative'
   'qt6-wayland'
+  'dotnet-sdk'
 )
 checkdepends=('qemu-user')
 options=('!lto' '!debug')
@@ -77,6 +79,22 @@ build() {
 
   cmake -S clients/qt6 -B clients/qt6/build-pkg -G Ninja -DCMAKE_BUILD_TYPE=Release
   cmake --build clients/qt6/build-pkg -j
+
+  local dotnet_extra=()
+  if [[ -n "${WIRELOOM_NUGET_PACKAGES:-}" ]]; then
+    export NUGET_PACKAGES="${WIRELOOM_NUGET_PACKAGES}"
+    dotnet_extra+=(--source "${WIRELOOM_NUGET_PACKAGES}")
+  fi
+  export DOTNET_CLI_TELEMETRY_OPTOUT=1
+  export DOTNET_NOLOGO=1
+  export DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+  export DOTNET_CLI_HOME="${srcdir}/.dotnet-home"
+  export XDG_RUNTIME_DIR="${srcdir}/.xdg-runtime"
+  mkdir -p "${DOTNET_CLI_HOME}" "${XDG_RUNTIME_DIR}"
+  chmod 700 "${XDG_RUNTIME_DIR}"
+  dotnet restore clients/avalonia/src/WireLoom.Avalonia/WireLoom.Avalonia.csproj "${dotnet_extra[@]}"
+  dotnet publish clients/avalonia/src/WireLoom.Avalonia/WireLoom.Avalonia.csproj \
+    -c Release --no-restore --no-self-contained -o clients/avalonia/publish-pkg
 }
 
 check() {
@@ -152,7 +170,7 @@ package_wireloom-viewer() {
 
 package_wireloom-ui-iced() {
   pkgdesc='WireLoom cross-platform pure-Rust thin GUI head using iced 0.14 (x86-64-v2 legacy-safe)'
-  depends=('wireloom-core' 'glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'fontconfig')
+  depends=('wireloom-core' 'glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'fontconfig' 'wl-clipboard')
   optdepends=(
     'wireloom-viewer: standalone 50Mbps screen share viewer'
   )
@@ -204,4 +222,27 @@ package_wireloom-ui-qt6() {
     "${pkgdir}/usr/bin/wireloom-ui-qt6"
   install -Dm644 packaging/linux/desktop/org.wireloom.ui.qt6.desktop \
     "${pkgdir}/usr/share/applications/org.wireloom.ui.qt6.desktop"
+}
+
+package_wireloom-ui-avalonia() {
+  pkgdesc='WireLoom cross-platform Avalonia 12 (.NET 11) thin GUI head (x86-64-v2 legacy-safe)'
+  depends=('wireloom-core' 'dotnet-runtime' 'glibc' 'gcc-libs' 'fontconfig')
+  optdepends=(
+    'wireloom-viewer: standalone 50Mbps screen share viewer'
+  )
+
+  cd "${srcdir}/wireloom-${pkgver}"
+  install -dm755 "${pkgdir}/usr/lib/wireloom-avalonia"
+  cp -a clients/avalonia/publish-pkg/. "${pkgdir}/usr/lib/wireloom-avalonia/"
+  chmod 755 "${pkgdir}/usr/lib/wireloom-avalonia/WireLoom.Avalonia"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  cat > "${pkgdir}/usr/bin/wireloom-ui-avalonia" <<'EOF'
+#!/usr/bin/env bash
+exec /usr/lib/wireloom-avalonia/WireLoom.Avalonia "$@"
+EOF
+  chmod 755 "${pkgdir}/usr/bin/wireloom-ui-avalonia"
+
+  install -Dm644 packaging/linux/desktop/org.wireloom.ui.avalonia.desktop \
+    "${pkgdir}/usr/share/applications/org.wireloom.ui.avalonia.desktop"
 }

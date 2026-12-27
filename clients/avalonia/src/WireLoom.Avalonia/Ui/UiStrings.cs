@@ -122,6 +122,9 @@ public sealed class UiStrings
     public string DisplayNameLabel { get; init; } = "";
     public string DisplayNamePlaceholder { get; init; } = "";
     public string SaveDisplayName { get; init; } = "";
+    public string DeleteFile { get; init; } = "";
+    public string RemovePeer { get; init; } = "";
+    public string PasteImageHint { get; init; } = "";
 
     public static readonly UiStrings EnUs = new()
     {
@@ -230,6 +233,9 @@ public sealed class UiStrings
         DisplayNameLabel = "Display Name",
         DisplayNamePlaceholder = "Enter new display name...",
         SaveDisplayName = "Save Name",
+        DeleteFile = "Delete",
+        RemovePeer = "Remove",
+        PasteImageHint = "Image / Ctrl+V",
     };
 
     public static readonly UiStrings ZhHans = new()
@@ -339,6 +345,9 @@ public sealed class UiStrings
         DisplayNameLabel = "节点昵称",
         DisplayNamePlaceholder = "输入新的显示名称...",
         SaveDisplayName = "修改名字",
+        DeleteFile = "删除",
+        RemovePeer = "删除节点",
+        PasteImageHint = "图片 / Ctrl+V",
     };
 
     public static string ToCode(LanguagePref pref) => pref switch

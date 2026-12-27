@@ -11,7 +11,10 @@ pub use forza_shm::{
 };
 pub use i18n::{LanguagePref, Locale, Strings, detect_system_locale};
 pub use markdown::{MdBlock, MdSpan, parse_markdown, spans_to_pango, spans_to_plain};
-pub use media_picker::{open_file_native, pick_image_file, read_clipboard_image_to_file};
+pub use media_picker::{
+    extract_image_path_from_text, open_file_native, open_url_native, pick_image_file,
+    read_clipboard_image_to_file, save_clipboard_image_bytes,
+};
 pub use notify::OsNotifier;
 pub use state::{ChannelScrollState, UiState};
 pub use time_fmt::{format_date_pill, format_full_time, format_short_time, local_date_key};

@@ -677,8 +677,24 @@ impl WireLoomCore {
                             ));
                         }
                     }
-                    MeshEvent::OpLogSynced { message_ids, .. } => {
+                    MeshEvent::OpLogSynced {
+                        message_ids,
+                        file_ids,
+                        ..
+                    } => {
                         let local_id = core.local_node_id();
+                        if !file_ids.is_empty() {
+                            if let Ok(orphaned) = core.store.prune_unreferenced_local_chunks()
+                                && !orphaned.is_empty()
+                            {
+                                let _ = core.chunks.remove_chunk_files(&orphaned);
+                            }
+                            for fid in &file_ids {
+                                if core.store.get_file_manifest(fid).ok().flatten().is_none() {
+                                    core.remove_cached_image_for_file(fid);
+                                }
+                            }
+                        }
                         if message_ids.is_empty() {
                             // Channel create/delete or file manifest ops have no message_ids;
                             // emit ClusterStateChanged so open GUIs refresh their channel/file lists immediately.
@@ -1136,6 +1152,31 @@ impl WireLoomCore {
         Ok(ipc::AddPeerResponse {
             peer: Some(peer_proto),
         })
+    }
+
+    pub async fn remove_peer(
+        &self,
+        req: ipc::RemovePeerRequest,
+    ) -> Result<ipc::RemovePeerResponse, CoreError> {
+        let node_id = NodeId::from_slice(&req.node_id)?;
+        let existing = self.store.get_peer(&node_id)?;
+        let removed = self.store.remove_peer(&node_id)?;
+        self.mesh.disconnect_peer(&node_id).await;
+        self.voice.remove_peer(&node_id);
+        self.video.remove_peer(&node_id);
+        if let Ok(mut map) = self.peer_media_ports.write() {
+            map.remove(&node_id);
+        }
+        let stub = existing.map(|p| peer_to_proto(&p, None)).unwrap_or_else(|| ipc::PeerInfo {
+            node_id: node_id.to_vec(),
+            fingerprint: node_id.fingerprint(),
+            ..Default::default()
+        });
+        self.emit_event(event::Payload::PeerBookUpdated(ipc::PeerBookUpdated {
+            peer: Some(stub),
+            reason: "removed".to_string(),
+        }));
+        Ok(ipc::RemovePeerResponse { removed })
     }
 
     pub async fn update_local_endpoints(
@@ -1659,6 +1700,41 @@ impl WireLoomCore {
         })
     }
 
+    pub async fn delete_file(
+        &self,
+        req: ipc::DeleteFileRequest,
+    ) -> Result<ipc::DeleteFileResponse, CoreError> {
+        let fid = parse_req_32(&req.file_id, "file_id")?;
+        let existed = self.store.get_file_manifest(&fid)?.is_some();
+        let entry = self.store.append_delete_file(fid)?;
+        self.mesh.broadcast_oplog_entries(vec![entry], None).await;
+        let orphaned = self.store.prune_unreferenced_local_chunks()?;
+        let chunks = self.chunks.clone();
+        let chunks_removed = tokio::task::spawn_blocking(move || chunks.remove_chunk_files(&orphaned))
+            .await
+            .unwrap_or(0);
+        self.remove_cached_image_for_file(&fid);
+        self.emit_cluster_state_changed();
+        Ok(ipc::DeleteFileResponse {
+            deleted: existed,
+            chunks_removed,
+        })
+    }
+
+    fn remove_cached_image_for_file(&self, fid: &[u8; 32]) {
+        let cache_dir = &self.image_cache_dir;
+        let prefix = wireloom_crypto::encode_hex(fid);
+        if let Ok(entries) = std::fs::read_dir(&cache_dir) {
+            for e in entries.flatten() {
+                if let Some(name) = e.file_name().to_str()
+                    && name.starts_with(&prefix)
+                {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
     // --- M4 Low-Latency Voice Methods ---
 
     pub async fn voice_action(
@@ -2154,6 +2230,10 @@ impl WireLoomCore {
                 .await
                 .map(response::Payload::JoinCluster),
             request::Payload::AddPeer(r) => self.add_peer(r).await.map(response::Payload::AddPeer),
+            request::Payload::RemovePeer(r) => self
+                .remove_peer(r)
+                .await
+                .map(response::Payload::RemovePeer),
             request::Payload::UpdateLocalEndpoints(r) => self
                 .update_local_endpoints(r)
                 .await
@@ -2215,6 +2295,9 @@ impl WireLoomCore {
             request::Payload::ListFiles(r) => self.list_files(r).map(response::Payload::ListFiles),
             request::Payload::FetchFile(r) => {
                 self.fetch_file(r).await.map(response::Payload::FetchFile)
+            }
+            request::Payload::DeleteFile(r) => {
+                self.delete_file(r).await.map(response::Payload::DeleteFile)
             }
 
             // M4 Low-Latency Opus Voice + AEC3/NS/AGC2 + P0 QoS
@@ -3407,6 +3490,53 @@ mod tests {
         assert!(
             bob_got_forza,
             "Node B must receive Node A's forwarded FH6 telemetry over media_transport UDP"
+        );
+
+        // 4. DeleteFile converges to Node B & cleans up chunks, and RemovePeer removes Bob from Alice.
+        let files_before = core_a
+            .list_files(ipc::ListFilesRequest {
+                channel_id: String::new(),
+            })
+            .unwrap()
+            .files;
+        assert!(!files_before.is_empty());
+        let fid_to_del = files_before[0].file_id.clone();
+        let del_resp = core_a
+            .delete_file(ipc::DeleteFileRequest {
+                file_id: fid_to_del.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(del_resp.deleted);
+        assert!(del_resp.chunks_removed >= 1);
+
+        let del_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut bob_file_gone = false;
+        while tokio::time::Instant::now() < del_deadline {
+            let files_b = core_b
+                .list_files(ipc::ListFilesRequest {
+                    channel_id: String::new(),
+                })
+                .unwrap()
+                .files;
+            if files_b.iter().all(|f| f.file_id != fid_to_del) {
+                bob_file_gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(bob_file_gone, "DeleteFile tombstone must converge to Node B");
+
+        let bob_id = core_b.local_node_id().unwrap().to_vec();
+        let rm_resp = core_a
+            .remove_peer(ipc::RemovePeerRequest { node_id: bob_id.clone() })
+            .await
+            .unwrap();
+        assert!(rm_resp.removed);
+        let peers_after = core_a.list_peers().await.unwrap();
+        assert!(
+            peers_after.iter().all(|p| p.node_id != bob_id),
+            "Removed peer must disappear from Node A peer list"
         );
 
         core_a.shutdown().await;

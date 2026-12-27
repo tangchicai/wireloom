@@ -3,16 +3,20 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHostInfo>
+#include <QImage>
 #include <QJsonDocument>
 #include <QLocale>
+#include <QMimeData>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QUrl>
 #include <QVariantMap>
 
 #if defined(Q_OS_LINUX)
@@ -106,7 +110,9 @@ QString formatInlineMarkdownHtml(const QString& line) {
     static const QRegularExpression reItalic(QStringLiteral("(?<!\\*)\\*([^*]+)\\*(?!\\*)"));
     s.replace(reItalic, QStringLiteral("<i>\\1</i>"));
     static const QRegularExpression reLink(QStringLiteral("\\[([^\\]]+)\\]\\((https?://[^\\)]+)\\)"));
-    s.replace(reLink, QStringLiteral("<a href=\"\\2\" style=\"color:#60a5fa;\">\\1</a>"));
+    s.replace(reLink, QStringLiteral("<a href=\"\\2\" style=\"color:#38bdf8;text-decoration:underline;\">\\1</a>"));
+    static const QRegularExpression reBareUrl(QStringLiteral("(?<!href=\")(?<!>)(https?://[^\\s<>\"]+?)([.,;:!?\\)\\]]*)(?=\\s|$|<)"));
+    s.replace(reBareUrl, QStringLiteral("<a href=\"\\1\" style=\"color:#38bdf8;text-decoration:underline;\">\\1</a>\\2"));
     return s;
 }
 
@@ -308,6 +314,9 @@ QVariantMap WireLoomBridge::strings() const {
     put("codeCopied", "Code copied to clipboard", "代码已复制到剪贴板");
     put("textCopied", "Copied to clipboard", "已复制到剪贴板");
     put("tabFiles", "Files", "文件");
+    put("deleteFile", "Delete", "删除");
+    put("removePeer", "Remove", "删除节点");
+    put("pasteImageHint", "Image / Ctrl+V", "图片 / Ctrl+V");
     put("tabMedia", "Media", "音视频");
     put("tabNetwork", "Network", "网络");
     put("tabSettings", "Settings", "设置");
@@ -680,6 +689,68 @@ void WireLoomBridge::openLocalFile(const QString& path) const {
 #endif
 }
 
+void WireLoomBridge::openUrl(const QString& url) const {
+    const QString trimmed = url.trimmed();
+    if (!trimmed.startsWith(QStringLiteral("https://")) && !trimmed.startsWith(QStringLiteral("http://"))) {
+        return;
+    }
+    if (!QDesktopServices::openUrl(QUrl(trimmed))) {
+        openLocalFile(trimmed);
+    }
+}
+
+QString WireLoomBridge::pasteImageFromClipboard() const {
+    const QClipboard* cb = QGuiApplication::clipboard();
+    if (!cb) return QString();
+    const QMimeData* mime = cb->mimeData();
+    if (!mime) return QString();
+    if (mime->hasImage()) {
+        const QImage img = cb->image();
+        if (!img.isNull()) {
+            QString cacheBase = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+            if (cacheBase.isEmpty()) cacheBase = QDir::tempPath();
+            QDir dir(cacheBase);
+            dir.mkpath(QStringLiteral("wireloom/clipboard-images"));
+            const QString dest = dir.filePath(
+                QStringLiteral("wireloom/clipboard-images/clip-%1.png")
+                    .arg(QDateTime::currentMSecsSinceEpoch()));
+            if (img.save(dest, "PNG")) {
+                return dest;
+            }
+        }
+    }
+    if (mime->hasUrls()) {
+        static const QStringList exts = {
+            QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"),
+            QStringLiteral("webp"), QStringLiteral("gif"), QStringLiteral("bmp")
+        };
+        for (const QUrl& u : mime->urls()) {
+            if (u.isLocalFile()) {
+                const QString lp = u.toLocalFile();
+                const QFileInfo fi(lp);
+                if (fi.isFile() && exts.contains(fi.suffix().toLower())) {
+                    return lp;
+                }
+            }
+        }
+    }
+    return QString();
+}
+
+void WireLoomBridge::deleteFile(const QString& fileIdHex) {
+    if (fileIdHex.isEmpty()) return;
+    Request req;
+    req.mutable_delete_file()->set_file_id(fromHex(fileIdHex));
+    sendRequest(req);
+}
+
+void WireLoomBridge::removePeer(const QString& nodeIdHex) {
+    if (nodeIdHex.isEmpty()) return;
+    Request req;
+    req.mutable_remove_peer()->set_node_id(fromHex(nodeIdHex));
+    sendRequest(req);
+}
+
 void WireLoomBridge::editMessage(const QString& eventIdHex, const QString& newBody) {
     const QString trimmed = newBody.trimmed();
     if (eventIdHex.isEmpty() || trimmed.isEmpty()) return;
@@ -891,6 +962,8 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             QVariantMap row;
             QString name = QString::fromStdString(p.display_name());
             if (p.is_self()) name += QStringLiteral(" ") + t.value(QStringLiteral("selfSuffix")).toString();
+            row.insert(QStringLiteral("nodeIdHex"), toHexFull(p.node_id()));
+            row.insert(QStringLiteral("isSelf"), p.is_self());
             row.insert(QStringLiteral("name"), name);
             row.insert(QStringLiteral("role"), p.role() == NODE_ROLE_LIGHT
                 ? t.value(QStringLiteral("roleLight")).toString()
@@ -1025,6 +1098,10 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         refreshAll(m_activeSearchQuery, false);
         break;
     }
+    case Response::kDeleteFile:
+    case Response::kRemovePeer:
+        refreshAll(m_activeSearchQuery, false);
+        break;
     case Response::kInitCluster: {
         m_lastInvite = QString::fromStdString(resp.init_cluster().invite_code());
         m_actionBanner = QString::fromStdString(resp.init_cluster().cluster_id_hex());

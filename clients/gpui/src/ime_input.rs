@@ -1,13 +1,15 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, ImageFormat, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, hsla, point, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
+use wireloom_ui_common::{extract_image_path_from_text, save_clipboard_image_bytes};
 
 actions!(
     wl_input,
@@ -37,6 +39,7 @@ pub enum ImeInputEvent {
     Preedit(String),
     Commit(String),
     ContextMenu,
+    PastedImage(String),
 }
 
 #[derive(Clone)]
@@ -176,13 +179,46 @@ impl ImeInput {
         if self.read_only {
             return;
         }
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let cleaned = if self.multiline {
-                text.replace("\r\n", "\n").replace('\r', "\n")
-            } else {
-                text.replace(['\r', '\n'], " ")
-            };
-            self.replace_text_in_range(None, &cleaned, window, cx);
+        if let Some(item) = cx.read_from_clipboard() {
+            for entry in item.entries() {
+                if let ClipboardEntry::Image(img) = entry {
+                    let ext = match img.format {
+                        ImageFormat::Jpeg => "jpg",
+                        ImageFormat::Webp => "webp",
+                        ImageFormat::Gif => "gif",
+                        ImageFormat::Bmp => "bmp",
+                        _ => "png",
+                    };
+                    if let Some(path) = save_clipboard_image_bytes(&img.bytes, ext) {
+                        cx.emit(ImeInputEvent::PastedImage(path));
+                        return;
+                    }
+                }
+                if let ClipboardEntry::ExternalPaths(paths) = entry {
+                    for p in paths.paths() {
+                        if let Some(s) = p.to_str()
+                            && let Some(img_path) = extract_image_path_from_text(s)
+                        {
+                            cx.emit(ImeInputEvent::PastedImage(img_path));
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(text) = item.text() {
+                if self.multiline
+                    && let Some(img_path) = extract_image_path_from_text(&text)
+                {
+                    cx.emit(ImeInputEvent::PastedImage(img_path));
+                    return;
+                }
+                let cleaned = if self.multiline {
+                    text.replace("\r\n", "\n").replace('\r', "\n")
+                } else {
+                    text.replace(['\r', '\n'], " ")
+                };
+                self.replace_text_in_range(None, &cleaned, window, cx);
+            }
         }
     }
 

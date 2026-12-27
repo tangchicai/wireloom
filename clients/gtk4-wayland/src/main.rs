@@ -24,16 +24,17 @@ mod wayland_app {
     use wireloom_daemon::{IpcClient, default_socket_path};
     use wireloom_proto::ipc::v1::{
         self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
-        DeleteMessageRequest, EditMessageRequest, FetchFileRequest, GetStatusRequest,
-        InitClusterRequest, JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest,
-        ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole, PutFileRequest,
-        ReconnectPeersRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
-        SendMessageRequest, VoiceActionRequest, event as ipc_event, request, response,
+        DeleteFileRequest, DeleteMessageRequest, EditMessageRequest, FetchFileRequest,
+        GetStatusRequest, InitClusterRequest, JoinClusterRequest, ListAdaptersRequest,
+        ListChannelsRequest, ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole,
+        PutFileRequest, ReconnectPeersRequest, RemovePeerRequest, Request,
+        ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest, VoiceActionRequest,
+        event as ipc_event, request, response,
     };
     use wireloom_ui_common::{
         ChannelScrollState, LanguagePref, MdBlock, OsNotifier, Strings, UiState, format_date_pill,
-        format_full_time, format_short_time, open_file_native, parse_markdown,
-        spawn_forza_hud_process, spans_to_pango,
+        format_full_time, format_short_time, open_file_native, open_url_native, parse_markdown,
+        save_clipboard_image_bytes, spawn_forza_hud_process, spans_to_pango,
     };
     use super::forza_view;
 
@@ -151,6 +152,12 @@ mod wayland_app {
         FetchFile {
             file_id: Vec<u8>,
             filename: String,
+        },
+        DeleteFile {
+            file_id: Vec<u8>,
+        },
+        RemovePeer {
+            node_id: Vec<u8>,
         },
         InitCluster,
         CreateInvite,
@@ -518,12 +525,15 @@ mod wayland_app {
             .max_content_height(130)
             .child(&composer_view)
             .build();
-        let img_pick_btn = gtk4::Button::with_label(&format!("🖼 {}", s0.send_image));
+        let img_pick_btn = gtk4::Button::from_icon_name("insert-image-symbolic");
+        img_pick_btn.set_tooltip_text(Some(s0.paste_image_hint));
+        img_pick_btn.add_css_class("flat");
         img_pick_btn.set_valign(gtk4::Align::End);
         let send_btn = gtk4::Button::with_label(s0.send);
+        send_btn.add_css_class("suggested-action");
         send_btn.set_valign(gtk4::Align::End);
-        composer_row.append(&composer_scroll);
         composer_row.append(&img_pick_btn);
+        composer_row.append(&composer_scroll);
         composer_row.append(&send_btn);
         center_box.append(&composer_row);
 
@@ -751,6 +761,8 @@ mod wayland_app {
         forza_car_lbl.set_halign(gtk4::Align::Start);
         let forza_pk_btn = gtk4::Button::with_label(s0.forza_dual_pk_view);
         let forza_badge_lbl = gtk4::Label::new(Some(&format!("○ {}", s0.forza_idle)));
+        forza_badge_lbl.set_width_chars(30);
+        forza_badge_lbl.set_xalign(1.0);
         let forza_report_btn = gtk4::Button::with_label(&format!("📸 {}", s0.forza_send_report));
         let forza_hud_btn = gtk4::Button::with_label(s0.forza_hud);
         let forza_mirror_btn = gtk4::Button::with_label(&format!("⇄ {}", s0.forza_mirror_chat));
@@ -1415,6 +1427,11 @@ mod wayland_app {
         {
             let key_ctrl = gtk4::EventControllerKey::new();
             let s2 = submit_composer.clone();
+            let pend_img = pending_image_path.clone();
+            let ib = img_bar.clone();
+            let il = img_label.clone();
+            let ui_st = ui_state.clone();
+            let cv_for_paste = composer_view.clone();
             key_ctrl.connect_key_pressed(move |_, key, _, mods| {
                 if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
                     && !mods.contains(gdk::ModifierType::SHIFT_MASK)
@@ -1422,6 +1439,34 @@ mod wayland_app {
                 {
                     s2();
                     return glib::Propagation::Stop;
+                }
+                if mods.contains(gdk::ModifierType::CONTROL_MASK)
+                    && matches!(key, gdk::Key::v | gdk::Key::V)
+                {
+                    let clipboard = cv_for_paste.clipboard();
+                    let fmts = clipboard.formats();
+                    if fmts.contain_mime_type("image/png")
+                        || fmts.contain_mime_type("image/jpeg")
+                        || fmts.contain_mime_type("image/webp")
+                        || fmts.contain_mime_type("image/bmp")
+                    {
+                        let p_ref = pend_img.clone();
+                        let ib_ref = ib.clone();
+                        let il_ref = il.clone();
+                        let ui_ref = ui_st.clone();
+                        clipboard.read_texture_async(gio::Cancellable::NONE, move |res| {
+                            if let Ok(Some(tex)) = res {
+                                let bytes = tex.save_to_png_bytes();
+                                if let Some(path) = save_clipboard_image_bytes(bytes.as_ref(), "png") {
+                                    let s = Strings::for_pref(ui_ref.borrow().language);
+                                    il_ref.set_text(&format!("🖼 {}: clipboard.png", s.image_attached_prefix));
+                                    ib_ref.set_visible(true);
+                                    *p_ref.borrow_mut() = Some(path);
+                                }
+                            }
+                        });
+                        return glib::Propagation::Stop;
+                    }
                 }
                 glib::Propagation::Proceed
             });
@@ -1822,10 +1867,27 @@ mod wayland_app {
                                 p.effective_mtu,
                                 p.endpoints.join(", ")
                             );
+                            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
                             let lbl = gtk4::Label::new(Some(&txt));
                             lbl.set_halign(gtk4::Align::Start);
+                            lbl.set_hexpand(true);
                             lbl.set_wrap(true);
-                            peer_list.append(&lbl);
+                            row.append(&lbl);
+                            if !p.is_self {
+                                let rm_btn = gtk4::Button::with_label("✕");
+                                rm_btn.set_tooltip_text(Some(s.remove_peer));
+                                rm_btn.add_css_class("flat");
+                                rm_btn.set_valign(gtk4::Align::Start);
+                                let nid = p.node_id.clone();
+                                let tx = cmd_for_ui.clone();
+                                rm_btn.connect_clicked(move |_| {
+                                    let _ = tx.send(DaemonCmd::RemovePeer {
+                                        node_id: nid.clone(),
+                                    });
+                                });
+                                row.append(&rm_btn);
+                            }
+                            peer_list.append(&row);
                         }
 
                         *loaded_messages.borrow_mut() = messages.clone();
@@ -1901,8 +1963,17 @@ mod wayland_app {
                                     filename: fname.clone(),
                                 });
                             });
+                            let del_btn = gtk4::Button::with_label(s.delete_file);
+                            let fid_del = f.file_id.clone();
+                            let tx_del = cmd_for_ui.clone();
+                            del_btn.connect_clicked(move |_| {
+                                let _ = tx_del.send(DaemonCmd::DeleteFile {
+                                    file_id: fid_del.clone(),
+                                });
+                            });
                             row.append(&lbl);
                             row.append(&fetch_btn);
+                            row.append(&del_btn);
                             file_list.append(&row);
                         }
 
@@ -2477,6 +2548,10 @@ mod wayland_app {
                         lbl.set_halign(gtk4::Align::Start);
                         lbl.set_wrap(true);
                         lbl.set_selectable(true);
+                        lbl.connect_activate_link(|_, uri| {
+                            open_url_native(uri);
+                            glib::Propagation::Stop
+                        });
                         qbox.append(&lbl);
                         box_row.append(&qbox);
                     }
@@ -2489,6 +2564,10 @@ mod wayland_app {
                         lbl.set_halign(gtk4::Align::Start);
                         lbl.set_wrap(true);
                         lbl.set_selectable(true);
+                        lbl.connect_activate_link(|_, uri| {
+                            open_url_native(uri);
+                            glib::Propagation::Stop
+                        });
                         row.append(&bl);
                         row.append(&lbl);
                         box_row.append(&row);
@@ -2499,6 +2578,10 @@ mod wayland_app {
                         lbl.set_halign(gtk4::Align::Start);
                         lbl.set_wrap(true);
                         lbl.set_selectable(true);
+                        lbl.connect_activate_link(|_, uri| {
+                            open_url_native(uri);
+                            glib::Propagation::Stop
+                        });
                         box_row.append(&lbl);
                     }
                 }
@@ -2719,6 +2802,30 @@ mod wayland_app {
                                         let out = if ff.exported_path.is_empty() { export_path } else { ff.exported_path };
                                         let _ = upd_tx.send(DaemonUpdate::Banner(format!("{} -> {out}", ff.chunks_fetched)));
                                     } else if let Some(err) = r.error {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                        let _ = upd_tx.send(snap);
+                                    }
+                                }
+                            }
+                            DaemonCmd::DeleteFile { file_id } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::DeleteFile(DeleteFileRequest { file_id })),
+                                }).await {
+                                    if !r.ok && let Some(err) = r.error {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                        let _ = upd_tx.send(snap);
+                                    }
+                                }
+                            }
+                            DaemonCmd::RemovePeer { node_id } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::RemovePeer(RemovePeerRequest { node_id })),
+                                }).await {
+                                    if !r.ok && let Some(err) = r.error {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {

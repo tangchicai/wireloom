@@ -71,6 +71,7 @@ message Request {
     SetAdapterOverrideRequest set_adapter_override = 10;
     SelectBindAdapterRequest select_bind_adapter = 11;
     SetDisplayNameRequest set_display_name = 12;
+    RemovePeerRequest remove_peer = 13;
 
     // M2 Chat & OpLog RPCs
     SendMessageRequest send_message = 20;
@@ -86,6 +87,7 @@ message Request {
     GetFileStatusRequest get_file_status = 31;
     ListFilesRequest list_files = 32;
     FetchFileRequest fetch_file = 33;
+    DeleteFileRequest delete_file = 34;
 
     // Reserved for M4/M5 Voice & Media RPCs
     VoiceActionRequest voice_action = 40;
@@ -113,6 +115,7 @@ message Response {
     SetAdapterOverrideResponse set_adapter_override = 19;
     SelectBindAdapterResponse select_bind_adapter = 20;
     SetDisplayNameResponse set_display_name = 21;
+    RemovePeerResponse remove_peer = 22;
 
     // M2 Chat & OpLog Responses
     SendMessageResponse send_message = 30;
@@ -128,6 +131,7 @@ message Response {
     GetFileStatusResponse get_file_status = 41;
     ListFilesResponse list_files = 42;
     FetchFileResponse fetch_file = 43;
+    DeleteFileResponse delete_file = 44;
 
     // Reserved for M4/M5
     VoiceActionResponse voice_action = 50;

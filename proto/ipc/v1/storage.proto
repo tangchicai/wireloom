@@ -54,6 +54,15 @@ message FetchFileResponse {
   uint32 sources_used = 4;
 }
 
+message DeleteFileRequest {
+  bytes file_id = 1;
+}
+
+message DeleteFileResponse {
+  bool deleted = 1;
+  uint32 chunks_removed = 2;
+}
+
 message ChunkTransferProgress {
   bytes file_id = 1;
   uint32 completed_chunks = 2;

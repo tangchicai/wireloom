@@ -79,6 +79,18 @@ impl ChunkStore {
             .join(format!("{hex}.chk"))
     }
 
+    /// Deletes local chunk files on disk for the given BLAKE3 hashes.
+    pub fn remove_chunk_files(&self, hashes: &[[u8; 32]]) -> u32 {
+        let mut removed = 0u32;
+        for h in hashes {
+            let p = self.chunk_path(h);
+            if p.exists() && fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     /// Verifies `BLAKE3(data) == expected_hash`, writes atomically via temp+fsync+rename,
     /// deduplicating existing chunks, and records local ownership in SQLite metadata.
     /// Returns `Ok(true)` if newly written to disk, `Ok(false)` if already present (deduplicated).

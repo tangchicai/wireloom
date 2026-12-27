@@ -98,7 +98,75 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 _ = _boundVm.SendMessageCommand.ExecuteAsync(null);
             }
+            return;
         }
+
+        if (e.Key == Key.V && (e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta)))
+        {
+            _ = TryPasteImageFromClipboardAsync(fallbackToTextBox: false);
+        }
+    }
+
+    private async Task TryPasteImageFromClipboardAsync(bool fallbackToTextBox)
+    {
+        if (_boundVm is null) return;
+        try
+        {
+            if (Clipboard is not null)
+            {
+                string? saved = await ReadClipboardImageFileAsync(Clipboard);
+                if (!string.IsNullOrEmpty(saved))
+                {
+                    _boundVm.PendingImagePath = saved;
+                    return;
+                }
+            }
+        }
+        catch { }
+
+        if (fallbackToTextBox)
+        {
+            ComposerBox.Paste();
+        }
+    }
+
+    private static async Task<string?> ReadClipboardImageFileAsync(IClipboard clipboard)
+    {
+        if (await clipboard.TryGetBitmapAsync() is { } bmp)
+        {
+            using (bmp)
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "wireloom",
+                    "clipboard-images");
+                Directory.CreateDirectory(dir);
+                string path = Path.Combine(dir, $"clip-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}.png");
+                bmp.Save(path);
+                return path;
+            }
+        }
+
+        if (await clipboard.TryGetFilesAsync() is { } items)
+        {
+            foreach (IStorageItem item in items)
+            {
+                string? lp = item.TryGetLocalPath();
+                if (!string.IsNullOrEmpty(lp) && IsImagePath(lp))
+                {
+                    return lp;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsImagePath(string path)
+    {
+        if (!File.Exists(path)) return false;
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        return ext is ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".bmp";
     }
 
     private async void OnPickImageClicked(object? sender, RoutedEventArgs e)
@@ -152,7 +220,17 @@ public partial class MainWindow : Window
             if (!readOnly)
             {
                 var paste = new MenuItem { Header = s.MenuPaste };
-                paste.Click += (_, _) => box.Paste();
+                paste.Click += (_, _) =>
+                {
+                    if (ReferenceEquals(box, ComposerBox))
+                    {
+                        _ = TryPasteImageFromClipboardAsync(fallbackToTextBox: true);
+                    }
+                    else
+                    {
+                        box.Paste();
+                    }
+                };
                 menu.Items.Add(paste);
             }
 

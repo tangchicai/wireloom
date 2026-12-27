@@ -20,16 +20,18 @@ use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
 use wireloom_proto::ipc::v1::{
     self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
-    DeleteMessageRequest, EditMessageRequest, FetchFileRequest, GetStatusRequest,
-    InitClusterRequest, JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest,
-    ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole, PutFileRequest,
-    ReconnectPeersRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
-    SendMessageRequest, VoiceActionRequest, event as ipc_event, request, response,
+    DeleteFileRequest, DeleteMessageRequest, EditMessageRequest, FetchFileRequest,
+    GetStatusRequest, InitClusterRequest, JoinClusterRequest, ListAdaptersRequest,
+    ListChannelsRequest, ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole,
+    PutFileRequest, ReconnectPeersRequest, RemovePeerRequest, Request, ScreenShareActionRequest,
+    SelectBindAdapterRequest, SendMessageRequest, VoiceActionRequest, event as ipc_event, request,
+    response,
 };
 use wireloom_ui_common::{
-    ChannelScrollState, LanguagePref, MdBlock, OsNotifier, Strings, UiState, format_date_pill,
-    format_full_time, format_short_time, open_file_native, parse_markdown, pick_image_file,
-    spawn_forza_hud_process, spans_to_plain,
+    ChannelScrollState, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings, UiState,
+    extract_image_path_from_text, format_date_pill, format_full_time, format_short_time,
+    open_file_native, open_url_native, parse_markdown, pick_image_file,
+    read_clipboard_image_to_file, spawn_forza_hud_process, spans_to_plain,
 };
 
 #[derive(Debug, Parser)]
@@ -266,6 +268,7 @@ struct MessageView {
     reply_to_sender: String,
     reply_to_preview: String,
     blocks: Vec<RenderedBlock>,
+    links: Vec<(String, String)>,
 }
 
 impl MessageView {
@@ -282,7 +285,7 @@ impl MessageView {
         } else {
             m.body_text.clone()
         };
-        let blocks = build_rendered_blocks(&body);
+        let (blocks, links) = build_rendered_blocks(&body);
         Self {
             event_id: m.event_id.clone(),
             short_id,
@@ -303,6 +306,7 @@ impl MessageView {
             reply_to_sender: m.reply_to_sender.clone(),
             reply_to_preview: m.reply_to_preview.clone(),
             blocks,
+            links,
         }
     }
 
@@ -343,12 +347,23 @@ impl MessageView {
     }
 }
 
-fn build_rendered_blocks(body: &str) -> Vec<RenderedBlock> {
+fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String)>) {
     if body.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let parsed = parse_markdown(body);
     let mut out = Vec::with_capacity(parsed.len());
+    let mut links: Vec<(String, String)> = Vec::new();
+    let mut collect_links = |spans: &[MdSpan]| {
+        for sp in spans {
+            if let MdSpan::Link { label, url } = sp
+                && (url.starts_with("https://") || url.starts_with("http://"))
+                && !links.iter().any(|(_, u)| u == url)
+            {
+                links.push((label.clone(), url.clone()));
+            }
+        }
+    };
     for blk in parsed {
         match blk {
             MdBlock::CodeBlock { lang, code } => {
@@ -360,6 +375,7 @@ fn build_rendered_blocks(body: &str) -> Vec<RenderedBlock> {
                 });
             }
             MdBlock::Quote(spans) => {
+                collect_links(&spans);
                 let plain = spans_to_plain(&spans);
                 out.push(RenderedBlock::Text {
                     content: text_editor::Content::with_text(&plain),
@@ -368,6 +384,7 @@ fn build_rendered_blocks(body: &str) -> Vec<RenderedBlock> {
                 });
             }
             MdBlock::ListItem { bullet, spans } => {
+                collect_links(&spans);
                 let plain = spans_to_plain(&spans);
                 out.push(RenderedBlock::Text {
                     content: text_editor::Content::with_text(&plain),
@@ -376,8 +393,7 @@ fn build_rendered_blocks(body: &str) -> Vec<RenderedBlock> {
                 });
             }
             MdBlock::Paragraph(spans) => {
-                // Keep raw inline Markdown markers on plain paragraph lines when markdown tokens exist
-                // so our InlineMdHighlighter highlights them while preserving exact copyable text.
+                collect_links(&spans);
                 let plain = spans_to_plain(&spans);
                 out.push(RenderedBlock::Text {
                     content: text_editor::Content::with_text(&plain),
@@ -394,7 +410,7 @@ fn build_rendered_blocks(body: &str) -> Vec<RenderedBlock> {
             bullet: None,
         });
     }
-    out
+    (out, links)
 }
 
 #[derive(Clone, Debug)]
@@ -527,6 +543,12 @@ enum DaemonCmd {
         file_id: Vec<u8>,
         filename: String,
     },
+    DeleteFile {
+        file_id: Vec<u8>,
+    },
+    RemovePeer {
+        node_id: Vec<u8>,
+    },
     InitCluster,
     CreateInvite,
     JoinCluster {
@@ -630,6 +652,10 @@ enum Message {
         file_id: Vec<u8>,
         filename: String,
     },
+    DeleteFile(Vec<u8>),
+    RemovePeer(Vec<u8>),
+    OpenUrl(String),
+    ClipboardImageChecked(Option<String>),
     SetBitrate(u32),
     SetFps(u32),
     CycleMediaTarget,
@@ -1297,6 +1323,15 @@ impl App {
             }
             Message::ContextComposerPaste => {
                 self.context_menu = None;
+                return Task::perform(
+                    tokio::task::spawn_blocking(read_clipboard_image_to_file),
+                    |res| Message::ClipboardImageChecked(res.ok().flatten()),
+                );
+            }
+            Message::ClipboardImageChecked(Some(path)) => {
+                self.pending_image_path = Some(path);
+            }
+            Message::ClipboardImageChecked(None) => {
                 return iced::clipboard::read().map(|text| Message::ClipboardPasted {
                     target: ContextMenuTarget::Composer,
                     text,
@@ -1318,9 +1353,13 @@ impl App {
                 {
                     match target {
                         ContextMenuTarget::Composer => {
-                            self.composer_content.perform(text_editor::Action::Edit(
-                                text_editor::Edit::Paste(Arc::new(clip)),
-                            ));
+                            if let Some(img_path) = extract_image_path_from_text(&clip) {
+                                self.pending_image_path = Some(img_path);
+                            } else {
+                                self.composer_content.perform(text_editor::Action::Edit(
+                                    text_editor::Edit::Paste(Arc::new(clip)),
+                                ));
+                            }
                         }
                         ContextMenuTarget::Search => self.search_query.push_str(clip.trim()),
                         ContextMenuTarget::Invite => self.invite_input.push_str(clip.trim()),
@@ -1328,6 +1367,9 @@ impl App {
                         ContextMenuTarget::Message { .. } => {}
                     }
                 }
+            }
+            Message::OpenUrl(url) => {
+                open_url_native(&url);
             }
             Message::ContextInputClear(target) => {
                 self.context_menu = None;
@@ -1377,6 +1419,12 @@ impl App {
             }
             Message::FetchFile { file_id, filename } => {
                 self.send_cmd(DaemonCmd::FetchFile { file_id, filename });
+            }
+            Message::DeleteFile(file_id) => {
+                self.send_cmd(DaemonCmd::DeleteFile { file_id });
+            }
+            Message::RemovePeer(node_id) => {
+                self.send_cmd(DaemonCmd::RemovePeer { node_id });
             }
             Message::SetBitrate(mbps) => self.share_bitrate_mbps = mbps,
             Message::SetFps(fps) => self.share_fps = fps,
@@ -1645,16 +1693,26 @@ impl App {
                 p.display_name.clone()
             };
             let role_txt = if p.is_light { s.role_light } else { s.role_full };
+            let mut peer_hdr = row![
+                text(dot).color(dot_col),
+                text(display).size(13),
+                text(role_txt)
+                    .size(10)
+                    .color(Color::from_rgb(0.58, 0.77, 0.99)),
+                iced::widget::space::horizontal(),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            if !p.is_self {
+                peer_hdr = peer_hdr.push(
+                    button(text("✕").size(10))
+                        .padding([1, 5])
+                        .on_press(Message::RemovePeer(p.node_id.clone())),
+                );
+            }
             peer_list = peer_list.push(
                 column![
-                    row![
-                        text(dot).color(dot_col),
-                        text(display).size(13),
-                        text(role_txt)
-                            .size(10)
-                            .color(Color::from_rgb(0.58, 0.77, 0.99)),
-                    ]
-                    .spacing(6),
+                    peer_hdr,
                     text(format!("{} | {}ms | MTU {}", p.link, p.rtt_ms, p.effective_mtu))
                         .size(11)
                         .color(Color::from_rgb(0.65, 0.70, 0.78)),
@@ -1995,6 +2053,21 @@ impl App {
                         }
                     }
                 }
+                if !m.links.is_empty() {
+                    let mut links_row = row![].spacing(6);
+                    for (lbl, url) in &m.links {
+                        links_row = links_row.push(
+                            button(
+                                text(format!("↗ {lbl}"))
+                                    .size(11)
+                                    .color(Color::from_rgb(0.22, 0.74, 0.97)),
+                            )
+                            .padding([2, 8])
+                            .on_press(Message::OpenUrl(url.clone())),
+                        );
+                    }
+                    msg_col = msg_col.push(links_row);
+                }
             }
 
             let wrapped_msg = mouse_area(msg_col)
@@ -2290,6 +2363,11 @@ impl App {
                     {
                         return Some(text_editor::Binding::Custom(Message::SubmitChat));
                     }
+                    if key_press.modifiers.command()
+                        && matches!(key_press.key.as_ref(), Key::Character("v" | "V"))
+                    {
+                        return Some(text_editor::Binding::Custom(Message::ContextComposerPaste));
+                    }
                     text_editor::Binding::from_key_press(key_press)
                 }),
         )
@@ -2302,12 +2380,14 @@ impl App {
         };
         center_col = center_col.push(
             row![
-                composer,
-                button(text(format!("🖼 {}", s.send_image)).size(12))
+                button(text(format!("+ {}", s.send_image)).size(12))
                     .height(Length::Fixed(48.0))
+                    .padding([0, 10])
                     .on_press(Message::PickImage),
+                composer,
                 button(text(submit_label).size(13))
                     .height(Length::Fixed(48.0))
+                    .padding([0, 14])
                     .on_press(Message::SubmitChat),
             ]
             .spacing(6),
@@ -2357,6 +2437,8 @@ impl App {
                                     file_id: f.file_id.clone(),
                                     filename: f.filename.clone(),
                                 }),
+                                button(text(s.delete_file).size(11))
+                                    .on_press(Message::DeleteFile(f.file_id.clone())),
                             ]
                             .spacing(4),
                             text(format!(
@@ -3023,6 +3105,30 @@ fn daemon_worker_stream(
                                             "{} -> {out}", ff.chunks_fetched
                                         ))).await;
                                     } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
+                            DaemonCmd::DeleteFile { file_id } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::DeleteFile(DeleteFileRequest { file_id })),
+                                }).await {
+                                    if !r.ok && let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
+                            DaemonCmd::RemovePeer { node_id } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::RemovePeer(RemovePeerRequest { node_id })),
+                                }).await {
+                                    if !r.ok && let Some(err) = r.error {
                                         let _ = output.send(DaemonUpdate::Banner(err.message)).await;
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {

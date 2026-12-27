@@ -139,12 +139,19 @@
             <ListBox.ItemTemplate>
               <DataTemplate x:DataType="vm:PeerRow">
                 <StackPanel Spacing="2" Margin="0,2">
-                  <StackPanel Orientation="Horizontal" Spacing="6">
-                    <TextBlock Text="●" Foreground="#22C55E" IsVisible="{Binding IsOnline}" />
-                    <TextBlock Text="○" Foreground="#94A3B8" IsVisible="{Binding !IsOnline}" />
-                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                    <TextBlock Text="{Binding RoleText}" FontSize="11" Foreground="#93C5FD" VerticalAlignment="Center" />
-                  </StackPanel>
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="✕" FontSize="10" Padding="5,1"
+                            IsVisible="{Binding CanRemove}"
+                            ToolTip.Tip="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.RemovePeer}"
+                            Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).RemovePeerCommand}"
+                            CommandParameter="{Binding}" />
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                      <TextBlock Text="●" Foreground="#22C55E" IsVisible="{Binding IsOnline}" />
+                      <TextBlock Text="○" Foreground="#94A3B8" IsVisible="{Binding !IsOnline}" />
+                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                      <TextBlock Text="{Binding RoleText}" FontSize="11" Foreground="#93C5FD" VerticalAlignment="Center" />
+                    </StackPanel>
+                  </DockPanel>
                   <TextBlock Text="{Binding MetricsText}" FontSize="11" Foreground="#94A3B8" />
                   <TextBlock Text="{Binding EndpointsText}" FontSize="10" Foreground="#64748B" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
@@ -190,10 +197,10 @@
               <TextBlock Text="{Binding PendingImageBanner}" Foreground="#86EFAC" FontSize="12" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
             </DockPanel>
             <DockPanel>
-              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6" Margin="6,0,0,0">
-                <Button Content="{Binding SendImageLabel}" Click="OnPickImageClicked" VerticalAlignment="Stretch" />
-                <Button Content="{Binding SubmitButtonLabel}" Command="{Binding SendMessageCommand}" VerticalAlignment="Stretch" />
-              </StackPanel>
+              <Button DockPanel.Dock="Left" Content="+" FontSize="18" FontWeight="Bold" Width="40" Margin="0,0,6,0"
+                      ToolTip.Tip="{Binding Str.PasteImageHint}"
+                      Click="OnPickImageClicked" VerticalAlignment="Stretch" />
+              <Button DockPanel.Dock="Right" Content="{Binding SubmitButtonLabel}" Command="{Binding SendMessageCommand}" Margin="6,0,0,0" VerticalAlignment="Stretch" />
               <TextBox x:Name="ComposerBox"
                        Text="{Binding ComposerText}"
                        AcceptsReturn="True"
@@ -327,9 +334,14 @@
                   <DataTemplate x:DataType="vm:FileRow">
                     <StackPanel Spacing="2" Margin="0,2">
                       <DockPanel>
-                        <Button DockPanel.Dock="Right" Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Fetch}" FontSize="11"
-                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).FetchFileCommand}"
-                                CommandParameter="{Binding}" />
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
+                          <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Fetch}" FontSize="11"
+                                  Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).FetchFileCommand}"
+                                  CommandParameter="{Binding}" />
+                          <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.DeleteFile}" FontSize="11"
+                                  Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).DeleteFileCommand}"
+                                  CommandParameter="{Binding}" />
+                        </StackPanel>
                         <TextBlock Text="{Binding Filename}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                       </DockPanel>
                       <TextBlock Text="{Binding MetaText}" FontSize="11" Foreground="#94A3B8" />

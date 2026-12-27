@@ -1,13 +1,20 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Opens a native OS image file picker dialog (blocking — run on a background thread).
-/// Uses zero extra crate dependencies so offline builds stay lean.
+/// On Linux Wayland, prefers the desktop-agnostic `org.freedesktop.portal.FileChooser` D-Bus
+/// portal (works on GNOME, KDE, Hyprland, Sway without requiring `zenity` or `kdialog`),
+/// with `zenity` and `kdialog` as fallbacks.
 pub fn pick_image_file() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        // Try zenity (GNOME / GTK) first, then kdialog (KDE / Qt).
+        #[cfg(feature = "dbus-notify")]
+        if let Some(p) = pick_image_file_portal() {
+            return Some(p);
+        }
+
+        // Fallbacks when xdg-desktop-portal is unavailable
         if let Ok(out) = Command::new("zenity")
             .args([
                 "--file-selection",
@@ -66,32 +73,206 @@ pub fn pick_image_file() -> Option<String> {
     }
 }
 
-/// Checks if the system clipboard currently holds an image (Wayland `wl-paste` / Windows clipboard)
-/// and writes it to a temporary PNG file in WireLoom's cache directory.
+#[cfg(all(target_os = "linux", feature = "dbus-notify"))]
+fn pick_image_file_portal() -> Option<String> {
+    use std::collections::HashMap;
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    let conn = Connection::session().ok()?;
+    let unique = conn.unique_name()?.as_str().to_string();
+    let sender_token = unique.trim_start_matches(':').replace('.', "_");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let handle_token = format!("wl_img_{}_{}", std::process::id(), ts & 0xffff_ffff);
+    let req_path = format!("/org/freedesktop/portal/desktop/request/{sender_token}/{handle_token}");
+
+    let req_proxy = Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        req_path.as_str(),
+        "org.freedesktop.portal.Request",
+    )
+    .ok()?;
+    let mut responses = req_proxy.receive_signal("Response").ok()?;
+
+    let chooser_proxy = Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.FileChooser",
+    )
+    .ok()?;
+
+    let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![(
+        "Images",
+        vec![
+            (0u32, "*.png"),
+            (0u32, "*.jpg"),
+            (0u32, "*.jpeg"),
+            (0u32, "*.webp"),
+            (0u32, "*.gif"),
+            (0u32, "*.bmp"),
+            (0u32, "*.PNG"),
+            (0u32, "*.JPG"),
+            (0u32, "*.JPEG"),
+            (0u32, "*.WEBP"),
+            (0u32, "*.GIF"),
+            (1u32, "image/*"),
+        ],
+    )];
+    let filters_val = Value::from(filters);
+    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+    options.insert("handle_token", Value::from(handle_token.as_str()));
+    options.insert("multiple", Value::from(false));
+    options.insert("filters", filters_val);
+
+    let _returned_path: OwnedObjectPath = chooser_proxy
+        .call("OpenFile", &("", "Select Image", options))
+        .ok()?;
+
+    let sig = responses.next()?;
+    let (response_code, results): (u32, HashMap<String, OwnedValue>) =
+        sig.body().deserialize().ok()?;
+    if response_code != 0 {
+        return None;
+    }
+    let uris_val = results.get("uris")?;
+    let uris: Vec<String> = uris_val.clone().try_into().ok()?;
+    let first = uris.first()?;
+    decode_file_uri(first)
+}
+
+pub fn decode_file_uri(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    let rest = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))?;
+    let mut out = Vec::with_capacity(rest.len());
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let path = String::from_utf8(out).ok()?;
+    if path.is_empty() { None } else { Some(path) }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Saves raw pasted image bytes into WireLoom's local clipboard-images cache directory.
+pub fn save_clipboard_image_bytes(bytes: &[u8], ext: &str) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let clean_ext = match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        "gif" => "gif",
+        "bmp" => "bmp",
+        _ => "png",
+    };
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("wireloom")
+        .join("clipboard-images");
+    std::fs::create_dir_all(&dir).ok()?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path: PathBuf = dir.join(format!("clip-{ts}.{clean_ext}"));
+    std::fs::write(&path, bytes).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// If clipboard text is a local image path or `file://` URI pointing to an existing image file, returns that path.
+pub fn extract_image_path_from_text(text: &str) -> Option<String> {
+    let first_line = text.lines().next()?.trim().trim_matches('"').trim_matches('\'');
+    if first_line.is_empty() {
+        return None;
+    }
+    let candidate = if first_line.starts_with("file://") {
+        decode_file_uri(first_line)?
+    } else {
+        first_line.to_string()
+    };
+    let p = Path::new(&candidate);
+    if !p.is_file() {
+        return None;
+    }
+    let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Checks if the system clipboard currently holds an image (Wayland `wl-paste` / X11 `xclip` / Windows Forms)
+/// and writes it to a temporary file in WireLoom's cache directory.
 pub fn read_clipboard_image_to_file() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        let types_out = Command::new("wl-paste").arg("--list-types").output().ok()?;
-        if !types_out.status.success() {
-            return None;
+        if let Ok(types_out) = Command::new("wl-paste").arg("--list-types").output()
+            && types_out.status.success()
+        {
+            let types = String::from_utf8_lossy(&types_out.stdout);
+            let picked = if types.lines().any(|l| l.trim() == "image/png") {
+                Some(("image/png", "png"))
+            } else if types.lines().any(|l| l.trim() == "image/jpeg") {
+                Some(("image/jpeg", "jpg"))
+            } else if types.lines().any(|l| l.trim() == "image/webp") {
+                Some(("image/webp", "webp"))
+            } else if types.lines().any(|l| l.trim() == "image/bmp") {
+                Some(("image/bmp", "bmp"))
+            } else {
+                None
+            };
+            if let Some((mime, ext)) = picked
+                && let Ok(img_out) = Command::new("wl-paste")
+                    .args(["--no-newline", "--type", mime])
+                    .output()
+                && img_out.status.success()
+                && !img_out.stdout.is_empty()
+            {
+                return save_clipboard_image_bytes(&img_out.stdout, ext);
+            }
+            if types.lines().any(|l| l.trim() == "text/uri-list")
+                && let Ok(uri_out) = Command::new("wl-paste")
+                    .args(["--no-newline", "--type", "text/uri-list"])
+                    .output()
+                && uri_out.status.success()
+            {
+                let text = String::from_utf8_lossy(&uri_out.stdout);
+                if let Some(p) = extract_image_path_from_text(&text) {
+                    return Some(p);
+                }
+            }
         }
-        let types = String::from_utf8_lossy(&types_out.stdout);
-        let (mime, ext) = if types.lines().any(|l| l.trim() == "image/png") {
-            ("image/png", "png")
-        } else if types.lines().any(|l| l.trim() == "image/jpeg") {
-            ("image/jpeg", "jpg")
-        } else if types.lines().any(|l| l.trim() == "image/webp") {
-            ("image/webp", "webp")
-        } else {
-            return None;
-        };
-        let img_out = Command::new("wl-paste")
-            .args(["--no-newline", "--type", mime])
-            .output()
-            .ok()?;
-        if !img_out.status.success() || img_out.stdout.is_empty() {
-            return None;
-        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
         let dir = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("wireloom")
@@ -101,12 +282,29 @@ pub fn read_clipboard_image_to_file() -> Option<String> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let path: PathBuf = dir.join(format!("clip-{ts}.{ext}"));
-        std::fs::write(&path, &img_out.stdout).ok()?;
-        Some(path.to_string_lossy().into_owned())
+        let dest = dir.join(format!("clip-{ts}.png"));
+        let dest_str = dest.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; \
+             if ([System.Windows.Forms.Clipboard]::ContainsImage()) {{ \
+               $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+               $img.Save('{dest_str}', [System.Drawing.Imaging.ImageFormat]::Png); \
+               Write-Output 'OK' \
+             }}"
+        );
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == "OK"
+            && dest.is_file()
+        {
+            return Some(dest.to_string_lossy().into_owned());
+        }
+        None
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -128,4 +326,13 @@ pub fn open_file_native(path: &str) {
             .args(["/C", "start", "", trimmed])
             .spawn();
     }
+}
+
+/// Opens an HTTP/HTTPS URL in the user's native default web browser.
+pub fn open_url_native(url: &str) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return;
+    }
+    open_file_native(trimmed);
 }

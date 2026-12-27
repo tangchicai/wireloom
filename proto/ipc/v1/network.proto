@@ -178,6 +178,14 @@ message SetDisplayNameResponse {
   uint64 new_endpoint_seq = 2;
 }
 
+message RemovePeerRequest {
+  bytes node_id = 1;
+}
+
+message RemovePeerResponse {
+  bool removed = 1;
+}
+
 message RouteDiagnosisEntry {
   string target_label = 1;
   string target_ip = 2;

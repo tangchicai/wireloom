@@ -24,6 +24,13 @@ void drawCard(QPainter* p, double x, double y, double w, double h) {
     p->setBrush(QColor(16, 22, 34));
     p->drawRoundedRect(QRectF(x, y, std::max(1.0, w), std::max(1.0, h)), 8, 8);
 }
+
+QFont pxFont(const QString& family, int pixelSize, QFont::Weight weight = QFont::Normal) {
+    QFont f(family);
+    f.setPixelSize(std::max(8, pixelSize));
+    f.setWeight(weight);
+    return f;
+}
 } // namespace
 
 ForzaDashboardItem::ForzaDashboardItem(QQuickItem* parent)
@@ -32,7 +39,9 @@ ForzaDashboardItem::ForzaDashboardItem(QQuickItem* parent)
       m_trackB(WL_FORZA_TRACK_POINTS),
       m_trace(WL_FORZA_TRACE_POINTS),
       m_gTrail(WL_FORZA_G_TRAIL_POINTS) {
-    setRenderTarget(QQuickPaintedItem::FramebufferObject);
+    // Use Qt6's HiDPI-native Image backing store (FramebufferObject breaks fractional Wayland scaling).
+    setRenderTarget(QQuickPaintedItem::Image);
+    setAntialiasing(true);
     m_rateTimer.start();
 }
 
@@ -128,7 +137,7 @@ void ForzaDashboardItem::paint(QPainter* p) {
     if (!m_hasPrimary) {
         drawCard(p, 16, 16, w - 32, h - 32);
         p->setPen(QColor(0, 217, 245));
-        p->setFont(QFont(QStringLiteral("sans-serif"), 15, QFont::Bold));
+        p->setFont(pxFont(QStringLiteral("sans-serif"), 18, QFont::Bold));
         p->drawText(QRectF(0, 0, w, h), Qt::AlignCenter, QStringLiteral("Forza Telemetry Idle (0% CPU)"));
         return;
     }
@@ -148,7 +157,7 @@ void ForzaDashboardItem::paint(QPainter* p) {
         const float sb = imp ? m_secondary.curr.speed_mph : m_secondary.curr.speed_kph;
         const float diff = sa - sb;
         const double ratio = std::clamp<double>((diff / 60.0) * 0.5 + 0.5, 0.05, 0.95);
-        p->setFont(QFont(QStringLiteral("sans-serif"), 11, QFont::Bold));
+        p->setFont(pxFont(QStringLiteral("sans-serif"), 13, QFont::Bold));
         p->setPen(QColor(56, 158, 255));
         p->drawText(QRectF(pad + 12, topY + 6, 260, 20), Qt::AlignLeft, QStringLiteral("A: %1 (%2)").arg(QString::fromUtf8(m_primary.name_utf8, m_primary.name_len)).arg(qRound(sa)));
         p->setPen(QColor(255, 76, 92));
@@ -210,55 +219,62 @@ void ForzaDashboardItem::drawGauge(QPainter* p, double x, double y, double w, do
     drawCard(p, x, y, w, h);
     const auto& f = slot.curr;
     const double cx = x + w * 0.5;
-    const double cy = y + h * 0.48;
-    const double r = std::max(32.0, std::min(w, h) * 0.35);
+    const double cy = y + h * 0.47;
+    const double r = std::clamp(std::min(w, h) * 0.34, 28.0, 120.0);
     const float rpmNorm = (f.max_rpm > 1.0f) ? std::clamp(f.rpm / f.max_rpm, 0.0f, 1.0f) : 0.0f;
     const QRectF arcRect(cx - r, cy - r, r * 2, r * 2);
+    const double arcW = std::clamp(r * 0.12, 5.0, 11.0);
 
-    p->setPen(QPen(QColor(36, 46, 64), 10.0, Qt::SolidLine, Qt::RoundCap));
+    p->setPen(QPen(QColor(36, 46, 64), arcW, Qt::SolidLine, Qt::RoundCap));
     p->drawArc(arcRect, 210 * 16, -240 * 16);
     QColor arcCol = (rpmNorm > 0.88f) ? QColor(255, 76, 92) : (rpmNorm > 0.72f ? QColor(255, 184, 36) : accent);
-    p->setPen(QPen(arcCol, 10.0, Qt::SolidLine, Qt::RoundCap));
+    p->setPen(QPen(arcCol, arcW, Qt::SolidLine, Qt::RoundCap));
     p->drawArc(arcRect, 210 * 16, static_cast<int>(-240 * 16 * rpmNorm));
 
     const float spd = imperial ? f.speed_mph : f.speed_kph;
+    const int spdPx = std::clamp(static_cast<int>(r * 0.46), 18, 42);
+    const int unitPx = std::clamp(static_cast<int>(r * 0.16), 10, 14);
+    const int gearPx = std::clamp(static_cast<int>(r * 0.32), 14, 28);
     p->setPen(QColor(242, 250, 255));
-    p->setFont(QFont(QStringLiteral("monospace"), 28, QFont::Bold));
-    p->drawText(QRectF(x, cy - 34, w, 42), Qt::AlignCenter, QString::number(qRound(spd)));
+    p->setFont(pxFont(QStringLiteral("monospace"), spdPx, QFont::Bold));
+    p->drawText(QRectF(x, cy - spdPx * 0.85, w, spdPx * 1.25), Qt::AlignCenter, QString::number(qRound(spd)));
     p->setPen(QColor(143, 168, 199));
-    p->setFont(QFont(QStringLiteral("sans-serif"), 10));
-    p->drawText(QRectF(x, cy + 8, w, 18), Qt::AlignCenter, imperial ? QStringLiteral("mph") : QStringLiteral("km/h"));
+    p->setFont(pxFont(QStringLiteral("sans-serif"), unitPx));
+    p->drawText(QRectF(x, cy + spdPx * 0.35, w, unitPx + 6), Qt::AlignCenter, imperial ? QStringLiteral("mph") : QStringLiteral("km/h"));
     p->setPen(accent);
-    p->setFont(QFont(QStringLiteral("monospace"), 20, QFont::Bold));
-    p->drawText(QRectF(x, cy + 28, w, 28), Qt::AlignCenter, gearText(f.gear_raw, (f.flags & WL_FORZA_FLAG_RACE_ON) != 0));
+    p->setFont(pxFont(QStringLiteral("monospace"), gearPx, QFont::Bold));
+    p->drawText(QRectF(x, cy + spdPx * 0.35 + unitPx + 6, w, gearPx + 8), Qt::AlignCenter, gearText(f.gear_raw, (f.flags & WL_FORZA_FLAG_RACE_ON) != 0));
     p->setPen(QColor(143, 168, 199));
-    p->setFont(QFont(QStringLiteral("sans-serif"), 9));
-    p->drawText(QRectF(x + 10, y + h - 20, w - 20, 16), Qt::AlignLeft, QStringLiteral("RPM %1/%2").arg(qRound(f.rpm)).arg(qRound(f.max_rpm)));
+    p->setFont(pxFont(QStringLiteral("sans-serif"), 11));
+    p->drawText(QRectF(x + 10, y + h - 22, w - 20, 18), Qt::AlignLeft, QStringLiteral("RPM %1/%2").arg(qRound(f.rpm)).arg(qRound(f.max_rpm)));
 }
 
 void ForzaDashboardItem::drawTires(QPainter* p, double x, double y, double w, double h, const ForzaTelemetryFrame& f) {
     drawCard(p, x, y, w, h);
     const char* labels[4] = {"FL", "FR", "RL", "RR"};
     const double tw = (w - 30) * 0.5;
-    const double th = std::max(36.0, (h - 86) * 0.5);
+    const double th = std::max(36.0, (h - 60) * 0.5);
+    const int titlePx = std::clamp(static_cast<int>(th * 0.24), 10, 14);
+    const int subPx = std::clamp(static_cast<int>(th * 0.20), 9, 12);
     for (int i = 0; i < 4; ++i) {
         const double tx = x + 10 + (i % 2) * (tw + 10);
-        const double ty = y + 24 + (i / 2) * (th + 8);
+        const double ty = y + 12 + (i / 2) * (th + 8);
         QColor tc = tireTempColor(f.tire_temp_c[i]);
         QColor bg = tc; bg.setAlpha(48);
         p->setPen(QPen(tc, 1.2));
         p->setBrush(bg);
         p->drawRoundedRect(QRectF(tx, ty, tw, th), 6, 6);
         p->setPen(QColor(242, 250, 255));
-        p->setFont(QFont(QStringLiteral("monospace"), 10));
-        p->drawText(QRectF(tx + 6, ty + 4, tw - 12, 18), Qt::AlignLeft, QStringLiteral("%1 %2°C").arg(labels[i]).arg(qRound(f.tire_temp_c[i])));
+        p->setFont(pxFont(QStringLiteral("monospace"), titlePx, QFont::Bold));
+        p->drawText(QRectF(tx + 6, ty + 4, tw - 16, titlePx + 6), Qt::AlignLeft, QStringLiteral("%1 %2°C").arg(labels[i]).arg(qRound(f.tire_temp_c[i])));
         p->setPen(QColor(168, 190, 218));
-        p->drawText(QRectF(tx + 6, ty + 22, tw - 12, 16), Qt::AlignLeft, QStringLiteral("Slip %1").arg(f.tire_slip[i], 0, 'f', 2));
+        p->setFont(pxFont(QStringLiteral("monospace"), subPx));
+        p->drawText(QRectF(tx + 6, ty + titlePx + 10, tw - 16, subPx + 6), Qt::AlignLeft, QStringLiteral("Slip %1").arg(f.tire_slip[i], 0, 'f', 2));
         const double sh = (th - 8) * std::clamp(f.tire_susp[i], 0.0f, 1.0f);
         p->fillRect(QRectF(tx + tw - 8, ty + th - 4 - sh, 4, sh), tc);
     }
     p->setPen(QColor(0, 217, 245));
-    p->setFont(QFont(QStringLiteral("monospace"), 9));
+    p->setFont(pxFont(QStringLiteral("monospace"), 11));
     p->drawText(QRectF(x + 10, y + h - 24, w - 20, 18), Qt::AlignLeft,
         QStringLiteral("%1 HP | %2 Nm | %3 bar | Fuel %4%")
             .arg(qRound(f.power_hp)).arg(qRound(f.torque_nm))
@@ -268,11 +284,11 @@ void ForzaDashboardItem::drawTires(QPainter* p, double x, double y, double w, do
 void ForzaDashboardItem::drawGMeter(QPainter* p, double x, double y, double w, double h, const ForzaTelemetryFrame& f, float peakG) {
     drawCard(p, x, y, w, h);
     p->setPen(QColor(143, 168, 199));
-    p->setFont(QFont(QStringLiteral("sans-serif"), 9));
-    p->drawText(QRectF(x + 8, y + 4, w - 16, 16), Qt::AlignLeft, QStringLiteral("G-Force (Peak %1G)").arg(peakG, 0, 'f', 2));
+    p->setFont(pxFont(QStringLiteral("sans-serif"), 11));
+    p->drawText(QRectF(x + 8, y + 4, w - 16, 18), Qt::AlignLeft, QStringLiteral("G-Force (Peak %1G)").arg(peakG, 0, 'f', 2));
     const double cx = x + w * 0.5;
     const double cy = y + h * 0.56;
-    const double r = std::max(18.0, std::min(w, h) * 0.35);
+    const double r = std::max(18.0, std::min(w, h) * 0.34);
     p->setPen(QPen(QColor(46, 64, 92), 1.0));
     p->setBrush(Qt::NoBrush);
     p->drawEllipse(QPointF(cx, cy), r, r);
@@ -304,8 +320,8 @@ void ForzaDashboardItem::drawPedals(QPainter* p, double x, double y, double w, d
         const double fh = bh * std::clamp(vals[i], 0.0f, 1.0f);
         p->fillRect(QRectF(bx, y + 10 + bh - fh, bw, fh), cols[i]);
         p->setPen(QColor(143, 168, 199));
-        p->setFont(QFont(QStringLiteral("monospace"), 9));
-        p->drawText(QRectF(bx, y + h - 16, bw, 14), Qt::AlignCenter, QString::fromLatin1(lbls[i]));
+        p->setFont(pxFont(QStringLiteral("monospace"), 11));
+        p->drawText(QRectF(bx, y + h - 18, bw, 16), Qt::AlignCenter, QString::fromLatin1(lbls[i]));
     }
 }
 

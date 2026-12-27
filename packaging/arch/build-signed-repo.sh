@@ -87,6 +87,7 @@ trap 'rm -rf "${WORK_ROOT}"' EXIT
 
 RUN_AS_BUILDER=()
 SHARED_CARGO_HOME="${WIRELOOM_CARGO_HOME:-${CARGO_HOME:-${HOME}/.cargo}}"
+SHARED_NUGET_DIR="${WIRELOOM_NUGET_PACKAGES:-${NUGET_PACKAGES:-${HOME}/.nuget/packages}}"
 
 if [[ "${EUID}" -eq 0 ]]; then
   if ! id -u "${BUILDER_USER}" >/dev/null 2>&1; then
@@ -104,6 +105,12 @@ if [[ "${EUID}" -eq 0 ]]; then
       cp -a "${SHARED_CARGO_HOME}/git" "${BUILDER_CARGO_HOME}/" 2>/dev/null || true
     fi
     SHARED_CARGO_HOME="${BUILDER_CARGO_HOME}"
+    if [[ -d "${SHARED_NUGET_DIR}" ]]; then
+      BUILDER_NUGET_DIR="${WORK_ROOT}/nuget-packages"
+      mkdir -p "${BUILDER_NUGET_DIR}"
+      cp -a "${SHARED_NUGET_DIR}/." "${BUILDER_NUGET_DIR}/" 2>/dev/null || true
+      SHARED_NUGET_DIR="${BUILDER_NUGET_DIR}"
+    fi
   fi
   chown -R "${BUILDER_USER}:${BUILDER_USER}" "${WORK_ROOT}"
   chmod 755 "${WORK_ROOT}"
@@ -113,7 +120,7 @@ fi
 run_makepkg() {
   local workdir="$1"
   local env_prefix="$2"
-  local cmd="cd '${workdir}' && ${env_prefix} makepkg -f --noconfirm"
+  local cmd="unset XDG_RUNTIME_DIR; cd '${workdir}' && ${env_prefix} makepkg -f --noconfirm"
   if [[ "${EUID}" -eq 0 ]]; then
     chown -R "${BUILDER_USER}:${BUILDER_USER}" "${workdir}"
     "${RUN_AS_BUILDER[@]}" "${cmd}"
@@ -221,6 +228,11 @@ if [[ "${KEYRING_ONLY}" != "1" ]]; then
     --exclude='./clients/*/build*' \
     --exclude='./clients/avalonia/*/bin' \
     --exclude='./clients/avalonia/*/obj' \
+    --exclude='./clients/avalonia/src/*/bin' \
+    --exclude='./clients/avalonia/src/*/obj' \
+    --exclude='./clients/avalonia/tests/*/bin' \
+    --exclude='./clients/avalonia/tests/*/obj' \
+    --exclude='./clients/avalonia/publish*' \
     --exclude='./packaging/arch/*/src' \
     --exclude='./packaging/arch/*/pkg' \
     --exclude='*.pkg.tar.zst' \
@@ -266,7 +278,7 @@ for tier in "${TIER_LIST[@]}"; do
     cp "${TARBALL}" "${TIER_WORK}/wireloom-${PKGVER}.tar.gz"
 
     echo "==> Building Arch split packages for tier [${tier}]..."
-    run_makepkg "${TIER_WORK}" "WIRELOOM_CARGO_HOME='${SHARED_CARGO_HOME}' WIRELOOM_CARGO_OFFLINE='${CARGO_OFFLINE}'"
+    run_makepkg "${TIER_WORK}" "WIRELOOM_CARGO_HOME='${SHARED_CARGO_HOME}' WIRELOOM_CARGO_OFFLINE='${CARGO_OFFLINE}' WIRELOOM_NUGET_PACKAGES='${SHARED_NUGET_DIR}'"
 
     rm -rf "${REPO_DIR}"
     mkdir -p "${REPO_DIR}"
@@ -349,7 +361,7 @@ Server = http://${WG_HOST}/wireloom-v3/\$arch
 #
 # Step 3 (sync & install):
 #   sudo pacman -Syu wireloom-core wireloom-viewer wireloom-ui-iced
-#   # Optional additional desktop heads: wireloom-ui-gtk4 wireloom-ui-gpui wireloom-ui-qt6
+#   # Optional additional desktop heads: wireloom-ui-gtk4 wireloom-ui-gpui wireloom-ui-qt6 wireloom-ui-avalonia
 #   # Optional firewalld service (UDP 14900-14901):
 #   #   sudo pacman -S wireloom-firewalld
 #   #   sudo firewall-cmd --permanent --add-service=wireloom && sudo firewall-cmd --reload
