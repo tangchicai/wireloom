@@ -1208,29 +1208,6 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
-                            DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
-                                current_channel = "general".into();
-                                if let Ok(r) = client.request(Request {
-                                    payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
-                                        channel_id: channel_id.clone(),
-                                        move_messages_to_general,
-                                    })),
-                                }).await {
-                                    if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
-                                        let note = if move_messages_to_general {
-                                            format!("Deleted #{channel_id} ({} msgs moved -> #general)", dc.affected_messages)
-                                        } else {
-                                            format!("Deleted #{channel_id} ({} msgs purged)", dc.affected_messages)
-                                        };
-                                        let _ = output.send(DaemonUpdate::Banner(note)).await;
-                                    } else if let Some(err) = r.error {
-                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
-                                    }
-                                    if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
-                                        let _ = output.send(snap).await;
-                                    }
-                                }
-                            }
                             DaemonCmd::FetchFile { file_id, filename } => {
                                 let export_dir = default_export_dir();
                                 let _ = std::fs::create_dir_all(&export_dir);

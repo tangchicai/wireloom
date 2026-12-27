@@ -25,6 +25,8 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $RepoRoot "dist\windows"
+} else {
+    $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 }
 
 $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
@@ -117,8 +119,9 @@ $ZipPath = Join-Path $OutDir "$BundleName.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
 
+$ZipFullPath = (Resolve-Path $ZipPath).Path
 $Sha256 = [System.Security.Cryptography.SHA256]::Create()
-$Stream = [System.IO.File]::OpenRead($ZipPath)
+$Stream = [System.IO.File]::OpenRead($ZipFullPath)
 try {
     $HashBytes = $Sha256.ComputeHash($Stream)
 } finally {
