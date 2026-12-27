@@ -9,6 +9,8 @@ Private WireGuard-mesh instant messaging, low-latency Opus voice, 50 Mbps / 60â€
 3. **Local-First Purity**: Never syncs `.db`/`.db-wal` files; merges deterministically via Vector Clock + signed Append-Only OpLog + HLC + Tombstone-Wins.
 4. **Linux Pure Wayland (Zero X11)**: X11 features are strictly disabled across Linux UI heads and `wireloom-viewer`.
 5. **Dual-Microarchitecture Hygiene (`x86-64-v3` vs `x86-64-v2`)**: Never uses `-march=native` or `-C target-cpu=native`. Every `x86-64-v2` release (including bundled SQLite C, Opus, WebRTC AEC3/NS/AGC2, and Leopard RS-FEC) passes an automated `qemu-x86_64 -cpu Nehalem` anti-`SIGILL` gate.
+6. **Zero-Idle CPU, Zero-Idle Disk Writes & Zero-Allocation Hot Paths**: Strictly event-driven idle blocking (~0.0% idle CPU, 0 B/s idle disk writes to protect SSD endurance) and pre-allocated scratch buffers on all audio/video/IPC hot paths. See [AGENTS.md](AGENTS.md) and [docs/PERFORMANCE.md](docs/PERFORMANCE.md) for mandatory engineering standards and regression gates.
+7. **Unified i18n (`en-US` + `zh-Hans`), Native OS Notifications & Rich Chat UX**: `en-US` native strings with full `zh-Hans` localization (OS auto-detect + Settings switcher), strictly native OS notifications (zero custom popups or self-played sounds), selectable chat text & right-click context menus, multiline + Markdown/code blocks, short/full timestamps + sticky top-center date header, and Telegram Desktop-style scroll persistence & unread jump-to-bottom button across all 5 GUI heads.
 
 ## Milestone Status
 

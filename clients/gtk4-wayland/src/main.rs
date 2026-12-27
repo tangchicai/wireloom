@@ -5,13 +5,14 @@ compile_error!("wireloom-ui-gtk4 targets Linux Wayland exclusively (no X11/Windo
 
 #[cfg(target_os = "linux")]
 mod wayland_app {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
 
     use clap::Parser;
+    use gtk4::gdk;
+    use gtk4::gio;
     use gtk4::glib;
     use gtk4::prelude::*;
     use libadwaita as adw;
@@ -26,8 +27,69 @@ mod wayland_app {
         ReconnectPeersRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
         SendMessageRequest, VoiceActionRequest, event as ipc_event, request, response,
     };
+    use wireloom_ui_common::{
+        ChannelScrollState, LanguagePref, MdBlock, Strings, UiState, format_date_pill,
+        format_full_time, format_short_time, parse_markdown, spans_to_pango,
+    };
 
     type EditTarget = Rc<RefCell<Option<(Vec<u8>, String)>>>;
+
+    const CUSTOM_CSS: &str = r#"
+        .wl-date-pill {
+            background-color: rgba(18, 26, 40, 0.92);
+            color: #e2e8f0;
+            border: 1px solid #334155;
+            border-radius: 14px;
+            padding: 4px 12px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        .wl-jump-fab {
+            border-radius: 18px;
+            padding: 6px 14px;
+            font-weight: 700;
+            background-color: #2563eb;
+            color: #ffffff;
+        }
+        .wl-jump-fab-idle {
+            border-radius: 18px;
+            padding: 6px 12px;
+            font-weight: 600;
+            background-color: #334155;
+            color: #f1f5f9;
+        }
+        .wl-code-box {
+            background-color: #0b101b;
+            border: 1px solid #2b3850;
+            border-radius: 6px;
+            padding: 6px;
+        }
+        .wl-code-view {
+            background-color: #080c14;
+            color: #dbeafe;
+            font-family: monospace;
+            font-size: 12px;
+        }
+        .wl-quote-box {
+            border-left: 3px solid #38bdf8;
+            background-color: rgba(30, 41, 59, 0.45);
+            padding: 4px 8px;
+            border-radius: 4px;
+        }
+        .wl-ts-btn {
+            padding: 0 4px;
+            min-height: 0;
+            min-width: 0;
+            font-size: 11px;
+            color: #94a3b8;
+        }
+        .wl-composer {
+            background-color: #0f172a;
+            color: #f1f5f9;
+            padding: 6px;
+            border-radius: 6px;
+        }
+    "#;
 
     #[derive(Debug, Parser)]
     #[command(
@@ -116,7 +178,7 @@ mod wayland_app {
             mtu: u32,
             zero_copy: bool,
         },
-        Telemetry(String),
+        Telemetry(Option<String>),
         Banner(String),
         InviteGenerated(String),
     }
@@ -143,8 +205,23 @@ mod wayland_app {
     fn build_ui(app: &adw::Application, socket_path: PathBuf) {
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::PreferDark);
 
+        let css = gtk4::CssProvider::new();
+        css.load_from_string(CUSTOM_CSS);
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+
+        let ui_state = Rc::new(RefCell::new(UiState::load()));
+        let strings = || -> &'static Strings { Strings::for_pref(ui_state.borrow().language) };
+        let s0 = strings();
+
+        // Zero-idle CPU: event-driven async channel consumed directly by GLib's MainContext!
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel::<DaemonCmd>();
-        let (upd_tx, upd_rx) = std_mpsc::channel::<DaemonUpdate>();
+        let (upd_tx, mut upd_rx) = tokio_mpsc::unbounded_channel::<DaemonUpdate>();
 
         std::thread::Builder::new()
             .name("wireloom-gtk4-ipc".into())
@@ -158,6 +235,14 @@ mod wayland_app {
         let editing_target: EditTarget = Rc::new(RefCell::new(None));
         let share_bitrate = Rc::new(RefCell::new(50u32));
         let share_fps = Rc::new(RefCell::new(60u32));
+        let msg_timestamps: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+        let chat_at_bottom = Rc::new(Cell::new(true));
+        let chat_fraction = Rc::new(Cell::new(1.0f32));
+        let chat_needs_initial_scroll = Rc::new(Cell::new(true));
+        let unread_below = Rc::new(Cell::new(0u32));
+        let voice_active_cell = Rc::new(Cell::new(false));
+        let voice_muted_cell = Rc::new(Cell::new(false));
+        let screen_sharing_cell = Rc::new(Cell::new(false));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -168,8 +253,8 @@ mod wayland_app {
 
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         let header = adw::HeaderBar::new();
-        let reconnect_btn = gtk4::Button::with_label("Reconnect");
-        let refresh_btn = gtk4::Button::with_label("Refresh");
+        let reconnect_btn = gtk4::Button::with_label(s0.reconnect);
+        let refresh_btn = gtk4::Button::with_label(s0.refresh);
         header.pack_end(&refresh_btn);
         header.pack_end(&reconnect_btn);
         root_box.append(&header);
@@ -182,9 +267,9 @@ mod wayland_app {
         content_box.set_vexpand(true);
 
         // Top status strip
-        let conn_label = gtk4::Label::new(Some("Connecting to wireloomd..."));
+        let conn_label = gtk4::Label::new(Some(s0.connecting_daemon));
         conn_label.set_halign(gtk4::Align::Start);
-        let node_label = gtk4::Label::new(Some("Not connected"));
+        let node_label = gtk4::Label::new(Some(s0.not_connected));
         node_label.set_halign(gtk4::Align::Start);
         node_label.set_hexpand(true);
         let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
@@ -201,7 +286,7 @@ mod wayland_app {
         let left_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         left_box.set_width_request(280);
 
-        let ch_header = gtk4::Label::new(Some("Channels"));
+        let ch_header = gtk4::Label::new(Some(s0.channels));
         ch_header.set_halign(gtk4::Align::Start);
         left_box.append(&ch_header);
 
@@ -215,7 +300,7 @@ mod wayland_app {
 
         let new_ch_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let new_ch_entry = gtk4::Entry::builder()
-            .placeholder_text("new-channel")
+            .placeholder_text(s0.new_channel_placeholder)
             .hexpand(true)
             .build();
         let new_ch_btn = gtk4::Button::with_label("+");
@@ -226,10 +311,10 @@ mod wayland_app {
         left_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
         let peer_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let peer_lbl = gtk4::Label::new(Some("Peers (WireGuard / PEX)"));
+        let peer_lbl = gtk4::Label::new(Some(s0.peers_header));
         peer_lbl.set_halign(gtk4::Align::Start);
         peer_lbl.set_hexpand(true);
-        let dial_btn = gtk4::Button::with_label("Dial");
+        let dial_btn = gtk4::Button::with_label(s0.dial);
         peer_hdr.append(&peer_lbl);
         peer_hdr.append(&dial_btn);
         left_box.append(&peer_hdr);
@@ -245,45 +330,45 @@ mod wayland_app {
         left_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
         let cluster_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let init_btn = gtk4::Button::with_label("Init Cluster");
+        let init_btn = gtk4::Button::with_label(s0.init_cluster);
         init_btn.set_hexpand(true);
-        let new_inv_btn = gtk4::Button::with_label("New Invite");
+        let new_inv_btn = gtk4::Button::with_label(s0.new_invite);
         new_inv_btn.set_hexpand(true);
         cluster_btns.append(&init_btn);
         cluster_btns.append(&new_inv_btn);
         left_box.append(&cluster_btns);
 
         let invite_out = gtk4::Entry::builder()
-            .placeholder_text("Generated wl1:... invite")
+            .placeholder_text(s0.invite_output_placeholder)
             .editable(false)
             .build();
         left_box.append(&invite_out);
 
         let join_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let join_entry = gtk4::Entry::builder()
-            .placeholder_text("Paste wl1:... invite")
+            .placeholder_text(s0.invite_paste_placeholder)
             .hexpand(true)
             .build();
-        let join_btn = gtk4::Button::with_label("Join");
+        let join_btn = gtk4::Button::with_label(s0.join);
         join_row.append(&join_entry);
         join_row.append(&join_btn);
         left_box.append(&join_row);
 
-        // CENTER: OpLog Chat + FTS5 Search + Edit/Delete + Composer
+        // CENTER: OpLog Chat + FTS5 Search + Sticky Date + Selectable Markdown + Jump FAB + Multiline TextView
         let center_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         center_box.set_hexpand(true);
 
         let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let chat_title = gtk4::Label::new(Some("#general — Local-First OpLog Chat"));
+        let chat_title = gtk4::Label::new(Some(&format!("#general — {}", s0.chat_header_suffix)));
         chat_title.set_halign(gtk4::Align::Start);
         chat_title.set_hexpand(true);
-        let del_ch_btn = gtk4::Button::with_label("Del #ch");
+        let del_ch_btn = gtk4::Button::with_label(s0.delete_channel_btn);
         del_ch_btn.set_visible(false);
         let search_entry = gtk4::Entry::builder()
-            .placeholder_text("CJK FTS5 搜索...")
-            .width_chars(20)
+            .placeholder_text(s0.search_placeholder)
+            .width_chars(22)
             .build();
-        let search_btn = gtk4::Button::with_label("Search");
+        let search_btn = gtk4::Button::with_label(s0.search);
         search_row.append(&chat_title);
         search_row.append(&del_ch_btn);
         search_row.append(&search_entry);
@@ -291,12 +376,12 @@ mod wayland_app {
         center_box.append(&search_row);
 
         let del_ch_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let del_ch_lbl = gtk4::Label::new(Some("Delete channel?"));
+        let del_ch_lbl = gtk4::Label::new(None);
         del_ch_lbl.set_halign(gtk4::Align::Start);
         del_ch_lbl.set_hexpand(true);
-        let del_ch_keep_btn = gtk4::Button::with_label("Keep -> #general");
-        let del_ch_purge_btn = gtk4::Button::with_label("Delete Messages");
-        let del_ch_cancel_btn = gtk4::Button::with_label("Cancel");
+        let del_ch_keep_btn = gtk4::Button::with_label(s0.keep_messages_general);
+        let del_ch_purge_btn = gtk4::Button::with_label(s0.delete_messages);
+        let del_ch_cancel_btn = gtk4::Button::with_label(s0.cancel);
         del_ch_bar.append(&del_ch_lbl);
         del_ch_bar.append(&del_ch_keep_btn);
         del_ch_bar.append(&del_ch_purge_btn);
@@ -310,31 +395,63 @@ mod wayland_app {
             .vexpand(true)
             .child(&msg_list)
             .build();
-        center_box.append(&msg_scroll);
+
+        // Overlay for top-center sticky date pill and bottom-right Telegram-style jump FAB
+        let chat_overlay = gtk4::Overlay::new();
+        chat_overlay.set_vexpand(true);
+        chat_overlay.set_child(Some(&msg_scroll));
+
+        let sticky_date_lbl = gtk4::Label::new(None);
+        sticky_date_lbl.add_css_class("wl-date-pill");
+        sticky_date_lbl.set_halign(gtk4::Align::Center);
+        sticky_date_lbl.set_valign(gtk4::Align::Start);
+        sticky_date_lbl.set_margin_top(8);
+        sticky_date_lbl.set_visible(false);
+        chat_overlay.add_overlay(&sticky_date_lbl);
+
+        let jump_fab = gtk4::Button::with_label("↓");
+        jump_fab.add_css_class("wl-jump-fab-idle");
+        jump_fab.set_halign(gtk4::Align::End);
+        jump_fab.set_valign(gtk4::Align::End);
+        jump_fab.set_margin_end(16);
+        jump_fab.set_margin_bottom(14);
+        jump_fab.set_visible(false);
+        chat_overlay.add_overlay(&jump_fab);
+
+        center_box.append(&chat_overlay);
 
         let edit_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let edit_label = gtk4::Label::new(None);
         edit_label.set_halign(gtk4::Align::Start);
         edit_label.set_hexpand(true);
-        let cancel_edit_btn = gtk4::Button::with_label("Cancel Edit");
+        let cancel_edit_btn = gtk4::Button::with_label(s0.cancel_edit);
         edit_bar.append(&edit_label);
         edit_bar.append(&cancel_edit_btn);
         edit_bar.set_visible(false);
         center_box.append(&edit_bar);
 
+        // Multiline GTK4 TextView Composer (native right-click menu + Shift+Enter newline + Enter send!)
         let composer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let composer_entry = gtk4::Entry::builder()
-            .placeholder_text("输入消息（Enter 发送）...")
+        let composer_view = gtk4::TextView::new();
+        composer_view.set_wrap_mode(gtk4::WrapMode::WordChar);
+        composer_view.set_accepts_tab(false);
+        composer_view.add_css_class("wl-composer");
+        composer_view.set_tooltip_text(Some(s0.composer_placeholder));
+        let composer_scroll = gtk4::ScrolledWindow::builder()
             .hexpand(true)
+            .min_content_height(50)
+            .max_content_height(130)
+            .child(&composer_view)
             .build();
-        let send_btn = gtk4::Button::with_label("Send");
-        composer_row.append(&composer_entry);
+        let send_btn = gtk4::Button::with_label(s0.send);
+        send_btn.set_valign(gtk4::Align::End);
+        composer_row.append(&composer_scroll);
         composer_row.append(&send_btn);
         center_box.append(&composer_row);
 
-        // RIGHT: Production 3-Tab Utility Stack (Files / Media / Network)
+        // RIGHT: 4-Tab Utility Stack (Files / Media / Network / Settings)
         let right_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        right_box.set_width_request(345);
+        right_box.set_width_request(355);
 
         let right_stack = gtk4::Stack::new();
         right_stack.set_vexpand(true);
@@ -343,18 +460,18 @@ mod wayland_app {
         right_box.append(&switcher);
         right_box.append(&right_stack);
 
-        // Tab 1: Files (Mini ChunkStore)
+        // Tab 1: Files
         let files_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        let files_title = gtk4::Label::new(Some("Mini ChunkStore (BLAKE3 / RF=2)"));
+        let files_title = gtk4::Label::new(Some(s0.files_header));
         files_title.set_halign(gtk4::Align::Start);
         files_tab.append(&files_title);
 
         let upload_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let upload_entry = gtk4::Entry::builder()
-            .placeholder_text("Local file path to upload...")
+            .placeholder_text(s0.upload_placeholder)
             .hexpand(true)
             .build();
-        let upload_btn = gtk4::Button::with_label("Upload");
+        let upload_btn = gtk4::Button::with_label(s0.upload);
         upload_row.append(&upload_entry);
         upload_row.append(&upload_btn);
         files_tab.append(&upload_row);
@@ -371,18 +488,21 @@ mod wayland_app {
             .child(&file_list)
             .build();
         files_tab.append(&file_scroll);
-        right_stack.add_titled(&files_tab, Some("files"), "Files");
+        let files_page = right_stack.add_titled(&files_tab, Some("files"), s0.tab_files);
 
-        // Tab 2: Media (Opus Voice + 50Mbps Screen Share)
+        // Tab 2: Media
         let media_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        let voice_title = gtk4::Label::new(Some("Opus Voice (P0 DSCP EF)"));
+        let voice_title = gtk4::Label::new(Some(s0.voice_header));
         voice_title.set_halign(gtk4::Align::Start);
-        let voice_state_lbl = gtk4::Label::new(Some("State: OFF | Mic: LIVE"));
+        let voice_state_lbl = gtk4::Label::new(Some(&format!(
+            "{}: {} | {}: {}",
+            s0.voice_state_prefix, s0.voice_off, s0.mic_prefix, s0.mic_live
+        )));
         voice_state_lbl.set_halign(gtk4::Align::Start);
         let media_voice_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let panel_voice_btn = gtk4::Button::with_label("Join Voice");
+        let panel_voice_btn = gtk4::Button::with_label(s0.join_voice);
         panel_voice_btn.set_hexpand(true);
-        let panel_mute_btn = gtk4::Button::with_label("Mute");
+        let panel_mute_btn = gtk4::Button::with_label(s0.mute);
         panel_mute_btn.set_hexpand(true);
         media_voice_row.append(&panel_voice_btn);
         media_voice_row.append(&panel_mute_btn);
@@ -391,12 +511,13 @@ mod wayland_app {
         media_tab.append(&media_voice_row);
         media_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
-        let screen_title = gtk4::Label::new(Some("50Mbps Screen Share (1408 MTU + RS-FEC)"));
+        let screen_title = gtk4::Label::new(Some(s0.screen_header));
         screen_title.set_halign(gtk4::Align::Start);
-        let screen_state_lbl = gtk4::Label::new(Some("IDLE | 50Mbps@60fps"));
+        let screen_state_lbl = gtk4::Label::new(Some(s0.screen_idle));
         screen_state_lbl.set_halign(gtk4::Align::Start);
         let br_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        br_row.append(&gtk4::Label::new(Some("Bitrate:")));
+        let br_lbl = gtk4::Label::new(Some(s0.bitrate_label));
+        br_row.append(&br_lbl);
         let br_10 = gtk4::Button::with_label("10M");
         let br_25 = gtk4::Button::with_label("25M");
         let br_50 = gtk4::Button::with_label("[50M]");
@@ -405,17 +526,18 @@ mod wayland_app {
             br_row.append(b);
         }
         let fps_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        fps_row.append(&gtk4::Label::new(Some("FPS:")));
+        let fps_lbl = gtk4::Label::new(Some(s0.fps_label));
+        fps_row.append(&fps_lbl);
         let fps_60 = gtk4::Button::with_label("[60fps]");
         let fps_120 = gtk4::Button::with_label("120fps");
         fps_row.append(&fps_60);
         fps_row.append(&fps_120);
 
-        let panel_share_btn = gtk4::Button::with_label("Start Screen Share");
+        let panel_share_btn = gtk4::Button::with_label(s0.start_screen_share);
         let panel_watch_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let panel_watch_btn = gtk4::Button::with_label("Watch (Viewer)");
+        let panel_watch_btn = gtk4::Button::with_label(s0.watch_viewer);
         panel_watch_btn.set_hexpand(true);
-        let panel_pli_btn = gtk4::Button::with_label("Request PLI");
+        let panel_pli_btn = gtk4::Button::with_label(s0.request_pli);
         panel_pli_btn.set_hexpand(true);
         panel_watch_row.append(&panel_watch_btn);
         panel_watch_row.append(&panel_pli_btn);
@@ -426,18 +548,18 @@ mod wayland_app {
         media_tab.append(&fps_row);
         media_tab.append(&panel_share_btn);
         media_tab.append(&panel_watch_row);
-        right_stack.add_titled(&media_tab, Some("media"), "Media");
+        let media_page = right_stack.add_titled(&media_tab, Some("media"), s0.tab_media);
 
-        // Tab 3: Network (WireGuard & Adapters)
+        // Tab 3: Network
         let net_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        let net_title = gtk4::Label::new(Some("WireGuard & Adapter Classifier"));
+        let net_title = gtk4::Label::new(Some(s0.network_header));
         net_title.set_halign(gtk4::Align::Start);
         let net_btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let ref_ad_btn = gtk4::Button::with_label("Refresh");
+        let ref_ad_btn = gtk4::Button::with_label(s0.refresh);
         ref_ad_btn.set_hexpand(true);
-        let auto_bind_btn = gtk4::Button::with_label("Auto");
+        let auto_bind_btn = gtk4::Button::with_label(s0.auto_bind);
         auto_bind_btn.set_hexpand(true);
-        let net_dial_btn = gtk4::Button::with_label("Dial");
+        let net_dial_btn = gtk4::Button::with_label(s0.dial);
         net_dial_btn.set_hexpand(true);
         net_btns.append(&ref_ad_btn);
         net_btns.append(&auto_bind_btn);
@@ -451,7 +573,34 @@ mod wayland_app {
         net_tab.append(&net_title);
         net_tab.append(&net_btns);
         net_tab.append(&ad_scroll);
-        right_stack.add_titled(&net_tab, Some("network"), "Network");
+        let net_page = right_stack.add_titled(&net_tab, Some("network"), s0.tab_network);
+
+        // Tab 4: Settings (Language Switcher)
+        let settings_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        let settings_title = gtk4::Label::new(Some(s0.settings_header));
+        settings_title.set_halign(gtk4::Align::Start);
+        let lang_lbl = gtk4::Label::new(Some(s0.language_label));
+        lang_lbl.set_halign(gtk4::Align::Start);
+        let lang_auto_btn = gtk4::Button::with_label(s0.lang_auto);
+        let lang_en_btn = gtk4::Button::with_label(s0.lang_en_us);
+        let lang_zh_btn = gtk4::Button::with_label(s0.lang_zh_hans);
+        let notif_note_lbl = gtk4::Label::new(Some(s0.settings_notifications_note));
+        notif_note_lbl.set_halign(gtk4::Align::Start);
+        notif_note_lbl.set_wrap(true);
+        let shortcuts_note_lbl = gtk4::Label::new(Some(s0.settings_shortcuts_note));
+        shortcuts_note_lbl.set_halign(gtk4::Align::Start);
+        shortcuts_note_lbl.set_wrap(true);
+        settings_tab.append(&settings_title);
+        settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        settings_tab.append(&lang_lbl);
+        settings_tab.append(&lang_auto_btn);
+        settings_tab.append(&lang_en_btn);
+        settings_tab.append(&lang_zh_btn);
+        settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        settings_tab.append(&notif_note_lbl);
+        settings_tab.append(&shortcuts_note_lbl);
+        let settings_page =
+            right_stack.add_titled(&settings_tab, Some("settings"), s0.tab_settings);
 
         main_row.append(&left_box);
         main_row.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
@@ -463,11 +612,11 @@ mod wayland_app {
         // Bottom Stateful Bar
         content_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         let bottom_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let voice_join_btn = gtk4::Button::with_label("Join Voice");
-        let voice_mute_btn = gtk4::Button::with_label("Mute");
-        let screen_share_btn = gtk4::Button::with_label("Start Share");
-        let watch_btn = gtk4::Button::with_label("Watch (Viewer)");
-        let telemetry_lbl = gtk4::Label::new(Some("Telemetry: Idle"));
+        let voice_join_btn = gtk4::Button::with_label(s0.join_voice);
+        let voice_mute_btn = gtk4::Button::with_label(s0.mute);
+        let screen_share_btn = gtk4::Button::with_label(s0.start_share_short);
+        let watch_btn = gtk4::Button::with_label(s0.watch_viewer);
+        let telemetry_lbl = gtk4::Label::new(Some(s0.telemetry_idle));
         telemetry_lbl.set_hexpand(true);
         telemetry_lbl.set_halign(gtk4::Align::End);
         let banner_lbl = gtk4::Label::new(None);
@@ -482,7 +631,367 @@ mod wayland_app {
         root_box.append(&content_box);
         window.set_content(Some(&root_box));
 
-        // Wire signals
+        // Helper: update jump FAB label & style
+        let update_jump_fab = {
+            let fab = jump_fab.clone();
+            let at_bot = chat_at_bottom.clone();
+            let unread = unread_below.clone();
+            Rc::new(move || {
+                if at_bot.get() {
+                    fab.set_visible(false);
+                } else {
+                    let n = unread.get();
+                    fab.set_visible(true);
+                    if n > 0 {
+                        fab.set_label(&format!("↓ {n}"));
+                        fab.remove_css_class("wl-jump-fab-idle");
+                        fab.add_css_class("wl-jump-fab");
+                    } else {
+                        fab.set_label("↓");
+                        fab.remove_css_class("wl-jump-fab");
+                        fab.add_css_class("wl-jump-fab-idle");
+                    }
+                }
+            })
+        };
+
+        // Helper: update top-center sticky date pill based on vadjustment position
+        let update_sticky_date = {
+            let adj = msg_scroll.vadjustment();
+            let ts_vec = msg_timestamps.clone();
+            let lbl = sticky_date_lbl.clone();
+            let at_bot = chat_at_bottom.clone();
+            let frac = chat_fraction.clone();
+            let unread = unread_below.clone();
+            let ui_st = ui_state.clone();
+            let upd_fab = update_jump_fab.clone();
+            Rc::new(move || {
+                let upper = adj.upper();
+                let page = adj.page_size();
+                let val = adj.value();
+                let max_scroll = (upper - page).max(0.0);
+                let is_bot = max_scroll <= 2.0 || val >= max_scroll - 16.0;
+                at_bot.set(is_bot);
+                let f = if max_scroll <= 2.0 {
+                    1.0
+                } else {
+                    (val / max_scroll).clamp(0.0, 1.0) as f32
+                };
+                frac.set(f);
+                if is_bot {
+                    unread.set(0);
+                    lbl.set_visible(false);
+                } else {
+                    let list = ts_vec.borrow();
+                    if list.is_empty() {
+                        lbl.set_visible(false);
+                    } else {
+                        let max_idx = list.len() - 1;
+                        let idx = ((f * max_idx as f32).floor() as usize).min(max_idx);
+                        let loc = ui_st.borrow().language.resolve();
+                        let text = format_date_pill(list[idx], loc);
+                        lbl.set_text(&text);
+                        lbl.set_visible(!text.is_empty());
+                    }
+                }
+                upd_fab();
+            })
+        };
+
+        {
+            let f = update_sticky_date.clone();
+            msg_scroll.vadjustment().connect_value_changed(move |_| f());
+        }
+
+        // Jump-to-bottom FAB click
+        {
+            let adj = msg_scroll.vadjustment();
+            let at_bot = chat_at_bottom.clone();
+            let unread = unread_below.clone();
+            let upd = update_sticky_date.clone();
+            jump_fab.connect_clicked(move |_| {
+                at_bot.set(true);
+                unread.set(0);
+                let max_val = (adj.upper() - adj.page_size()).max(0.0);
+                adj.set_value(max_val);
+                upd();
+            });
+        }
+
+        // Helper: save current channel scroll state (ONLY called on channel switch or window close)
+        let save_scroll_now = {
+            let ui_st = ui_state.clone();
+            let ch = active_channel.clone();
+            let at_bot = chat_at_bottom.clone();
+            let frac = chat_fraction.clone();
+            Rc::new(move || {
+                let mut st = ui_st.borrow_mut();
+                if st.set_scroll(
+                    &ch.borrow(),
+                    ChannelScrollState {
+                        at_bottom: at_bot.get(),
+                        fraction: frac.get(),
+                        anchor_event_id: String::new(),
+                    },
+                ) {
+                    st.save();
+                }
+            })
+        };
+
+        {
+            let save_fn = save_scroll_now.clone();
+            window.connect_close_request(move |_| {
+                save_fn();
+                glib::Propagation::Proceed
+            });
+        }
+
+        // Live language switcher updater
+        let apply_language_labels = {
+            let ui_st = ui_state.clone();
+            let ch = active_channel.clone();
+            let edit_tgt = editing_target.clone();
+            let v_act = voice_active_cell.clone();
+            let v_mut = voice_muted_cell.clone();
+            let s_shr = screen_sharing_cell.clone();
+            let reconnect_btn = reconnect_btn.clone();
+            let refresh_btn = refresh_btn.clone();
+            let ch_header = ch_header.clone();
+            let new_ch_entry = new_ch_entry.clone();
+            let peer_lbl = peer_lbl.clone();
+            let dial_btn = dial_btn.clone();
+            let init_btn = init_btn.clone();
+            let new_inv_btn = new_inv_btn.clone();
+            let invite_out = invite_out.clone();
+            let join_entry = join_entry.clone();
+            let join_btn = join_btn.clone();
+            let chat_title = chat_title.clone();
+            let del_ch_btn = del_ch_btn.clone();
+            let search_entry = search_entry.clone();
+            let search_btn = search_btn.clone();
+            let del_ch_keep_btn = del_ch_keep_btn.clone();
+            let del_ch_purge_btn = del_ch_purge_btn.clone();
+            let del_ch_cancel_btn = del_ch_cancel_btn.clone();
+            let cancel_edit_btn = cancel_edit_btn.clone();
+            let composer_view = composer_view.clone();
+            let send_btn = send_btn.clone();
+            let files_title = files_title.clone();
+            let upload_entry = upload_entry.clone();
+            let upload_btn = upload_btn.clone();
+            let voice_title = voice_title.clone();
+            let voice_state_lbl = voice_state_lbl.clone();
+            let panel_voice_btn = panel_voice_btn.clone();
+            let panel_mute_btn = panel_mute_btn.clone();
+            let screen_title = screen_title.clone();
+            let br_lbl = br_lbl.clone();
+            let fps_lbl = fps_lbl.clone();
+            let panel_share_btn = panel_share_btn.clone();
+            let panel_watch_btn = panel_watch_btn.clone();
+            let panel_pli_btn = panel_pli_btn.clone();
+            let net_title = net_title.clone();
+            let ref_ad_btn = ref_ad_btn.clone();
+            let auto_bind_btn = auto_bind_btn.clone();
+            let net_dial_btn = net_dial_btn.clone();
+            let settings_title = settings_title.clone();
+            let lang_lbl = lang_lbl.clone();
+            let lang_auto_btn = lang_auto_btn.clone();
+            let lang_en_btn = lang_en_btn.clone();
+            let lang_zh_btn = lang_zh_btn.clone();
+            let notif_note_lbl = notif_note_lbl.clone();
+            let shortcuts_note_lbl = shortcuts_note_lbl.clone();
+            let voice_join_btn = voice_join_btn.clone();
+            let voice_mute_btn = voice_mute_btn.clone();
+            let screen_share_btn = screen_share_btn.clone();
+            let watch_btn = watch_btn.clone();
+            let files_page = files_page.clone();
+            let media_page = media_page.clone();
+            let net_page = net_page.clone();
+            let settings_page = settings_page.clone();
+            let upd_sticky = update_sticky_date.clone();
+
+            Rc::new(move || {
+                let pref = ui_st.borrow().language;
+                let s = Strings::for_pref(pref);
+                reconnect_btn.set_label(s.reconnect);
+                refresh_btn.set_label(s.refresh);
+                ch_header.set_text(s.channels);
+                new_ch_entry.set_placeholder_text(Some(s.new_channel_placeholder));
+                peer_lbl.set_text(s.peers_header);
+                dial_btn.set_label(s.dial);
+                init_btn.set_label(s.init_cluster);
+                new_inv_btn.set_label(s.new_invite);
+                invite_out.set_placeholder_text(Some(s.invite_output_placeholder));
+                join_entry.set_placeholder_text(Some(s.invite_paste_placeholder));
+                join_btn.set_label(s.join);
+                chat_title.set_text(&format!("#{} — {}", ch.borrow(), s.chat_header_suffix));
+                del_ch_btn.set_label(s.delete_channel_btn);
+                search_entry.set_placeholder_text(Some(s.search_placeholder));
+                search_btn.set_label(s.search);
+                del_ch_keep_btn.set_label(s.keep_messages_general);
+                del_ch_purge_btn.set_label(s.delete_messages);
+                del_ch_cancel_btn.set_label(s.cancel);
+                cancel_edit_btn.set_label(s.cancel_edit);
+                composer_view.set_tooltip_text(Some(s.composer_placeholder));
+                send_btn.set_label(if edit_tgt.borrow().is_some() {
+                    s.save
+                } else {
+                    s.send
+                });
+                files_title.set_text(s.files_header);
+                upload_entry.set_placeholder_text(Some(s.upload_placeholder));
+                upload_btn.set_label(s.upload);
+                voice_title.set_text(s.voice_header);
+                voice_state_lbl.set_text(&format!(
+                    "{}: {} | {}: {}",
+                    s.voice_state_prefix,
+                    if v_act.get() { s.voice_in_room } else { s.voice_off },
+                    s.mic_prefix,
+                    if v_mut.get() { s.mic_muted } else { s.mic_live }
+                ));
+                let vj = if v_act.get() {
+                    format!("● {}", s.leave_voice)
+                } else {
+                    s.join_voice.to_string()
+                };
+                let vm = if v_mut.get() {
+                    format!("🔇 {}", s.unmute)
+                } else {
+                    s.mute.to_string()
+                };
+                voice_join_btn.set_label(&vj);
+                panel_voice_btn.set_label(if v_act.get() { s.leave_voice } else { s.join_voice });
+                voice_mute_btn.set_label(&vm);
+                panel_mute_btn.set_label(if v_mut.get() { s.unmute } else { s.mute });
+                screen_title.set_text(s.screen_header);
+                br_lbl.set_text(s.bitrate_label);
+                fps_lbl.set_text(s.fps_label);
+                panel_share_btn.set_label(if s_shr.get() {
+                    s.stop_screen_share
+                } else {
+                    s.start_screen_share
+                });
+                screen_share_btn.set_label(&if s_shr.get() {
+                    format!("■ {}", s.stop_share_short)
+                } else {
+                    s.start_share_short.to_string()
+                });
+                panel_watch_btn.set_label(s.watch_viewer);
+                watch_btn.set_label(s.watch_viewer);
+                panel_pli_btn.set_label(s.request_pli);
+                net_title.set_text(s.network_header);
+                ref_ad_btn.set_label(s.refresh);
+                auto_bind_btn.set_label(s.auto_bind);
+                net_dial_btn.set_label(s.dial);
+                settings_title.set_text(s.settings_header);
+                lang_lbl.set_text(s.language_label);
+                lang_auto_btn.set_label(&if pref == LanguagePref::Auto {
+                    format!("● {}", s.lang_auto)
+                } else {
+                    s.lang_auto.to_string()
+                });
+                lang_en_btn.set_label(&if pref == LanguagePref::EnUs {
+                    format!("● {}", s.lang_en_us)
+                } else {
+                    s.lang_en_us.to_string()
+                });
+                lang_zh_btn.set_label(&if pref == LanguagePref::ZhHans {
+                    format!("● {}", s.lang_zh_hans)
+                } else {
+                    s.lang_zh_hans.to_string()
+                });
+                notif_note_lbl.set_text(s.settings_notifications_note);
+                shortcuts_note_lbl.set_text(s.settings_shortcuts_note);
+                files_page.set_title(s.tab_files);
+                media_page.set_title(s.tab_media);
+                net_page.set_title(s.tab_network);
+                settings_page.set_title(s.tab_settings);
+                upd_sticky();
+            })
+        };
+        apply_language_labels();
+
+        for (btn, pref) in [
+            (&lang_auto_btn, LanguagePref::Auto),
+            (&lang_en_btn, LanguagePref::EnUs),
+            (&lang_zh_btn, LanguagePref::ZhHans),
+        ] {
+            let ui_st = ui_state.clone();
+            let apply_fn = apply_language_labels.clone();
+            let banner = banner_lbl.clone();
+            let tx = cmd_tx.clone();
+            let ch = active_channel.clone();
+            let se = search_entry.clone();
+            btn.connect_clicked(move |_| {
+                {
+                    let mut st = ui_st.borrow_mut();
+                    st.language = pref;
+                    st.save();
+                }
+                apply_fn();
+                banner.set_text(Strings::for_pref(pref).settings_saved);
+                let _ = tx.send(DaemonCmd::Refresh {
+                    channel_id: ch.borrow().clone(),
+                    search_query: se.text().to_string(),
+                    refresh_adapters: false,
+                });
+            });
+        }
+
+        // Composer submit (Enter sends; Shift+Enter inserts newline)
+        let submit_composer = {
+            let tx = cmd_tx.clone();
+            let ch = active_channel.clone();
+            let edit_tgt = editing_target.clone();
+            let eb = edit_bar.clone();
+            let sb = send_btn.clone();
+            let cv = composer_view.clone();
+            let ui_st = ui_state.clone();
+            Rc::new(move || {
+                let buf = cv.buffer();
+                let (start, end) = buf.bounds();
+                let txt = buf.text(&start, &end, false).trim().to_string();
+                if txt.is_empty() {
+                    return;
+                }
+                let s = Strings::for_pref(ui_st.borrow().language);
+                if let Some((eid, _)) = edit_tgt.borrow_mut().take() {
+                    eb.set_visible(false);
+                    sb.set_label(s.send);
+                    let _ = tx.send(DaemonCmd::EditMessage {
+                        event_id: eid,
+                        new_body: txt,
+                    });
+                } else {
+                    let _ = tx.send(DaemonCmd::SendMessage {
+                        channel_id: ch.borrow().clone(),
+                        body: txt,
+                    });
+                }
+                buf.set_text("");
+            })
+        };
+        {
+            let s1 = submit_composer.clone();
+            send_btn.connect_clicked(move |_| s1());
+        }
+        {
+            let key_ctrl = gtk4::EventControllerKey::new();
+            let s2 = submit_composer.clone();
+            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+                if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+                    && !mods.contains(gdk::ModifierType::SHIFT_MASK)
+                    && !mods.contains(gdk::ModifierType::CONTROL_MASK)
+                {
+                    s2();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            composer_view.add_controller(key_ctrl);
+        }
+
+        // Remaining button signals
         {
             let tx = cmd_tx.clone();
             reconnect_btn.connect_clicked(move |_| {
@@ -527,12 +1036,18 @@ mod wayland_app {
             let ch = active_channel.clone();
             let entry = new_ch_entry.clone();
             let title = chat_title.clone();
+            let ui_st = ui_state.clone();
+            let save_fn = save_scroll_now.clone();
+            let needs_scroll = chat_needs_initial_scroll.clone();
             let create_fn = Rc::new(move || {
                 let raw = entry.text().trim().trim_start_matches('#').to_string();
                 if !raw.is_empty() {
+                    save_fn();
                     let id = raw.to_ascii_lowercase().replace(' ', "-");
                     *ch.borrow_mut() = id.clone();
-                    title.set_text(&format!("#{id} — Local-First OpLog Chat"));
+                    needs_scroll.set(true);
+                    let s = Strings::for_pref(ui_st.borrow().language);
+                    title.set_text(&format!("#{id} — {}", s.chat_header_suffix));
                     entry.set_text("");
                     let _ = tx.send(DaemonCmd::CreateChannel { channel_id: id });
                 }
@@ -542,46 +1057,16 @@ mod wayland_app {
             new_ch_entry.connect_activate(move |_| create_fn());
         }
         {
-            let tx = cmd_tx.clone();
-            let ch = active_channel.clone();
             let edit_tgt = editing_target.clone();
             let eb = edit_bar.clone();
             let sb = send_btn.clone();
-            let ce = composer_entry.clone();
-            let submit_fn = Rc::new(move || {
-                let txt = ce.text().trim().to_string();
-                if txt.is_empty() {
-                    return;
-                }
-                if let Some((eid, _)) = edit_tgt.borrow_mut().take() {
-                    eb.set_visible(false);
-                    sb.set_label("Send");
-                    let _ = tx.send(DaemonCmd::EditMessage {
-                        event_id: eid,
-                        new_body: txt,
-                    });
-                } else {
-                    let _ = tx.send(DaemonCmd::SendMessage {
-                        channel_id: ch.borrow().clone(),
-                        body: txt,
-                    });
-                }
-                ce.set_text("");
-            });
-            let s1 = submit_fn.clone();
-            send_btn.connect_clicked(move |_| s1());
-            composer_entry.connect_activate(move |_| submit_fn());
-        }
-        {
-            let edit_tgt = editing_target.clone();
-            let eb = edit_bar.clone();
-            let sb = send_btn.clone();
-            let ce = composer_entry.clone();
+            let cv = composer_view.clone();
+            let ui_st = ui_state.clone();
             cancel_edit_btn.connect_clicked(move |_| {
                 *edit_tgt.borrow_mut() = None;
                 eb.set_visible(false);
-                sb.set_label("Send");
-                ce.set_text("");
+                sb.set_label(Strings::for_pref(ui_st.borrow().language).send);
+                cv.buffer().set_text("");
             });
         }
         {
@@ -652,7 +1137,6 @@ mod wayland_app {
             upload_entry.connect_activate(move |_| up_fn());
         }
 
-        // Bitrate & FPS selector buttons
         let update_br_labels = {
             let b10 = br_10.clone();
             let b25 = br_25.clone();
@@ -686,24 +1170,21 @@ mod wayland_app {
             btn.connect_clicked(move |_| f(val));
         }
 
-        // Voice & Screen Share buttons (both bottom bar & Media panel)
         for btn in [&voice_join_btn, &panel_voice_btn] {
             let tx = cmd_tx.clone();
-            let ch = active_channel.clone();
             btn.connect_clicked(move |_| {
                 let _ = tx.send(DaemonCmd::VoiceAction {
                     action: "toggle_join".into(),
-                    room_id: ch.borrow().clone(),
+                    room_id: "general".into(),
                 });
             });
         }
         for btn in [&voice_mute_btn, &panel_mute_btn] {
             let tx = cmd_tx.clone();
-            let ch = active_channel.clone();
             btn.connect_clicked(move |_| {
                 let _ = tx.send(DaemonCmd::VoiceAction {
                     action: "toggle_mute".into(),
-                    room_id: ch.borrow().clone(),
+                    room_id: "general".into(),
                 });
             });
         }
@@ -743,20 +1224,16 @@ mod wayland_app {
                 });
             });
         }
-
-        // Poll daemon updates on GTK main loop
-        let rx_cell = Rc::new(RefCell::new(upd_rx));
-        let cmd_for_ui = cmd_tx.clone();
-        let ch_for_ui = active_channel.clone();
-        let search_for_ui = search_entry.clone();
         {
             let ch = active_channel.clone();
             let bar = del_ch_bar.clone();
             let lbl = del_ch_lbl.clone();
+            let ui_st = ui_state.clone();
             del_ch_btn.connect_clicked(move |_| {
                 let c = ch.borrow().clone();
                 if c != "general" {
-                    lbl.set_text(&format!("Delete #{c}?"));
+                    let s = Strings::for_pref(ui_st.borrow().language);
+                    lbl.set_text(&format!("{} #{c}?", s.delete_channel_prompt_prefix));
                     bar.set_visible(true);
                 }
             });
@@ -767,65 +1244,55 @@ mod wayland_app {
                 bar.set_visible(false);
             });
         }
-        {
+        for (btn, keep) in [(&del_ch_keep_btn, true), (&del_ch_purge_btn, false)] {
             let tx = cmd_tx.clone();
             let ch = active_channel.clone();
             let bar = del_ch_bar.clone();
-            let btn = del_ch_btn.clone();
+            let dbtn = del_ch_btn.clone();
             let ct = chat_title.clone();
-            del_ch_keep_btn.connect_clicked(move |_| {
+            let ui_st = ui_state.clone();
+            let needs_scroll = chat_needs_initial_scroll.clone();
+            btn.connect_clicked(move |_| {
                 let c = ch.borrow().clone();
                 bar.set_visible(false);
                 if c != "general" {
                     *ch.borrow_mut() = "general".into();
-                    ct.set_text("#general — Local-First OpLog Chat");
-                    btn.set_visible(false);
+                    needs_scroll.set(true);
+                    let s = Strings::for_pref(ui_st.borrow().language);
+                    ct.set_text(&format!("#general — {}", s.chat_header_suffix));
+                    dbtn.set_visible(false);
                     let _ = tx.send(DaemonCmd::DeleteChannel {
                         channel_id: c,
-                        move_messages_to_general: true,
-                    });
-                }
-            });
-        }
-        {
-            let tx = cmd_tx.clone();
-            let ch = active_channel.clone();
-            let bar = del_ch_bar.clone();
-            let btn = del_ch_btn.clone();
-            let ct = chat_title.clone();
-            del_ch_purge_btn.connect_clicked(move |_| {
-                let c = ch.borrow().clone();
-                bar.set_visible(false);
-                if c != "general" {
-                    *ch.borrow_mut() = "general".into();
-                    ct.set_text("#general — Local-First OpLog Chat");
-                    btn.set_visible(false);
-                    let _ = tx.send(DaemonCmd::DeleteChannel {
-                        channel_id: c,
-                        move_messages_to_general: false,
+                        move_messages_to_general: keep,
                     });
                 }
             });
         }
 
+        // ZERO-IDLE EVENT-DRIVEN DAEMON RECEIVER ON GLIB MAIN CONTEXT (0 wakeups/sec when idle!)
+        let app_clone = app.clone();
+        let cmd_for_ui = cmd_tx.clone();
+        let ch_for_ui = active_channel.clone();
+        let search_for_ui = search_entry.clone();
         let edit_tgt_ui = editing_target.clone();
         let edit_bar_ui = edit_bar.clone();
         let edit_lbl_ui = edit_label.clone();
         let send_btn_ui = send_btn.clone();
-        let comp_ui = composer_entry.clone();
+        let comp_ui = composer_view.clone();
         let chat_title_ui = chat_title.clone();
         let del_ch_btn_ui = del_ch_btn.clone();
         let del_ch_bar_ui = del_ch_bar.clone();
+        let banner_ui = banner_lbl.clone();
 
-        glib::timeout_add_local(Duration::from_millis(50), move || {
-            let rx = rx_cell.borrow();
-            while let Ok(upd) = rx.try_recv() {
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(upd) = upd_rx.recv().await {
+                let s = Strings::for_pref(ui_state.borrow().language);
                 match upd {
                     DaemonUpdate::Connected(ver) => {
-                        conn_label.set_text(&format!("Connected (v{ver})"));
+                        conn_label.set_text(&format!("{} (v{ver})", s.connected));
                     }
                     DaemonUpdate::Disconnected(reason) => {
-                        conn_label.set_text(&format!("Offline: {reason}"));
+                        conn_label.set_text(&format!("{}: {reason}", s.offline));
                     }
                     DaemonUpdate::Snapshot {
                         node_summary,
@@ -853,9 +1320,17 @@ mod wayland_app {
                             let ct = chat_title_ui.clone();
                             let dbtn = del_ch_btn_ui.clone();
                             let dbar = del_ch_bar_ui.clone();
+                            let ui_st = ui_state.clone();
+                            let save_fn = save_scroll_now.clone();
+                            let needs_scroll = chat_needs_initial_scroll.clone();
+                            let unread_c = unread_below.clone();
                             b.connect_clicked(move |_| {
+                                save_fn();
                                 *ch_ref.borrow_mut() = cid.clone();
-                                ct.set_text(&format!("#{cid} — Local-First OpLog Chat"));
+                                needs_scroll.set(true);
+                                unread_c.set(0);
+                                let s = Strings::for_pref(ui_st.borrow().language);
+                                ct.set_text(&format!("#{cid} — {}", s.chat_header_suffix));
                                 dbtn.set_visible(cid != "general");
                                 dbar.set_visible(false);
                                 let _ = tx.send(DaemonCmd::Refresh {
@@ -876,11 +1351,15 @@ mod wayland_app {
                                 "○"
                             };
                             let role = if p.role == NodeRole::Light as i32 {
-                                "LIGHT"
+                                s.role_light
                             } else {
-                                "FULL"
+                                s.role_full
                             };
-                            let self_tag = if p.is_self { " (self)" } else { "" };
+                            let self_tag = if p.is_self {
+                                format!(" {}", s.self_suffix)
+                            } else {
+                                String::new()
+                            };
                             let txt = format!(
                                 "{dot} {}{self_tag} [{role}]\n  {}ms | MTU {} | {}",
                                 p.display_name,
@@ -895,17 +1374,45 @@ mod wayland_app {
                         }
 
                         clear_listbox(&msg_list);
-                        for m in messages {
+                        msg_timestamps.borrow_mut().clear();
+                        for m in &messages {
+                            msg_timestamps.borrow_mut().push(m.hlc_physical_ms);
                             append_msg_row(
                                 &msg_list,
-                                &m,
+                                m,
+                                s,
                                 &cmd_for_ui,
                                 &edit_tgt_ui,
                                 &edit_bar_ui,
                                 &edit_lbl_ui,
                                 &send_btn_ui,
                                 &comp_ui,
+                                &banner_ui,
                             );
+                        }
+
+                        if chat_needs_initial_scroll.get() {
+                            chat_needs_initial_scroll.set(false);
+                            let saved = ui_state.borrow().get_scroll(&cur_ch).cloned();
+                            let adj = msg_scroll.vadjustment();
+                            let upd_s = update_sticky_date.clone();
+                            glib::idle_add_local_once(move || {
+                                let max_v = (adj.upper() - adj.page_size()).max(0.0);
+                                if let Some(sc) = saved
+                                    && !sc.at_bottom
+                                {
+                                    adj.set_value((sc.fraction as f64) * max_v);
+                                } else {
+                                    adj.set_value(max_v);
+                                }
+                                upd_s();
+                            });
+                        } else if chat_at_bottom.get() {
+                            let adj = msg_scroll.vadjustment();
+                            glib::idle_add_local_once(move || {
+                                let max_v = (adj.upper() - adj.page_size()).max(0.0);
+                                adj.set_value(max_v);
+                            });
                         }
 
                         clear_listbox(&file_list);
@@ -914,7 +1421,7 @@ mod wayland_app {
                             let hex = encode_hex(&f.file_id);
                             let short = &hex[..hex.len().min(8)];
                             let info = format!(
-                                "{}\n{} | {} | {}/{} chunks | RF={}",
+                                "{}\n{} | {} | {}/{} | RF={}",
                                 f.filename,
                                 short,
                                 format_bytes(f.total_bytes),
@@ -926,7 +1433,7 @@ mod wayland_app {
                             lbl.set_halign(gtk4::Align::Start);
                             lbl.set_hexpand(true);
                             lbl.set_wrap(true);
-                            let fetch_btn = gtk4::Button::with_label("Fetch");
+                            let fetch_btn = gtk4::Button::with_label(s.fetch);
                             let fid = f.file_id.clone();
                             let fname = f.filename.clone();
                             let tx = cmd_for_ui.clone();
@@ -948,7 +1455,7 @@ mod wayland_app {
                             let kind = match kind_enum {
                                 ipc::AdapterKind::WireguardTun => "WireGuardTun",
                                 ipc::AdapterKind::PhysicalLan => "PhysicalLan",
-                                ipc::AdapterKind::ProxyTun => "ProxyTun (EXCLUDED)",
+                                ipc::AdapterKind::ProxyTun => s.adapter_proxy_excluded,
                                 ipc::AdapterKind::VirtualBridge => "VirtualBridge",
                                 ipc::AdapterKind::Loopback => "Loopback",
                                 _ => "Other",
@@ -960,7 +1467,7 @@ mod wayland_app {
                                 a.ipv4_address,
                                 a.prefix_len,
                                 a.mtu,
-                                if a.is_up { "UP" } else { "DOWN" }
+                                if a.is_up { s.adapter_up } else { s.adapter_down }
                             );
                             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                             let lbl = gtk4::Label::new(Some(&txt));
@@ -968,8 +1475,11 @@ mod wayland_app {
                             lbl.set_hexpand(true);
                             lbl.set_wrap(true);
                             row.append(&lbl);
-                            if a.is_up && !a.is_selected_bind && kind_enum != ipc::AdapterKind::ProxyTun {
-                                let bind_btn = gtk4::Button::with_label("Bind");
+                            if a.is_up
+                                && !a.is_selected_bind
+                                && kind_enum != ipc::AdapterKind::ProxyTun
+                            {
+                                let bind_btn = gtk4::Button::with_label(s.bind);
                                 bind_btn.set_valign(gtk4::Align::Center);
                                 let ip = a.ipv4_address.clone();
                                 let tx = cmd_for_ui.clone();
@@ -982,32 +1492,49 @@ mod wayland_app {
                         }
                     }
                     DaemonUpdate::ChatReceived(m) => {
+                        // Native OS Notification ONLY (via gio::Notification -> Wayland/D-Bus Portal)
+                        if !m.is_self && !m.is_deleted && !m.is_edited {
+                            let notif = gio::Notification::new(&format!(
+                                "{} · #{}",
+                                m.sender_name, m.channel_id
+                            ));
+                            let preview = m.body_text.replace('\n', " ");
+                            notif.set_body(Some(&preview));
+                            let id = format!("wl-msg-{}", encode_hex(&m.event_id));
+                            app_clone.send_notification(Some(&id), &notif);
+                        }
                         if m.channel_id == *ch_for_ui.borrow() {
+                            let was_at_bottom = chat_at_bottom.get();
+                            msg_timestamps.borrow_mut().push(m.hlc_physical_ms);
                             append_msg_row(
                                 &msg_list,
                                 &m,
+                                s,
                                 &cmd_for_ui,
                                 &edit_tgt_ui,
                                 &edit_bar_ui,
                                 &edit_lbl_ui,
                                 &send_btn_ui,
                                 &comp_ui,
+                                &banner_ui,
                             );
+                            if was_at_bottom || m.is_self {
+                                let adj = msg_scroll.vadjustment();
+                                glib::idle_add_local_once(move || {
+                                    let max_v = (adj.upper() - adj.page_size()).max(0.0);
+                                    adj.set_value(max_v);
+                                });
+                            } else {
+                                unread_below.set(unread_below.get().saturating_add(1));
+                                update_jump_fab();
+                            }
                         }
                     }
                     DaemonUpdate::ChunkProgress(p) => chunk_prog_lbl.set_text(&p),
                     DaemonUpdate::VoiceState { active, muted } => {
-                        voice_state_lbl.set_text(&format!(
-                            "State: {} | Mic: {}",
-                            if active { "IN ROOM" } else { "OFF" },
-                            if muted { "MUTED" } else { "LIVE" }
-                        ));
-                        let jlbl = if active { "● Leave Voice" } else { "Join Voice" };
-                        let mlbl = if muted { "🔇 Unmute" } else { "Mute" };
-                        voice_join_btn.set_label(jlbl);
-                        panel_voice_btn.set_label(jlbl);
-                        voice_mute_btn.set_label(mlbl);
-                        panel_mute_btn.set_label(mlbl);
+                        voice_active_cell.set(active);
+                        voice_muted_cell.set(muted);
+                        apply_language_labels();
                     }
                     DaemonUpdate::ScreenState {
                         sharing,
@@ -1016,29 +1543,27 @@ mod wayland_app {
                         mtu,
                         zero_copy,
                     } => {
+                        screen_sharing_cell.set(sharing);
+                        let mode = if sharing {
+                            s.screen_sharing
+                        } else if watching {
+                            s.screen_watching
+                        } else {
+                            s.screen_idle
+                        };
                         screen_state_lbl.set_text(&format!(
-                            "{} | {} | MTU {} | ZC:{}",
-                            if sharing {
-                                "SHARING"
-                            } else if watching {
-                                "WATCHING"
-                            } else {
-                                "IDLE"
-                            },
-                            codec,
-                            mtu,
+                            "{mode} | {codec} | MTU {mtu} | ZC:{}",
                             if zero_copy { "ON" } else { "OFF" }
                         ));
-                        let slbl = if sharing { "■ Stop Share" } else { "Start Share" };
-                        screen_share_btn.set_label(slbl);
-                        panel_share_btn.set_label(slbl);
+                        apply_language_labels();
                     }
-                    DaemonUpdate::Telemetry(t) => telemetry_lbl.set_text(&t),
-                    DaemonUpdate::Banner(b) => banner_lbl.set_text(&b),
+                    DaemonUpdate::Telemetry(t) => {
+                        telemetry_lbl.set_text(t.as_deref().unwrap_or(s.telemetry_idle));
+                    }
+                    DaemonUpdate::Banner(b) => banner_ui.set_text(&b),
                     DaemonUpdate::InviteGenerated(inv) => invite_out.set_text(&inv),
                 }
             }
-            glib::ControlFlow::Continue
         });
 
         window.present();
@@ -1048,35 +1573,87 @@ mod wayland_app {
     fn append_msg_row(
         msg_list: &gtk4::ListBox,
         m: &ipc::ChatMessage,
+        s: &'static Strings,
         cmd_tx: &tokio_mpsc::UnboundedSender<DaemonCmd>,
         edit_tgt: &EditTarget,
         edit_bar: &gtk4::Box,
         edit_lbl: &gtk4::Label,
         send_btn: &gtk4::Button,
-        comp: &gtk4::Entry,
+        comp: &gtk4::TextView,
+        banner_lbl: &gtk4::Label,
     ) {
-        let box_row = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let box_row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        box_row.set_margin_top(4);
+        box_row.set_margin_bottom(4);
+        box_row.set_margin_start(6);
+        box_row.set_margin_end(6);
+
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let sender_lbl = gtk4::Label::new(None);
+        sender_lbl.set_markup(&format!(
+            "<b><span foreground=\"#60a5fa\">{}</span></b>",
+            glib::markup_escape_text(&m.sender_name)
+        ));
+        sender_lbl.set_halign(gtk4::Align::Start);
+        top.append(&sender_lbl);
+
+        // Short timestamp button clicking toggles full timestamp (`YYYY-MM-DD HH:mm:ss`)
+        let short_ts = format_short_time(m.hlc_physical_ms);
+        let full_ts = format_full_time(m.hlc_physical_ms);
+        let ts_btn = gtk4::Button::with_label(&short_ts);
+        ts_btn.add_css_class("flat");
+        ts_btn.add_css_class("wl-ts-btn");
+        let expanded = Rc::new(Cell::new(false));
+        {
+            let exp = expanded.clone();
+            let s_ts = short_ts.clone();
+            let f_ts = full_ts.clone();
+            ts_btn.connect_clicked(move |btn| {
+                let next = !exp.get();
+                exp.set(next);
+                btn.set_label(if next { &f_ts } else { &s_ts });
+            });
+        }
+        top.append(&ts_btn);
+
         let tag = if m.is_deleted {
-            " [tombstone]"
+            s.tag_deleted
         } else if m.is_edited {
-            " (edited)"
+            s.tag_edited
         } else {
             ""
         };
-        let ts = if m.display_time.is_empty() {
-            String::new()
-        } else {
-            format!("  [{}]", m.display_time)
-        };
-        let hdr = gtk4::Label::new(Some(&format!("{}{ts}{tag}", m.sender_name)));
-        hdr.set_halign(gtk4::Align::Start);
-        hdr.set_hexpand(true);
-        top.append(&hdr);
+        if !tag.is_empty() {
+            let tag_lbl = gtk4::Label::new(None);
+            tag_lbl.set_markup(&format!(
+                "<span foreground=\"#fbbf24\" size=\"small\">{}</span>",
+                glib::markup_escape_text(tag)
+            ));
+            top.append(&tag_lbl);
+        }
+
+        let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        top.append(&spacer);
+
+        let copy_msg_btn = gtk4::Button::with_label(s.menu_copy);
+        copy_msg_btn.add_css_class("flat");
+        if !m.is_deleted {
+            let body_copy = m.body_text.clone();
+            let b_lbl = banner_lbl.clone();
+            let copied_txt = s.text_copied;
+            copy_msg_btn.connect_clicked(move |_| {
+                if let Some(d) = gdk::Display::default() {
+                    d.clipboard().set_text(&body_copy);
+                    b_lbl.set_text(copied_txt);
+                }
+            });
+            top.append(&copy_msg_btn);
+        }
 
         if m.is_self && !m.is_deleted {
-            let edit_btn = gtk4::Button::with_label("Edit");
-            let del_btn = gtk4::Button::with_label("Del");
+            let edit_btn = gtk4::Button::with_label(s.edit);
+            let del_btn = gtk4::Button::with_label(s.delete);
             let eid = m.event_id.clone();
             let short: String = encode_hex(&m.event_id).chars().take(12).collect();
             let body_clone = m.body_text.clone();
@@ -1084,13 +1661,15 @@ mod wayland_app {
             let eb = edit_bar.clone();
             let el = edit_lbl.clone();
             let sb = send_btn.clone();
-            let ce = comp.clone();
+            let cv = comp.clone();
+            let editing_prefix = s.editing_prefix;
+            let save_lbl = s.save;
             edit_btn.connect_clicked(move |_| {
                 *et.borrow_mut() = Some((eid.clone(), short.clone()));
-                el.set_text(&format!("Editing message {short}"));
+                el.set_text(&format!("{editing_prefix} {short}"));
                 eb.set_visible(true);
-                sb.set_label("Save");
-                ce.set_text(&body_clone);
+                sb.set_label(save_lbl);
+                cv.buffer().set_text(&body_clone);
             });
             let tx = cmd_tx.clone();
             let del_id = m.event_id.clone();
@@ -1102,19 +1681,87 @@ mod wayland_app {
             top.append(&edit_btn);
             top.append(&del_btn);
         }
-
-        let body = if m.is_deleted {
-            "<deleted>".to_string()
-        } else {
-            m.body_text.clone()
-        };
-        let body_lbl = gtk4::Label::new(Some(&body));
-        body_lbl.set_halign(gtk4::Align::Start);
-        body_lbl.set_wrap(true);
-        body_lbl.set_selectable(true);
-
         box_row.append(&top);
-        box_row.append(&body_lbl);
+
+        // Render multiline + Markdown blocks (100% selectable + native GTK4 right-click menus!)
+        if m.is_deleted {
+            let del_lbl = gtk4::Label::new(Some(s.msg_deleted));
+            del_lbl.set_halign(gtk4::Align::Start);
+            box_row.append(&del_lbl);
+        } else {
+            for blk in parse_markdown(&m.body_text) {
+                match blk {
+                    MdBlock::CodeBlock { lang, code } => {
+                        let code_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                        code_box.add_css_class("wl-code-box");
+                        let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                        let lang_lbl = gtk4::Label::new(Some(if lang.is_empty() {
+                            "code"
+                        } else {
+                            &lang
+                        }));
+                        lang_lbl.set_halign(gtk4::Align::Start);
+                        lang_lbl.set_hexpand(true);
+                        let copy_btn = gtk4::Button::with_label(s.menu_copy_code);
+                        let code_c = code.clone();
+                        let b_lbl = banner_lbl.clone();
+                        let copied_msg = s.code_copied;
+                        copy_btn.connect_clicked(move |_| {
+                            if let Some(d) = gdk::Display::default() {
+                                d.clipboard().set_text(&code_c);
+                                b_lbl.set_text(copied_msg);
+                            }
+                        });
+                        hdr.append(&lang_lbl);
+                        hdr.append(&copy_btn);
+                        code_box.append(&hdr);
+
+                        let tv = gtk4::TextView::new();
+                        tv.set_editable(false);
+                        tv.set_cursor_visible(false);
+                        tv.set_monospace(true);
+                        tv.set_wrap_mode(gtk4::WrapMode::WordChar);
+                        tv.add_css_class("wl-code-view");
+                        tv.buffer().set_text(&code);
+                        code_box.append(&tv);
+                        box_row.append(&code_box);
+                    }
+                    MdBlock::Quote(spans) => {
+                        let qbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                        qbox.add_css_class("wl-quote-box");
+                        let lbl = gtk4::Label::new(None);
+                        lbl.set_markup(&spans_to_pango(&spans));
+                        lbl.set_halign(gtk4::Align::Start);
+                        lbl.set_wrap(true);
+                        lbl.set_selectable(true);
+                        qbox.append(&lbl);
+                        box_row.append(&qbox);
+                    }
+                    MdBlock::ListItem { bullet, spans } => {
+                        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                        let bl = gtk4::Label::new(Some(&bullet));
+                        bl.set_valign(gtk4::Align::Start);
+                        let lbl = gtk4::Label::new(None);
+                        lbl.set_markup(&spans_to_pango(&spans));
+                        lbl.set_halign(gtk4::Align::Start);
+                        lbl.set_wrap(true);
+                        lbl.set_selectable(true);
+                        row.append(&bl);
+                        row.append(&lbl);
+                        box_row.append(&row);
+                    }
+                    MdBlock::Paragraph(spans) => {
+                        let lbl = gtk4::Label::new(None);
+                        lbl.set_markup(&spans_to_pango(&spans));
+                        lbl.set_halign(gtk4::Align::Start);
+                        lbl.set_wrap(true);
+                        lbl.set_selectable(true);
+                        box_row.append(&lbl);
+                    }
+                }
+            }
+        }
+
         msg_list.append(&box_row);
     }
 
@@ -1127,7 +1774,7 @@ mod wayland_app {
     async fn ipc_worker_loop(
         socket_path: PathBuf,
         mut cmd_rx: tokio_mpsc::UnboundedReceiver<DaemonCmd>,
-        upd_tx: std_mpsc::Sender<DaemonUpdate>,
+        upd_tx: tokio_mpsc::UnboundedSender<DaemonUpdate>,
     ) {
         let mut current_channel = "general".to_string();
         loop {
@@ -1176,7 +1823,7 @@ mod wayland_app {
                                     })),
                                 }).await {
                                     if r.ok {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Channel #{channel_id} ready")));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("#{channel_id}")));
                                     } else if let Some(err) = r.error {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
                                     }
@@ -1194,12 +1841,9 @@ mod wayland_app {
                                     })),
                                 }).await {
                                     if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
-                                        let note = if move_messages_to_general {
-                                            format!("Deleted #{channel_id} ({} msgs moved -> #general)", dc.affected_messages)
-                                        } else {
-                                            format!("Deleted #{channel_id} ({} msgs purged)", dc.affected_messages)
-                                        };
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(note));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!(
+                                            "-#{channel_id} ({})", dc.affected_messages
+                                        )));
                                     } else if let Some(err) = r.error {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
                                     }
@@ -1217,7 +1861,7 @@ mod wayland_app {
                                     })),
                                 }).await && !r.ok {
                                     let msg = r.error.map(|e| e.message).unwrap_or_default();
-                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Send failed: {msg}")));
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(msg));
                                 }
                             }
                             DaemonCmd::EditMessage { event_id, new_body } => {
@@ -1229,7 +1873,7 @@ mod wayland_app {
                                 }).await {
                                     if !r.ok {
                                         let msg = r.error.map(|e| e.message).unwrap_or_default();
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Edit failed: {msg}")));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(msg));
                                     } else if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                         let _ = upd_tx.send(snap);
                                     }
@@ -1243,7 +1887,7 @@ mod wayland_app {
                                 }).await {
                                     if !r.ok {
                                         let msg = r.error.map(|e| e.message).unwrap_or_default();
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Delete failed: {msg}")));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(msg));
                                     } else if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                         let _ = upd_tx.send(snap);
                                     }
@@ -1257,10 +1901,11 @@ mod wayland_app {
                                         mime_type: String::new(),
                                     })),
                                 }).await {
-                                    if r.ok {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner("Uploaded to ChunkStore".into()));
+                                    if r.ok && let Some(response::Payload::PutFile(pf)) = r.payload {
+                                        let fname = pf.manifest.map(|m| m.filename).unwrap_or_else(|| "file".into());
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("+ {fname}")));
                                     } else if let Some(err) = r.error {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Upload failed: {}", err.message)));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
                                         let _ = upd_tx.send(snap);
@@ -1280,9 +1925,9 @@ mod wayland_app {
                                 }).await {
                                     if r.ok && let Some(response::Payload::FetchFile(ff)) = r.payload {
                                         let out = if ff.exported_path.is_empty() { export_path } else { ff.exported_path };
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Fetched {} chunks -> {out}", ff.chunks_fetched)));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("{} -> {out}", ff.chunks_fetched)));
                                     } else if let Some(err) = r.error {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Fetch failed: {}", err.message)));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                         let _ = upd_tx.send(snap);
@@ -1300,7 +1945,7 @@ mod wayland_app {
                                 }).await {
                                     if r.ok && let Some(response::Payload::InitCluster(ic)) = r.payload {
                                         let _ = upd_tx.send(DaemonUpdate::InviteGenerated(ic.invite_code));
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Cluster initialized: {}", ic.cluster_id_hex)));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(ic.cluster_id_hex));
                                         if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                             let _ = upd_tx.send(snap);
                                         }
@@ -1318,7 +1963,6 @@ mod wayland_app {
                                 }).await {
                                     if r.ok && let Some(response::Payload::CreateInvite(ci)) = r.payload {
                                         let _ = upd_tx.send(DaemonUpdate::InviteGenerated(ci.invite_code));
-                                        let _ = upd_tx.send(DaemonUpdate::Banner("Generated new wl1: invite".into()));
                                     } else if let Some(err) = r.error {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
                                     }
@@ -1335,7 +1979,7 @@ mod wayland_app {
                                     })),
                                 }).await {
                                     if r.ok && let Some(response::Payload::JoinCluster(jc)) = r.payload {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Joined {}", jc.cluster_id_hex)));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(jc.cluster_id_hex));
                                         if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                             let _ = upd_tx.send(snap);
                                         }
@@ -1348,7 +1992,7 @@ mod wayland_app {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::ReconnectPeers(ReconnectPeersRequest {})),
                                 }).await && r.ok && let Some(response::Payload::ReconnectPeers(rp)) = r.payload {
-                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Dialed {} peers", rp.triggered_peers)));
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("Dial: {}", rp.triggered_peers)));
                                 }
                             }
                             DaemonCmd::SelectBindAdapter(target) => {
@@ -1359,14 +2003,14 @@ mod wayland_app {
                                 }).await {
                                     if r.ok && let Some(response::Payload::SelectBindAdapter(sb)) = r.payload {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(format!(
-                                            "Bound {} (MTU {})",
+                                            "{} (MTU {})",
                                             sb.bound_listen_addr, sb.effective_mtu
                                         )));
                                         if let Some(snap) = fetch_snapshot(&client, &current_channel, "", true).await {
                                             let _ = upd_tx.send(snap);
                                         }
                                     } else if let Some(err) = r.error {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Bind failed: {}", err.message)));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
                                     }
                                 }
                             }
@@ -1379,13 +2023,8 @@ mod wayland_app {
                                 }).await {
                                     if r.ok && let Some(response::Payload::VoiceAction(v)) = r.payload {
                                         let _ = upd_tx.send(DaemonUpdate::VoiceState { active: v.active, muted: v.muted });
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!(
-                                            "Voice: {} | {}",
-                                            if v.active { "ACTIVE" } else { "OFF" },
-                                            if v.muted { "MUTED" } else { "LIVE" }
-                                        )));
                                     } else if let Some(e) = r.error {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Voice [{}]: {}", e.code, e.message)));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message)));
                                     }
                                 }
                             }
@@ -1400,24 +2039,18 @@ mod wayland_app {
                                     })),
                                 }).await {
                                     if r.ok && let Some(response::Payload::ScreenShareAction(s)) = r.payload {
-                                        let mut note = "";
-                                        if action == "watch" && try_spawn_viewer(&socket_path) {
-                                            note = " (Viewer launched)";
+                                        if action == "watch" {
+                                            let _ = try_spawn_viewer(&socket_path);
                                         }
                                         let _ = upd_tx.send(DaemonUpdate::ScreenState {
                                             sharing: s.sharing,
                                             watching: s.watching,
-                                            codec: s.codec.clone(),
+                                            codec: s.codec,
                                             mtu: s.negotiated_mtu,
                                             zero_copy: s.zero_copy_active,
                                         });
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!(
-                                            "Screen: {}{} | {}Mbps@{}fps | MTU {}",
-                                            if s.sharing { "SHARING" } else if s.watching { "WATCHING" } else { "IDLE" },
-                                            note, bitrate_mbps, fps, s.negotiated_mtu
-                                        )));
                                     } else if let Some(e) = r.error {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("Screen [{}]: {}", e.code, e.message)));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message)));
                                     }
                                 }
                             }
@@ -1430,7 +2063,7 @@ mod wayland_app {
                         }
                     } => {
                         let Some(ev) = maybe_ev else {
-                            let _ = upd_tx.send(DaemonUpdate::Disconnected("daemon closed IPC".into()));
+                            let _ = upd_tx.send(DaemonUpdate::Disconnected("IPC closed".into()));
                             break;
                         };
                         match ev.payload {
@@ -1451,22 +2084,26 @@ mod wayland_app {
                                 let fid = encode_hex(&p.file_id);
                                 let short = &fid[..fid.len().min(8)];
                                 let _ = upd_tx.send(DaemonUpdate::ChunkProgress(format!(
-                                    "Transfer {short}: {}/{} chunks ({} KB/s, {} src)",
+                                    "{short}: {}/{} ({} KB/s, {} src)",
                                     p.completed_chunks, p.total_chunks, p.bytes_per_sec / 1024, p.active_sources
                                 )));
                             }
                             Some(ipc_event::Payload::MediaTelemetry(t)) => {
-                                let _ = upd_tx.send(DaemonUpdate::Telemetry(format!(
-                                    "Voice {:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | Video {:.1} Mbps@{:.0}fps | FEC {:.1}% | ZC {}",
-                                    t.voice_level_db,
-                                    t.rtt_ms,
-                                    t.effective_mtu,
-                                    t.packet_loss_percent,
-                                    t.video_bitrate_kbps as f32 / 1000.0,
-                                    t.video_fps,
-                                    t.fec_overhead_percent,
-                                    if t.zero_copy_active { "ON" } else { "OFF" }
-                                )));
+                                if t.video_bitrate_kbps == 0 && t.video_fps == 0.0 && t.voice_level_db <= -89.5 && t.rtt_ms == 0 {
+                                    let _ = upd_tx.send(DaemonUpdate::Telemetry(None));
+                                } else {
+                                    let _ = upd_tx.send(DaemonUpdate::Telemetry(Some(format!(
+                                        "{:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | {:.1} Mbps@{:.0}fps | FEC {:.1}% | ZC {}",
+                                        t.voice_level_db,
+                                        t.rtt_ms,
+                                        t.effective_mtu,
+                                        t.packet_loss_percent,
+                                        t.video_bitrate_kbps as f32 / 1000.0,
+                                        t.video_fps,
+                                        t.fec_overhead_percent,
+                                        if t.zero_copy_active { "ON" } else { "OFF" }
+                                    ))));
+                                }
                             }
                             _ => {}
                         }
@@ -1499,7 +2136,7 @@ mod wayland_app {
             "FULL"
         };
         let node_summary = format!(
-            "{} ({}) | {} | MTU {} | Peers {}/{} | IPC Heads: {}",
+            "{} ({}) | {} | MTU {} | {}/{} | IPC: {}",
             status.display_name,
             status.fingerprint,
             role,

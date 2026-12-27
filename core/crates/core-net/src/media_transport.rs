@@ -207,15 +207,15 @@ impl MediaCipher {
         let hdr_bytes = header.encode();
         let nonce = Nonce::assume_unique_for_key(header.nonce_bytes());
 
-        let mut in_out = Vec::with_capacity(plaintext.len() + MEDIA_AEAD_TAG_LEN);
-        in_out.extend_from_slice(plaintext);
-        self.key
-            .seal_in_place_append_tag(nonce, Aad::from(&hdr_bytes), &mut in_out)
-            .map_err(|_| MediaTransportError::CryptoFailed)?;
-
-        let mut wire = Vec::with_capacity(MEDIA_HEADER_LEN + in_out.len());
+        // Single allocation & single memcpy: write header + plaintext, seal in place, append tag.
+        let mut wire = Vec::with_capacity(MEDIA_HEADER_LEN + plaintext.len() + MEDIA_AEAD_TAG_LEN);
         wire.extend_from_slice(&hdr_bytes);
-        wire.extend_from_slice(&in_out);
+        wire.extend_from_slice(plaintext);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::from(&hdr_bytes), &mut wire[MEDIA_HEADER_LEN..])
+            .map_err(|_| MediaTransportError::CryptoFailed)?;
+        wire.extend_from_slice(tag.as_ref());
         Ok(wire)
     }
 
@@ -503,12 +503,9 @@ fn pacer_worker_loop(shared: Arc<PacerShared>) {
                     continue;
                 }
 
-                // All queues empty: sleep until new packet arrives.
-                let (new_q, _) = shared
-                    .wake
-                    .wait_timeout(q, Duration::from_millis(50))
-                    .expect("pacer idle wait");
-                q = new_q;
+                // All queues empty: block indefinitely (0 wakeups/sec when idle) until a packet
+                // is enqueued, socket is rebound, or shutdown is signaled.
+                q = shared.wake.wait(q).expect("pacer idle wait");
                 last_refill = Instant::now();
             }
         };

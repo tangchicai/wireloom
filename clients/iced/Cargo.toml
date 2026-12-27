@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 wireloom-proto = { path = "../../core/crates/core-proto" }
 wireloom-daemon = { path = "../../core/crates/core-daemon", default-features = false }
+wireloom-ui-common = { path = "../common", features = ["dbus-notify"] }
 iced = { version = "0.14.0", default-features = false, features = [
     "wgpu",
     "tiny-skia",
@@ -18,6 +19,7 @@ iced = { version = "0.14.0", default-features = false, features = [
     "linux-theme-detection",
     "wayland",
     "tokio",
+    "advanced",
 ] }
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time"] }
 futures-util = "0.3"

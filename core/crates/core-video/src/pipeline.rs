@@ -278,6 +278,7 @@ pub struct AnnexBFrameSplitter {
     codec: VideoCodec,
     buf: Vec<u8>,
     current_au: Vec<u8>,
+    starts_scratch: Vec<(usize, usize)>,
     current_has_vcl: bool,
     current_is_keyframe: bool,
 }
@@ -288,26 +289,32 @@ impl AnnexBFrameSplitter {
             codec,
             buf: Vec::with_capacity(256 * 1024),
             current_au: Vec::with_capacity(256 * 1024),
+            starts_scratch: Vec::with_capacity(64),
             current_has_vcl: false,
             current_is_keyframe: false,
         }
     }
 
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<(Vec<u8>, bool)> {
-        self.buf.extend_from_slice(chunk);
         let mut completed = Vec::new();
+        self.push_bytes_with(chunk, |au, is_keyframe| completed.push((au, is_keyframe)));
+        completed
+    }
 
-        let starts = find_annexb_start_codes(&self.buf);
-        if starts.len() < 2 {
-            return completed;
+    /// Zero-intermediate-Vec Access Unit splitter invoking `on_au(bytes, is_keyframe)` directly.
+    pub fn push_bytes_with<F: FnMut(Vec<u8>, bool)>(&mut self, chunk: &[u8], mut on_au: F) {
+        self.buf.extend_from_slice(chunk);
+
+        find_annexb_start_codes_into(&self.buf, &mut self.starts_scratch);
+        if self.starts_scratch.len() < 2 {
+            return;
         }
 
         // Process all complete NAL units up to the start of the last (potentially partial) NAL unit.
-        let last_start = *starts.last().expect("len >= 2");
-        for pair in starts.windows(2) {
-            let (s_pos, sc_len) = pair[0];
-            let (e_pos, _) = pair[1];
-            let nal = &self.buf[s_pos..e_pos];
+        let last_start = *self.starts_scratch.last().expect("len >= 2");
+        for i in 0..self.starts_scratch.len() - 1 {
+            let (s_pos, sc_len) = self.starts_scratch[i];
+            let (e_pos, _) = self.starts_scratch[i + 1];
             let hdr_idx = s_pos + sc_len;
             if hdr_idx >= e_pos {
                 continue;
@@ -317,13 +324,13 @@ impl AnnexBFrameSplitter {
             // When a new frame begins (parameter set or new VCL after a VCL is already queued),
             // flush the completed Access Unit.
             if self.current_has_vcl && (is_param_set || is_vcl) && !self.current_au.is_empty() {
-                let au = std::mem::take(&mut self.current_au);
-                completed.push((au, self.current_is_keyframe));
+                let au = std::mem::replace(&mut self.current_au, Vec::with_capacity(64 * 1024));
+                on_au(au, self.current_is_keyframe);
                 self.current_has_vcl = false;
                 self.current_is_keyframe = false;
             }
 
-            self.current_au.extend_from_slice(nal);
+            self.current_au.extend_from_slice(&self.buf[s_pos..e_pos]);
             if is_vcl {
                 self.current_has_vcl = true;
             }
@@ -340,18 +347,17 @@ impl AnnexBFrameSplitter {
         if self.current_has_vcl && !self.current_au.is_empty() && self.buf.len() > last_start.1 {
             let (next_vcl, _, next_param) = classify_nal(self.codec, self.buf[last_start.1]);
             if next_param || next_vcl {
-                let au = std::mem::take(&mut self.current_au);
-                completed.push((au, self.current_is_keyframe));
+                let au = std::mem::replace(&mut self.current_au, Vec::with_capacity(64 * 1024));
+                on_au(au, self.current_is_keyframe);
                 self.current_has_vcl = false;
                 self.current_is_keyframe = false;
             }
         }
-        completed
     }
 }
 
-fn find_annexb_start_codes(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+fn find_annexb_start_codes_into(data: &[u8], out: &mut Vec<(usize, usize)>) {
+    out.clear();
     let mut i = 0usize;
     while i + 3 <= data.len() {
         if data[i] == 0 && data[i + 1] == 0 {
@@ -368,7 +374,6 @@ fn find_annexb_start_codes(data: &[u8]) -> Vec<(usize, usize)> {
         }
         i += 1;
     }
-    out
 }
 
 fn classify_nal(codec: VideoCodec, first_byte: u8) -> (bool, bool, bool) {
@@ -900,7 +905,7 @@ pub async fn try_start_wayland_portal_capture(
                     Ok(0) => break,
                     Ok(n) => {
                         let pts_us = start_instant.elapsed().as_micros() as u64;
-                        for (au_bytes, is_keyframe) in splitter.push_bytes(&io_buf[..n]) {
+                        splitter.push_bytes_with(&io_buf[..n], |au_bytes, is_keyframe| {
                             let au = EncodedAccessUnit {
                                 codec,
                                 width: enc_w,
@@ -911,7 +916,7 @@ pub async fn try_start_wayland_portal_capture(
                                 bytes: au_bytes,
                             };
                             let _ = tx.try_send(au);
-                        }
+                        });
                     }
                     Err(e) => {
                         debug!("wayland capture read ended: {e}");
@@ -1144,7 +1149,7 @@ pub async fn try_start_wayland_portal_capture(
                     Ok(0) => break,
                     Ok(n) => {
                         let pts_us = start_instant.elapsed().as_micros() as u64;
-                        for (au_bytes, is_keyframe) in splitter.push_bytes(&io_buf[..n]) {
+                        splitter.push_bytes_with(&io_buf[..n], |au_bytes, is_keyframe| {
                             let _ = tx.try_send(EncodedAccessUnit {
                                 codec,
                                 width: out_w,
@@ -1154,7 +1159,7 @@ pub async fn try_start_wayland_portal_capture(
                                 pts_us,
                                 bytes: au_bytes,
                             });
-                        }
+                        });
                     }
                     Err(_) => break,
                 }

@@ -250,12 +250,19 @@ fn open_input_stream(
         SampleFormat::F32 => {
             let ring = capture_ring.clone();
             let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            let mut mono_buf = Vec::with_capacity(2048);
+            let mut resampled_buf = Vec::with_capacity(2048);
             device.build_input_stream(
                 config,
                 move |data: &[f32], _| {
-                    let mono = downmix_f32(data, channels);
-                    let resampled = resampler.process(&mono);
-                    push_ring(&ring, &resampled);
+                    let mono: &[f32] = if channels == 1 {
+                        data
+                    } else {
+                        downmix_f32_into(data, channels, &mut mono_buf);
+                        &mono_buf
+                    };
+                    let out = resampler.process_into(mono, &mut resampled_buf);
+                    push_ring(&ring, out);
                 },
                 err_fn,
                 None,
@@ -264,12 +271,14 @@ fn open_input_stream(
         SampleFormat::F64 => {
             let ring = capture_ring.clone();
             let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            let mut mono_buf = Vec::with_capacity(2048);
+            let mut resampled_buf = Vec::with_capacity(2048);
             device.build_input_stream(
                 config,
                 move |data: &[f64], _| {
-                    let mono = downmix_f64(data, channels);
-                    let resampled = resampler.process(&mono);
-                    push_ring(&ring, &resampled);
+                    downmix_f64_into(data, channels, &mut mono_buf);
+                    let out = resampler.process_into(&mono_buf, &mut resampled_buf);
+                    push_ring(&ring, out);
                 },
                 err_fn,
                 None,
@@ -278,12 +287,14 @@ fn open_input_stream(
         SampleFormat::I32 => {
             let ring = capture_ring.clone();
             let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            let mut mono_buf = Vec::with_capacity(2048);
+            let mut resampled_buf = Vec::with_capacity(2048);
             device.build_input_stream(
                 config,
                 move |data: &[i32], _| {
-                    let mono = downmix_i32(data, channels);
-                    let resampled = resampler.process(&mono);
-                    push_ring(&ring, &resampled);
+                    downmix_i32_into(data, channels, &mut mono_buf);
+                    let out = resampler.process_into(&mono_buf, &mut resampled_buf);
+                    push_ring(&ring, out);
                 },
                 err_fn,
                 None,
@@ -292,12 +303,14 @@ fn open_input_stream(
         SampleFormat::U32 => {
             let ring = capture_ring.clone();
             let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            let mut mono_buf = Vec::with_capacity(2048);
+            let mut resampled_buf = Vec::with_capacity(2048);
             device.build_input_stream(
                 config,
                 move |data: &[u32], _| {
-                    let mono = downmix_u32(data, channels);
-                    let resampled = resampler.process(&mono);
-                    push_ring(&ring, &resampled);
+                    downmix_u32_into(data, channels, &mut mono_buf);
+                    let out = resampler.process_into(&mono_buf, &mut resampled_buf);
+                    push_ring(&ring, out);
                 },
                 err_fn,
                 None,
@@ -306,12 +319,14 @@ fn open_input_stream(
         SampleFormat::I16 => {
             let ring = capture_ring.clone();
             let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            let mut mono_buf = Vec::with_capacity(2048);
+            let mut resampled_buf = Vec::with_capacity(2048);
             device.build_input_stream(
                 config,
                 move |data: &[i16], _| {
-                    let mono = downmix_i16(data, channels);
-                    let resampled = resampler.process(&mono);
-                    push_ring(&ring, &resampled);
+                    downmix_i16_into(data, channels, &mut mono_buf);
+                    let out = resampler.process_into(&mono_buf, &mut resampled_buf);
+                    push_ring(&ring, out);
                 },
                 err_fn,
                 None,
@@ -320,12 +335,14 @@ fn open_input_stream(
         SampleFormat::U16 => {
             let ring = capture_ring.clone();
             let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            let mut mono_buf = Vec::with_capacity(2048);
+            let mut resampled_buf = Vec::with_capacity(2048);
             device.build_input_stream(
                 config,
                 move |data: &[u16], _| {
-                    let mono = downmix_u16(data, channels);
-                    let resampled = resampler.process(&mono);
-                    push_ring(&ring, &resampled);
+                    downmix_u16_into(data, channels, &mut mono_buf);
+                    let out = resampler.process_into(&mono_buf, &mut resampled_buf);
+                    push_ring(&ring, out);
                 },
                 err_fn,
                 None,
@@ -334,12 +351,14 @@ fn open_input_stream(
         SampleFormat::I8 => {
             let ring = capture_ring.clone();
             let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            let mut mono_buf = Vec::with_capacity(2048);
+            let mut resampled_buf = Vec::with_capacity(2048);
             device.build_input_stream(
                 config,
                 move |data: &[i8], _| {
-                    let mono = downmix_i8(data, channels);
-                    let resampled = resampler.process(&mono);
-                    push_ring(&ring, &resampled);
+                    downmix_i8_into(data, channels, &mut mono_buf);
+                    let out = resampler.process_into(&mono_buf, &mut resampled_buf);
+                    push_ring(&ring, out);
                 },
                 err_fn,
                 None,
@@ -348,12 +367,14 @@ fn open_input_stream(
         SampleFormat::U8 => {
             let ring = capture_ring.clone();
             let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            let mut mono_buf = Vec::with_capacity(2048);
+            let mut resampled_buf = Vec::with_capacity(2048);
             device.build_input_stream(
                 config,
                 move |data: &[u8], _| {
-                    let mono = downmix_u8(data, channels);
-                    let resampled = resampler.process(&mono);
-                    push_ring(&ring, &resampled);
+                    downmix_u8_into(data, channels, &mut mono_buf);
+                    let out = resampler.process_into(&mono_buf, &mut resampled_buf);
+                    push_ring(&ring, out);
                 },
                 err_fn,
                 None,
@@ -581,80 +602,93 @@ fn open_output_stream(
 }
 
 #[cfg(feature = "audio-devices")]
-fn downmix_f32(interleaved: &[f32], channels: usize) -> Vec<f32> {
+fn downmix_f32_into(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     if channels == 1 {
-        return interleaved.to_vec();
+        out.extend_from_slice(interleaved);
+        return;
     }
     let scale = 1.0 / channels as f32;
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() * scale)
-        .collect()
+    out.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().sum::<f32>() * scale),
+    );
 }
 
 #[cfg(feature = "audio-devices")]
-fn downmix_f64(interleaved: &[f64], channels: usize) -> Vec<f32> {
+fn downmix_f64_into(interleaved: &[f64], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     let scale = 1.0 / channels as f64;
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| (frame.iter().sum::<f64>() * scale) as f32)
-        .collect()
+    out.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| (frame.iter().sum::<f64>() * scale) as f32),
+    );
 }
 
 #[cfg(feature = "audio-devices")]
-fn downmix_i32(interleaved: &[i32], channels: usize) -> Vec<f32> {
+fn downmix_i32_into(interleaved: &[i32], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     let scale = 1.0 / (channels as f64 * 2_147_483_648.0);
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| (frame.iter().map(|&s| s as f64).sum::<f64>() * scale) as f32)
-        .collect()
+    out.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| (frame.iter().map(|&s| s as f64).sum::<f64>() * scale) as f32),
+    );
 }
 
 #[cfg(feature = "audio-devices")]
-fn downmix_u32(interleaved: &[u32], channels: usize) -> Vec<f32> {
+fn downmix_u32_into(interleaved: &[u32], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     let scale = 1.0 / (channels as f64 * 2_147_483_648.0);
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| {
-            (frame.iter().map(|&s| s as f64 - 2_147_483_648.0).sum::<f64>() * scale) as f32
-        })
-        .collect()
+    out.extend(interleaved.chunks_exact(channels).map(|frame| {
+        (frame.iter().map(|&s| s as f64 - 2_147_483_648.0).sum::<f64>() * scale) as f32
+    }));
 }
 
 #[cfg(feature = "audio-devices")]
-fn downmix_i16(interleaved: &[i16], channels: usize) -> Vec<f32> {
+fn downmix_i16_into(interleaved: &[i16], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     let scale = 1.0 / (channels as f32 * 32768.0);
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().map(|&s| s as f32).sum::<f32>() * scale)
-        .collect()
+    out.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().map(|&s| s as f32).sum::<f32>() * scale),
+    );
 }
 
 #[cfg(feature = "audio-devices")]
-fn downmix_u16(interleaved: &[u16], channels: usize) -> Vec<f32> {
+fn downmix_u16_into(interleaved: &[u16], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     let scale = 1.0 / (channels as f32 * 32768.0);
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().map(|&s| s as f32 - 32768.0).sum::<f32>() * scale)
-        .collect()
+    out.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().map(|&s| s as f32 - 32768.0).sum::<f32>() * scale),
+    );
 }
 
 #[cfg(feature = "audio-devices")]
-fn downmix_i8(interleaved: &[i8], channels: usize) -> Vec<f32> {
+fn downmix_i8_into(interleaved: &[i8], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     let scale = 1.0 / (channels as f32 * 128.0);
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().map(|&s| s as f32).sum::<f32>() * scale)
-        .collect()
+    out.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().map(|&s| s as f32).sum::<f32>() * scale),
+    );
 }
 
 #[cfg(feature = "audio-devices")]
-fn downmix_u8(interleaved: &[u8], channels: usize) -> Vec<f32> {
+fn downmix_u8_into(interleaved: &[u8], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     let scale = 1.0 / (channels as f32 * 128.0);
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().map(|&s| s as f32 - 128.0).sum::<f32>() * scale)
-        .collect()
+    out.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| frame.iter().map(|&s| s as f32 - 128.0).sum::<f32>() * scale),
+    );
 }
 
 #[cfg(feature = "audio-devices")]
@@ -676,17 +710,16 @@ impl LinearResampler {
         }
     }
 
-    fn process(&mut self, input: &[f32]) -> Vec<f32> {
+    fn process_into<'a>(&mut self, input: &'a [f32], out: &'a mut Vec<f32>) -> &'a [f32] {
         if input.is_empty() {
-            return Vec::new();
+            return &[];
         }
         if self.src_rate == self.dst_rate {
             self.prev_sample = *input.last().unwrap_or(&0.0);
-            return input.to_vec();
+            return input;
         }
+        out.clear();
         let step = self.src_rate as f64 / self.dst_rate as f64;
-        let est_out = ((input.len() as f64) / step).ceil() as usize + 2;
-        let mut out = Vec::with_capacity(est_out);
         while self.phase < input.len() as f64 {
             let idx = self.phase.floor() as isize;
             let frac = (self.phase - idx as f64) as f32;
@@ -701,7 +734,7 @@ impl LinearResampler {
         }
         self.phase -= input.len() as f64;
         self.prev_sample = *input.last().unwrap_or(&0.0);
-        out
+        out.as_slice()
     }
 }
 
@@ -712,6 +745,7 @@ struct PlaybackResampler {
     phase: f64,
     cur: f32,
     next: f32,
+    scratch: Vec<f32>,
 }
 
 #[cfg(feature = "audio-devices")]
@@ -723,22 +757,24 @@ impl PlaybackResampler {
             phase: 0.0,
             cur: 0.0,
             next: 0.0,
+            scratch: Vec::with_capacity(2048),
         }
     }
 
-    fn pull_frames(&mut self, ring_arc: &Arc<Mutex<VecDeque<f32>>>, dst_frames: usize) -> Vec<f32> {
-        let mut out = vec![0.0f32; dst_frames];
+    fn pull_frames(&mut self, ring_arc: &Arc<Mutex<VecDeque<f32>>>, dst_frames: usize) -> &[f32] {
+        self.scratch.clear();
+        self.scratch.resize(dst_frames, 0.0);
         let Ok(mut ring) = ring_arc.try_lock() else {
-            return out;
+            return &self.scratch;
         };
         if self.src_rate == self.dst_rate {
-            for sample in out.iter_mut() {
+            for sample in self.scratch.iter_mut() {
                 *sample = ring.pop_front().unwrap_or(0.0);
             }
-            return out;
+            return &self.scratch;
         }
         let step = self.src_rate as f64 / self.dst_rate as f64;
-        for sample in out.iter_mut() {
+        for sample in self.scratch.iter_mut() {
             while self.phase >= 1.0 {
                 self.cur = self.next;
                 self.next = ring.pop_front().unwrap_or(0.0);
@@ -747,6 +783,6 @@ impl PlaybackResampler {
             *sample = self.cur + (self.next - self.cur) * self.phase as f32;
             self.phase += step;
         }
-        out
+        &self.scratch
     }
 }

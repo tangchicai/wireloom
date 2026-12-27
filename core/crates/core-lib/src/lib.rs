@@ -248,7 +248,7 @@ impl WireLoomCore {
                 bind_interface_name: bind_name,
                 bind_link_kind: bind_kind,
                 local_mtu,
-                heartbeat_interval: Duration::from_secs(5),
+                heartbeat_interval: Duration::from_secs(15),
                 reconnect_base_delay: Duration::from_millis(400),
                 target_replication_factor: config.target_replication_factor,
                 replication_interval: Duration::from_secs(2),
@@ -365,6 +365,7 @@ impl WireLoomCore {
         let mut video_rx = self.video.subscribe_telemetry();
         let core = self.clone();
         tokio::spawn(async move {
+            let mut was_active = false;
             loop {
                 tokio::select! {
                     res = voice_rx.recv() => {
@@ -380,6 +381,13 @@ impl WireLoomCore {
                 }
                 let v = core.voice.telemetry();
                 let vid = core.video.telemetry();
+                let is_active = v.active || vid.sharing || vid.watching;
+                // Zero-idle IPC traffic: never broadcast idle telemetry to GUI heads except once
+                // on the active -> idle transition so UIs reset to Idle cleanly and go silent.
+                if !is_active && !was_active {
+                    continue;
+                }
+                was_active = is_active;
                 let eff_mtu = if vid.effective_mtu > 0 {
                     vid.effective_mtu
                 } else {
@@ -2396,5 +2404,126 @@ mod tests {
         assert_eq!(gen_msgs.messages[0].body_text, "msg in temp-keep");
 
         core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn idle_zero_disk_writes_regression() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let shm_a = dir_a.path().join("video-frames.shm");
+        let shm_b = dir_b.path().join("video-frames.shm");
+
+        let core_a = WireLoomCore::start(CoreConfig {
+            data_dir: Some(dir_a.path().to_path_buf()),
+            in_memory: false,
+            display_name: "idle-a".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            video_frame_shm_path: Some(shm_a.clone()),
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let core_b = WireLoomCore::start(CoreConfig {
+            data_dir: Some(dir_b.path().to_path_buf()),
+            in_memory: false,
+            display_name: "idle-b".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            video_frame_shm_path: Some(shm_b.clone()),
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let init = core_a
+            .init_cluster(ipc::InitClusterRequest {
+                display_name: "idle-a".into(),
+                role: ipc::NodeRole::Full as i32,
+                advertise_endpoints: vec![],
+            })
+            .await
+            .unwrap();
+        core_b
+            .join_cluster(ipc::JoinClusterRequest {
+                invite_code: init.invite_code,
+                display_name: "idle-b".into(),
+                role: ipc::NodeRole::Full as i32,
+                advertise_endpoints: vec![],
+            })
+            .await
+            .unwrap();
+
+        // Wait until mutual QUIC handshake + initial PEX/VectorClock sync settles.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            if core_a.get_status(1).await.unwrap().online_peer_count >= 1
+                && core_b.get_status(1).await.unwrap().online_peer_count >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(core_a.get_status(1).await.unwrap().online_peer_count >= 1);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        // Snapshot exact contents of DB/WAL/SHM files before idle window.
+        let snapshot_dir = |dir: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut out = Vec::new();
+            for name in [
+                "wireloom.db",
+                "wireloom.db-wal",
+                "wireloom.db-shm",
+                "video-frames.shm",
+            ] {
+                let p = dir.join(name);
+                if let Ok(bytes) = std::fs::read(&p) {
+                    out.push((name.to_string(), bytes));
+                }
+            }
+            out
+        };
+
+        let before_a = snapshot_dir(dir_a.path());
+        let before_b = snapshot_dir(dir_b.path());
+        // Video SHM ring must remain lazily uncreated while idle!
+        assert!(
+            !shm_a.exists() && !shm_b.exists(),
+            "idle daemon must not create or touch video-frames.shm before watch starts"
+        );
+
+        let mut ev_a = core_a.subscribe_events();
+        // Remain completely idle for 3.5 seconds — ZERO disk writes and ZERO idle telemetry events!
+        let idle_until = tokio::time::Instant::now() + Duration::from_millis(3500);
+        while tokio::time::Instant::now() < idle_until {
+            let rem = idle_until.saturating_duration_since(tokio::time::Instant::now());
+            if let Ok(Ok(ev)) = tokio::time::timeout(rem, ev_a.recv()).await {
+                assert!(
+                    !matches!(ev.payload, Some(event::Payload::MediaTelemetry(_))),
+                    "idle daemon must NOT emit MediaTelemetryEvent while voice/video are inactive"
+                );
+            }
+        }
+
+        let after_a = snapshot_dir(dir_a.path());
+        let after_b = snapshot_dir(dir_b.path());
+        assert_eq!(
+            before_a, after_a,
+            "idle node A modified SQLite/WAL/SHM on disk during idle window!"
+        );
+        assert_eq!(
+            before_b, after_b,
+            "idle node B modified SQLite/WAL/SHM on disk during idle window!"
+        );
+
+        core_a.shutdown().await;
+        core_b.shutdown().await;
     }
 }

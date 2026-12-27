@@ -1,13 +1,30 @@
 #include "wireloom_bridge.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHostInfo>
+#include <QJsonDocument>
+#include <QLocale>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QVariantMap>
+
+#if defined(Q_OS_LINUX)
+#include <QDBusConnection>
+#include <QDBusInterface>
+#elif defined(Q_OS_WIN)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #include "ipc/v1/envelope.pb.h"
 
@@ -42,6 +59,115 @@ QString defaultExportDir() {
     return dir.filePath(QStringLiteral("WireLoom"));
 }
 
+QString uiStateFilePath() {
+    QString cfg = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+    if (cfg.isEmpty()) cfg = QDir::homePath() + QStringLiteral("/.config");
+    QDir dir(cfg);
+    dir.mkpath(QStringLiteral("wireloom"));
+    return dir.filePath(QStringLiteral("wireloom/ui-state.json"));
+}
+
+bool isSimplifiedChineseLocaleTag(const QString& raw) {
+    QString s = raw.section(QLatin1Char('.'), 0, 0)
+                    .section(QLatin1Char('@'), 0, 0)
+                    .trimmed()
+                    .toLower()
+                    .replace(QLatin1Char('_'), QLatin1Char('-'));
+    if (s.isEmpty()) return false;
+    if (s.contains(QStringLiteral("hant")) || s.startsWith(QStringLiteral("zh-tw")) ||
+        s.startsWith(QStringLiteral("zh-hk")) || s.startsWith(QStringLiteral("zh-mo"))) {
+        return false;
+    }
+    return s == QStringLiteral("zh") || s.startsWith(QStringLiteral("zh-hans")) ||
+           s.startsWith(QStringLiteral("zh-cn")) || s.startsWith(QStringLiteral("zh-sg"));
+}
+
+QString detectSystemLocale() {
+    for (const char* envName : {"LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"}) {
+        QString val = QString::fromUtf8(qgetenv(envName)).section(QLatin1Char(':'), 0, 0).trimmed();
+        if (!val.isEmpty() && val.compare(QStringLiteral("C"), Qt::CaseInsensitive) != 0 &&
+            val.compare(QStringLiteral("POSIX"), Qt::CaseInsensitive) != 0) {
+            return isSimplifiedChineseLocaleTag(val) ? QStringLiteral("zh-Hans") : QStringLiteral("en-US");
+        }
+    }
+    return isSimplifiedChineseLocaleTag(QLocale::system().bcp47Name()) ? QStringLiteral("zh-Hans")
+                                                                       : QStringLiteral("en-US");
+}
+
+QString formatInlineMarkdownHtml(const QString& line) {
+    QString s = line.toHtmlEscaped();
+    static const QRegularExpression reCode(QStringLiteral("`([^`]+)`"));
+    s.replace(reCode, QStringLiteral("<code style=\"background-color:#1e293b;color:#7dd3fc;\">&nbsp;\\1&nbsp;</code>"));
+    static const QRegularExpression reBold(QStringLiteral("\\*\\*([^*]+)\\*\\*"));
+    s.replace(reBold, QStringLiteral("<b>\\1</b>"));
+    static const QRegularExpression reStrike(QStringLiteral("~~([^~]+)~~"));
+    s.replace(reStrike, QStringLiteral("<s>\\1</s>"));
+    static const QRegularExpression reItalic(QStringLiteral("(?<!\\*)\\*([^*]+)\\*(?!\\*)"));
+    s.replace(reItalic, QStringLiteral("<i>\\1</i>"));
+    static const QRegularExpression reLink(QStringLiteral("\\[([^\\]]+)\\]\\((https?://[^\\)]+)\\)"));
+    s.replace(reLink, QStringLiteral("<a href=\"\\2\" style=\"color:#60a5fa;\">\\1</a>"));
+    return s;
+}
+
+void markdownToRichHtml(const QString& body, QString& htmlOut, QString& firstCodeOut) {
+    htmlOut.clear();
+    firstCodeOut.clear();
+    const QStringList lines = body.split(QLatin1Char('\n'));
+    bool inCode = false;
+    QString codeLang;
+    QStringList codeBuf;
+    bool needBr = false;
+
+    for (const QString& line : lines) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QStringLiteral("```"))) {
+            if (!inCode) {
+                inCode = true;
+                codeLang = trimmed.mid(3).trimmed();
+                codeBuf.clear();
+            } else {
+                const QString codeText = codeBuf.join(QLatin1Char('\n'));
+                if (firstCodeOut.isEmpty()) firstCodeOut = codeText;
+                const QString langHdr = codeLang.isEmpty() ? QStringLiteral("code") : codeLang.toHtmlEscaped();
+                htmlOut += QStringLiteral(
+                    "<div style=\"background-color:#0b101b;border:1px solid #2b3850;margin:4px 0;padding:6px;\">"
+                    "<div style=\"color:#94a3b8;font-size:10px;\">%1</div>"
+                    "<pre style=\"font-family:monospace;color:#dbeafe;margin:2px 0;\">%2</pre></div>")
+                    .arg(langHdr, codeText.toHtmlEscaped());
+                inCode = false;
+                needBr = false;
+            }
+            continue;
+        }
+        if (inCode) {
+            codeBuf.append(line);
+            continue;
+        }
+        if (trimmed.startsWith(QStringLiteral("> "))) {
+            htmlOut += QStringLiteral(
+                "<div style=\"border-left:3px solid #38bdf8;background-color:#162032;padding:2px 8px;margin:2px 0;\">%1</div>")
+                .arg(formatInlineMarkdownHtml(trimmed.mid(2)));
+            needBr = false;
+            continue;
+        }
+        if (trimmed.startsWith(QStringLiteral("- ")) || trimmed.startsWith(QStringLiteral("* "))) {
+            htmlOut += QStringLiteral("<div><span style=\"color:#60a5fa;\">•</span> %1</div>")
+                .arg(formatInlineMarkdownHtml(trimmed.mid(2)));
+            needBr = false;
+            continue;
+        }
+        if (needBr) htmlOut += QStringLiteral("<br/>");
+        htmlOut += formatInlineMarkdownHtml(line);
+        needBr = true;
+    }
+    if (inCode && !codeBuf.isEmpty()) {
+        const QString codeText = codeBuf.join(QLatin1Char('\n'));
+        if (firstCodeOut.isEmpty()) firstCodeOut = codeText;
+        htmlOut += QStringLiteral("<pre style=\"background-color:#0b101b;color:#dbeafe;font-family:monospace;\">%1</pre>")
+            .arg(codeText.toHtmlEscaped());
+    }
+}
+
 bool trySpawnViewer(const QString& socketPath) {
     const QString exeName =
 #ifdef Q_OS_WIN
@@ -72,22 +198,301 @@ bool trySpawnViewer(const QString& socketPath) {
 
 WireLoomBridge::WireLoomBridge(const QString& socketPath, QObject* parent)
     : QObject(parent), m_socketPath(socketPath), m_channel(this) {
+    loadUiState();
     connect(&m_channel, &UnixDomainChannel::envelopeReceived, this, &WireLoomBridge::onEnvelopeReceived);
     connect(&m_channel, &UnixDomainChannel::disconnected, this, &WireLoomBridge::onDisconnected);
     reconnect();
+}
+
+void WireLoomBridge::loadUiState() {
+    QFile f(uiStateFilePath());
+    if (!f.open(QIODevice::ReadOnly)) return;
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject()) return;
+    const QJsonObject obj = doc.object();
+    const QString lang = obj.value(QStringLiteral("language")).toString();
+    if (lang == QStringLiteral("en-US") || lang == QStringLiteral("zh-Hans") || lang == QStringLiteral("auto")) {
+        m_languagePref = lang;
+    }
+    if (obj.value(QStringLiteral("channel_scroll")).isObject()) {
+        m_channelScrollState = obj.value(QStringLiteral("channel_scroll")).toObject();
+    }
+}
+
+void WireLoomBridge::saveUiState() const {
+    QJsonObject obj;
+    obj.insert(QStringLiteral("language"), m_languagePref);
+    obj.insert(QStringLiteral("channel_scroll"), m_channelScrollState);
+    const QString path = uiStateFilePath();
+    const QString tmp = path + QStringLiteral(".tmp");
+    QFile f(tmp);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+        f.close();
+        QFile::remove(path);
+        QFile::rename(tmp, path);
+    }
+}
+
+QString WireLoomBridge::effectiveLocale() const {
+    if (m_languagePref == QStringLiteral("en-US") || m_languagePref == QStringLiteral("zh-Hans")) {
+        return m_languagePref;
+    }
+    return detectSystemLocale();
+}
+
+void WireLoomBridge::setLanguagePref(const QString& pref) {
+    QString norm = QStringLiteral("auto");
+    if (pref == QStringLiteral("en-US")) norm = QStringLiteral("en-US");
+    else if (pref == QStringLiteral("zh-Hans")) norm = QStringLiteral("zh-Hans");
+    if (m_languagePref == norm) return;
+    m_languagePref = norm;
+    saveUiState();
+    m_actionBanner = strings().value(QStringLiteral("settingsSaved")).toString();
+    Q_EMIT languageChanged();
+    Q_EMIT stateChanged();
+    Q_EMIT mediaStateChanged();
+    refreshAll(m_activeSearchQuery, false);
+}
+
+QVariantMap WireLoomBridge::strings() const {
+    const bool zh = (effectiveLocale() == QStringLiteral("zh-Hans"));
+    QVariantMap m;
+    auto put = [&](const char* k, const char* en, const char* zhStr) {
+        m.insert(QString::fromLatin1(k), zh ? QString::fromUtf8(zhStr) : QString::fromUtf8(en));
+    };
+    put("connectingDaemon", "Connecting to wireloomd...", "正在连接 wireloomd...");
+    put("connected", "Connected", "已连接");
+    put("offline", "Offline", "离线");
+    put("notConnected", "Not connected", "未连接");
+    put("reconnect", "Reconnect", "重连");
+    put("refresh", "Refresh", "刷新");
+    put("channels", "Channels", "频道");
+    put("newChannelPlaceholder", "new-channel", "新建频道名");
+    put("peersHeader", "Peers (WireGuard / PEX)", "节点 (WireGuard / PEX)");
+    put("dial", "Dial", "拨号重连");
+    put("selfSuffix", "(self)", "（本机）");
+    put("roleFull", "FULL", "完整节点");
+    put("roleLight", "LIGHT", "轻节点");
+    put("initCluster", "Init Cluster", "初始化集群");
+    put("newInvite", "New Invite", "生成邀请码");
+    put("inviteOutputPlaceholder", "Generated wl1:... invite", "生成的 wl1:... 邀请码");
+    put("invitePastePlaceholder", "Paste wl1:... invite", "粘贴 wl1:... 邀请码");
+    put("join", "Join", "加入");
+    put("chatHeaderSuffix", "Local-First OpLog Chat", "本地优先 OpLog 聊天");
+    put("deleteChannelBtn", "Delete #ch", "删除频道");
+    put("deleteChannelPrefix", "Delete", "确认删除频道");
+    put("keepMessagesGeneral", "Keep -> #general", "保留消息到 #general");
+    put("deleteMessages", "Delete Messages", "同时删除消息");
+    put("cancel", "Cancel", "取消");
+    put("searchPlaceholder", "Search messages (FTS5)...", "全文检索消息 (FTS5)...");
+    put("search", "Search", "搜索");
+    put("composerPlaceholder", "Write a message (Enter to send, Shift+Enter for newline, Markdown supported)...", "输入消息（Enter 发送，Shift+Enter 换行，支持 Markdown 代码块）...");
+    put("send", "Send", "发送");
+    put("save", "Save", "保存");
+    put("edit", "Edit", "编辑");
+    put("delete", "Delete", "删除");
+    put("cancelEdit", "Cancel Edit", "取消编辑");
+    put("editingPrefix", "Editing message", "正在编辑消息");
+    put("msgDeleted", "<deleted>", "<已删除>");
+    put("tagDeleted", "[deleted]", "[已删除]");
+    put("tagEdited", "(edited)", "（已编辑）");
+    put("menuCopy", "Copy", "复制");
+    put("menuCopyMessage", "Copy Message", "复制消息");
+    put("menuCopyCode", "Copy Code", "复制代码");
+    put("menuCut", "Cut", "剪切");
+    put("menuPaste", "Paste", "粘贴");
+    put("menuSelectAll", "Select All", "全选");
+    put("menuToggleTimestamp", "Toggle Full Timestamp", "切换完整时间");
+    put("codeCopied", "Code copied to clipboard", "代码已复制到剪贴板");
+    put("textCopied", "Copied to clipboard", "已复制到剪贴板");
+    put("tabFiles", "Files", "文件");
+    put("tabMedia", "Media", "音视频");
+    put("tabNetwork", "Network", "网络");
+    put("tabSettings", "Settings", "设置");
+    put("filesHeader", "Mini ChunkStore (BLAKE3 / RF=2)", "分布式分块存储 (BLAKE3 / RF=2)");
+    put("uploadPlaceholder", "Local file path to upload...", "输入本地文件路径上传...");
+    put("upload", "Upload", "上传");
+    put("fetch", "Fetch", "拉取");
+    put("voiceHeader", "Opus Voice (P0 DSCP EF)", "Opus 语音 (P0 DSCP EF)");
+    put("voiceStatePrefix", "State", "状态");
+    put("voiceInRoom", "IN ROOM", "通话中");
+    put("voiceOff", "OFF", "未加入");
+    put("micPrefix", "Mic", "麦克风");
+    put("micMuted", "MUTED", "已静音");
+    put("micLive", "LIVE", "已开启");
+    put("joinVoice", "Join Voice", "加入语音");
+    put("leaveVoice", "Leave Voice", "退出语音");
+    put("mute", "Mute", "静音");
+    put("unmute", "Unmute", "取消静音");
+    put("screenHeader", "50 Mbps Screen Share (1408 MTU + RS-FEC)", "50 Mbps 屏幕共享 (1408 MTU + RS-FEC)");
+    put("screenIdle", "IDLE", "空闲");
+    put("screenSharing", "SHARING", "共享中");
+    put("screenWatching", "WATCHING", "观看中");
+    put("bitrateLabel", "Bitrate:", "码率：");
+    put("fpsLabel", "FPS:", "帧率：");
+    put("startScreenShare", "Start Screen Share", "开始屏幕共享");
+    put("stopScreenShare", "Stop Screen Share", "停止屏幕共享");
+    put("startShareShort", "Start Share", "开始共享");
+    put("stopShareShort", "Stop Share", "停止共享");
+    put("watchViewer", "Watch (Viewer)", "观看画面");
+    put("requestPli", "Request PLI", "请求关键帧");
+    put("networkHeader", "WireGuard & Adapter Classifier", "WireGuard 与网卡分类");
+    put("autoBind", "Auto", "自动");
+    put("bind", "Bind", "绑定");
+    put("adapterProxyExcluded", "ProxyTun (EXCLUDED)", "代理虚拟网卡（已排除）");
+    put("adapterUp", "UP", "启用");
+    put("adapterDown", "DOWN", "未启用");
+    put("settingsHeader", "Settings", "设置");
+    put("languageLabel", "Interface Language", "界面语言");
+    put("langAuto", "Follow System (Auto)", "跟随系统（自动）");
+    put("langEnUs", "English (en-US)", "English (en-US)");
+    put("langZhHans", "简体中文 (zh-Hans)", "简体中文 (zh-Hans)");
+    put("settingsSaved", "Settings saved", "设置已保存");
+    put("settingsNotificationsNote", "Notifications use native OS APIs only (system sounds & focus mode apply).", "消息通知仅通过系统原生通知接口推送（遵循系统提示音与勿扰设置）。");
+    put("settingsShortcutsNote", "Chat: Enter sends, Shift+Enter inserts newline, click timestamp to toggle full date/time.", "聊天快捷键：Enter 发送，Shift+Enter 换行，点击消息时间切换完整时间戳。");
+    put("telemetryIdle", "Telemetry: Idle", "遥测：空闲");
+    return m;
+}
+
+QString WireLoomBridge::connectionStatus() const {
+    const QVariantMap t = strings();
+    if (!m_connectedVersion.isEmpty()) {
+        return QStringLiteral("%1 (v%2)").arg(t.value(QStringLiteral("connected")).toString(), m_connectedVersion);
+    }
+    if (!m_offlineReason.isEmpty()) {
+        return QStringLiteral("%1: %2").arg(t.value(QStringLiteral("offline")).toString(), m_offlineReason);
+    }
+    return t.value(QStringLiteral("connectingDaemon")).toString();
+}
+
+QString WireLoomBridge::nodeSummary() const {
+    if (m_nodeSummary.isEmpty()) {
+        return strings().value(QStringLiteral("notConnected")).toString();
+    }
+    return m_nodeSummary;
+}
+
+QString WireLoomBridge::telemetrySummary() const {
+    if (m_telemetrySummary.isEmpty()) {
+        return strings().value(QStringLiteral("telemetryIdle")).toString();
+    }
+    return m_telemetrySummary;
+}
+
+QString WireLoomBridge::screenInfo() const {
+    const QVariantMap t = strings();
+    const QString mode = m_screenSharing ? t.value(QStringLiteral("screenSharing")).toString()
+        : (m_screenWatching ? t.value(QStringLiteral("screenWatching")).toString()
+                            : t.value(QStringLiteral("screenIdle")).toString());
+    if (m_screenCodec.isEmpty()) return mode;
+    return QStringLiteral("%1 | %2 | MTU %3 | ZC:%4")
+        .arg(mode, m_screenCodec)
+        .arg(m_screenMtu)
+        .arg(m_screenZeroCopy ? QStringLiteral("ON") : QStringLiteral("OFF"));
 }
 
 QString WireLoomBridge::platformTag() const {
     return QStringLiteral("Qt 6 (%1)").arg(QGuiApplication::platformName());
 }
 
+void WireLoomBridge::copyToClipboard(const QString& text, bool isCode) {
+    if (auto* cb = QGuiApplication::clipboard()) {
+        cb->setText(text);
+    }
+    m_actionBanner = strings().value(isCode ? QStringLiteral("codeCopied") : QStringLiteral("textCopied")).toString();
+    Q_EMIT stateChanged();
+}
+
+QString WireLoomBridge::clipboardText() const {
+    if (auto* cb = QGuiApplication::clipboard()) {
+        return cb->text();
+    }
+    return QString();
+}
+
+QVariantMap WireLoomBridge::getChannelScroll(const QString& channelId) const {
+    QVariantMap out;
+    if (m_channelScrollState.contains(channelId) && m_channelScrollState.value(channelId).isObject()) {
+        const QJsonObject sc = m_channelScrollState.value(channelId).toObject();
+        out.insert(QStringLiteral("hasSaved"), true);
+        out.insert(QStringLiteral("atBottom"), sc.value(QStringLiteral("at_bottom")).toBool(true));
+        out.insert(QStringLiteral("fraction"), sc.value(QStringLiteral("fraction")).toDouble(1.0));
+    } else {
+        out.insert(QStringLiteral("hasSaved"), false);
+        out.insert(QStringLiteral("atBottom"), true);
+        out.insert(QStringLiteral("fraction"), 1.0);
+    }
+    return out;
+}
+
+void WireLoomBridge::saveChannelScroll(const QString& channelId, bool atBottom, double fraction) {
+    if (channelId.isEmpty()) return;
+    QJsonObject next;
+    next.insert(QStringLiteral("at_bottom"), atBottom);
+    next.insert(QStringLiteral("fraction"), std::clamp(fraction, 0.0, 1.0));
+    next.insert(QStringLiteral("anchor_event_id"), QString());
+    if (m_channelScrollState.value(channelId).toObject() == next) {
+        return;
+    }
+    m_channelScrollState.insert(channelId, next);
+    saveUiState();
+}
+
+void WireLoomBridge::sendNativeNotification(const QString& sender, const QString& channelId, const QString& body) const {
+    const QString title = QStringLiteral("%1 · #%2").arg(sender, channelId);
+    QString preview = body;
+    preview.replace(QLatin1Char('\r'), QString());
+    preview.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    preview = preview.trimmed();
+    if (preview.size() > 160) preview = preview.left(159) + QStringLiteral("…");
+
+#if defined(Q_OS_LINUX)
+    // Native FreeDesktop D-Bus notification API (NO custom popups, NO manual sound playback)
+    QDBusInterface iface(
+        QStringLiteral("org.freedesktop.Notifications"),
+        QStringLiteral("/org/freedesktop/Notifications"),
+        QStringLiteral("org.freedesktop.Notifications"),
+        QDBusConnection::sessionBus());
+    if (iface.isValid()) {
+        QVariantMap hints;
+        hints.insert(QStringLiteral("category"), QStringLiteral("im.received"));
+        hints.insert(QStringLiteral("desktop-entry"), QStringLiteral("org.wireloom.ui.qt6"));
+        iface.asyncCall(
+            QStringLiteral("Notify"),
+            QStringLiteral("WireLoom"),
+            static_cast<uint>(0),
+            QStringLiteral("wireloom"),
+            title,
+            preview,
+            QStringList{},
+            hints,
+            5000);
+    }
+#elif defined(Q_OS_WIN)
+    // Native Windows Shell notification bridge (dispatches through Windows Notification Center)
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    wcsncpy_s(nid.szInfoTitle, title.toStdWString().c_str(), _TRUNCATE);
+    wcsncpy_s(nid.szInfo, preview.toStdWString().c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+#else
+    Q_UNUSED(title);
+    Q_UNUSED(preview);
+#endif
+}
+
 void WireLoomBridge::reconnect() {
-    m_connectionStatus = QStringLiteral("Connecting to %1...").arg(m_socketPath);
+    m_connectedVersion.clear();
+    m_offlineReason.clear();
     Q_EMIT stateChanged();
 
     QString err;
     if (!m_channel.connectToPath(m_socketPath, &err)) {
-        m_connectionStatus = QStringLiteral("Offline: %1").arg(err);
+        m_offlineReason = err;
         Q_EMIT stateChanged();
         return;
     }
@@ -147,7 +552,7 @@ void WireLoomBridge::refreshAll(const QString& searchQuery, bool refreshAdapters
 }
 
 void WireLoomBridge::selectChannel(const QString& channelId) {
-    if (channelId.isEmpty()) return;
+    if (channelId.isEmpty() || channelId == m_activeChannel) return;
     m_activeChannel = channelId;
     Q_EMIT channelsChanged();
     refreshAll(m_activeSearchQuery, false);
@@ -296,11 +701,12 @@ void WireLoomBridge::onEnvelopeReceived(QByteArray raw) {
     case IpcEnvelope::kHelloAck: {
         const auto& ack = env.hello_ack();
         if (!ack.accepted()) {
-            m_connectionStatus = QStringLiteral("Rejected: %1").arg(QString::fromStdString(ack.reject_reason()));
+            m_offlineReason = QString::fromStdString(ack.reject_reason());
             Q_EMIT stateChanged();
             return;
         }
-        m_connectionStatus = QStringLiteral("Connected (v%1)").arg(QString::fromStdString(ack.daemon_version()));
+        m_connectedVersion = QString::fromStdString(ack.daemon_version());
+        m_offlineReason.clear();
         Q_EMIT stateChanged();
         refreshAll(m_activeSearchQuery, true);
         break;
@@ -317,7 +723,8 @@ void WireLoomBridge::onEnvelopeReceived(QByteArray raw) {
 }
 
 void WireLoomBridge::onDisconnected(QString reason) {
-    m_connectionStatus = QStringLiteral("Offline: %1").arg(reason);
+    m_connectedVersion.clear();
+    m_offlineReason = reason;
     Q_EMIT stateChanged();
 }
 
@@ -330,11 +737,12 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         return;
     }
 
+    const QVariantMap t = strings();
     switch (resp.payload_case()) {
     case Response::kGetStatus: {
         const auto& st = resp.get_status();
         const QString role = (st.role() == NODE_ROLE_LIGHT) ? QStringLiteral("LIGHT") : QStringLiteral("FULL");
-        m_nodeSummary = QStringLiteral("%1 (%2) | %3 | MTU %4 | Peers %5/%6 | IPC Heads: %7")
+        m_nodeSummary = QStringLiteral("%1 (%2) | %3 | MTU %4 | %5/%6 | IPC: %7")
             .arg(QString::fromStdString(st.display_name()))
             .arg(QString::fromStdString(st.fingerprint()))
             .arg(role)
@@ -366,9 +774,11 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         for (const auto& p : resp.list_peers().peers()) {
             QVariantMap row;
             QString name = QString::fromStdString(p.display_name());
-            if (p.is_self()) name += QStringLiteral(" (self)");
+            if (p.is_self()) name += QStringLiteral(" ") + t.value(QStringLiteral("selfSuffix")).toString();
             row.insert(QStringLiteral("name"), name);
-            row.insert(QStringLiteral("role"), p.role() == NODE_ROLE_LIGHT ? QStringLiteral("LIGHT") : QStringLiteral("FULL"));
+            row.insert(QStringLiteral("role"), p.role() == NODE_ROLE_LIGHT
+                ? t.value(QStringLiteral("roleLight")).toString()
+                : t.value(QStringLiteral("roleFull")).toString());
             row.insert(QStringLiteral("online"), p.state() == PEER_CONNECTION_STATE_ONLINE);
             row.insert(QStringLiteral("metrics"), QStringLiteral("%1ms | MTU %2").arg(p.rtt_ms()).arg(p.effective_mtu()));
             QStringList eps;
@@ -385,6 +795,7 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             m_messages.append(messageToVariant(m));
         }
         Q_EMIT messagesChanged();
+        Q_EMIT messagesReset();
         break;
     }
     case Response::kListFiles: {
@@ -396,7 +807,7 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             row.insert(QStringLiteral("shortId"), fidHex.left(8));
             row.insert(QStringLiteral("filename"), QString::fromStdString(f.filename()));
             row.insert(QStringLiteral("meta"),
-                QStringLiteral("%1 | %2 | %3/%4 chunks | RF=%5")
+                QStringLiteral("%1 | %2 | %3/%4 | RF=%5")
                     .arg(fidHex.left(8), formatBytes(f.total_bytes()))
                     .arg(f.chunks_present_locally())
                     .arg(f.total_chunks())
@@ -407,7 +818,7 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         break;
     }
     case Response::kPutFile: {
-        m_actionBanner = QStringLiteral("Uploaded %1 to ChunkStore")
+        m_actionBanner = QStringLiteral("+ %1")
             .arg(QString::fromStdString(resp.put_file().manifest().filename()));
         Q_EMIT stateChanged();
         refreshAll(m_activeSearchQuery, false);
@@ -415,7 +826,7 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     }
     case Response::kFetchFile: {
         const auto& ff = resp.fetch_file();
-        m_actionBanner = QStringLiteral("Fetched %1 chunks -> %2")
+        m_actionBanner = QStringLiteral("%1 -> %2")
             .arg(ff.chunks_fetched())
             .arg(QString::fromStdString(ff.exported_path()));
         Q_EMIT stateChanged();
@@ -430,7 +841,10 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             switch (a.kind()) {
             case ADAPTER_KIND_WIREGUARD_TUN: kind = QStringLiteral("WireGuardTun"); break;
             case ADAPTER_KIND_PHYSICAL_LAN: kind = QStringLiteral("PhysicalLan"); break;
-            case ADAPTER_KIND_PROXY_TUN: kind = QStringLiteral("ProxyTun (EXCLUDED)"); isProxy = true; break;
+            case ADAPTER_KIND_PROXY_TUN:
+                kind = t.value(QStringLiteral("adapterProxyExcluded")).toString();
+                isProxy = true;
+                break;
             case ADAPTER_KIND_VIRTUAL_BRIDGE: kind = QStringLiteral("VirtualBridge"); break;
             case ADAPTER_KIND_LOOPBACK: kind = QStringLiteral("Loopback"); break;
             default: break;
@@ -449,7 +863,8 @@ void WireLoomBridge::handleResponse(const Response& resp) {
                     .arg(QString::fromStdString(a.ipv4_address()))
                     .arg(a.prefix_len())
                     .arg(a.mtu())
-                    .arg(a.is_up() ? QStringLiteral("UP") : QStringLiteral("DOWN")));
+                    .arg(a.is_up() ? t.value(QStringLiteral("adapterUp")).toString()
+                                   : t.value(QStringLiteral("adapterDown")).toString()));
             m_adapters.append(row);
         }
         Q_EMIT adaptersChanged();
@@ -457,7 +872,7 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     }
     case Response::kSelectBindAdapter: {
         const auto& sb = resp.select_bind_adapter();
-        m_actionBanner = QStringLiteral("Bound %1 (MTU %2)")
+        m_actionBanner = QStringLiteral("%1 (MTU %2)")
             .arg(QString::fromStdString(sb.bound_listen_addr()))
             .arg(sb.effective_mtu());
         Q_EMIT stateChanged();
@@ -466,32 +881,31 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     }
     case Response::kDeleteChannel: {
         const auto& dc = resp.delete_channel();
-        m_actionBanner = QStringLiteral("Channel deleted (%1 msgs affected)").arg(dc.affected_messages());
+        m_actionBanner = QStringLiteral("-%1").arg(dc.affected_messages());
         Q_EMIT stateChanged();
         refreshAll(m_activeSearchQuery, false);
         break;
     }
     case Response::kInitCluster: {
         m_lastInvite = QString::fromStdString(resp.init_cluster().invite_code());
-        m_actionBanner = QStringLiteral("Cluster initialized: %1").arg(QString::fromStdString(resp.init_cluster().cluster_id_hex()));
+        m_actionBanner = QString::fromStdString(resp.init_cluster().cluster_id_hex());
         Q_EMIT stateChanged();
         refreshAll(m_activeSearchQuery, false);
         break;
     }
     case Response::kCreateInvite: {
         m_lastInvite = QString::fromStdString(resp.create_invite().invite_code());
-        m_actionBanner = QStringLiteral("Generated new wl1: invite");
         Q_EMIT stateChanged();
         break;
     }
     case Response::kJoinCluster: {
-        m_actionBanner = QStringLiteral("Joined cluster %1").arg(QString::fromStdString(resp.join_cluster().cluster_id_hex()));
+        m_actionBanner = QString::fromStdString(resp.join_cluster().cluster_id_hex());
         Q_EMIT stateChanged();
         refreshAll(m_activeSearchQuery, false);
         break;
     }
     case Response::kReconnectPeers: {
-        m_actionBanner = QStringLiteral("Dialed %1 peers").arg(resp.reconnect_peers().triggered_peers());
+        m_actionBanner = QStringLiteral("Dial: %1").arg(resp.reconnect_peers().triggered_peers());
         Q_EMIT stateChanged();
         break;
     }
@@ -499,9 +913,6 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         const auto& v = resp.voice_action();
         m_voiceActive = v.active();
         m_voiceMuted = v.muted();
-        m_actionBanner = QStringLiteral("Voice: %1 | %2")
-            .arg(v.active() ? QStringLiteral("ACTIVE") : QStringLiteral("OFF"))
-            .arg(v.muted() ? QStringLiteral("MUTED") : QStringLiteral("LIVE"));
         Q_EMIT mediaStateChanged();
         Q_EMIT stateChanged();
         break;
@@ -509,18 +920,13 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     case Response::kScreenShareAction: {
         const auto& s = resp.screen_share_action();
         m_screenSharing = s.sharing();
-        QString viewerNote;
-        if (s.watching() && trySpawnViewer(m_socketPath)) {
-            viewerNote = QStringLiteral(" (Viewer launched)");
+        m_screenWatching = s.watching();
+        m_screenCodec = QString::fromStdString(s.codec());
+        m_screenMtu = s.negotiated_mtu();
+        m_screenZeroCopy = s.zero_copy_active();
+        if (s.watching()) {
+            trySpawnViewer(m_socketPath);
         }
-        const QString mode = s.sharing() ? QStringLiteral("SHARING")
-            : (s.watching() ? QStringLiteral("WATCHING") : QStringLiteral("IDLE"));
-        m_screenInfo = QStringLiteral("%1 | %2 | MTU %3 | ZC:%4")
-            .arg(mode)
-            .arg(QString::fromStdString(s.codec()))
-            .arg(s.negotiated_mtu())
-            .arg(s.zero_copy_active() ? QStringLiteral("ON") : QStringLiteral("OFF"));
-        m_actionBanner = QStringLiteral("Screen: %1%2").arg(m_screenInfo, viewerNote);
         Q_EMIT mediaStateChanged();
         Q_EMIT stateChanged();
         break;
@@ -540,6 +946,12 @@ void WireLoomBridge::handleEvent(const Event& ev) {
         break;
     case Event::kChatMessageReceived: {
         const auto& msg = ev.chat_message_received().message();
+        if (!msg.is_self() && !msg.is_deleted() && !msg.is_edited()) {
+            sendNativeNotification(
+                QString::fromStdString(msg.sender_name()),
+                QString::fromStdString(msg.channel_id()),
+                QString::fromStdString(msg.body_text()));
+        }
         if (QString::fromStdString(msg.channel_id()) != m_activeChannel) break;
         if (!m_activeSearchQuery.trimmed().isEmpty()) {
             refreshAll(m_activeSearchQuery, false);
@@ -557,11 +969,14 @@ void WireLoomBridge::handleEvent(const Event& ev) {
         }
         if (!replaced) m_messages.append(row);
         Q_EMIT messagesChanged();
+        if (!replaced) {
+            Q_EMIT chatMessageArrived(msg.is_self());
+        }
         break;
     }
     case Event::kChunkTransferProgress: {
         const auto& p = ev.chunk_transfer_progress();
-        m_chunkProgress = QStringLiteral("Transfer %1: %2/%3 chunks (%4 KB/s, %5 src)")
+        m_chunkProgress = QStringLiteral("%1: %2/%3 (%4 KB/s, %5 src)")
             .arg(toHexFull(p.file_id()).left(8))
             .arg(p.completed_chunks())
             .arg(p.total_chunks())
@@ -572,16 +987,20 @@ void WireLoomBridge::handleEvent(const Event& ev) {
     }
     case Event::kMediaTelemetry: {
         const auto& t = ev.media_telemetry();
-        m_telemetrySummary = QStringLiteral(
-            "Voice %1 dBFS | RTT %2ms | MTU %3 | Loss %4% | Video %5 Mbps@%6fps | FEC %7% | ZC %8")
-            .arg(t.voice_level_db(), 0, 'f', 1)
-            .arg(t.rtt_ms())
-            .arg(t.effective_mtu())
-            .arg(t.packet_loss_percent(), 0, 'f', 2)
-            .arg(static_cast<double>(t.video_bitrate_kbps()) / 1000.0, 0, 'f', 1)
-            .arg(t.video_fps(), 0, 'f', 0)
-            .arg(t.fec_overhead_percent(), 0, 'f', 1)
-            .arg(t.zero_copy_active() ? QStringLiteral("ON") : QStringLiteral("OFF"));
+        if (t.video_bitrate_kbps() == 0 && t.video_fps() == 0.0f && t.voice_level_db() <= -89.5f && t.rtt_ms() == 0) {
+            m_telemetrySummary.clear();
+        } else {
+            m_telemetrySummary = QStringLiteral(
+                "%1 dBFS | RTT %2ms | MTU %3 | Loss %4% | %5 Mbps@%6fps | FEC %7% | ZC %8")
+                .arg(t.voice_level_db(), 0, 'f', 1)
+                .arg(t.rtt_ms())
+                .arg(t.effective_mtu())
+                .arg(t.packet_loss_percent(), 0, 'f', 2)
+                .arg(static_cast<double>(t.video_bitrate_kbps()) / 1000.0, 0, 'f', 1)
+                .arg(t.video_fps(), 0, 'f', 0)
+                .arg(t.fec_overhead_percent(), 0, 'f', 1)
+                .arg(t.zero_copy_active() ? QStringLiteral("ON") : QStringLiteral("OFF"));
+        }
         Q_EMIT stateChanged();
         break;
     }
@@ -591,18 +1010,40 @@ void WireLoomBridge::handleEvent(const Event& ev) {
 }
 
 QVariantMap WireLoomBridge::messageToVariant(const ChatMessage& m) const {
+    const QVariantMap t = strings();
+    const bool zh = (effectiveLocale() == QStringLiteral("zh-Hans"));
     QVariantMap row;
     const QString hex = toHexFull(m.event_id());
     row.insert(QStringLiteral("eventIdHex"), hex);
     row.insert(QStringLiteral("shortId"), hex.left(12));
     row.insert(QStringLiteral("sender"), QString::fromStdString(m.sender_name()));
-    row.insert(QStringLiteral("timestamp"), QString::fromStdString(m.display_time()));
-    row.insert(QStringLiteral("body"), m.is_deleted() ? QStringLiteral("<deleted>") : QString::fromStdString(m.body_text()));
+
+    const QDateTime dt = QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(m.hlc_physical_ms())).toLocalTime();
+    row.insert(QStringLiteral("shortTime"), m.hlc_physical_ms() > 0 ? dt.toString(QStringLiteral("HH:mm")) : QString());
+    row.insert(QStringLiteral("fullTime"), m.hlc_physical_ms() > 0 ? dt.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")) : QString());
+    row.insert(QStringLiteral("dateLabel"), m.hlc_physical_ms() > 0
+        ? dt.toString(zh ? QStringLiteral("yyyy年MM月dd日") : QStringLiteral("yyyy-MM-dd"))
+        : QString());
+
+    const QString plainBody = m.is_deleted()
+        ? t.value(QStringLiteral("msgDeleted")).toString()
+        : QString::fromStdString(m.body_text());
+    QString htmlBody;
+    QString firstCode;
+    if (m.is_deleted()) {
+        htmlBody = QStringLiteral("<span style=\"color:#64748b;\">%1</span>").arg(plainBody.toHtmlEscaped());
+    } else {
+        markdownToRichHtml(plainBody, htmlBody, firstCode);
+    }
+    row.insert(QStringLiteral("body"), plainBody);
+    row.insert(QStringLiteral("htmlBody"), htmlBody);
+    row.insert(QStringLiteral("firstCode"), firstCode);
     row.insert(QStringLiteral("isDeleted"), m.is_deleted());
     row.insert(QStringLiteral("canMutate"), m.is_self() && !m.is_deleted());
+
     QString tag;
-    if (m.is_deleted()) tag = QStringLiteral("[tombstone]");
-    else if (m.is_edited()) tag = QStringLiteral("(edited)");
+    if (m.is_deleted()) tag = t.value(QStringLiteral("tagDeleted")).toString();
+    else if (m.is_edited()) tag = t.value(QStringLiteral("tagEdited")).toString();
     row.insert(QStringLiteral("tag"), tag);
     return row;
 }

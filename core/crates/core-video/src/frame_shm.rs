@@ -339,6 +339,10 @@ impl FrameRingReader {
         self.atomic_u64(16).load(Ordering::Acquire)
     }
 
+    pub fn has_new_frame(&self) -> bool {
+        self.current_seq() > self.last_seq
+    }
+
     pub fn read_telemetry(&self) -> SharedTelemetryHeader {
         let flags = self.atomic_u32(60).load(Ordering::Acquire);
         SharedTelemetryHeader {

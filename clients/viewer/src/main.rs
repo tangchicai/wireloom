@@ -861,13 +861,30 @@ impl ApplicationHandler for ViewerApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // 120Hz crisp pacing: polls lock-free atomic SHM sequence counter with minimal CPU overhead.
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(8),
-        ));
-        if let Some(w) = &self.window {
-            w.request_redraw();
+        self.try_attach_shm();
+        if let Some(reader) = self.shm_reader.as_ref() {
+            if reader.has_new_frame() {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(4),
+                ));
+            } else {
+                // No new frame in SHM yet: skip redundant GPU render passes!
+                let poll = if self.last_meta.is_some() {
+                    Duration::from_millis(8)
+                } else {
+                    Duration::from_millis(50)
+                };
+                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + poll));
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(100),
+            ));
         }
+        self.update_title_if_due();
     }
 }
 

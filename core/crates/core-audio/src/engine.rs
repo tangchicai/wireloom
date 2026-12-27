@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -17,7 +17,6 @@ use crate::apm::{ApmConfig, VoiceApm};
 use crate::codec::{CodecError, FrameDuration, OpusConfig, OpusVoiceDecoder, OpusVoiceEncoder};
 use crate::device::AudioIoSession;
 use crate::jitter::{AdaptiveJitterBuffer, JitterBufferConfig, JitterPacket, PlayoutAction};
-use crate::mixer::mix_mono_frames;
 
 #[derive(Debug, Error)]
 pub enum VoiceError {
@@ -110,6 +109,9 @@ struct EngineShared {
     audio_io: Mutex<Option<Arc<AudioIoSession>>>,
     /// Optional RTT probe tracking: probe_id -> Instant sent
     pending_probes: Mutex<HashMap<u64, (Instant, [u8; 8])>>,
+    /// Condvar parking `wl-voice-pump` with 0 wakeups/sec whenever `!active && !shutdown`.
+    pump_park_mu: Mutex<()>,
+    pump_park_cv: Condvar,
 }
 
 /// Real-time Opus + WebRTC APM (AEC3/NS/AGC2) + Adaptive Jitter Buffer voice engine
@@ -148,6 +150,8 @@ impl VoiceEngine {
             telemetry_tx,
             audio_io: Mutex::new(None),
             pending_probes: Mutex::new(HashMap::new()),
+            pump_park_mu: Mutex::new(()),
+            pump_park_cv: Condvar::new(),
         });
 
         tokio::spawn(inbound_voice_rx_loop(shared.clone(), voice_rx));
@@ -207,7 +211,11 @@ impl VoiceEngine {
             }
         }
 
-        self.shared.active.store(true, Ordering::Relaxed);
+        self.shared.active.store(true, Ordering::Release);
+        {
+            let _g = self.shared.pump_park_mu.lock().expect("pump_park lock");
+            self.shared.pump_park_cv.notify_one();
+        }
         info!("voice joined room #{room}");
         self.status()
     }
@@ -289,8 +297,10 @@ impl VoiceEngine {
     }
 
     pub fn shutdown(&self) {
-        self.shared.shutdown.store(true, Ordering::Relaxed);
+        self.shared.shutdown.store(true, Ordering::Release);
         self.leave();
+        let _g = self.shared.pump_park_mu.lock().expect("pump_park lock");
+        self.shared.pump_park_cv.notify_all();
     }
 }
 
@@ -430,9 +440,26 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
     let mut last_telemetry = Instant::now();
     let mut capture_buf = vec![0.0f32; frame_samples];
     let mut mixed_render = vec![0.0f32; frame_samples];
-    let mut decoded_frames: Vec<Vec<f32>> = Vec::with_capacity(8);
+    let mut dest_peers: Vec<(SocketAddr, [u8; 8], u32)> = Vec::with_capacity(16);
 
     loop {
+        if !shared.active.load(Ordering::Acquire) {
+            let mut guard = shared.pump_park_mu.lock().expect("pump_park lock");
+            while !shared.active.load(Ordering::Acquire) && !shared.shutdown.load(Ordering::Acquire)
+            {
+                guard = shared
+                    .pump_park_cv
+                    .wait(guard)
+                    .expect("pump_park condvar wait");
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            next_tick = Instant::now() + tick_dur;
+            last_probe = Instant::now() - Duration::from_secs(1);
+            last_telemetry = Instant::now();
+        }
+
         let now = Instant::now();
         if next_tick > now {
             std::thread::sleep(next_tick - now);
@@ -442,10 +469,10 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
             // Re-sync cleanly if OS paused the process
             next_tick = Instant::now() + tick_dur;
         }
-        if shared.shutdown.load(Ordering::Relaxed) {
+        if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
-        if !shared.active.load(Ordering::Relaxed) {
+        if !shared.active.load(Ordering::Acquire) {
             continue;
         }
         let Some(io) = shared.audio_io.lock().expect("audio_io lock").clone() else {
@@ -453,7 +480,9 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
         };
 
         // 1. Decode all active remote peers via AdaptiveJitterBuffer (Normal / In-Band FEC / PLC)
-        decoded_frames.clear();
+        //    and mix in-place into `mixed_render` with ZERO per-frame Vec cloning.
+        mixed_render.fill(0.0);
+        let mut mixed_count = 0usize;
         let mut agg_loss_pct = 0.0f32;
         let mut agg_jitter_ms = 0.0f32;
         let mut agg_fec = 0u64;
@@ -493,7 +522,15 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
                     PlayoutAction::Silence => {}
                 }
                 if produced {
-                    decoded_frames.push(state.decode_buf.clone());
+                    let n = state.decode_buf.len().min(frame_samples);
+                    if mixed_count == 0 {
+                        mixed_render[..n].copy_from_slice(&state.decode_buf[..n]);
+                    } else {
+                        for i in 0..n {
+                            mixed_render[i] += state.decode_buf[i];
+                        }
+                    }
+                    mixed_count += 1;
                 }
                 let st = state.jitter.stats();
                 agg_loss_pct = agg_loss_pct.max(st.loss_percent);
@@ -505,10 +542,14 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
             }
         }
 
-        // Mix remote speakers -> playback device AND feed AEC3 render reference!
-        let refs: Vec<&[f32]> = decoded_frames.iter().map(Vec::as_slice).collect();
-        mix_mono_frames(&refs, frame_samples, &mut mixed_render);
-        if !refs.is_empty() {
+        if mixed_count > 1 {
+            for s in mixed_render.iter_mut() {
+                if s.abs() > 0.85 {
+                    *s = s.tanh();
+                }
+            }
+        }
+        if mixed_count > 0 {
             io.push_playback_frame(&mixed_render);
         }
         let _ = apm.process_render(&mixed_render);
@@ -522,15 +563,16 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
             apm.process_capture(&mut capture_buf).unwrap_or(-90.0)
         };
 
-        let room = shared.room_id.read().expect("room rwlock").clone();
-        let stream_id = room_stream_id(&room);
-        let dest_peers: Vec<(SocketAddr, [u8; 8], u32)> = {
+        let stream_id = {
+            let room = shared.room_id.read().expect("room rwlock");
+            dest_peers.clear();
             let peers = shared.peers.lock().expect("peers lock");
-            peers
-                .values()
-                .filter(|p| p.room_id == room)
-                .map(|p| (p.udp_addr, p.short_id, p.last_rtt_ms))
-                .collect()
+            for p in peers.values() {
+                if p.room_id == *room {
+                    dest_peers.push((p.udp_addr, p.short_id, p.last_rtt_ms));
+                }
+            }
+            room_stream_id(&room)
         };
 
         if !muted && !dest_peers.is_empty() {
@@ -540,9 +582,9 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
                 let _ = encoder.set_packet_loss_perc(target_loss_hint);
             }
 
-            match encoder.encode(&capture_buf) {
-                Ok(encoded) => {
-                    let should_send = if encoded.is_dtx_silence {
+            match encoder.encode_slice(&capture_buf) {
+                Ok((payload, is_dtx_silence)) => {
+                    let should_send = if is_dtx_silence {
                         dtx_keepalive_counter += 1;
                         // Send the first DTX frame immediately as an explicit talkspurt-end marker,
                         // then 1 comfort/keepalive DTX packet every 20 frames (~400ms).
@@ -554,7 +596,7 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
 
                     if should_send {
                         let mut flags = 0u8;
-                        if encoded.is_dtx_silence {
+                        if is_dtx_silence {
                             flags |= media_flags::DTX_SILENCE;
                         }
                         if shared.config.inband_fec {
@@ -575,9 +617,7 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
                         };
                         tx_seq = tx_seq.wrapping_add(1);
                         for &(dest, _, _) in &dest_peers {
-                            if let Err(e) =
-                                shared.transport.send_packet(dest, hdr, &encoded.payload)
-                            {
+                            if let Err(e) = shared.transport.send_packet(dest, hdr, payload) {
                                 debug!("voice P0 send to {dest} failed: {e}");
                             } else {
                                 tx_packets_total += 1;

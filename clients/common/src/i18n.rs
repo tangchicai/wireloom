@@ -1,0 +1,459 @@
+use serde::{Deserialize, Serialize};
+
+/// User-selected language preference persisted in `ui-state.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LanguagePref {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "en-US")]
+    EnUs,
+    #[serde(rename = "zh-Hans")]
+    ZhHans,
+}
+
+impl LanguagePref {
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::EnUs => "en-US",
+            Self::ZhHans => "zh-Hans",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        match s.trim() {
+            "en-US" | "en" | "en_US" => Self::EnUs,
+            "zh-Hans" | "zh-CN" | "zh_CN" => Self::ZhHans,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn resolve(self) -> Locale {
+        match self {
+            Self::Auto => detect_system_locale(),
+            Self::EnUs => Locale::EnUs,
+            Self::ZhHans => Locale::ZhHans,
+        }
+    }
+}
+
+/// Effective active UI locale. Native language is `en-US`; complete localization is provided for `zh-Hans`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Locale {
+    EnUs,
+    ZhHans,
+}
+
+/// Detects the OS locale: defaults to `zh-Hans` ONLY when the system language is Simplified Chinese
+/// (`zh-CN`, `zh-Hans`, `zh-SG`), and `en-US` in all other cases.
+pub fn detect_system_locale() -> Locale {
+    if let Some(tag) = raw_system_locale_tag()
+        && is_simplified_chinese_tag(&tag)
+    {
+        return Locale::ZhHans;
+    }
+    Locale::EnUs
+}
+
+fn is_simplified_chinese_tag(raw: &str) -> bool {
+    let lower = raw
+        .split('.')
+        .next()
+        .unwrap_or(raw)
+        .split('@')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("hant")
+        || lower.starts_with("zh-tw")
+        || lower.starts_with("zh-hk")
+        || lower.starts_with("zh-mo")
+    {
+        return false;
+    }
+    lower == "zh"
+        || lower.starts_with("zh-hans")
+        || lower.starts_with("zh-cn")
+        || lower.starts_with("zh-sg")
+}
+
+fn raw_system_locale_tag() -> Option<String> {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
+        if let Ok(val) = std::env::var(var) {
+            let first = val.split(':').next().unwrap_or("").trim();
+            if !first.is_empty() && !first.eq_ignore_ascii_case("C") && !first.eq_ignore_ascii_case("POSIX") {
+                return Some(first.to_string());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::GetUserDefaultLocaleName;
+        let mut buf = [0u16; 85];
+        // SAFETY: `buf` is valid writable UTF-16 buffer of length 85 (LOCALE_NAME_MAX_LENGTH).
+        let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+        if len > 1 {
+            let s = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Complete localized string table (`en-US` native + `zh-Hans` complete translation).
+#[derive(Clone, Copy, Debug)]
+pub struct Strings {
+    pub locale: Locale,
+    // Window / Header
+    pub connecting_daemon: &'static str,
+    pub reconnecting: &'static str,
+    pub connected: &'static str,
+    pub offline: &'static str,
+    pub not_connected: &'static str,
+    pub reconnect: &'static str,
+    pub refresh: &'static str,
+    // Left pane
+    pub channels: &'static str,
+    pub new_channel_placeholder: &'static str,
+    pub peers_header: &'static str,
+    pub dial: &'static str,
+    pub self_suffix: &'static str,
+    pub role_full: &'static str,
+    pub role_light: &'static str,
+    pub init_cluster: &'static str,
+    pub new_invite: &'static str,
+    pub invite_output_placeholder: &'static str,
+    pub invite_none: &'static str,
+    pub invite_paste_placeholder: &'static str,
+    pub join: &'static str,
+    // Chat pane
+    pub chat_header_suffix: &'static str,
+    pub delete_channel_btn: &'static str,
+    pub delete_channel_prompt_prefix: &'static str,
+    pub keep_messages_general: &'static str,
+    pub delete_messages: &'static str,
+    pub cancel: &'static str,
+    pub search_placeholder: &'static str,
+    pub search: &'static str,
+    pub composer_placeholder: &'static str,
+    pub send: &'static str,
+    pub save: &'static str,
+    pub edit: &'static str,
+    pub delete: &'static str,
+    pub cancel_edit: &'static str,
+    pub editing_prefix: &'static str,
+    pub msg_deleted: &'static str,
+    pub tag_deleted: &'static str,
+    pub tag_edited: &'static str,
+    // Context menus & Markdown
+    pub menu_copy: &'static str,
+    pub menu_copy_message: &'static str,
+    pub menu_copy_code: &'static str,
+    pub menu_cut: &'static str,
+    pub menu_paste: &'static str,
+    pub menu_select_all: &'static str,
+    pub menu_toggle_timestamp: &'static str,
+    pub code_copied: &'static str,
+    pub text_copied: &'static str,
+    pub jump_to_bottom: &'static str,
+    // Right tabs
+    pub tab_files: &'static str,
+    pub tab_media: &'static str,
+    pub tab_network: &'static str,
+    pub tab_settings: &'static str,
+    // Files tab
+    pub files_header: &'static str,
+    pub upload_placeholder: &'static str,
+    pub upload: &'static str,
+    pub fetch: &'static str,
+    pub files_empty: &'static str,
+    // Media tab
+    pub voice_header: &'static str,
+    pub voice_state_prefix: &'static str,
+    pub voice_in_room: &'static str,
+    pub voice_off: &'static str,
+    pub mic_prefix: &'static str,
+    pub mic_muted: &'static str,
+    pub mic_live: &'static str,
+    pub join_voice: &'static str,
+    pub leave_voice: &'static str,
+    pub mute: &'static str,
+    pub unmute: &'static str,
+    pub screen_header: &'static str,
+    pub screen_idle: &'static str,
+    pub screen_sharing: &'static str,
+    pub screen_watching: &'static str,
+    pub target_prefix: &'static str,
+    pub target_all_peers: &'static str,
+    pub switch_target: &'static str,
+    pub bitrate_label: &'static str,
+    pub fps_label: &'static str,
+    pub start_screen_share: &'static str,
+    pub stop_screen_share: &'static str,
+    pub start_share_short: &'static str,
+    pub stop_share_short: &'static str,
+    pub watch_viewer: &'static str,
+    pub request_pli: &'static str,
+    // Network tab
+    pub network_header: &'static str,
+    pub auto_bind: &'static str,
+    pub bind: &'static str,
+    pub adapter_proxy_excluded: &'static str,
+    pub adapter_up: &'static str,
+    pub adapter_down: &'static str,
+    // Settings tab
+    pub settings_header: &'static str,
+    pub language_label: &'static str,
+    pub lang_auto: &'static str,
+    pub lang_en_us: &'static str,
+    pub lang_zh_hans: &'static str,
+    pub settings_saved: &'static str,
+    pub settings_notifications_note: &'static str,
+    pub settings_shortcuts_note: &'static str,
+    // Telemetry & Notifications
+    pub telemetry_idle: &'static str,
+    pub notify_new_message: &'static str,
+}
+
+pub const EN_US: Strings = Strings {
+    locale: Locale::EnUs,
+    connecting_daemon: "Connecting to wireloomd...",
+    reconnecting: "Reconnecting...",
+    connected: "Connected",
+    offline: "Offline",
+    not_connected: "Not connected",
+    reconnect: "Reconnect",
+    refresh: "Refresh",
+    channels: "Channels",
+    new_channel_placeholder: "new-channel",
+    peers_header: "Peers (WireGuard / PEX)",
+    dial: "Dial",
+    self_suffix: "(self)",
+    role_full: "FULL",
+    role_light: "LIGHT",
+    init_cluster: "Init Cluster",
+    new_invite: "New Invite",
+    invite_output_placeholder: "Generated wl1:... invite",
+    invite_none: "Invite: (none)",
+    invite_paste_placeholder: "Paste wl1:... invite",
+    join: "Join",
+    chat_header_suffix: "Local-First OpLog Chat",
+    delete_channel_btn: "Delete #ch",
+    delete_channel_prompt_prefix: "Delete",
+    keep_messages_general: "Keep -> #general",
+    delete_messages: "Delete Messages",
+    cancel: "Cancel",
+    search_placeholder: "Search messages (FTS5)...",
+    search: "Search",
+    composer_placeholder: "Write a message (Enter to send, Shift+Enter for newline, Markdown supported)...",
+    send: "Send",
+    save: "Save",
+    edit: "Edit",
+    delete: "Delete",
+    cancel_edit: "Cancel Edit",
+    editing_prefix: "Editing message",
+    msg_deleted: "<deleted>",
+    tag_deleted: "[deleted]",
+    tag_edited: "(edited)",
+    menu_copy: "Copy",
+    menu_copy_message: "Copy Message",
+    menu_copy_code: "Copy Code",
+    menu_cut: "Cut",
+    menu_paste: "Paste",
+    menu_select_all: "Select All",
+    menu_toggle_timestamp: "Toggle Full Timestamp",
+    code_copied: "Code copied to clipboard",
+    text_copied: "Copied to clipboard",
+    jump_to_bottom: "Jump to latest",
+    tab_files: "Files",
+    tab_media: "Media",
+    tab_network: "Network",
+    tab_settings: "Settings",
+    files_header: "Mini ChunkStore (BLAKE3 / RF=2)",
+    upload_placeholder: "Local file path to upload...",
+    upload: "Upload",
+    fetch: "Fetch",
+    files_empty: "No files yet. Enter a local file path above to chunk and share.",
+    voice_header: "Opus Voice (P0 DSCP EF)",
+    voice_state_prefix: "State",
+    voice_in_room: "IN ROOM",
+    voice_off: "OFF",
+    mic_prefix: "Mic",
+    mic_muted: "MUTED",
+    mic_live: "LIVE",
+    join_voice: "Join Voice",
+    leave_voice: "Leave Voice",
+    mute: "Mute",
+    unmute: "Unmute",
+    screen_header: "50 Mbps Screen Share (1408 MTU + RS-FEC)",
+    screen_idle: "IDLE",
+    screen_sharing: "SHARING",
+    screen_watching: "WATCHING",
+    target_prefix: "Target",
+    target_all_peers: "All Peers (on-demand Watch)",
+    switch_target: "Switch Target",
+    bitrate_label: "Bitrate:",
+    fps_label: "FPS:",
+    start_screen_share: "Start Screen Share",
+    stop_screen_share: "Stop Screen Share",
+    start_share_short: "Start Share",
+    stop_share_short: "Stop Share",
+    watch_viewer: "Watch (Viewer)",
+    request_pli: "Request PLI",
+    network_header: "WireGuard & Adapter Classifier",
+    auto_bind: "Auto",
+    bind: "Bind",
+    adapter_proxy_excluded: "ProxyTun (EXCLUDED)",
+    adapter_up: "UP",
+    adapter_down: "DOWN",
+    settings_header: "Settings",
+    language_label: "Interface Language",
+    lang_auto: "Follow System (Auto)",
+    lang_en_us: "English (en-US)",
+    lang_zh_hans: "简体中文 (zh-Hans)",
+    settings_saved: "Settings saved",
+    settings_notifications_note: "Notifications use native OS APIs only (system sounds & focus mode apply).",
+    settings_shortcuts_note: "Chat: Enter sends, Shift+Enter inserts newline, click timestamp to toggle full date/time.",
+    telemetry_idle: "Telemetry: Idle",
+    notify_new_message: "New message",
+};
+
+pub const ZH_HANS: Strings = Strings {
+    locale: Locale::ZhHans,
+    connecting_daemon: "正在连接 wireloomd...",
+    reconnecting: "正在重新连接...",
+    connected: "已连接",
+    offline: "离线",
+    not_connected: "未连接",
+    reconnect: "重连",
+    refresh: "刷新",
+    channels: "频道",
+    new_channel_placeholder: "新建频道名",
+    peers_header: "节点 (WireGuard / PEX)",
+    dial: "拨号重连",
+    self_suffix: "（本机）",
+    role_full: "完整节点",
+    role_light: "轻节点",
+    init_cluster: "初始化集群",
+    new_invite: "生成邀请码",
+    invite_output_placeholder: "生成的 wl1:... 邀请码",
+    invite_none: "邀请码：（无）",
+    invite_paste_placeholder: "粘贴 wl1:... 邀请码",
+    join: "加入",
+    chat_header_suffix: "本地优先 OpLog 聊天",
+    delete_channel_btn: "删除频道",
+    delete_channel_prompt_prefix: "确认删除频道",
+    keep_messages_general: "保留消息到 #general",
+    delete_messages: "同时删除消息",
+    cancel: "取消",
+    search_placeholder: "全文检索消息 (FTS5)...",
+    search: "搜索",
+    composer_placeholder: "输入消息（Enter 发送，Shift+Enter 换行，支持 Markdown 代码块）...",
+    send: "发送",
+    save: "保存",
+    edit: "编辑",
+    delete: "删除",
+    cancel_edit: "取消编辑",
+    editing_prefix: "正在编辑消息",
+    msg_deleted: "<已删除>",
+    tag_deleted: "[已删除]",
+    tag_edited: "（已编辑）",
+    menu_copy: "复制",
+    menu_copy_message: "复制消息",
+    menu_copy_code: "复制代码",
+    menu_cut: "剪切",
+    menu_paste: "粘贴",
+    menu_select_all: "全选",
+    menu_toggle_timestamp: "切换完整时间",
+    code_copied: "代码已复制到剪贴板",
+    text_copied: "已复制到剪贴板",
+    jump_to_bottom: "跳转到底部",
+    tab_files: "文件",
+    tab_media: "音视频",
+    tab_network: "网络",
+    tab_settings: "设置",
+    files_header: "分布式分块存储 (BLAKE3 / RF=2)",
+    upload_placeholder: "输入本地文件路径上传...",
+    upload: "上传",
+    fetch: "拉取",
+    files_empty: "暂无文件。在上方输入本地文件路径即可分块共享。",
+    voice_header: "Opus 语音 (P0 DSCP EF)",
+    voice_state_prefix: "状态",
+    voice_in_room: "通话中",
+    voice_off: "未加入",
+    mic_prefix: "麦克风",
+    mic_muted: "已静音",
+    mic_live: "已开启",
+    join_voice: "加入语音",
+    leave_voice: "退出语音",
+    mute: "静音",
+    unmute: "取消静音",
+    screen_header: "50 Mbps 屏幕共享 (1408 MTU + RS-FEC)",
+    screen_idle: "空闲",
+    screen_sharing: "共享中",
+    screen_watching: "观看中",
+    target_prefix: "目标",
+    target_all_peers: "所有节点（按需观看）",
+    switch_target: "切换目标",
+    bitrate_label: "码率：",
+    fps_label: "帧率：",
+    start_screen_share: "开始屏幕共享",
+    stop_screen_share: "停止屏幕共享",
+    start_share_short: "开始共享",
+    stop_share_short: "停止共享",
+    watch_viewer: "观看画面",
+    request_pli: "请求关键帧",
+    network_header: "WireGuard 与网卡分类",
+    auto_bind: "自动",
+    bind: "绑定",
+    adapter_proxy_excluded: "代理虚拟网卡（已排除）",
+    adapter_up: "启用",
+    adapter_down: "未启用",
+    settings_header: "设置",
+    language_label: "界面语言",
+    lang_auto: "跟随系统（自动）",
+    lang_en_us: "English (en-US)",
+    lang_zh_hans: "简体中文 (zh-Hans)",
+    settings_saved: "设置已保存",
+    settings_notifications_note: "消息通知仅通过系统原生通知接口推送（遵循系统提示音与勿扰设置）。",
+    settings_shortcuts_note: "聊天快捷键：Enter 发送，Shift+Enter 换行，点击消息时间切换完整时间戳。",
+    telemetry_idle: "遥测：空闲",
+    notify_new_message: "新消息",
+};
+
+impl Strings {
+    pub fn for_locale(locale: Locale) -> &'static Strings {
+        match locale {
+            Locale::EnUs => &EN_US,
+            Locale::ZhHans => &ZH_HANS,
+        }
+    }
+
+    pub fn for_pref(pref: LanguagePref) -> &'static Strings {
+        Self::for_locale(pref.resolve())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simplified_chinese_locale_detection_rules() {
+        assert!(is_simplified_chinese_tag("zh_CN.UTF-8"));
+        assert!(is_simplified_chinese_tag("zh-Hans-CN"));
+        assert!(is_simplified_chinese_tag("zh_SG.UTF-8"));
+        assert!(!is_simplified_chinese_tag("zh_TW.UTF-8"));
+        assert!(!is_simplified_chinese_tag("zh-Hant-HK"));
+        assert!(!is_simplified_chinese_tag("en_US.UTF-8"));
+        assert!(!is_simplified_chinese_tag("ja_JP.UTF-8"));
+    }
+}

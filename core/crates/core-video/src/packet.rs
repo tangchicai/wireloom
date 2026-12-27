@@ -153,10 +153,20 @@ impl VideoShardHeader {
     }
 }
 
-pub fn encode_video_shard_payload(header: &VideoShardHeader, shard_data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(VIDEO_SHARD_HEADER_LEN + shard_data.len());
+pub fn encode_video_shard_payload_into(
+    header: &VideoShardHeader,
+    shard_data: &[u8],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(VIDEO_SHARD_HEADER_LEN + shard_data.len());
     out.extend_from_slice(&header.encode());
     out.extend_from_slice(shard_data);
+}
+
+pub fn encode_video_shard_payload(header: &VideoShardHeader, shard_data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(VIDEO_SHARD_HEADER_LEN + shard_data.len());
+    encode_video_shard_payload_into(header, shard_data, &mut out);
     out
 }
 

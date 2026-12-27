@@ -1,8 +1,10 @@
 #pragma once
 
+#include <QJsonObject>
 #include <QObject>
 #include <QString>
 #include <QVariantList>
+#include <QVariantMap>
 #include <cstdint>
 
 #include "unix_domain_channel.h"
@@ -34,13 +36,16 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(bool screenSharing READ screenSharing NOTIFY mediaStateChanged)
     Q_PROPERTY(QString screenInfo READ screenInfo NOTIFY mediaStateChanged)
     Q_PROPERTY(QString platformTag READ platformTag CONSTANT)
+    Q_PROPERTY(QString languagePref READ languagePref WRITE setLanguagePref NOTIFY languageChanged)
+    Q_PROPERTY(QString effectiveLocale READ effectiveLocale NOTIFY languageChanged)
+    Q_PROPERTY(QVariantMap tr READ strings NOTIFY languageChanged)
 
 public:
     explicit WireLoomBridge(const QString& socketPath, QObject* parent = nullptr);
 
-    QString connectionStatus() const { return m_connectionStatus; }
-    QString nodeSummary() const { return m_nodeSummary; }
-    QString telemetrySummary() const { return m_telemetrySummary; }
+    QString connectionStatus() const;
+    QString nodeSummary() const;
+    QString telemetrySummary() const;
     QString actionBanner() const { return m_actionBanner; }
     QString chunkProgress() const { return m_chunkProgress; }
     QString lastInvite() const { return m_lastInvite; }
@@ -53,8 +58,13 @@ public:
     bool voiceActive() const { return m_voiceActive; }
     bool voiceMuted() const { return m_voiceMuted; }
     bool screenSharing() const { return m_screenSharing; }
-    QString screenInfo() const { return m_screenInfo; }
+    QString screenInfo() const;
     QString platformTag() const;
+
+    QString languagePref() const { return m_languagePref; }
+    void setLanguagePref(const QString& pref);
+    QString effectiveLocale() const;
+    QVariantMap strings() const;
 
     Q_INVOKABLE void reconnect();
     Q_INVOKABLE void refreshAll(const QString& searchQuery = QString(), bool refreshAdapters = false);
@@ -73,21 +83,31 @@ public:
     Q_INVOKABLE void selectBindAdapter(const QString& adapterIdOrIp);
     Q_INVOKABLE void voiceAction(const QString& action);
     Q_INVOKABLE void screenShareAction(const QString& action, int bitrateMbps = 50, int fps = 60);
+    Q_INVOKABLE void copyToClipboard(const QString& text, bool isCode = false);
+    Q_INVOKABLE QString clipboardText() const;
+    Q_INVOKABLE QVariantMap getChannelScroll(const QString& channelId) const;
+    Q_INVOKABLE void saveChannelScroll(const QString& channelId, bool atBottom, double fraction);
 
 Q_SIGNALS:
     void stateChanged();
     void channelsChanged();
     void peersChanged();
     void messagesChanged();
+    void messagesReset();
+    void chatMessageArrived(bool isSelf);
     void filesChanged();
     void adaptersChanged();
     void mediaStateChanged();
+    void languageChanged();
 
 private Q_SLOTS:
     void onEnvelopeReceived(QByteArray raw);
     void onDisconnected(QString reason);
 
 private:
+    void loadUiState();
+    void saveUiState() const;
+    void sendNativeNotification(const QString& sender, const QString& channelId, const QString& body) const;
     void sendRequest(const wireloom::ipc::v1::Request& req);
     void handleResponse(const wireloom::ipc::v1::Response& resp);
     void handleEvent(const wireloom::ipc::v1::Event& ev);
@@ -97,9 +117,13 @@ private:
     UnixDomainChannel m_channel;
     uint64_t m_nextCorrId = 2;
 
-    QString m_connectionStatus = QStringLiteral("Connecting...");
-    QString m_nodeSummary = QStringLiteral("Not connected");
-    QString m_telemetrySummary = QStringLiteral("Telemetry: Idle");
+    QString m_languagePref = QStringLiteral("auto");
+    QJsonObject m_channelScrollState;
+
+    QString m_connectedVersion;
+    QString m_offlineReason;
+    QString m_nodeSummary;
+    QString m_telemetrySummary;
     QString m_actionBanner;
     QString m_chunkProgress;
     QString m_lastInvite;
@@ -113,5 +137,8 @@ private:
     bool m_voiceActive = false;
     bool m_voiceMuted = false;
     bool m_screenSharing = false;
-    QString m_screenInfo = QStringLiteral("IDLE");
+    bool m_screenWatching = false;
+    QString m_screenCodec;
+    uint32_t m_screenMtu = 1408;
+    bool m_screenZeroCopy = false;
 };

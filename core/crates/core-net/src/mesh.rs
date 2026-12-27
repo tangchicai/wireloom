@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,9 @@ use wireloom_proto::{WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR};
 use wireloom_store::{CoreStore, PeerUpsertOutcome, StoreError, StoredChunkRef};
 
 use crate::adapter::{AdapterKind, DEFAULT_WIREGUARD_MTU};
-use crate::framing::{read_wire_frame, write_wire_frame};
+use crate::framing::{
+    read_wire_frame, read_wire_frame_with_buf, write_wire_frame, write_wire_frame_with_buf,
+};
 use crate::socket_bind::bind_udp_socket;
 use crate::tls::build_quic_configs;
 
@@ -127,7 +130,7 @@ impl Default for MeshConfig {
             bind_interface_name: None,
             bind_link_kind: AdapterKind::WireGuardTun,
             local_mtu: DEFAULT_WIREGUARD_MTU,
-            heartbeat_interval: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_secs(15),
             reconnect_base_delay: Duration::from_millis(400),
             target_replication_factor: 2,
             replication_interval: Duration::from_secs(2),
@@ -146,10 +149,12 @@ struct ActiveSession {
     conn: quinn::Connection,
     tx: mpsc::Sender<WireFrame>,
     snapshot: LivePeerSnapshot,
+    connected_at: Instant,
 }
 
 struct MeshShared {
     local_node_id: NodeId,
+    local_capabilities_bits: AtomicU64,
     store: CoreStore,
     chunks: ChunkStore,
     endpoint: RwLock<quinn::Endpoint>,
@@ -198,6 +203,7 @@ impl MeshEngine {
         let (events_tx, _) = broadcast::channel(512);
         let shared = Arc::new(MeshShared {
             local_node_id: local_state.identity.node_id(),
+            local_capabilities_bits: AtomicU64::new(local_state.capabilities_bits),
             store,
             chunks,
             endpoint: RwLock::new(endpoint),
@@ -682,12 +688,14 @@ impl MeshEngine {
 }
 
 async fn replication_loop(engine: MeshEngine) {
+    let mut deferred_backoff = Duration::ZERO;
     loop {
-        let (target_rf, interval) = {
+        let (target_rf, base_interval) = {
             let cfg = engine.shared.config.read().expect("config rwlock");
             (cfg.target_replication_factor, cfg.replication_interval)
         };
 
+        let mut has_deferred_work = false;
         if target_rf >= 2
             && let Ok(local) = engine.shared.store.load_local_state()
             && local.role == WireNodeRole::Full
@@ -706,19 +714,39 @@ async fn replication_loop(engine: MeshEngine) {
                         );
                     }
                     Ok(_) => {}
-                    Err(e) => debug!(
-                        "background replication deferred for {}: {}",
-                        encode_hex(&fid),
-                        e
-                    ),
+                    Err(e) => {
+                        has_deferred_work = true;
+                        debug!(
+                            "background replication deferred for {}: {}",
+                            encode_hex(&fid),
+                            e
+                        );
+                    }
                 }
             }
         }
 
-        tokio::select! {
-            _ = engine.shared.replicate_notify.notified() => {}
-            _ = tokio::time::sleep(interval) => {}
-            _ = engine.shared.shutdown.notified() => break,
+        // Zero-idle CPU: when all files satisfy RF (or none exist), park indefinitely until
+        // a new OpLog file manifest, HaveChunks, or online peer wakes us via `replicate_notify`.
+        if has_deferred_work {
+            deferred_backoff = if deferred_backoff.is_zero() {
+                base_interval.max(Duration::from_millis(500))
+            } else {
+                (deferred_backoff * 2).min(Duration::from_secs(30))
+            };
+            tokio::select! {
+                _ = engine.shared.replicate_notify.notified() => {
+                    deferred_backoff = Duration::ZERO;
+                }
+                _ = tokio::time::sleep(deferred_backoff) => {}
+                _ = engine.shared.shutdown.notified() => break,
+            }
+        } else {
+            deferred_backoff = Duration::ZERO;
+            tokio::select! {
+                _ = engine.shared.replicate_notify.notified() => {}
+                _ = engine.shared.shutdown.notified() => break,
+            }
         }
     }
 }
@@ -769,10 +797,15 @@ async fn reconnect_loop(shared: Arc<MeshShared>) {
         let local_state = match shared.store.load_local_state() {
             Ok(s) => s,
             Err(_) => {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+                tokio::select! {
+                    _ = shared.dial_notify.notified() => continue,
+                    _ = shared.shutdown.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                }
             }
         };
+
+        let mut earliest_due: Option<tokio::time::Instant> = None;
 
         if local_state.cluster_secret.is_some()
             && let Ok(peers) = shared.store.list_peers()
@@ -797,20 +830,25 @@ async fn reconnect_loop(shared: Arc<MeshShared>) {
                     c.contains_key(&peer.node_id)
                 };
                 if already_dialing {
+                    let check_due = now + Duration::from_secs(1);
+                    earliest_due = Some(earliest_due.map_or(check_due, |e| e.min(check_due)));
                     continue;
                 }
 
                 if let Some(&due) = next_attempt.get(&peer.node_id)
                     && now < due
                 {
+                    earliest_due = Some(earliest_due.map_or(due, |e| e.min(due)));
                     continue;
                 }
 
                 let delay = backoff_by_peer
                     .entry(peer.node_id)
-                    .and_modify(|d| *d = (*d * 2).min(Duration::from_secs(15)))
+                    .and_modify(|d| *d = (*d * 2).min(Duration::from_secs(60)))
                     .or_insert(base_delay);
-                next_attempt.insert(peer.node_id, now + *delay);
+                let next_due = now + *delay;
+                next_attempt.insert(peer.node_id, next_due);
+                earliest_due = Some(earliest_due.map_or(next_due, |e| e.min(next_due)));
 
                 shared.connecting.lock().await.insert(peer.node_id, ());
                 let shared_c = shared.clone();
@@ -825,13 +863,28 @@ async fn reconnect_loop(shared: Arc<MeshShared>) {
             }
         }
 
-        tokio::select! {
-            _ = shared.dial_notify.notified() => {
-                next_attempt.clear();
-                backoff_by_peer.clear();
+        // Zero-idle CPU: if all known peers are online (or cluster is empty), park indefinitely
+        // on `dial_notify` / `shutdown` instead of waking up every 350ms to query SQLite.
+        match earliest_due {
+            Some(deadline) => {
+                tokio::select! {
+                    _ = shared.dial_notify.notified() => {
+                        next_attempt.clear();
+                        backoff_by_peer.clear();
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    _ = shared.shutdown.notified() => break,
+                }
             }
-            _ = tokio::time::sleep(Duration::from_millis(350)) => {}
-            _ = shared.shutdown.notified() => break,
+            None => {
+                tokio::select! {
+                    _ = shared.dial_notify.notified() => {
+                        next_attempt.clear();
+                        backoff_by_peer.clear();
+                    }
+                    _ = shared.shutdown.notified() => break,
+                }
+            }
         }
     }
 }
@@ -945,7 +998,7 @@ async fn dial_peer_once(
             ingest_peer_card(&shared, peer_card, "handshake", Some(peer_id), true).await?;
         }
 
-        run_authenticated_session(shared, peer_id, conn, send, recv, raw_ep.clone()).await;
+        run_authenticated_session(shared, peer_id, conn, send, recv, raw_ep.clone(), true).await;
         return Ok(());
     }
 
@@ -1029,7 +1082,7 @@ async fn handle_inbound_connection(
     ingest_peer_card(&shared, peer_card, "handshake", Some(peer_id), true).await?;
 
     let remote_ep = conn.remote_address().to_string();
-    run_authenticated_session(shared, peer_id, conn, send, recv, remote_ep).await;
+    run_authenticated_session(shared, peer_id, conn, send, recv, remote_ep, false).await;
     Ok(())
 }
 
@@ -1040,6 +1093,7 @@ async fn run_authenticated_session(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     active_endpoint: String,
+    is_outbound: bool,
 ) {
     let (tx, mut rx) = mpsc::channel::<WireFrame>(256);
     let (link_kind, local_mtu, hb_interval) = {
@@ -1047,7 +1101,6 @@ async fn run_authenticated_session(
         (cfg.bind_link_kind, cfg.local_mtu, cfg.heartbeat_interval)
     };
     let now = now_unix_ms();
-    let _ = shared.store.touch_peer_last_seen(&peer_id, now);
 
     let initial_rtt = conn.rtt().as_millis() as u32;
     let initial_snapshot = LivePeerSnapshot {
@@ -1069,20 +1122,36 @@ async fn run_authenticated_session(
 
     {
         let mut sessions = shared.sessions.lock().await;
+        // Deterministic simultaneous-dial tie-breaker: if a healthy fresh session already exists,
+        // keep the connection initiated by the lexicographically larger NodeId so both peers drop
+        // the exact same duplicate instead of superseding an active stream mid-transfer.
+        let is_tie_winner = (is_outbound && shared.local_node_id > peer_id)
+            || (!is_outbound && shared.local_node_id < peer_id);
+        if let Some(existing) = sessions.get(&peer_id)
+            && existing.conn.close_reason().is_none()
+            && existing.connected_at.elapsed() < Duration::from_secs(5)
+            && !is_tie_winner
+        {
+            conn.close(0u32.into(), b"duplicate_simultaneous_dial");
+            return;
+        }
         if let Some(old) = sessions.insert(
             peer_id,
             ActiveSession {
                 conn: conn.clone(),
                 tx: tx.clone(),
                 snapshot: initial_snapshot.clone(),
+                connected_at: Instant::now(),
             },
         ) {
             old.conn.close(0u32.into(), b"superseded");
         }
     }
+    let _ = shared.store.touch_peer_last_seen(&peer_id, now);
     let _ = shared
         .events_tx
         .send(MeshEvent::PeerPresenceChanged(initial_snapshot));
+    shared.replicate_notify.notify_waiters();
     info!("peer {} online via {}", peer_id, active_endpoint);
 
     // 1. PEX peer directory exchange
@@ -1124,31 +1193,30 @@ async fn run_authenticated_session(
         }
     });
 
-    // Spawn control stream writer
+    // Spawn control stream writer (reuses serialization buffer across frames)
     let writer_handle = tokio::spawn(async move {
+        let mut tx_buf = Vec::with_capacity(4096);
         while let Some(frame) = rx.recv().await {
-            if write_wire_frame(&mut send, &frame).await.is_err() {
+            if write_wire_frame_with_buf(&mut send, &frame, &mut tx_buf)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
     });
 
-    // Spawn presence ping task
+    // Spawn presence ping task (zero SQLite queries on heartbeat path)
     let ping_tx = tx.clone();
     let ping_shared = shared.clone();
     let ping_handle = tokio::spawn(async move {
         let mut seq = 1u64;
         loop {
             tokio::time::sleep(hb_interval).await;
-            let (mtu, caps) = {
-                let mtu = ping_shared.config.read().expect("config rwlock").local_mtu;
-                let caps = ping_shared
-                    .store
-                    .load_local_state()
-                    .map(|s| s.capabilities_bits)
-                    .unwrap_or(0);
-                (mtu, caps)
-            };
+            let mtu = ping_shared.config.read().expect("config rwlock").local_mtu;
+            let caps = ping_shared
+                .local_capabilities_bits
+                .load(Ordering::Relaxed);
             let ping = WireFrame {
                 body: Some(wire_frame::Body::Ping(PresencePing {
                     seq,
@@ -1164,19 +1232,13 @@ async fn run_authenticated_session(
         }
     });
 
-    // Control stream reader loop
-    while let Ok(Some(frame)) = read_wire_frame(&mut recv).await {
+    // Control stream reader loop (reuses receive buffer across frames)
+    let mut rx_buf = Vec::with_capacity(4096);
+    while let Ok(Some(frame)) = read_wire_frame_with_buf(&mut recv, &mut rx_buf).await {
         match frame.body {
             Some(wire_frame::Body::Ping(p)) => {
-                let (mtu, caps) = {
-                    let mtu = shared.config.read().expect("config rwlock").local_mtu;
-                    let caps = shared
-                        .store
-                        .load_local_state()
-                        .map(|s| s.capabilities_bits)
-                        .unwrap_or(0);
-                    (mtu, caps)
-                };
+                let mtu = shared.config.read().expect("config rwlock").local_mtu;
+                let caps = shared.local_capabilities_bits.load(Ordering::Relaxed);
                 let pong = WireFrame {
                     body: Some(wire_frame::Body::Pong(PresencePong {
                         seq: p.seq,
@@ -1481,8 +1543,10 @@ async fn update_session_telemetry(
     remote_mtu: u32,
     capabilities_bits: u64,
 ) {
+    // Zero-idle disk writes: NEVER flush volatile heartbeat `last_seen_ms` to SQLite!
+    // Keep live `last_seen_ms` strictly in memory on `ActiveSession.snapshot`, and only
+    // emit `PeerPresenceChanged` over IPC when observable link metrics meaningfully changed.
     let now = now_unix_ms();
-    let _ = shared.store.touch_peer_last_seen(&peer_id, now);
     let local_mtu = shared.config.read().expect("config rwlock").local_mtu;
     let eff_mtu = if remote_mtu >= 576 {
         local_mtu.min(remote_mtu)
@@ -1492,16 +1556,24 @@ async fn update_session_telemetry(
 
     let updated = {
         let mut sessions = shared.sessions.lock().await;
-        sessions.get_mut(&peer_id).map(|s| {
-            s.snapshot.rtt_ms = if s.snapshot.rtt_ms == 0 {
+        sessions.get_mut(&peer_id).and_then(|s| {
+            let prev_rtt = s.snapshot.rtt_ms;
+            let prev_mtu = s.snapshot.effective_mtu;
+            let prev_caps = s.snapshot.capabilities_bits;
+            let next_rtt = if prev_rtt == 0 {
                 rtt_ms
             } else {
-                (s.snapshot.rtt_ms * 3 + rtt_ms) / 4
+                (prev_rtt * 3 + rtt_ms) / 4
             };
+            s.snapshot.rtt_ms = next_rtt;
             s.snapshot.effective_mtu = eff_mtu;
             s.snapshot.capabilities_bits = capabilities_bits;
             s.snapshot.last_seen_ms = now;
-            s.snapshot.clone()
+
+            let changed = prev_mtu != eff_mtu
+                || prev_caps != capabilities_bits
+                || prev_rtt.abs_diff(next_rtt) >= 2;
+            changed.then(|| s.snapshot.clone())
         })
     };
     if let Some(snap) = updated {

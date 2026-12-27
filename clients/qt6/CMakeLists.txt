@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Quick QuickControls2)
+if(UNIX AND NOT APPLE)
+    find_package(Qt6 REQUIRED COMPONENTS DBus)
+endif()
 qt_standard_project_setup(REQUIRES 6.5)
 
 find_package(Protobuf CONFIG QUIET)
@@ -81,6 +84,10 @@ target_link_libraries(wireloom-ui-qt6 PRIVATE
     protobuf::libprotobuf
 )
 
+if(UNIX AND NOT APPLE)
+    target_link_libraries(wireloom-ui-qt6 PRIVATE Qt6::DBus)
+endif()
+
 if(WIN32)
-    target_link_libraries(wireloom-ui-qt6 PRIVATE ws2_32)
+    target_link_libraries(wireloom-ui-qt6 PRIVATE ws2_32 shell32)
 endif()

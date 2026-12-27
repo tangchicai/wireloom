@@ -25,6 +25,7 @@ actions!(
         Cut,
         Copy,
         Submit,
+        Newline,
     ]
 );
 
@@ -35,17 +36,28 @@ pub enum ImeInputEvent {
     BlockedSubmitDuringPreedit,
     Preedit(String),
     Commit(String),
+    ContextMenu,
+}
+
+#[derive(Clone)]
+struct LineLayout {
+    byte_range: Range<usize>,
+    shaped: ShapedLine,
 }
 
 pub struct ImeInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    multiline: bool,
+    read_only: bool,
+    monospace: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
-    last_layout: Option<ShapedLine>,
+    last_lines: Vec<LineLayout>,
     last_bounds: Option<Bounds<Pixels>>,
+    last_line_height: Pixels,
     is_selecting: bool,
 }
 
@@ -53,21 +65,63 @@ impl EventEmitter<ImeInputEvent> for ImeInput {}
 
 impl ImeInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self::new_configured(placeholder, false, false, false, cx)
+    }
+
+    pub fn new_multiline(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self::new_configured(placeholder, true, false, false, cx)
+    }
+
+    pub fn new_readonly(
+        text: impl Into<SharedString>,
+        monospace: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut s = Self::new_configured("", true, true, monospace, cx);
+        s.content = text.into();
+        s
+    }
+
+    fn new_configured(
+        placeholder: impl Into<SharedString>,
+        multiline: bool,
+        read_only: bool,
+        monospace: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
             placeholder: placeholder.into(),
+            multiline,
+            read_only,
+            monospace,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
-            last_layout: None,
+            last_lines: Vec::new(),
             last_bounds: None,
+            last_line_height: px(20.0),
             is_selecting: false,
         }
     }
 
     pub fn text(&self) -> &str {
         self.content.as_ref()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        if self.selected_range.is_empty() {
+            return None;
+        }
+        let end = self.selected_range.end.min(self.content.len());
+        let start = self.selected_range.start.min(end);
+        (start < end).then(|| self.content[start..end].to_string())
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = placeholder.into();
+        cx.notify();
     }
 
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -79,7 +133,12 @@ impl ImeInput {
         cx.notify();
     }
 
-    pub fn set_text(&mut self, text: impl Into<SharedString>, window: &Window, cx: &mut Context<Self>) {
+    pub fn set_text(
+        &mut self,
+        text: impl Into<SharedString>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let s: SharedString = text.into();
         let end = s.len();
         self.content = s;
@@ -90,12 +149,67 @@ impl ImeInput {
         cx.notify();
     }
 
+    pub fn copy_selected_or_all(&self, cx: &mut Context<Self>) -> bool {
+        let txt = self
+            .selected_text()
+            .unwrap_or_else(|| self.content.to_string());
+        if txt.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(txt));
+        true
+    }
+
+    pub fn cut_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.read_only || self.selected_range.is_empty() {
+            return false;
+        }
+        if let Some(sel) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+            self.replace_text_in_range(None, "", window, cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let cleaned = if self.multiline {
+                text.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                text.replace(['\r', '\n'], " ")
+            };
+            self.replace_text_in_range(None, &cleaned, window, cx);
+        }
+    }
+
+    pub fn select_all_text(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.move_to(0, window, cx);
+        self.select_to(self.content.len(), window, cx);
+    }
+
     fn submit(&mut self, _: &Submit, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.marked_range.is_some() {
             cx.emit(ImeInputEvent::BlockedSubmitDuringPreedit);
             return;
         }
         cx.emit(ImeInputEvent::Submit(self.content.to_string()));
+    }
+
+    fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only || !self.multiline {
+            return;
+        }
+        if self.marked_range.is_some() {
+            return;
+        }
+        self.replace_text_in_range(None, "\n", window, cx);
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -123,8 +237,7 @@ impl ImeInput {
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, window, cx);
-        self.select_to(self.content.len(), window, cx);
+        self.select_all_text(window, cx);
     }
 
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
@@ -136,6 +249,9 @@ impl ImeInput {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.selected_range.is_empty() {
             let prev = self.previous_boundary(self.cursor_offset());
             if self.cursor_offset() == prev {
@@ -147,6 +263,9 @@ impl ImeInput {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.selected_range.is_empty() {
             let next = self.next_boundary(self.cursor_offset());
             if self.cursor_offset() == next {
@@ -158,26 +277,17 @@ impl ImeInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
-        }
+        self.paste_clipboard(window, cx);
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+        if let Some(sel) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(sel));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
-            self.replace_text_in_range(None, "", window, cx);
-        }
+        let _ = self.cut_selected(window, cx);
     }
 
     fn on_mouse_down(
@@ -188,11 +298,23 @@ impl ImeInput {
     ) {
         self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
-        if event.modifiers.shift {
+        if event.click_count >= 2 {
+            self.select_all_text(window, cx);
+        } else if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         } else {
             self.move_to(self.index_for_mouse_position(event.position), window, cx);
         }
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        _event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        cx.emit(ImeInputEvent::ContextMenu);
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
@@ -211,7 +333,8 @@ impl ImeInput {
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
-        self.selected_range = offset..offset;
+        let off = offset.min(self.content.len());
+        self.selected_range = off..off;
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
@@ -226,23 +349,26 @@ impl ImeInput {
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
-        if self.content.is_empty() {
+        if self.content.is_empty() || self.last_lines.is_empty() {
             return 0;
         }
-        let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
-        else {
+        let Some(bounds) = self.last_bounds.as_ref() else {
             return 0;
         };
         if position.y < bounds.top() {
             return 0;
         }
-        if position.y > bounds.bottom() {
-            return self.content.len();
-        }
-        line.closest_index_for_x(position.x - bounds.left())
+        let lh: f32 = self.last_line_height.into();
+        let dy: f32 = (position.y - bounds.top()).into();
+        let line_idx = ((dy / lh.max(1.0)).floor().max(0.0) as usize)
+            .min(self.last_lines.len().saturating_sub(1));
+        let line = &self.last_lines[line_idx];
+        let local_idx = line.shaped.closest_index_for_x(position.x - bounds.left());
+        (line.byte_range.start + local_idx).min(line.byte_range.end)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let offset = offset.min(self.content.len());
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -372,6 +498,9 @@ impl EntityInputHandler for ImeInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -398,6 +527,9 @@ impl EntityInputHandler for ImeInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -434,15 +566,20 @@ impl EntityInputHandler for ImeInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let line = self.last_layout.as_ref()?;
-        if line.text != self.content {
-            return None;
-        }
         let range = self.range_from_utf16(&range_utf16);
-        Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
-        ))
+        let lh = self.last_line_height;
+        for (i, line) in self.last_lines.iter().enumerate() {
+            if range.start >= line.byte_range.start && range.start <= line.byte_range.end {
+                let local_s = range.start - line.byte_range.start;
+                let local_e = range.end.min(line.byte_range.end) - line.byte_range.start;
+                let top = bounds.top() + lh * (i as f32);
+                return Some(Bounds::from_corners(
+                    point(bounds.left() + line.shaped.x_for_index(local_s), top),
+                    point(bounds.left() + line.shaped.x_for_index(local_e), top + lh),
+                ));
+            }
+        }
+        None
     }
 
     fn selection_bounds_for_range(
@@ -463,12 +600,7 @@ impl EntityInputHandler for ImeInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let local = self.last_bounds?.localize(&point)?;
-        let line = self.last_layout.as_ref()?;
-        if line.text != self.content {
-            return None;
-        }
-        Some(self.offset_to_utf16(line.closest_index_for_x(local.x)))
+        Some(self.offset_to_utf16(self.index_for_mouse_position(point)))
     }
 }
 
@@ -477,9 +609,23 @@ struct ImeTextElement {
 }
 
 struct PrepaintState {
-    line: Option<ShapedLine>,
+    lines: Vec<LineLayout>,
+    line_height: Pixels,
     cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    selections: Vec<PaintQuad>,
+}
+
+fn split_line_ranges(s: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch == '\n' {
+            out.push(start..idx);
+            start = idx + 1;
+        }
+    }
+    out.push(start..s.len());
+    out
 }
 
 impl Element for ImeTextElement {
@@ -501,9 +647,21 @@ impl Element for ImeTextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let input = self.input.read(cx);
+        let line_count = if input.content.is_empty() {
+            1
+        } else {
+            input.content.bytes().filter(|&b| b == b'\n').count() + 1
+        };
+        let min_lines = if input.multiline && !input.read_only {
+            2
+        } else {
+            1
+        };
+        let visible_lines = line_count.max(min_lines).min(if input.read_only { 64 } else { 6 });
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
-        style.size.height = window.line_height().into();
+        style.size.height = (window.line_height() * (visible_lines as f32)).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -520,88 +678,127 @@ impl Element for ImeTextElement {
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
+        let marked = input.marked_range.clone();
+        let read_only = input.read_only;
         let style = window.text_style();
-
-        let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0.0, 0.0, 0.7, 0.45))
-        } else {
-            (content, style.color)
-        };
-
-        let run = TextRun {
-            len: display_text.len(),
-            font: style.font(),
-            color: text_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let runs = if let Some(marked) = input.marked_range.as_ref() {
-            vec![
-                TextRun {
-                    len: marked.start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: marked.end - marked.start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(rgb(0x38bdf8).into()),
-                        thickness: px(1.5),
-                        wavy: false,
-                    }),
-                    ..run.clone()
-                },
-                TextRun {
-                    len: display_text.len().saturating_sub(marked.end),
-                    ..run
-                },
-            ]
-            .into_iter()
-            .filter(|r| r.len > 0)
-            .collect()
-        } else {
-            vec![run]
-        };
-
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = window
-            .text_system()
-            .shape_line(display_text, font_size, &runs, None);
-        let cursor_x = line.x_for_index(cursor);
+        let lh = window.line_height();
 
-        let (selection, cursor_quad) = if selected_range.is_empty() {
-            (
-                None,
-                Some(fill(
+        let is_empty = content.is_empty();
+        let ranges = if is_empty {
+            vec![0..0]
+        } else {
+            split_line_ranges(&content)
+        };
+
+        let mut shaped_lines = Vec::with_capacity(ranges.len());
+        let mut selections = Vec::new();
+        let mut cursor_quad = None;
+
+        for (line_idx, range) in ranges.into_iter().enumerate() {
+            let y_top = bounds.top() + lh * (line_idx as f32);
+            let (display_text, text_color) = if is_empty {
+                (input.placeholder.clone(), hsla(0.0, 0.0, 0.7, 0.45))
+            } else {
+                (SharedString::from(content[range.clone()].to_string()), style.color)
+            };
+
+            let base_run = TextRun {
+                len: display_text.len(),
+                font: style.font(),
+                color: text_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+
+            let runs: Vec<TextRun> = if !is_empty
+                && let Some(m) = marked.as_ref()
+                && m.end > range.start
+                && m.start < range.end
+            {
+                let ms = m.start.max(range.start) - range.start;
+                let me = m.end.min(range.end) - range.start;
+                vec![
+                    TextRun {
+                        len: ms,
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: me.saturating_sub(ms),
+                        underline: Some(UnderlineStyle {
+                            color: Some(rgb(0x38bdf8).into()),
+                            thickness: px(1.5),
+                            wavy: false,
+                        }),
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: display_text.len().saturating_sub(me),
+                        ..base_run
+                    },
+                ]
+                .into_iter()
+                .filter(|r| r.len > 0)
+                .collect()
+            } else if display_text.is_empty() {
+                Vec::new()
+            } else {
+                vec![base_run]
+            };
+
+            let shaped = window
+                .text_system()
+                .shape_line(display_text, font_size, &runs, None);
+
+            if !selected_range.is_empty()
+                && selected_range.end > range.start
+                && selected_range.start <= range.end
+            {
+                let ls = selected_range.start.max(range.start) - range.start;
+                let le = selected_range.end.min(range.end) - range.start;
+                let x0 = shaped.x_for_index(ls);
+                let x1 = if selected_range.end > range.end {
+                    shaped.x_for_index(le) + px(6.0)
+                } else {
+                    shaped.x_for_index(le)
+                };
+                if x1 > x0 {
+                    selections.push(fill(
+                        Bounds::from_corners(
+                            point(bounds.left() + x0, y_top),
+                            point(bounds.left() + x1, y_top + lh),
+                        ),
+                        rgba(0x38bdf848),
+                    ));
+                }
+            } else if selected_range.is_empty()
+                && !read_only
+                && cursor >= range.start
+                && cursor <= range.end
+                && cursor_quad.is_none()
+            {
+                let cx_pos = shaped.x_for_index(cursor - range.start);
+                cursor_quad = Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_x, bounds.top()),
-                        size(px(1.5), bounds.bottom() - bounds.top()),
+                        point(bounds.left() + cx_pos, y_top),
+                        size(px(1.5), lh),
                     ),
                     rgb(0x38bdf8),
-                )),
-            )
-        } else {
-            (
-                Some(fill(
-                    Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
-                    ),
-                    rgba(0x38bdf844),
-                )),
-                None,
-            )
-        };
+                ));
+            }
+
+            shaped_lines.push(LineLayout {
+                byte_range: range,
+                shaped,
+            });
+        }
+
         PrepaintState {
-            line: Some(line),
+            lines: shaped_lines,
+            line_height: lh,
             cursor: cursor_quad,
-            selection,
+            selections,
         }
     }
 
@@ -615,41 +812,51 @@ impl Element for ImeTextElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.input.clone()),
-            cx,
-        );
-        if let Some(sel) = prepaint.selection.take() {
+        let (focus_handle, read_only) = {
+            let inp = self.input.read(cx);
+            (inp.focus_handle.clone(), inp.read_only)
+        };
+        if !read_only {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.input.clone()),
+                cx,
+            );
+        }
+        for sel in prepaint.selections.drain(..) {
             window.paint_quad(sel);
         }
-        if let Some(line) = prepaint.line.take() {
-            let _ = line.paint(
-                bounds.origin,
-                window.line_height(),
+        let lh = prepaint.line_height;
+        for (i, line) in prepaint.lines.iter().enumerate() {
+            let origin = point(bounds.left(), bounds.top() + lh * (i as f32));
+            let _ = line.shaped.paint(
+                origin,
+                lh,
                 gpui::TextAlign::Left,
                 None,
                 window,
                 cx,
             );
-            if focus_handle.is_focused(window)
-                && let Some(cursor) = prepaint.cursor.take()
-            {
-                window.paint_quad(cursor);
-            }
-            self.input.update(cx, |input, _| {
-                input.last_layout = Some(line);
-                input.last_bounds = Some(bounds);
-            });
         }
+        if !read_only
+            && focus_handle.is_focused(window)
+            && let Some(cursor) = prepaint.cursor.take()
+        {
+            window.paint_quad(cursor);
+        }
+        let lines_saved = std::mem::take(&mut prepaint.lines);
+        self.input.update(cx, |input, _| {
+            input.last_lines = lines_saved;
+            input.last_bounds = Some(bounds);
+            input.last_line_height = lh;
+        });
     }
 }
 
 impl Render for ImeInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        div()
+        let mut container = div()
             .flex()
             .w_full()
             .key_context("WlInput")
@@ -668,24 +875,48 @@ impl Render for ImeInput {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::newline))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .px(px(8.0))
-            .py(px(5.0))
-            .rounded(px(4.0))
-            .bg(rgb(0x0d1117))
-            .border_1()
-            .border_color(if focused {
-                rgb(0x38bdf8)
+            .on_mouse_move(cx.listener(Self::on_mouse_move));
+
+        if self.read_only {
+            if self.monospace {
+                container = container
+                    .font_family("monospace")
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x090e17))
+                    .text_size(px(12.5))
+                    .line_height(px(19.0))
+                    .text_color(rgb(0xdbeafe));
             } else {
-                rgb(0x30363d)
-            })
-            .text_size(px(13.0))
-            .line_height(px(20.0))
-            .text_color(rgb(0xe2e8f0))
-            .child(ImeTextElement { input: cx.entity() })
+                container = container
+                    .text_size(px(13.5))
+                    .line_height(px(20.0))
+                    .text_color(rgb(0xe2e8f0));
+            }
+        } else {
+            container = container
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x0d1117))
+                .border_1()
+                .border_color(if focused {
+                    rgb(0x38bdf8)
+                } else {
+                    rgb(0x30363d)
+                })
+                .text_size(px(13.0))
+                .line_height(px(20.0))
+                .text_color(rgb(0xe2e8f0));
+        }
+
+        container.child(ImeTextElement { input: cx.entity() })
     }
 }
 

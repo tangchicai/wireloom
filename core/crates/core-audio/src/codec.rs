@@ -136,7 +136,8 @@ impl OpusVoiceEncoder {
         Ok(())
     }
 
-    pub fn encode(&mut self, pcm_f32: &[f32]) -> Result<EncodedVoiceFrame, CodecError> {
+    /// Zero-allocation encode returning `(encoded_slice, is_dtx_silence)` backed by internal scratch.
+    pub fn encode_slice(&mut self, pcm_f32: &[f32]) -> Result<(&[u8], bool), CodecError> {
         let expected = self.frame_samples();
         if pcm_f32.len() != expected {
             return Err(CodecError::InvalidFrameLen {
@@ -146,10 +147,16 @@ impl OpusVoiceEncoder {
         }
         let n = self.encoder.encode(pcm_f32, expected, &mut self.scratch)?;
         let in_dtx = self.encoder.in_dtx() || (self.config.dtx && n <= 2);
+        Ok((&self.scratch[..n], in_dtx))
+    }
+
+    pub fn encode(&mut self, pcm_f32: &[f32]) -> Result<EncodedVoiceFrame, CodecError> {
+        let frame_duration = self.config.frame_duration;
+        let (slice, is_dtx_silence) = self.encode_slice(pcm_f32)?;
         Ok(EncodedVoiceFrame {
-            payload: self.scratch[..n].to_vec(),
-            is_dtx_silence: in_dtx,
-            frame_duration: self.config.frame_duration,
+            payload: slice.to_vec(),
+            is_dtx_silence,
+            frame_duration,
         })
     }
 }

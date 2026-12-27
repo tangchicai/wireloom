@@ -26,7 +26,9 @@ pub fn default_socket_path() -> PathBuf {
     }
 }
 
-pub fn encode_envelope_frame(env: &IpcEnvelope) -> io::Result<Vec<u8>> {
+const IPC_REUSE_BUF_CAP: usize = 64 * 1024;
+
+pub fn encode_envelope_frame_into(env: &IpcEnvelope, out: &mut Vec<u8>) -> io::Result<()> {
     let payload_len = env.encoded_len();
     if payload_len == 0 || payload_len > IPC_MAX_FRAME_BYTES {
         return Err(io::Error::new(
@@ -34,10 +36,17 @@ pub fn encode_envelope_frame(env: &IpcEnvelope) -> io::Result<Vec<u8>> {
             format!("invalid IPC frame size: {payload_len}"),
         ));
     }
-    let mut out = Vec::with_capacity(4 + payload_len);
+    out.clear();
+    out.reserve(4 + payload_len);
     out.extend_from_slice(&(payload_len as u32).to_le_bytes());
-    env.encode(&mut out)
+    env.encode(out)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(())
+}
+
+pub fn encode_envelope_frame(env: &IpcEnvelope) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(4 + env.encoded_len());
+    encode_envelope_frame_into(env, &mut out)?;
     Ok(out)
 }
 
@@ -134,18 +143,24 @@ fn bind_platform_listener(path: &Path) -> io::Result<UdsListener> {
             let (in_tx, in_rx) = mpsc::channel::<IpcEnvelope>(128);
 
             tokio::spawn(async move {
+                let mut tx_buf = Vec::with_capacity(4096);
                 while let Some(env) = out_rx.recv().await {
-                    let Ok(buf) = encode_envelope_frame(&env) else {
+                    if encode_envelope_frame_into(&env, &mut tx_buf).is_err() {
                         break;
-                    };
-                    if writer.write_all(&buf).await.is_err() {
+                    }
+                    if writer.write_all(&tx_buf).await.is_err() {
                         break;
                     }
                     let _ = writer.flush().await;
+                    if tx_buf.capacity() > IPC_REUSE_BUF_CAP {
+                        tx_buf.clear();
+                        tx_buf.shrink_to(IPC_REUSE_BUF_CAP);
+                    }
                 }
             });
 
             tokio::spawn(async move {
+                let mut payload = Vec::with_capacity(4096);
                 loop {
                     let mut len_buf = [0u8; 4];
                     if reader.read_exact(&mut len_buf).await.is_err() {
@@ -155,13 +170,17 @@ fn bind_platform_listener(path: &Path) -> io::Result<UdsListener> {
                     if len == 0 || len > IPC_MAX_FRAME_BYTES {
                         break;
                     }
-                    let mut payload = vec![0u8; len];
+                    payload.resize(len, 0);
                     if reader.read_exact(&mut payload).await.is_err() {
                         break;
                     }
                     let Ok(env) = decode_envelope_payload(&payload) else {
                         break;
                     };
+                    if payload.capacity() > IPC_REUSE_BUF_CAP {
+                        payload.clear();
+                        payload.shrink_to(IPC_REUSE_BUF_CAP);
+                    }
                     if in_tx.send(env).await.is_err() {
                         break;
                     }
@@ -199,18 +218,24 @@ async fn connect_platform_stream(path: &Path) -> io::Result<FramedUdsConnection>
     let (in_tx, in_rx) = mpsc::channel::<IpcEnvelope>(128);
 
     tokio::spawn(async move {
+        let mut tx_buf = Vec::with_capacity(4096);
         while let Some(env) = out_rx.recv().await {
-            let Ok(buf) = encode_envelope_frame(&env) else {
+            if encode_envelope_frame_into(&env, &mut tx_buf).is_err() {
                 break;
-            };
-            if writer.write_all(&buf).await.is_err() {
+            }
+            if writer.write_all(&tx_buf).await.is_err() {
                 break;
             }
             let _ = writer.flush().await;
+            if tx_buf.capacity() > IPC_REUSE_BUF_CAP {
+                tx_buf.clear();
+                tx_buf.shrink_to(IPC_REUSE_BUF_CAP);
+            }
         }
     });
 
     tokio::spawn(async move {
+        let mut payload = Vec::with_capacity(4096);
         loop {
             let mut len_buf = [0u8; 4];
             if reader.read_exact(&mut len_buf).await.is_err() {
@@ -220,13 +245,17 @@ async fn connect_platform_stream(path: &Path) -> io::Result<FramedUdsConnection>
             if len == 0 || len > IPC_MAX_FRAME_BYTES {
                 break;
             }
-            let mut payload = vec![0u8; len];
+            payload.resize(len, 0);
             if reader.read_exact(&mut payload).await.is_err() {
                 break;
             }
             let Ok(env) = decode_envelope_payload(&payload) else {
                 break;
             };
+            if payload.capacity() > IPC_REUSE_BUF_CAP {
+                payload.clear();
+                payload.shrink_to(IPC_REUSE_BUF_CAP);
+            }
             if in_tx.send(env).await.is_err() {
                 break;
             }
@@ -251,14 +280,19 @@ fn bridge_windows_uds_stream(stream: uds_windows::UnixStream) -> io::Result<Fram
     std::thread::Builder::new()
         .name("wireloom-uds-tx".into())
         .spawn(move || {
+            let mut tx_buf = Vec::with_capacity(4096);
             while let Some(env) = out_rx.blocking_recv() {
-                let Ok(buf) = encode_envelope_frame(&env) else {
+                if encode_envelope_frame_into(&env, &mut tx_buf).is_err() {
                     break;
-                };
-                if writer.write_all(&buf).is_err() {
+                }
+                if writer.write_all(&tx_buf).is_err() {
                     break;
                 }
                 let _ = writer.flush();
+                if tx_buf.capacity() > IPC_REUSE_BUF_CAP {
+                    tx_buf.clear();
+                    tx_buf.shrink_to(IPC_REUSE_BUF_CAP);
+                }
             }
             let _ = writer.shutdown(std::net::Shutdown::Both);
         })?;
@@ -266,6 +300,7 @@ fn bridge_windows_uds_stream(stream: uds_windows::UnixStream) -> io::Result<Fram
     std::thread::Builder::new()
         .name("wireloom-uds-rx".into())
         .spawn(move || {
+            let mut payload = Vec::with_capacity(4096);
             loop {
                 let mut len_buf = [0u8; 4];
                 if reader.read_exact(&mut len_buf).is_err() {
@@ -275,13 +310,17 @@ fn bridge_windows_uds_stream(stream: uds_windows::UnixStream) -> io::Result<Fram
                 if len == 0 || len > IPC_MAX_FRAME_BYTES {
                     break;
                 }
-                let mut payload = vec![0u8; len];
+                payload.resize(len, 0);
                 if reader.read_exact(&mut payload).is_err() {
                     break;
                 }
                 let Ok(env) = decode_envelope_payload(&payload) else {
                     break;
                 };
+                if payload.capacity() > IPC_REUSE_BUF_CAP {
+                    payload.clear();
+                    payload.shrink_to(IPC_REUSE_BUF_CAP);
+                }
                 if in_tx.blocking_send(env).is_err() {
                     break;
                 }

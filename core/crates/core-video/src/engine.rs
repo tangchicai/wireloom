@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tracing::{debug, info, warn};
 use wireloom_crypto::NodeId;
 use wireloom_net::{
@@ -21,7 +21,7 @@ use crate::frame_shm::{
 };
 use crate::packet::{
     NackPayload, PliPayload, VideoCodec, VideoShardHeader, decode_video_shard_payload,
-    derive_video_shard_bytes, encode_video_shard_payload, video_frame_flags,
+    derive_video_shard_bytes, encode_video_shard_payload_into, video_frame_flags,
 };
 use crate::pipeline::{
     EncodedAccessUnit, NativeCaptureHandle, SyntheticBitrateSource, VideoCapabilities,
@@ -198,6 +198,13 @@ struct EngineShared {
 
     telemetry: RwLock<VideoTelemetrySnapshot>,
     telemetry_tx: broadcast::Sender<VideoTelemetrySnapshot>,
+
+    /// Condvar parking `wl-video-tx` with 0 wakeups/sec whenever `!sharing && !shutdown`.
+    tx_park_mu: Mutex<()>,
+    tx_park_cv: Condvar,
+    /// Async wakeup for `inbound_video_rx_loop` when watching starts or daemon shuts down.
+    watch_notify: Notify,
+    shutdown_notify: Notify,
 }
 
 /// M5 50Mbps / 60~120fps GPU Zero-Copy Screen Share Engine:
@@ -225,20 +232,8 @@ impl VideoEngine {
             probe_video_capabilities()
         };
         let initial_mtu = transport.local_mtu();
-        let ring = match FrameRingWriter::create(
-            &config.frame_shm_path,
-            config.shm_slot_capacity_bytes,
-        ) {
-            Ok(w) => Some(w),
-            Err(e) => {
-                warn!(
-                    "failed to initialize video shared-memory ring at {}: {e}",
-                    config.frame_shm_path.display()
-                );
-                None
-            }
-        };
-
+        // Zero-idle disk writes: initialize `video-frames.shm` lazily when `start_watch()` is called
+        // so an idle daemon never creates or dirties a 50 MB SHM file on startup.
         let (telemetry_tx, _) = broadcast::channel(64);
         let shared = Arc::new(EngineShared {
             local_node_id,
@@ -269,7 +264,7 @@ impl VideoEngine {
             sharer_peer: Mutex::new(None),
             retransmit_cache: Mutex::new(RetransmitCache::new(32, Duration::from_millis(320))),
             fec_controller: Mutex::new(FecController::new(config.fec)),
-            frame_ring: Mutex::new(ring),
+            frame_ring: Mutex::new(None),
             frames_sent: AtomicU64::new(0),
             keyframes_sent: AtomicU64::new(0),
             nacks_retransmitted: AtomicU64::new(0),
@@ -282,6 +277,10 @@ impl VideoEngine {
                 ..Default::default()
             }),
             telemetry_tx,
+            tx_park_mu: Mutex::new(()),
+            tx_park_cv: Condvar::new(),
+            watch_notify: Notify::new(),
+            shutdown_notify: Notify::new(),
         });
 
         tokio::spawn(inbound_video_rx_loop(shared.clone(), video_rx));
@@ -424,6 +423,10 @@ impl VideoEngine {
         self.shared.transport.pacer().set_p2_bitrate_bps(pacer_bps);
         self.shared.force_keyframe.store(true, Ordering::Release);
         self.shared.sharing.store(true, Ordering::Release);
+        {
+            let _g = self.shared.tx_park_mu.lock().expect("tx_park lock");
+            self.shared.tx_park_cv.notify_one();
+        }
 
         info!(
             "screen share started: {}Mbps@{}fps mtu={} codec={} zero_copy={}",
@@ -447,11 +450,27 @@ impl VideoEngine {
     }
 
     pub fn start_watch(&self, sharer: Option<(NodeId, SocketAddr)>) -> VideoStatus {
+        {
+            let mut ring_guard = self.shared.frame_ring.lock().expect("ring lock");
+            if ring_guard.is_none() {
+                match FrameRingWriter::create(
+                    &self.shared.config.frame_shm_path,
+                    self.shared.config.shm_slot_capacity_bytes,
+                ) {
+                    Ok(w) => *ring_guard = Some(w),
+                    Err(e) => warn!(
+                        "failed to initialize video shared-memory ring at {}: {e}",
+                        self.shared.config.frame_shm_path.display()
+                    ),
+                }
+            }
+        }
         if let Some(pair) = sharer {
             *self.shared.sharer_peer.lock().expect("sharer lock") = Some(pair);
         }
         self.shared.reset_rx_epoch.fetch_add(1, Ordering::AcqRel);
         self.shared.watching.store(true, Ordering::Release);
+        self.shared.watch_notify.notify_waiters();
         // Proactively ask sharer for an immediate IDR keyframe if known.
         self.send_pli_to_sharer(0, 2);
         self.publish_telemetry_snapshot();
@@ -462,6 +481,7 @@ impl VideoEngine {
     pub fn stop_watch(&self) -> VideoStatus {
         self.shared.watching.store(false, Ordering::Release);
         self.shared.reset_rx_epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.watch_notify.notify_waiters();
         *self.shared.sharer_peer.lock().expect("sharer lock") = None;
         self.publish_telemetry_snapshot();
         info!("video watch mode stopped");
@@ -582,6 +602,12 @@ impl VideoEngine {
         self.shared.shutdown.store(true, Ordering::Release);
         self.stop_share();
         self.stop_watch();
+        {
+            let _g = self.shared.tx_park_mu.lock().expect("tx_park lock");
+            self.shared.tx_park_cv.notify_all();
+        }
+        self.shared.watch_notify.notify_waiters();
+        self.shared.shutdown_notify.notify_waiters();
     }
 }
 
@@ -626,10 +652,20 @@ fn video_tx_thread(shared: Arc<EngineShared>) {
     let mut win_frames: u64 = 0;
     let mut last_tick = Instant::now();
     let start_epoch = Instant::now();
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(8);
+    let mut shard_payload_buf: Vec<u8> = Vec::with_capacity(1408);
 
-    while !shared.shutdown.load(Ordering::Relaxed) {
+    while !shared.shutdown.load(Ordering::Acquire) {
         if !shared.sharing.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(15));
+            let mut guard = shared.tx_park_mu.lock().expect("tx_park lock");
+            while !shared.sharing.load(Ordering::Acquire)
+                && !shared.shutdown.load(Ordering::Acquire)
+            {
+                guard = shared.tx_park_cv.wait(guard).expect("tx_park condvar wait");
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             last_tick = Instant::now();
             win_start = Instant::now();
             win_bytes = 0;
@@ -705,13 +741,11 @@ fn video_tx_thread(shared: Arc<EngineShared>) {
             }
         };
 
-        let targets: Vec<SocketAddr> = shared
-            .viewer_peers
-            .lock()
-            .expect("viewers lock")
-            .values()
-            .copied()
-            .collect();
+        targets.clear();
+        {
+            let viewers = shared.viewer_peers.lock().expect("viewers lock");
+            targets.extend(viewers.values().copied());
+        }
 
         if targets.is_empty() {
             continue;
@@ -766,11 +800,11 @@ fn video_tx_thread(shared: Arc<EngineShared>) {
         let sent_base_us = now_unix_us();
         let ts_90khz = ((pts_us * 9) / 100) as u32;
 
-        // Enqueue all data shards (`P2Video`)
+        // Enqueue all data shards (`P2Video`) reusing `shard_payload_buf` (zero per-shard Vec allocs).
         for (idx, shard) in encoded.data_shards.iter().enumerate() {
             let mut sh = header_template;
             sh.shard_idx = idx as u16;
-            let payload = encode_video_shard_payload(&sh, shard);
+            encode_video_shard_payload_into(&sh, shard, &mut shard_payload_buf);
             for &dest in &targets {
                 udp_seq = udp_seq.wrapping_add(1);
                 let hdr = MediaPacketHeader {
@@ -783,8 +817,12 @@ fn video_tx_thread(shared: Arc<EngineShared>) {
                     timestamp: ts_90khz,
                     sent_at_us: sent_base_us.wrapping_add(idx as u64),
                 };
-                if shared.transport.send_packet(dest, hdr, &payload).is_ok() {
-                    win_bytes += payload.len() as u64;
+                if shared
+                    .transport
+                    .send_packet(dest, hdr, &shard_payload_buf)
+                    .is_ok()
+                {
+                    win_bytes += shard_payload_buf.len() as u64;
                 }
             }
         }
@@ -793,7 +831,7 @@ fn video_tx_thread(shared: Arc<EngineShared>) {
         for (idx, shard) in encoded.parity_shards.iter().enumerate() {
             let mut sh = header_template;
             sh.shard_idx = idx as u16;
-            let payload = encode_video_shard_payload(&sh, shard);
+            encode_video_shard_payload_into(&sh, shard, &mut shard_payload_buf);
             for &dest in &targets {
                 udp_seq = udp_seq.wrapping_add(1);
                 let hdr = MediaPacketHeader {
@@ -807,8 +845,12 @@ fn video_tx_thread(shared: Arc<EngineShared>) {
                     sent_at_us: sent_base_us
                         .wrapping_add((encoded.data_shards.len() + idx) as u64),
                 };
-                if shared.transport.send_packet(dest, hdr, &payload).is_ok() {
-                    win_bytes += payload.len() as u64;
+                if shared
+                    .transport
+                    .send_packet(dest, hdr, &shard_payload_buf)
+                    .is_ok()
+                {
+                    win_bytes += shard_payload_buf.len() as u64;
                 }
             }
         }
@@ -868,7 +910,6 @@ async fn inbound_video_rx_loop(
     mut video_rx: mpsc::Receiver<ReceivedMediaPacket>,
 ) {
     let mut reassembler = FrameReassembler::default();
-    let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
     let mut last_tel_emit = Instant::now();
     let mut last_reset_epoch = shared.reset_rx_epoch.load(Ordering::Acquire);
     let mut last_sender_src: Option<SocketAddr> = None;
@@ -886,8 +927,28 @@ async fn inbound_video_rx_loop(
         .spawn(move || video_decode_thread(dec_shared, dec_rx));
 
     loop {
-        if shared.shutdown.load(Ordering::Relaxed) {
+        if shared.shutdown.load(Ordering::Acquire) {
             break;
+        }
+
+        // Zero-idle CPU & zero-idle SHM writes: when not watching, do NOT arm any 10ms timer
+        // or touch `video-frames.shm`; park strictly on `watch_notify` / `shutdown_notify` / `video_rx`.
+        if !shared.watching.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = shared.shutdown_notify.notified() => break,
+                _ = shared.watch_notify.notified() => {
+                    last_tel_emit = Instant::now();
+                    last_frame_completed_at = Instant::now();
+                    last_keepalive_pli_at = Instant::now();
+                    continue;
+                }
+                maybe_pkt = video_rx.recv() => {
+                    if maybe_pkt.is_none() {
+                        break;
+                    }
+                    continue;
+                }
+            }
         }
 
         let cur_epoch = shared.reset_rx_epoch.load(Ordering::Acquire);
@@ -899,6 +960,8 @@ async fn inbound_video_rx_loop(
         }
 
         let events = tokio::select! {
+            _ = shared.shutdown_notify.notified() => break,
+            _ = shared.watch_notify.notified() => continue,
             maybe_pkt = video_rx.recv() => {
                 let Some(pkt) = maybe_pkt else { break };
                 if !shared.watching.load(Ordering::Acquire) {
@@ -927,7 +990,7 @@ async fn inbound_video_rx_loop(
                 let ev = reassembler.on_shard(sh, is_parity, shard_data, pkt.header.sent_at_us, pkt.received_at);
                 (Some(pkt.src), ev)
             }
-            _ = maint_tick.tick() => {
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {
                 if !shared.watching.load(Ordering::Acquire) {
                     continue;
                 }
@@ -1068,6 +1131,7 @@ async fn inbound_video_control_loop(
     mut ctrl_rx: mpsc::Receiver<ReceivedMediaPacket>,
 ) {
     let mut rtx_seq: u32 = 0x8000_0000;
+    let mut shard_payload_buf: Vec<u8> = Vec::with_capacity(1408);
     while let Some(pkt) = ctrl_rx.recv().await {
         if shared.shutdown.load(Ordering::Relaxed) {
             break;
@@ -1080,7 +1144,7 @@ async fn inbound_video_control_loop(
                 .fetch_shards(nack.frame_id, &nack.missing_shards);
             let now_us = now_unix_us();
             for (i, (sh, data)) in shards.into_iter().enumerate() {
-                let payload = encode_video_shard_payload(&sh, &data);
+                encode_video_shard_payload_into(&sh, &data, &mut shard_payload_buf);
                 rtx_seq = rtx_seq.wrapping_add(1);
                 let hdr = MediaPacketHeader {
                     kind: MediaPacketKind::VideoChunk,
@@ -1092,7 +1156,11 @@ async fn inbound_video_control_loop(
                     timestamp: 0,
                     sent_at_us: now_us.wrapping_add(i as u64),
                 };
-                if shared.transport.send_packet(pkt.src, hdr, &payload).is_ok() {
+                if shared
+                    .transport
+                    .send_packet(pkt.src, hdr, &shard_payload_buf)
+                    .is_ok()
+                {
                     shared.nacks_retransmitted.fetch_add(1, Ordering::Relaxed);
                 }
             }

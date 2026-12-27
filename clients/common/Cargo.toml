@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "wireloom-ui-common"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+dbus-notify = ["dep:zbus"]
+
+[dependencies]
+dirs = "6.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_Globalization",
+    "Win32_System_Com",
+] }

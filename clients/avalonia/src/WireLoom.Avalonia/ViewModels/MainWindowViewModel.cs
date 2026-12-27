@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.Input;
 using Google.Protobuf;
 using Wireloom.Ipc.V1;
 using WireLoom.Avalonia.Ipc;
+using WireLoom.Avalonia.Ui;
 
 namespace WireLoom.Avalonia.ViewModels;
 
@@ -15,9 +16,64 @@ public sealed record ChannelRow(string Id, string Name, bool IsActive)
 
 public sealed record PeerRow(string Fingerprint, string Name, string StateText, string RoleText, string MetricsText, string EndpointsText, bool IsOnline);
 
-public sealed record MessageRow(string EventIdHex, string ShortId, string ChannelId, string Sender, string Body, string TagText, string TimestampText, bool IsDeleted, bool IsSelf)
+public sealed partial class MessageRow : ObservableObject
 {
+    public MessageRow(
+        string eventIdHex,
+        string shortId,
+        string channelId,
+        string sender,
+        string body,
+        string? firstCode,
+        string tagText,
+        ulong hlcPhysicalMs,
+        string shortTime,
+        string fullTime,
+        string dateLabel,
+        bool isDeleted,
+        bool isSelf)
+    {
+        EventIdHex = eventIdHex;
+        ShortId = shortId;
+        ChannelId = channelId;
+        Sender = sender;
+        Body = body;
+        FirstCode = firstCode ?? string.Empty;
+        TagText = tagText;
+        HlcPhysicalMs = hlcPhysicalMs;
+        ShortTime = shortTime;
+        FullTime = fullTime;
+        DateLabel = dateLabel;
+        IsDeleted = isDeleted;
+        IsSelf = isSelf;
+    }
+
+    public string EventIdHex { get; }
+    public string ShortId { get; }
+    public string ChannelId { get; }
+    public string Sender { get; }
+    public string Body { get; }
+    public string FirstCode { get; }
+    public bool HasCodeBlock => !string.IsNullOrEmpty(FirstCode);
+    public string TagText { get; }
+    public ulong HlcPhysicalMs { get; }
+    public string ShortTime { get; }
+    public string FullTime { get; }
+    public string DateLabel { get; private set; }
+    public bool IsDeleted { get; }
+    public bool IsSelf { get; }
     public bool CanMutate => IsSelf && !IsDeleted;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(DisplayTimestamp))]
+    private bool _showFullTimestamp;
+
+    public string DisplayTimestamp => ShowFullTimestamp ? FullTime : ShortTime;
+
+    public void RefreshLocale(UiLocale locale)
+    {
+        DateLabel = UiStrings.FormatDatePill(HlcPhysicalMs, locale);
+    }
 }
 
 public sealed record FileRow(string FileIdHex, string ShortId, string Filename, string MetaText);
@@ -27,19 +83,25 @@ public sealed record AdapterRow(string Ipv4, string Name, string KindText, strin
 public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
 {
     private readonly string _socketPath;
+    private readonly UiStateModel _uiState;
+    private readonly HashSet<string> _expandedTimestamps = new(StringComparer.Ordinal);
     private WireLoomIpcClient? _client;
+    private string _daemonVersion = string.Empty;
+    private bool _isConnected;
 
-    [ObservableProperty] private string _connectionStatus = "Connecting...";
-    [ObservableProperty] private string _nodeSummary = "Not connected";
-    [ObservableProperty] private string _scalingDiagnostics = "Scale: probing...";
-    [ObservableProperty] private string _telemetrySummary = "Telemetry: Idle";
+    [ObservableProperty] private UiStrings _str;
+    [ObservableProperty] private LanguagePref _languagePref;
+    [ObservableProperty] private string _connectionStatus = string.Empty;
+    [ObservableProperty] private string _nodeSummary = string.Empty;
+    [ObservableProperty] private string _scalingDiagnostics = "Avalonia 12";
+    [ObservableProperty] private string _telemetrySummary = string.Empty;
     [ObservableProperty] private string _chunkProgress = string.Empty;
     [ObservableProperty] private string _activeChannel = "general";
     [ObservableProperty] private string _newChannelInput = string.Empty;
     [ObservableProperty] private string _searchQuery = string.Empty;
     [ObservableProperty] private string _composerText = string.Empty;
     [ObservableProperty] private string _editingEventIdHex = string.Empty;
-    [ObservableProperty] private string _editingBanner = string.Empty;
+    [ObservableProperty] private string _editingShortId = string.Empty;
     [ObservableProperty] private bool _confirmDeleteChannel;
     [ObservableProperty] private string _uploadPathInput = string.Empty;
     [ObservableProperty] private string _inviteInput = string.Empty;
@@ -48,43 +110,77 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private bool _voiceActive;
     [ObservableProperty] private bool _voiceMuted;
     [ObservableProperty] private bool _screenSharing;
-    [ObservableProperty] private string _screenInfo = "IDLE";
+    [ObservableProperty] private string _screenInfo = string.Empty;
     [ObservableProperty] private uint _shareBitrateMbps = 50;
     [ObservableProperty] private uint _shareFps = 60;
+    [ObservableProperty] private bool _isAtBottom = true;
+    [ObservableProperty] private int _unreadBelowCount;
+    [ObservableProperty] private string _stickyDateText = string.Empty;
+
+    public event Action<string, ChannelScrollState?>? RestoreChannelScrollRequested;
+    public event Action? ScrollToBottomRequested;
+    public event Action? LanguageChanged;
+    public Func<ChannelScrollState>? CaptureCurrentScrollState { get; set; }
 
     public bool IsEditing => !string.IsNullOrEmpty(EditingEventIdHex);
+    public string EditingBanner => IsEditing ? $"{Str.EditingPrefix} {EditingShortId}" : string.Empty;
     public bool CanDeleteChannel => !string.Equals(ActiveChannel, "general", StringComparison.OrdinalIgnoreCase);
-    public string DeleteChannelPrompt => $"Delete #{ActiveChannel}?";
-    public string ActiveChannelTitle => $"#{ActiveChannel} — Local-First OpLog Chat";
-    public string SubmitButtonLabel => IsEditing ? "Save" : "Send";
-    public string VoiceJoinLabel => VoiceActive ? "● Leave Voice" : "Join Voice";
-    public string VoiceMuteLabel => VoiceMuted ? "🔇 Unmute" : "Mute";
-    public string ScreenShareLabel => ScreenSharing ? "■ Stop Share" : "Start Share";
-    public string VoiceStateText => $"State: {(VoiceActive ? "IN ROOM" : "OFF")} | Mic: {(VoiceMuted ? "MUTED" : "LIVE")}";
+    public string DeleteChannelPrompt => $"{Str.DeleteChannelPromptPrefix} #{ActiveChannel}?";
+    public string ActiveChannelTitle => $"#{ActiveChannel} — {Str.ChatHeaderSuffix}";
+    public string SubmitButtonLabel => IsEditing ? Str.Save : Str.Send;
+    public string VoiceJoinLabel => VoiceActive ? $"● {Str.LeaveVoice}" : Str.JoinVoice;
+    public string VoiceMuteLabel => VoiceMuted ? $"🔇 {Str.Unmute}" : Str.Mute;
+    public string ScreenShareLabel => ScreenSharing ? $"■ {Str.StopShareShort}" : Str.StartShareShort;
+    public string ScreenShareLongLabel => ScreenSharing ? $"■ {Str.StopScreenShare}" : Str.StartScreenShare;
+    public string VoiceStateText =>
+        $"{Str.VoiceStatePrefix}: {(VoiceActive ? Str.VoiceInRoom : Str.VoiceOff)} | {Str.MicPrefix}: {(VoiceMuted ? Str.MicMuted : Str.MicLive)}";
     public string Bitrate10Label => ShareBitrateMbps == 10 ? "[10M]" : "10M";
     public string Bitrate25Label => ShareBitrateMbps == 25 ? "[25M]" : "25M";
     public string Bitrate50Label => ShareBitrateMbps == 50 ? "[50M]" : "50M";
     public string Bitrate80Label => ShareBitrateMbps == 80 ? "[80M]" : "80M";
     public string Fps60Label => ShareFps == 60 ? "[60fps]" : "60fps";
     public string Fps120Label => ShareFps == 120 ? "[120fps]" : "120fps";
+    public bool ShowStickyDatePill => !IsAtBottom && !string.IsNullOrEmpty(StickyDateText);
+    public bool ShowJumpToBottom => !IsAtBottom;
+    public string JumpToBottomLabel => UnreadBelowCount > 0 ? $"↓  {UnreadBelowCount}" : "↓";
+    public string LangAutoButtonLabel => LanguagePref == LanguagePref.Auto ? $"● {Str.LangAuto}" : Str.LangAuto;
+    public string LangEnUsButtonLabel => LanguagePref == LanguagePref.EnUs ? $"● {Str.LangEnUs}" : Str.LangEnUs;
+    public string LangZhHansButtonLabel => LanguagePref == LanguagePref.ZhHans ? $"● {Str.LangZhHans}" : Str.LangZhHans;
 
-    partial void OnActiveChannelChanged(string value) => OnPropertyChanged(nameof(ActiveChannelTitle));
+    partial void OnActiveChannelChanged(string value)
+    {
+        OnPropertyChanged(nameof(ActiveChannelTitle));
+        OnPropertyChanged(nameof(CanDeleteChannel));
+        OnPropertyChanged(nameof(DeleteChannelPrompt));
+    }
+
     partial void OnEditingEventIdHexChanged(string value)
     {
         OnPropertyChanged(nameof(IsEditing));
+        OnPropertyChanged(nameof(EditingBanner));
         OnPropertyChanged(nameof(SubmitButtonLabel));
     }
+
+    partial void OnEditingShortIdChanged(string value) => OnPropertyChanged(nameof(EditingBanner));
+
     partial void OnVoiceActiveChanged(bool value)
     {
         OnPropertyChanged(nameof(VoiceJoinLabel));
         OnPropertyChanged(nameof(VoiceStateText));
     }
+
     partial void OnVoiceMutedChanged(bool value)
     {
         OnPropertyChanged(nameof(VoiceMuteLabel));
         OnPropertyChanged(nameof(VoiceStateText));
     }
-    partial void OnScreenSharingChanged(bool value) => OnPropertyChanged(nameof(ScreenShareLabel));
+
+    partial void OnScreenSharingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ScreenShareLabel));
+        OnPropertyChanged(nameof(ScreenShareLongLabel));
+    }
+
     partial void OnShareBitrateMbpsChanged(uint value)
     {
         OnPropertyChanged(nameof(Bitrate10Label));
@@ -92,10 +188,27 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(Bitrate50Label));
         OnPropertyChanged(nameof(Bitrate80Label));
     }
+
     partial void OnShareFpsChanged(uint value)
     {
         OnPropertyChanged(nameof(Fps60Label));
         OnPropertyChanged(nameof(Fps120Label));
+    }
+
+    partial void OnIsAtBottomChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ShowStickyDatePill));
+        OnPropertyChanged(nameof(ShowJumpToBottom));
+    }
+
+    partial void OnUnreadBelowCountChanged(int value)
+    {
+        OnPropertyChanged(nameof(JumpToBottomLabel));
+    }
+
+    partial void OnStickyDateTextChanged(string value)
+    {
+        OnPropertyChanged(nameof(ShowStickyDatePill));
     }
 
     public ObservableCollection<ChannelRow> Channels { get; } = [];
@@ -107,11 +220,122 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public MainWindowViewModel(string socketPath)
     {
         _socketPath = socketPath;
+        _uiState = UiStateStore.Load();
+        _languagePref = UiStrings.FromCode(_uiState.Language);
+        _str = UiStrings.ForPref(_languagePref);
+        _connectionStatus = _str.ConnectingDaemon;
+        _nodeSummary = _str.NotConnected;
+        _telemetrySummary = _str.TelemetryIdle;
+        _screenInfo = _str.ScreenIdle;
     }
 
     public async Task InitializeAsync()
     {
         await ReconnectAsync();
+    }
+
+    [RelayCommand]
+    private void SetLanguage(string code)
+    {
+        LanguagePref next = UiStrings.FromCode(code);
+        if (next == LanguagePref) return;
+        LanguagePref = next;
+        Str = UiStrings.ForPref(next);
+        _uiState.Language = UiStrings.ToCode(next);
+        UiStateStore.Save(_uiState);
+
+        if (_isConnected)
+        {
+            ConnectionStatus = $"{Str.Connected} (v{_daemonVersion})";
+        }
+        else
+        {
+            ConnectionStatus = Str.NotConnected;
+        }
+        if (string.IsNullOrEmpty(TelemetrySummary) || TelemetrySummary == UiStrings.EnUs.TelemetryIdle || TelemetrySummary == UiStrings.ZhHans.TelemetryIdle)
+        {
+            TelemetrySummary = Str.TelemetryIdle;
+        }
+        if (!ScreenSharing && (ScreenInfo == UiStrings.EnUs.ScreenIdle || ScreenInfo == UiStrings.ZhHans.ScreenIdle))
+        {
+            ScreenInfo = Str.ScreenIdle;
+        }
+
+        foreach (MessageRow m in Messages)
+        {
+            m.RefreshLocale(Str.Locale);
+        }
+
+        NotifyAllLocalizedComputed();
+        ActionBanner = Str.SettingsSaved;
+        LanguageChanged?.Invoke();
+        _ = RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
+    }
+
+    private void NotifyAllLocalizedComputed()
+    {
+        OnPropertyChanged(nameof(EditingBanner));
+        OnPropertyChanged(nameof(DeleteChannelPrompt));
+        OnPropertyChanged(nameof(ActiveChannelTitle));
+        OnPropertyChanged(nameof(SubmitButtonLabel));
+        OnPropertyChanged(nameof(VoiceJoinLabel));
+        OnPropertyChanged(nameof(VoiceMuteLabel));
+        OnPropertyChanged(nameof(ScreenShareLabel));
+        OnPropertyChanged(nameof(ScreenShareLongLabel));
+        OnPropertyChanged(nameof(VoiceStateText));
+        OnPropertyChanged(nameof(LangAutoButtonLabel));
+        OnPropertyChanged(nameof(LangEnUsButtonLabel));
+        OnPropertyChanged(nameof(LangZhHansButtonLabel));
+    }
+
+    public void UpdateScrollTelemetry(bool atBottom, string topVisibleDateLabel)
+    {
+        IsAtBottom = atBottom;
+        if (atBottom)
+        {
+            if (UnreadBelowCount != 0) UnreadBelowCount = 0;
+            if (!string.IsNullOrEmpty(StickyDateText)) StickyDateText = string.Empty;
+        }
+        else if (!string.IsNullOrEmpty(topVisibleDateLabel))
+        {
+            StickyDateText = topVisibleDateLabel;
+        }
+    }
+
+    public void PersistCurrentScrollState()
+    {
+        ChannelScrollState? captured = CaptureCurrentScrollState?.Invoke();
+        if (captured is null) return;
+        if (_uiState.ChannelScroll.TryGetValue(ActiveChannel, out ChannelScrollState? prev) && prev.ValueEquals(captured))
+        {
+            return;
+        }
+        _uiState.ChannelScroll[ActiveChannel] = captured;
+        UiStateStore.Save(_uiState);
+    }
+
+    [RelayCommand]
+    private void JumpToBottom()
+    {
+        UnreadBelowCount = 0;
+        IsAtBottom = true;
+        StickyDateText = string.Empty;
+        ScrollToBottomRequested?.Invoke();
+    }
+
+    [RelayCommand]
+    private void ToggleTimestamp(MessageRow? row)
+    {
+        if (row is null) return;
+        row.ShowFullTimestamp = !row.ShowFullTimestamp;
+        if (row.ShowFullTimestamp)
+        {
+            _expandedTimestamps.Add(row.EventIdHex);
+        }
+        else
+        {
+            _expandedTimestamps.Remove(row.EventIdHex);
+        }
     }
 
     [RelayCommand]
@@ -123,35 +347,43 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             _client = null;
         }
 
-        ConnectionStatus = $"Connecting to {_socketPath}...";
+        _isConnected = false;
+        ConnectionStatus = Str.ConnectingDaemon;
         try
         {
             WireLoomIpcClient client = await WireLoomIpcClient.ConnectAsync(_socketPath, "0.1.0");
             client.EventReceived += OnDaemonEvent;
-            client.Disconnected += reason => Dispatcher.UIThread.Post(() => ConnectionStatus = $"Disconnected: {reason}");
+            client.Disconnected += reason => Dispatcher.UIThread.Post(() =>
+            {
+                _isConnected = false;
+                ConnectionStatus = $"{Str.Offline}: {reason}";
+            });
             _client = client;
-            ConnectionStatus = $"Connected (v{client.HelloAck.DaemonVersion})";
-            await RefreshAllAsync();
+            _isConnected = true;
+            _daemonVersion = client.HelloAck.DaemonVersion;
+            ConnectionStatus = $"{Str.Connected} (v{_daemonVersion})";
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: true);
         }
         catch (Exception ex)
         {
-            ConnectionStatus = $"Offline: {ex.Message}";
+            _isConnected = false;
+            ConnectionStatus = $"{Str.Offline}: {ex.Message}";
         }
     }
 
     [RelayCommand]
     private async Task RefreshAllAsync()
     {
-        await RefreshCoreAsync(refreshAdapters: false);
+        await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
     }
 
     [RelayCommand]
     private async Task RefreshAdaptersAsync()
     {
-        await RefreshCoreAsync(refreshAdapters: true);
+        await RefreshCoreAsync(refreshAdapters: true, restoreScroll: false);
     }
 
-    private async Task RefreshCoreAsync(bool refreshAdapters)
+    private async Task RefreshCoreAsync(bool refreshAdapters, bool restoreScroll)
     {
         if (_client is null) return;
 
@@ -160,8 +392,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             Response statusResp = await _client.RequestAsync(new Request { GetStatus = new GetStatusRequest() });
             if (statusResp.Ok && statusResp.GetStatus is { } st)
             {
-                string role = st.Role == NodeRole.Light ? "LIGHT" : "FULL";
-                NodeSummary = $"{st.DisplayName} ({st.Fingerprint}) | {role} | MTU {st.EffectiveMtu} | Peers {st.OnlinePeerCount}/{st.TotalPeerCount} | IPC Heads: {st.ConnectedIpcClients}";
+                string role = st.Role == NodeRole.Light ? Str.RoleLight : Str.RoleFull;
+                NodeSummary = $"{st.DisplayName} ({st.Fingerprint}) | {role} | MTU {st.EffectiveMtu} | Peers {st.OnlinePeerCount}/{st.TotalPeerCount} | IPC: {st.ConnectedIpcClients}";
             }
 
             Response chResp = await _client.RequestAsync(new Request { ListChannels = new ListChannelsRequest() });
@@ -184,7 +416,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 }
             }
 
-            await RefreshMessagesAsync();
+            await RefreshMessagesInternalAsync(restoreScroll);
 
             Response filesResp = await _client.RequestAsync(new Request { ListFiles = new ListFilesRequest { ChannelId = string.Empty } });
             if (filesResp.Ok && filesResp.ListFiles is { } lf)
@@ -194,7 +426,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 {
                     string hex = Convert.ToHexString(f.FileId.Span).ToLowerInvariant();
                     string shortId = hex.Length >= 8 ? hex[..8] : hex;
-                    string meta = $"{shortId} | {FormatBytes(f.TotalBytes)} | {f.ChunksPresentLocally}/{f.TotalChunks} chunks | RF={f.CompleteClusterReplicas}";
+                    string meta = $"{shortId} | {FormatBytes(f.TotalBytes)} | {f.ChunksPresentLocally}/{f.TotalChunks} | RF={f.CompleteClusterReplicas}";
                     Files.Add(new FileRow(hex, shortId, f.Filename, meta));
                 }
             }
@@ -209,13 +441,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     {
                         AdapterKind.WireguardTun => "WireGuardTun",
                         AdapterKind.PhysicalLan => "PhysicalLan",
-                        AdapterKind.ProxyTun => "ProxyTun (EXCLUDED)",
+                        AdapterKind.ProxyTun => Str.AdapterProxyExcluded,
                         AdapterKind.VirtualBridge => "VirtualBridge",
                         AdapterKind.Loopback => "Loopback",
                         _ => "Other"
                     };
                     string name = a.IsSelectedBind ? $"★ {a.Name} [BIND]" : a.Name;
-                    string ipMtu = $"{a.Ipv4Address}/{a.PrefixLen} | MTU {a.Mtu} | {(a.IsUp ? "UP" : "DOWN")}";
+                    string ipMtu = $"{a.Ipv4Address}/{a.PrefixLen} | MTU {a.Mtu} | {(a.IsUp ? Str.AdapterUp : Str.AdapterDown)}";
                     bool isProxy = a.Kind == AdapterKind.ProxyTun;
                     Adapters.Add(new AdapterRow(a.Ipv4Address, name, kind, ipMtu, a.IsSelectedBind, isProxy, a.IsUp && !isProxy && !a.IsSelectedBind));
                 }
@@ -223,7 +455,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
         catch (Exception ex)
         {
-            ActionBanner = $"Refresh failed: {ex.Message}";
+            ActionBanner = $"{Str.Refresh}: {ex.Message}";
         }
     }
 
@@ -231,13 +463,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private async Task SelectChannelAsync(string channelId)
     {
         if (string.IsNullOrWhiteSpace(channelId)) return;
+        if (!string.Equals(channelId, ActiveChannel, StringComparison.Ordinal))
+        {
+            PersistCurrentScrollState();
+        }
         ActiveChannel = channelId;
         EditingEventIdHex = string.Empty;
-        EditingBanner = string.Empty;
+        EditingShortId = string.Empty;
         ConfirmDeleteChannel = false;
-        OnPropertyChanged(nameof(CanDeleteChannel));
-        OnPropertyChanged(nameof(DeleteChannelPrompt));
-        await RefreshCoreAsync(refreshAdapters: false);
+        UnreadBelowCount = 0;
+        StickyDateText = string.Empty;
+        await RefreshCoreAsync(refreshAdapters: false, restoreScroll: true);
     }
 
     [RelayCommand]
@@ -269,19 +505,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         });
         if (resp.Ok && resp.DeleteChannel is { } dc)
         {
+            _uiState.ChannelScroll.Remove(targetCh);
+            UiStateStore.Save(_uiState);
             ActiveChannel = "general";
             EditingEventIdHex = string.Empty;
-            EditingBanner = string.Empty;
-            OnPropertyChanged(nameof(CanDeleteChannel));
-            OnPropertyChanged(nameof(DeleteChannelPrompt));
+            EditingShortId = string.Empty;
+            UnreadBelowCount = 0;
             ActionBanner = moveToGeneral
-                ? $"Deleted #{targetCh} ({dc.AffectedMessages} msgs moved -> #general)"
-                : $"Deleted #{targetCh} ({dc.AffectedMessages} msgs purged)";
-            await RefreshCoreAsync(refreshAdapters: false);
+                ? $"#{targetCh} -> #general ({dc.AffectedMessages})"
+                : $"#{targetCh} ({dc.AffectedMessages})";
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: true);
         }
         else
         {
-            ActionBanner = $"Delete channel failed: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Message}";
         }
     }
 
@@ -292,6 +529,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string clean = NewChannelInput.Trim().TrimStart('#').ToLowerInvariant().Replace(' ', '-');
         if (string.IsNullOrEmpty(clean)) return;
 
+        PersistCurrentScrollState();
         Response resp = await _client.RequestAsync(new Request
         {
             CreateChannel = new CreateChannelRequest { ChannelId = clean, Name = clean }
@@ -301,19 +539,23 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             ActiveChannel = clean;
             NewChannelInput = string.Empty;
             ConfirmDeleteChannel = false;
-            OnPropertyChanged(nameof(CanDeleteChannel));
-            OnPropertyChanged(nameof(DeleteChannelPrompt));
-            ActionBanner = $"Channel #{clean} ready";
-            await RefreshCoreAsync(refreshAdapters: false);
+            UnreadBelowCount = 0;
+            ActionBanner = $"#{clean}";
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: true);
         }
         else
         {
-            ActionBanner = $"Create channel failed: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Message}";
         }
     }
 
     [RelayCommand]
     private async Task RefreshMessagesAsync()
+    {
+        await RefreshMessagesInternalAsync(restoreScroll: false);
+    }
+
+    private async Task RefreshMessagesInternalAsync(bool restoreScroll)
     {
         if (_client is null) return;
 
@@ -332,6 +574,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             foreach (ChatMessage m in lm.Messages)
             {
                 Messages.Add(ToMessageRow(m));
+            }
+
+            if (restoreScroll)
+            {
+                _uiState.ChannelScroll.TryGetValue(ActiveChannel, out ChannelScrollState? saved);
+                RestoreChannelScrollRequested?.Invoke(ActiveChannel, saved);
+            }
+            else if (IsAtBottom)
+            {
+                ScrollToBottomRequested?.Invoke();
             }
         }
     }
@@ -360,13 +612,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 if (resp.Ok)
                 {
                     EditingEventIdHex = string.Empty;
-                    EditingBanner = string.Empty;
+                    EditingShortId = string.Empty;
                     ComposerText = string.Empty;
-                    await RefreshMessagesAsync();
+                    await RefreshMessagesInternalAsync(restoreScroll: false);
                 }
                 else
                 {
-                    ActionBanner = $"Edit failed: {resp.Error?.Message}";
+                    ActionBanner = $"{resp.Error?.Message}";
                 }
                 return;
             }
@@ -382,24 +634,27 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             if (sendResp.Ok)
             {
                 ComposerText = string.Empty;
+                IsAtBottom = true;
+                UnreadBelowCount = 0;
+                ScrollToBottomRequested?.Invoke();
             }
             else
             {
-                ActionBanner = $"Send failed: {sendResp.Error?.Message}";
+                ActionBanner = $"{sendResp.Error?.Message}";
             }
         }
         catch (Exception ex)
         {
-            ActionBanner = $"Send error: {ex.Message}";
+            ActionBanner = ex.Message;
         }
     }
 
     [RelayCommand]
     private void StartEditMessage(MessageRow row)
     {
-        if (row.IsDeleted) return;
+        if (!row.CanMutate) return;
         EditingEventIdHex = row.EventIdHex;
-        EditingBanner = $"Editing message {row.ShortId}";
+        EditingShortId = row.ShortId;
         ComposerText = row.Body;
     }
 
@@ -407,14 +662,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private void CancelEdit()
     {
         EditingEventIdHex = string.Empty;
-        EditingBanner = string.Empty;
+        EditingShortId = string.Empty;
         ComposerText = string.Empty;
     }
 
     [RelayCommand]
     private async Task DeleteMessageAsync(MessageRow row)
     {
-        if (_client is null || row.IsDeleted) return;
+        if (_client is null || !row.CanMutate) return;
         byte[] targetBytes = Convert.FromHexString(row.EventIdHex);
         Response resp = await _client.RequestAsync(new Request
         {
@@ -422,11 +677,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         });
         if (resp.Ok)
         {
-            await RefreshMessagesAsync();
+            await RefreshMessagesInternalAsync(restoreScroll: false);
         }
         else
         {
-            ActionBanner = $"Delete failed: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Message}";
         }
     }
 
@@ -444,12 +699,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (resp.Ok && resp.PutFile?.Manifest is { } mf)
         {
             UploadPathInput = string.Empty;
-            ActionBanner = $"Uploaded {mf.Filename} to ChunkStore";
-            await RefreshCoreAsync(refreshAdapters: false);
+            ActionBanner = $"{Str.Upload}: {mf.Filename}";
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
         }
         else
         {
-            ActionBanner = $"Upload failed: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Message}";
         }
     }
 
@@ -457,12 +712,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private async Task FetchFileAsync(FileRow row)
     {
         if (_client is null) return;
-        string dlDir = System.IO.Path.Combine(
+        string dlDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             "Downloads",
             "WireLoom");
-        System.IO.Directory.CreateDirectory(dlDir);
-        string exportPath = System.IO.Path.Combine(dlDir, row.Filename);
+        Directory.CreateDirectory(dlDir);
+        string exportPath = Path.Combine(dlDir, row.Filename);
 
         Response resp = await _client.RequestAsync(new Request
         {
@@ -476,12 +731,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (resp.Ok && resp.FetchFile is { } ff)
         {
             string outPath = string.IsNullOrEmpty(ff.ExportedPath) ? exportPath : ff.ExportedPath;
-            ActionBanner = $"Fetched {ff.ChunksFetched} chunks -> {outPath}";
-            await RefreshCoreAsync(refreshAdapters: false);
+            ActionBanner = $"{Str.Fetch} ({ff.ChunksFetched}) -> {outPath}";
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
         }
         else
         {
-            ActionBanner = $"Fetch failed: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Message}";
         }
     }
 
@@ -498,12 +753,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         });
         if (resp.Ok && resp.SelectBindAdapter is { } sb)
         {
-            ActionBanner = $"Bound {sb.BoundListenAddr} (MTU {sb.EffectiveMtu})";
-            await RefreshCoreAsync(refreshAdapters: true);
+            ActionBanner = $"{Str.Bind}: {sb.BoundListenAddr} (MTU {sb.EffectiveMtu})";
+            await RefreshCoreAsync(refreshAdapters: true, restoreScroll: false);
         }
         else
         {
-            ActionBanner = $"Bind failed: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Message}";
         }
     }
 
@@ -522,12 +777,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (resp.Ok && resp.InitCluster is { } ic)
         {
             LastInviteOutput = ic.InviteCode;
-            ActionBanner = $"Cluster initialized: {ic.ClusterIdHex}";
-            await RefreshAllAsync();
+            ActionBanner = $"{Str.InitCluster}: {ic.ClusterIdHex}";
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
         }
         else
         {
-            ActionBanner = $"Init failed: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Message}";
         }
     }
 
@@ -542,11 +797,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (resp.Ok && resp.CreateInvite is { } ci)
         {
             LastInviteOutput = ci.InviteCode;
-            ActionBanner = "Generated new wl1: invite";
+            ActionBanner = Str.NewInvite;
         }
         else
         {
-            ActionBanner = $"Invite failed: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Message}";
         }
     }
 
@@ -566,12 +821,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (resp.Ok && resp.JoinCluster is { } jc)
         {
             InviteInput = string.Empty;
-            ActionBanner = $"Joined cluster {jc.ClusterIdHex}";
-            await RefreshAllAsync();
+            ActionBanner = $"{Str.Join}: {jc.ClusterIdHex}";
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: true);
         }
         else
         {
-            ActionBanner = $"Join failed: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Message}";
         }
     }
 
@@ -582,7 +837,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         Response resp = await _client.RequestAsync(new Request { ReconnectPeers = new ReconnectPeersRequest() });
         if (resp.Ok && resp.ReconnectPeers is { } rp)
         {
-            ActionBanner = $"Dialed {rp.TriggeredPeers} peers";
+            ActionBanner = $"{Str.Dial}: {rp.TriggeredPeers}";
         }
     }
 
@@ -610,11 +865,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         {
             VoiceActive = va.Active;
             VoiceMuted = va.Muted;
-            ActionBanner = $"Voice: {(va.Active ? "ACTIVE" : "OFF")} | {(va.Muted ? "MUTED" : "LIVE")}";
+            ActionBanner = VoiceStateText;
         }
         else
         {
-            ActionBanner = $"Voice [{resp.Error?.Code}]: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Code}: {resp.Error?.Message}";
         }
     }
 
@@ -635,19 +890,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (resp.Ok && resp.ScreenShareAction is { } sa)
         {
             ScreenSharing = sa.Sharing;
-            string viewerNote = string.Empty;
-            if (action == "watch" && TrySpawnViewer(_socketPath))
+            if (action == "watch")
             {
-                viewerNote = " (Viewer launched)";
+                TrySpawnViewer(_socketPath);
             }
-            string mode = sa.Sharing ? "SHARING" : sa.Watching ? "WATCHING" : "IDLE";
+            string mode = sa.Sharing ? Str.ScreenSharing : sa.Watching ? Str.ScreenWatching : Str.ScreenIdle;
             string zc = sa.ZeroCopyActive ? "ON" : "OFF";
             ScreenInfo = $"{mode} | {sa.Codec} | MTU {sa.NegotiatedMtu} | ZC:{zc}";
-            ActionBanner = $"Screen: {mode}{viewerNote} | {ShareBitrateMbps}Mbps@{ShareFps}fps | MTU {sa.NegotiatedMtu}";
+            ActionBanner = $"{mode} | {ShareBitrateMbps}Mbps@{ShareFps}fps | MTU {sa.NegotiatedMtu}";
         }
         else
         {
-            ActionBanner = $"ScreenShare [{resp.Error?.Code}]: {resp.Error?.Message}";
+            ActionBanner = $"{resp.Error?.Code}: {resp.Error?.Message}";
         }
     }
 
@@ -656,16 +910,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string exeName = OperatingSystem.IsWindows() ? "wireloom-viewer.exe" : "wireloom-viewer";
         string[] candidates =
         {
-            System.IO.Path.Combine(AppContext.BaseDirectory, exeName),
-            System.IO.Path.Combine("clients", "viewer", "target", "release", exeName),
-            System.IO.Path.Combine("clients", "viewer", "target", "debug", exeName),
-            System.IO.Path.Combine("..", "viewer", "target", "release", exeName),
-            System.IO.Path.Combine("..", "viewer", "target", "debug", exeName),
+            Path.Combine(AppContext.BaseDirectory, exeName),
+            Path.Combine("clients", "viewer", "target", "release", exeName),
+            Path.Combine("clients", "viewer", "target", "debug", exeName),
+            Path.Combine("..", "viewer", "target", "release", exeName),
+            Path.Combine("..", "viewer", "target", "debug", exeName),
             exeName
         };
         foreach (string cand in candidates)
         {
-            if (cand.Contains(System.IO.Path.DirectorySeparatorChar) && !System.IO.File.Exists(cand)) continue;
+            if (cand.Contains(Path.DirectorySeparatorChar) && !File.Exists(cand)) continue;
             try
             {
                 var psi = new System.Diagnostics.ProcessStartInfo(cand) { UseShellExecute = false };
@@ -695,42 +949,68 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 case Event.PayloadOneofCase.PeerBookUpdated:
                 case Event.PayloadOneofCase.ClusterStateChanged:
                 case Event.PayloadOneofCase.AdaptersChanged:
-                    _ = RefreshAllAsync();
+                    _ = RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
                     break;
                 case Event.PayloadOneofCase.ChatMessageReceived when ev.ChatMessageReceived.Message is { } msg:
+                    if (!msg.IsSelf && !msg.IsDeleted && !msg.IsEdited)
+                    {
+                        NativeNotifier.Notify(
+                            $"WireLoom #{msg.ChannelId} — {msg.SenderName}",
+                            msg.BodyText);
+                    }
                     if (msg.ChannelId != ActiveChannel) break;
                     if (string.IsNullOrWhiteSpace(SearchQuery))
                     {
-                        UpsertMessageRow(ToMessageRow(msg));
+                        bool inserted = UpsertMessageRow(ToMessageRow(msg));
+                        if (inserted)
+                        {
+                            if (IsAtBottom)
+                            {
+                                ScrollToBottomRequested?.Invoke();
+                            }
+                            else
+                            {
+                                UnreadBelowCount++;
+                            }
+                        }
                     }
                     else
                     {
-                        _ = RefreshMessagesAsync();
+                        _ = RefreshMessagesInternalAsync(restoreScroll: false);
                     }
                     break;
                 case Event.PayloadOneofCase.ChunkTransferProgress when ev.ChunkTransferProgress is { } p:
                     string fid = Convert.ToHexString(p.FileId.Span).ToLowerInvariant();
                     string shortId = fid.Length >= 8 ? fid[..8] : fid;
-                    ChunkProgress = $"Transfer {shortId}: {p.CompletedChunks}/{p.TotalChunks} chunks ({p.BytesPerSec / 1024} KB/s, {p.ActiveSources} src)";
+                    ChunkProgress = $"{shortId}: {p.CompletedChunks}/{p.TotalChunks} ({p.BytesPerSec / 1024} KB/s, {p.ActiveSources} src)";
                     break;
                 case Event.PayloadOneofCase.MediaTelemetry when ev.MediaTelemetry is { } t:
-                    TelemetrySummary = $"Voice {t.VoiceLevelDb:F1} dBFS | RTT {t.RttMs}ms | MTU {t.EffectiveMtu} | Loss {t.PacketLossPercent:F2}% | Video {t.VideoBitrateKbps / 1000.0:F1} Mbps@{t.VideoFps:F0}fps | FEC {t.FecOverheadPercent:F1}% | ZC {(t.ZeroCopyActive ? "ON" : "OFF")}";
+                    if (t.VoiceLevelDb <= -119.0f && t.VideoBitrateKbps == 0 && t.VideoFps <= 0.01f && !VoiceActive && !ScreenSharing)
+                    {
+                        TelemetrySummary = Str.TelemetryIdle;
+                    }
+                    else
+                    {
+                        TelemetrySummary = $"Voice {t.VoiceLevelDb:F1} dBFS | RTT {t.RttMs}ms | MTU {t.EffectiveMtu} | Loss {t.PacketLossPercent:F2}% | Video {t.VideoBitrateKbps / 1000.0:F1} Mbps@{t.VideoFps:F0}fps | FEC {t.FecOverheadPercent:F1}% | ZC {(t.ZeroCopyActive ? "ON" : "OFF")}";
+                    }
                     break;
             }
         });
     }
 
-    private void UpsertMessageRow(MessageRow row)
+    private bool UpsertMessageRow(MessageRow row)
     {
         for (int i = 0; i < Messages.Count; i++)
         {
             if (Messages[i].EventIdHex == row.EventIdHex)
             {
+                row.ShowFullTimestamp = Messages[i].ShowFullTimestamp;
                 Messages[i] = row;
-                return;
+                return false;
             }
         }
         Messages.Add(row);
+        return true;
     }
 
     private static string FormatBytes(ulong b) =>
@@ -738,7 +1018,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         : b >= 1024UL ? $"{b / 1024.0:F1} KiB"
         : $"{b} B";
 
-    private static PeerRow ToPeerRow(PeerInfo p)
+    private PeerRow ToPeerRow(PeerInfo p)
     {
         string state = p.State switch
         {
@@ -747,7 +1027,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             PeerConnectionState.Offline => "OFFLINE",
             _ => "UNKNOWN"
         };
-        string role = p.Role == NodeRole.Light ? "LIGHT" : "FULL";
+        string role = p.Role == NodeRole.Light ? Str.RoleLight : Str.RoleFull;
         string link = p.LinkKind switch
         {
             AdapterKind.WireguardTun => "WG",
@@ -755,7 +1035,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             AdapterKind.Loopback => "LOCAL",
             _ => "OTHER"
         };
-        string display = p.IsSelf ? $"{p.DisplayName} (self)" : p.DisplayName;
+        string display = p.IsSelf ? $"{p.DisplayName} {Str.SelfSuffix}" : p.DisplayName;
         return new PeerRow(
             p.Fingerprint,
             display,
@@ -766,22 +1046,29 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             p.State == PeerConnectionState.Online);
     }
 
-    private static MessageRow ToMessageRow(ChatMessage m)
+    private MessageRow ToMessageRow(ChatMessage m)
     {
         string hex = Convert.ToHexString(m.EventId.Span).ToLowerInvariant();
         string shortId = hex.Length >= 12 ? hex[..12] : hex;
-        string body = m.IsDeleted ? "<deleted>" : m.BodyText;
-        string tag = m.IsDeleted ? "[tombstone]" : m.IsEdited ? "(edited)" : string.Empty;
+        string body = m.IsDeleted ? Str.MsgDeleted : m.BodyText;
+        string? firstCode = m.IsDeleted ? null : MarkdownRenderer.ExtractFirstCodeBlock(m.BodyText);
+        string tag = m.IsDeleted ? Str.TagDeleted : m.IsEdited ? Str.TagEdited : string.Empty;
         if (!m.AttachmentFileId.IsEmpty)
         {
             string fhex = Convert.ToHexString(m.AttachmentFileId.Span).ToLowerInvariant();
             string fshort = fhex.Length >= 8 ? fhex[..8] : fhex;
             tag = string.IsNullOrEmpty(tag) ? $"[file:{fshort}]" : $"{tag} [file:{fshort}]";
         }
-        string ts = !string.IsNullOrEmpty(m.DisplayTime)
-            ? m.DisplayTime
-            : DateTimeOffset.FromUnixTimeMilliseconds((long)m.HlcPhysicalMs).ToLocalTime().ToString("MM-dd HH:mm:ss");
-        return new MessageRow(hex, shortId, m.ChannelId, m.SenderName, body, tag, ts, m.IsDeleted, m.IsSelf);
+        string shortTs = UiStrings.FormatShortTime(m.HlcPhysicalMs);
+        string fullTs = UiStrings.FormatFullTime(m.HlcPhysicalMs);
+        string dateLabel = UiStrings.FormatDatePill(m.HlcPhysicalMs, Str.Locale);
+        var row = new MessageRow(
+            hex, shortId, m.ChannelId, m.SenderName, body, firstCode, tag,
+            m.HlcPhysicalMs, shortTs, fullTs, dateLabel, m.IsDeleted, m.IsSelf)
+        {
+            ShowFullTimestamp = _expandedTimestamps.Contains(hex)
+        };
+        return row;
     }
 
     public async ValueTask DisposeAsync()
