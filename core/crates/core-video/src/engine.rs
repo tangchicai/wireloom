@@ -452,7 +452,9 @@ impl VideoEngine {
     pub fn start_watch(&self, sharer: Option<(NodeId, SocketAddr)>) -> VideoStatus {
         {
             let mut ring_guard = self.shared.frame_ring.lock().expect("ring lock");
-            if ring_guard.is_none() {
+            if let Some(w) = ring_guard.as_mut() {
+                w.clear();
+            } else {
                 match FrameRingWriter::create(
                     &self.shared.config.frame_shm_path,
                     self.shared.config.shm_slot_capacity_bytes,
@@ -483,6 +485,9 @@ impl VideoEngine {
         self.shared.reset_rx_epoch.fetch_add(1, Ordering::AcqRel);
         self.shared.watch_notify.notify_waiters();
         *self.shared.sharer_peer.lock().expect("sharer lock") = None;
+        if let Some(w) = self.shared.frame_ring.lock().expect("ring lock").as_mut() {
+            w.clear();
+        }
         self.publish_telemetry_snapshot();
         info!("video watch mode stopped");
         self.status()

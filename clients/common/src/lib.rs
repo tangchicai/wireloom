@@ -1,9 +1,13 @@
+pub mod forza_shm;
 pub mod i18n;
 pub mod markdown;
 pub mod notify;
 pub mod state;
 pub mod time_fmt;
 
+pub use forza_shm::{
+    RefreshRateMeter, format_lap_time, spawn_forza_hud_process, tire_temp_rgb,
+};
 pub use i18n::{LanguagePref, Locale, Strings, detect_system_locale};
 pub use markdown::{MdBlock, MdSpan, parse_markdown, spans_to_pango, spans_to_plain};
 pub use notify::OsNotifier;

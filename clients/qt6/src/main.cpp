@@ -3,6 +3,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 
+#include "forza_item.h"
 #include "unix_domain_channel.h"
 #include "wireloom_bridge.h"
 
@@ -38,6 +39,7 @@ int main(int argc, char* argv[]) {
 
     WireLoomBridge bridge(socketPath);
 
+    qmlRegisterType<ForzaDashboardItem>("WireLoom", 1, 0, "ForzaDashboardItem");
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("wireloom"), &bridge);
     engine.loadFromModule(QStringLiteral("WireLoom"), QStringLiteral("Main"));

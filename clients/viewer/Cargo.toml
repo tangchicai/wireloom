@@ -15,6 +15,7 @@ path = "src/main.rs"
 wireloom-proto = { path = "../../core/crates/core-proto" }
 wireloom-daemon = { path = "../../core/crates/core-daemon", default-features = false }
 wireloom-video = { path = "../../core/crates/core-video", default-features = false }
+wireloom-forza = { path = "../../core/crates/core-forza" }
 
 # Pure Wayland on Linux (X11 strictly disabled!), native Win32 on Windows
 winit = { version = "0.30", default-features = false, features = [

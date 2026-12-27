@@ -29,6 +29,14 @@ public partial class MainWindow : Window
         ComposerBox.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
 
         ChatScrollViewer.ScrollChanged += OnChatScrollChanged;
+        ForzaDashControl.BadgesUpdated += (live, car) => Dispatcher.UIThread.Post(() =>
+        {
+            if (_boundVm is not null)
+            {
+                _boundVm.ForzaLiveBadge = live;
+                _boundVm.ForzaCarBadge = car;
+            }
+        });
 
         AttachTextBoxContextMenu(ComposerBox, readOnly: false);
         AttachTextBoxContextMenu(SearchBox, readOnly: false);
@@ -45,6 +53,8 @@ public partial class MainWindow : Window
             _boundVm.RestoreChannelScrollRequested -= OnRestoreChannelScroll;
             _boundVm.ScrollToBottomRequested -= OnScrollToBottomRequested;
             _boundVm.LanguageChanged -= OnLanguageChanged;
+            _boundVm.ForzaShmUpdated -= OnForzaShmUpdated;
+            _boundVm.ForzaDualPkChanged -= OnForzaDualPkChanged;
             _boundVm.CaptureCurrentScrollState = null;
         }
 
@@ -54,9 +64,17 @@ public partial class MainWindow : Window
             _boundVm.RestoreChannelScrollRequested += OnRestoreChannelScroll;
             _boundVm.ScrollToBottomRequested += OnScrollToBottomRequested;
             _boundVm.LanguageChanged += OnLanguageChanged;
+            _boundVm.ForzaShmUpdated += OnForzaShmUpdated;
+            _boundVm.ForzaDualPkChanged += OnForzaDualPkChanged;
             _boundVm.CaptureCurrentScrollState = CaptureScrollState;
         }
     }
+
+    private void OnForzaShmUpdated(string path, bool streaming) =>
+        ForzaDashControl.UpdateState(path, streaming);
+
+    private void OnForzaDualPkChanged(bool dualPk) =>
+        ForzaDashControl.SetDualPkMode(dualPk);
 
     private void UpdateDiagnostics()
     {

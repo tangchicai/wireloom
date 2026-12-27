@@ -217,6 +217,134 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public ObservableCollection<FileRow> Files { get; } = [];
     public ObservableCollection<AdapterRow> Adapters { get; } = [];
 
+    [ObservableProperty] private bool _forzaMode;
+    [ObservableProperty] private bool _forzaControlsOpen;
+    [ObservableProperty] private bool _forzaStreaming;
+    [ObservableProperty] private bool _forzaUdpListening;
+    [ObservableProperty] private bool _forzaDemoActive;
+    [ObservableProperty] private bool _forzaDemoDual;
+    [ObservableProperty] private bool _forzaUseImperial;
+    [ObservableProperty] private bool _forzaDualPkMode;
+    [ObservableProperty] private string _forzaShmPath = string.Empty;
+    [ObservableProperty] private string _forzaLiveBadge = "IDLE";
+    [ObservableProperty] private string _forzaCarBadge = "—";
+    [ObservableProperty] private string _routeDiagSummary = string.Empty;
+    [ObservableProperty] private string _routeDiagJson = string.Empty;
+    [ObservableProperty] private bool _routeHasHijack;
+
+    public event Action<string, bool>? ForzaShmUpdated;
+    public event Action<bool>? ForzaDualPkChanged;
+    public string ForzaModeLabel => ForzaMode ? "● Forza" : "Forza";
+    public string ForzaUdpLabel => ForzaUdpListening ? "Stop UDP" : "Listen UDP";
+    public string ForzaDemoSingleLabel => (ForzaDemoActive && !ForzaDemoDual) ? "Stop Demo" : "Demo";
+    public string ForzaDemoDualLabel => (ForzaDemoActive && ForzaDemoDual) ? "Stop Demo" : "Demo PK";
+    public string ForzaUnitLabel => ForzaUseImperial ? "mph" : "km/h";
+    public string ForzaPkLabel => ForzaDualPkMode ? "Single" : "Dual PK";
+    public bool HasRouteDiag => !string.IsNullOrEmpty(RouteDiagSummary);
+    public bool HasRouteJson => !string.IsNullOrEmpty(RouteDiagJson);
+
+    partial void OnForzaModeChanged(bool value) => OnPropertyChanged(nameof(ForzaModeLabel));
+    partial void OnForzaUdpListeningChanged(bool value) => OnPropertyChanged(nameof(ForzaUdpLabel));
+    partial void OnForzaDemoActiveChanged(bool value) { OnPropertyChanged(nameof(ForzaDemoSingleLabel)); OnPropertyChanged(nameof(ForzaDemoDualLabel)); }
+    partial void OnForzaDemoDualChanged(bool value) { OnPropertyChanged(nameof(ForzaDemoSingleLabel)); OnPropertyChanged(nameof(ForzaDemoDualLabel)); }
+    partial void OnForzaUseImperialChanged(bool value) => OnPropertyChanged(nameof(ForzaUnitLabel));
+    partial void OnForzaDualPkModeChanged(bool value) => OnPropertyChanged(nameof(ForzaPkLabel));
+    partial void OnRouteDiagSummaryChanged(string value) => OnPropertyChanged(nameof(HasRouteDiag));
+    partial void OnRouteDiagJsonChanged(string value) => OnPropertyChanged(nameof(HasRouteJson));
+
+    [RelayCommand]
+    private async Task ToggleForzaModeAsync()
+    {
+        ForzaMode = !ForzaMode;
+        if (ForzaMode)
+        {
+            await SendForzaActionAsync("get_state|120");
+        }
+        else
+        {
+            ForzaShmUpdated?.Invoke(ForzaShmPath, false);
+        }
+    }
+
+    [RelayCommand]
+    private void ToggleForzaControls() => ForzaControlsOpen = !ForzaControlsOpen;
+
+    [RelayCommand]
+    private void ToggleForzaDualPk()
+    {
+        ForzaDualPkMode = !ForzaDualPkMode;
+        ForzaDualPkChanged?.Invoke(ForzaDualPkMode);
+    }
+
+    [RelayCommand]
+    private void LaunchForzaHud()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("wireloom-viewer") { UseShellExecute = false };
+            psi.ArgumentList.Add("--mode");
+            psi.ArgumentList.Add("hud");
+            if (!string.IsNullOrEmpty(ForzaShmPath))
+            {
+                psi.ArgumentList.Add("--forza-shm");
+                psi.ArgumentList.Add(ForzaShmPath);
+            }
+            System.Diagnostics.Process.Start(psi);
+        }
+        catch { }
+    }
+
+    [RelayCommand]
+    private async Task SendForzaActionAsync(string spec)
+    {
+        if (_client is null) return;
+        string[] parts = spec.Split('|');
+        string action = parts[0];
+        uint hz = parts.Length > 1 && uint.TryParse(parts[1], out uint parsedHz) ? parsedHz : 120u;
+        if (action == "toggle_udp") action = ForzaUdpListening ? "stop_udp" : "start_udp";
+        else if (action == "toggle_demo") action = (ForzaDemoActive && !ForzaDemoDual) ? "stop_demo" : "start_demo";
+        else if (action == "toggle_dual") action = (ForzaDemoActive && ForzaDemoDual) ? "stop_demo" : "start_demo_dual";
+        var fzReq = new ForzaActionRequest { Action = action, DemoHz = hz, ChannelId = ActiveChannel };
+        if (action == "toggle_unit")
+        {
+            fzReq.Action = "set_options";
+            fzReq.UseImperial = !ForzaUseImperial;
+        }
+        Response resp = await _client.RequestAsync(new Request { ForzaAction = fzReq });
+        if (resp.Ok && resp.ForzaAction is { } fz)
+        {
+            ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.ShmPath);
+        }
+    }
+
+    [RelayCommand]
+    private async Task DiagnoseRoutesAsync()
+    {
+        if (_client is null) return;
+        Response resp = await _client.RequestAsync(new Request { DiagnoseRoutes = new DiagnoseRoutesRequest() });
+        if (resp.Ok && resp.DiagnoseRoutes is { } dr)
+        {
+            var lines = new List<string>();
+            foreach (var e in dr.Results)
+                lines.Add($"[{e.Status}] {e.TargetLabel} ({e.TargetIp}) -> {e.ActualInterfaceName} : {e.Message}");
+            lines.AddRange(dr.Warnings);
+            RouteDiagSummary = string.Join('\n', lines);
+            RouteDiagJson = dr.SingBoxExcludeJson;
+            RouteHasHijack = dr.HasHijack;
+        }
+    }
+
+    private void ApplyForzaState(bool active, bool udp, bool demo, bool dual, bool imperial, string shmPath)
+    {
+        ForzaStreaming = active;
+        ForzaUdpListening = udp;
+        ForzaDemoActive = demo;
+        ForzaDemoDual = dual;
+        ForzaUseImperial = imperial;
+        if (!string.IsNullOrEmpty(shmPath)) ForzaShmPath = shmPath;
+        ForzaShmUpdated?.Invoke(ForzaShmPath, active && ForzaMode);
+    }
+
     public MainWindowViewModel(string socketPath)
     {
         _socketPath = socketPath;
@@ -983,6 +1111,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     string fid = Convert.ToHexString(p.FileId.Span).ToLowerInvariant();
                     string shortId = fid.Length >= 8 ? fid[..8] : fid;
                     ChunkProgress = $"{shortId}: {p.CompletedChunks}/{p.TotalChunks} ({p.BytesPerSec / 1024} KB/s, {p.ActiveSources} src)";
+                    break;
+                case Event.PayloadOneofCase.ForzaStateChanged when ev.ForzaStateChanged is { } fz:
+                    ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.ShmPath);
                     break;
                 case Event.PayloadOneofCase.MediaTelemetry when ev.MediaTelemetry is { } t:
                     if (t.VoiceLevelDb <= -119.0f && t.VideoBitrateKbps == 0 && t.VideoFps <= 0.01f && !VoiceActive && !ScreenSharing)

@@ -1,3 +1,4 @@
+mod forza_view;
 mod ime_input;
 
 use std::collections::HashSet;
@@ -27,7 +28,7 @@ use wireloom_proto::ipc::v1::{
 };
 use wireloom_ui_common::{
     ChannelScrollState, LanguagePref, MdBlock, OsNotifier, Strings, UiState, format_date_pill,
-    format_full_time, format_short_time, parse_markdown, spans_to_plain,
+    format_full_time, format_short_time, parse_markdown, spawn_forza_hud_process, spans_to_plain,
 };
 
 #[derive(Debug, Parser)]
@@ -257,6 +258,14 @@ enum DaemonCmd {
         #[allow(dead_code)]
         room_id: String,
     },
+    ForzaAction {
+        action: String,
+        demo_hz: u32,
+        use_imperial: Option<bool>,
+        recording: Option<bool>,
+        channel_id: String,
+    },
+    DiagnoseRoutes,
     ScreenShareAction {
         action: String,
         bitrate_mbps: u32,
@@ -280,6 +289,21 @@ enum DaemonUpdate {
     VoiceState {
         active: bool,
         muted: bool,
+    },
+    ForzaState {
+        active: bool,
+        udp_listening: bool,
+        demo_active: bool,
+        demo_dual: bool,
+        demo_hz: u32,
+        use_imperial: bool,
+        recording: bool,
+        shm_path: String,
+    },
+    RouteDiag {
+        summary: String,
+        sing_box_json: String,
+        has_hijack: bool,
     },
     ScreenState {
         sharing: bool,
@@ -321,6 +345,11 @@ struct WireLoomGpuiView {
     confirm_delete_channel: bool,
     voice_active: bool,
     voice_muted: bool,
+    forza_mode: bool,
+    forza: forza_view::ForzaGpuiState,
+    route_diag_summary: String,
+    route_diag_json: String,
+    route_has_hijack: bool,
     screen_sharing: bool,
     screen_watching: bool,
     screen_codec: String,
@@ -521,6 +550,11 @@ impl WireLoomGpuiView {
             confirm_delete_channel: false,
             voice_active: false,
             voice_muted: false,
+            forza_mode: false,
+            forza: forza_view::ForzaGpuiState::default(),
+            route_diag_summary: String::new(),
+            route_diag_json: String::new(),
+            route_has_hijack: false,
             screen_sharing: false,
             screen_watching: false,
             screen_codec: String::new(),
@@ -682,6 +716,41 @@ impl WireLoomGpuiView {
                 self.voice_active = active;
                 self.voice_muted = muted;
             }
+            DaemonUpdate::ForzaState {
+                active,
+                udp_listening,
+                demo_active,
+                demo_dual,
+                demo_hz,
+                use_imperial,
+                recording,
+                shm_path,
+            } => {
+                self.forza.streaming = active;
+                self.forza.udp_listening = udp_listening;
+                self.forza.demo_active = demo_active;
+                self.forza.demo_dual = demo_dual;
+                self.forza.demo_hz = demo_hz;
+                self.forza.use_imperial = use_imperial;
+                self.forza.recording = recording;
+                if !shm_path.is_empty() {
+                    self.forza.shm_path = Some(shm_path);
+                }
+                self.forza.last_gen = 0;
+                let _ = self.forza.on_vsync_frame();
+                if !active {
+                    self.forza.rate.reset();
+                }
+            }
+            DaemonUpdate::RouteDiag {
+                summary,
+                sing_box_json,
+                has_hijack,
+            } => {
+                self.route_diag_summary = summary;
+                self.route_diag_json = sing_box_json;
+                self.route_has_hijack = has_hijack;
+            }
             DaemonUpdate::ScreenState {
                 sharing,
                 watching,
@@ -768,6 +837,13 @@ fn resize_handle(
 
 impl Render for WireLoomGpuiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Native Wayland/display adaptive VSync: request next frame ONLY when Forza mode is open & streaming.
+        // Returns to 0.0% idle CPU immediately when Forza stops or view closes!
+        if self.forza_mode && self.forza.streaming {
+            let _ = self.forza.on_vsync_frame();
+            window.request_animation_frame();
+        }
+
         let s = self.strings();
         let locale = self.ui_state.language.resolve();
         let scale = window.scale_factor();
@@ -1284,6 +1360,33 @@ impl Render for WireLoomGpuiView {
                             cx.listener(|v, _, _, cx| v.set_language(LanguagePref::ZhHans, cx)),
                         ),
                     )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(if self.route_has_hijack { rgb(0xf87171) } else { rgb(0x86efac) })
+                            .child(s.route_diag_header),
+                    )
+                    .child(btn(s.diagnose_routes, "btn-diag-routes").on_click(cx.listener(|v, _, _, cx| {
+                        let _ = v.cmd_tx.send(DaemonCmd::DiagnoseRoutes);
+                        cx.notify();
+                    })))
+                    .when(!self.route_diag_summary.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(0xcbd5e1))
+                                .child(self.route_diag_summary.clone()),
+                        )
+                    })
+                    .when(!self.route_diag_json.is_empty(), |el| {
+                        let snippet = self.route_diag_json.clone();
+                        el.child(btn(s.copy_snippet, "btn-copy-sb").on_click(cx.listener(move |v, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(snippet.clone()));
+                            v.action_banner = v.strings().text_copied.into();
+                            cx.notify();
+                        })))
+                    })
                     .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
                     .child(
                         div()
@@ -1935,6 +2038,28 @@ impl Render for WireLoomGpuiView {
                                     .text_color(rgb(0x94a3b8))
                                     .child(format!("GPUI 0.3 | {scale:.2}x ({phys_w}x{phys_h})")),
                             )
+                            .child(btn(
+                                if self.forza_mode {
+                                    format!("● {}", s.nav_forza)
+                                } else {
+                                    format!("🏎 {}", s.nav_forza)
+                                },
+                                "btn-forza-mode",
+                            ).on_click(cx.listener(|v, _, _, cx| {
+                                v.forza_mode = !v.forza_mode;
+                                if v.forza_mode {
+                                    let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                        action: "get_state".into(),
+                                        demo_hz: v.forza.demo_hz,
+                                        use_imperial: None,
+                                        recording: None,
+                                        channel_id: v.active_channel.clone(),
+                                    });
+                                } else {
+                                    v.forza.rate.reset();
+                                }
+                                cx.notify();
+                            })))
                             .child(btn(s.reconnect, "btn-reconn").on_click(move |_, _, _| {
                                 let _ = cmd_reconn.send(DaemonCmd::Reconnect);
                             }))
@@ -2112,7 +2237,125 @@ impl Render for WireLoomGpuiView {
                             .child(self.invite_input.clone()),
                     )
                     // Center: Chat + Markdown + Scroll FAB + Context Menu + Multiline Composer
-                    .child(center_col)
+                    .when(!self.forza_mode, |el| el.child(center_col))
+                    // Forza dual-mode stage (replaces left/right rails; keeps chat permanently visible on right or mirrored left!)
+                    .when(self.forza_mode, |el| {
+                        let fz_snap = self.forza.snapshot();
+                        let live_txt = if self.forza.streaming {
+                            format!(
+                                "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
+                                s.forza_live,
+                                self.forza.rate.vsync_hz,
+                                self.forza.rate.draw_hz,
+                                self.forza.hdr.udp_hz()
+                            )
+                        } else {
+                            format!("○ {}", s.forza_idle)
+                        };
+                        let stage = div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x131720))
+                                    .border_1()
+                                    .border_color(rgb(0x283140))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(div().text_size(px(12.0)).text_color(rgb(0xe2e8f0)).child(self.forza.car_badge()))
+                                            .child(btn(
+                                                if self.forza.dual_pk_mode { s.forza_single_view } else { s.forza_dual_pk_view },
+                                                "fz-pk",
+                                            ).on_click(cx.listener(|v, _, _, cx| {
+                                                v.forza.dual_pk_mode = !v.forza.dual_pk_mode;
+                                                cx.notify();
+                                            }))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().text_size(px(11.0)).text_color(if self.forza.streaming { rgb(0x23e685) } else { rgb(0x94a3b8) }).child(live_txt))
+                                            .child(btn(format!("📸 {}", s.forza_send_report), "fz-report").on_click(cx.listener(|v, _, _, cx| {
+                                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                                    action: "send_report".into(),
+                                                    demo_hz: v.forza.demo_hz,
+                                                    use_imperial: None,
+                                                    recording: None,
+                                                    channel_id: v.active_channel.clone(),
+                                                });
+                                                cx.notify();
+                                            })))
+                                            .child(btn(s.forza_hud, "fz-hud").on_click(cx.listener(|v, _, _, _| {
+                                                spawn_forza_hud_process(v.forza.shm_path.as_deref());
+                                            })))
+                                            .child(btn(format!("⚙ {}", s.forza_controls), "fz-ctrl").on_click(cx.listener(|v, _, _, cx| {
+                                                v.forza.show_controls = !v.forza.show_controls;
+                                                cx.notify();
+                                            }))),
+                                    ),
+                            )
+                            .when(self.forza.show_controls, |st_el| {
+                                let udp_act = if self.forza.udp_listening { "stop_udp" } else { "start_udp" };
+                                let demo_act = if self.forza.demo_active && !self.forza.demo_dual { "stop_demo" } else { "start_demo" };
+                                let dual_act = if self.forza.demo_active && self.forza.demo_dual { "stop_demo" } else { "start_demo_dual" };
+                                let hz_cur = self.forza.demo_hz;
+                                st_el.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(4.0))
+                                        .child(btn(if self.forza.udp_listening { s.forza_udp_stop } else { s.forza_udp_start }, "fz-udp").on_click(cx.listener(move |v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: udp_act.into(), demo_hz: hz_cur, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn(if self.forza.demo_active && !self.forza.demo_dual { s.forza_demo_stop } else { s.forza_demo_single }, "fz-d1").on_click(cx.listener(move |v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: demo_act.into(), demo_hz: hz_cur, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn(if self.forza.demo_active && self.forza.demo_dual { s.forza_demo_stop } else { s.forza_demo_dual }, "fz-d2").on_click(cx.listener(move |v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: dual_act.into(), demo_hz: hz_cur, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn("120Hz", "fz-120").on_click(cx.listener(|v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 120, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn("144Hz", "fz-144").on_click(cx.listener(|v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 144, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn("240Hz", "fz-240").on_click(cx.listener(|v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 240, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn(s.forza_reset_stats, "fz-rst").on_click(cx.listener(|v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "reset_stats".into(), demo_hz: v.forza.demo_hz, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        }))),
+                                )
+                            })
+                            .child(div().flex_1().w_full().min_h_0().rounded(px(6.0)).overflow_hidden().child(forza_view::render_forza_canvas(fz_snap)));
+                        el.child(stage)
+                    })
                     // Right: 4-Tab Utility Panel
                     .child(
                         div()
@@ -2694,12 +2937,56 @@ async fn ipc_worker_loop(
                                 payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
                                     action,
                                     room_id: "general".into(),
+                                    ..Default::default()
                                 })),
                             }).await {
                                 if r.ok && let Some(response::Payload::VoiceAction(v)) = r.payload {
                                     let _ = upd_tx.send(DaemonUpdate::VoiceState { active: v.active, muted: v.muted }).await;
                                 } else if let Some(e) = r.error {
                                     let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message))).await;
+                                }
+                            }
+                        }
+                        DaemonCmd::ForzaAction { action, demo_hz, use_imperial, recording, channel_id } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::ForzaAction(ipc::ForzaActionRequest {
+                                    action,
+                                    demo_hz,
+                                    use_imperial,
+                                    recording,
+                                    channel_id,
+                                    ..Default::default()
+                                })),
+                            }).await {
+                                if r.ok && let Some(response::Payload::ForzaAction(fz)) = r.payload {
+                                    let _ = upd_tx.send(DaemonUpdate::ForzaState {
+                                        active: fz.active,
+                                        udp_listening: fz.udp_listening,
+                                        demo_active: fz.demo_active,
+                                        demo_dual: fz.demo_dual,
+                                        demo_hz: fz.demo_hz,
+                                        use_imperial: fz.use_imperial,
+                                        recording: fz.recording,
+                                        shm_path: fz.shm_path,
+                                    }).await;
+                                }
+                            }
+                        }
+                        DaemonCmd::DiagnoseRoutes => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::DiagnoseRoutes(ipc::DiagnoseRoutesRequest::default())),
+                            }).await {
+                                if r.ok && let Some(response::Payload::DiagnoseRoutes(dr)) = r.payload {
+                                    let mut parts = Vec::new();
+                                    for e in dr.results {
+                                        parts.push(format!("[{}] {} ({}) -> {} : {}", e.status, e.target_label, e.target_ip, e.actual_interface_name, e.message));
+                                    }
+                                    parts.extend(dr.warnings);
+                                    let _ = upd_tx.send(DaemonUpdate::RouteDiag {
+                                        summary: parts.join("\n"),
+                                        sing_box_json: dr.sing_box_exclude_json,
+                                        has_hijack: dr.has_hijack,
+                                    }).await;
                                 }
                             }
                         }
@@ -2779,6 +3066,18 @@ async fn ipc_worker_loop(
                                     if t.zero_copy_active { "ON" } else { "OFF" }
                                 )))).await;
                             }
+                        }
+                        Some(ipc_event::Payload::ForzaStateChanged(fz)) => {
+                            let _ = upd_tx.send(DaemonUpdate::ForzaState {
+                                active: fz.active,
+                                udp_listening: fz.udp_listening,
+                                demo_active: fz.demo_active,
+                                demo_dual: fz.demo_dual,
+                                demo_hz: fz.demo_hz,
+                                use_imperial: fz.use_imperial,
+                                recording: fz.recording,
+                                shm_path: fz.shm_path,
+                            }).await;
                         }
                         _ => {}
                     }

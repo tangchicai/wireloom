@@ -3,13 +3,25 @@ package wireloom.ipc.v1;
 
 // Forward-reserved Voice & 50Mbps Screen Share IPC messages (implemented in M4/M5).
 message VoiceActionRequest {
-  string action = 1; // "join" | "leave" | "mute" | "unmute"
+  // "join" | "leave" | "mute" | "unmute" | "deafen" | "undeafen"
+  // | "set_ptt" | "set_master_volume" | "set_vad_threshold" | "set_quality" | "set_peer_mix"
+  string action = 1;
   string room_id = 2;
+  bool flag = 3;                 // e.g. ptt_mode / ptt_pressed / peer local_muted
+  float volume = 4;              // 0.0..2.0 for master or peer mix
+  float vad_threshold_db = 5;    // -80.0..-10.0 dBFS
+  string quality_preset = 6;     // "voip_32k" | "voip_64k" | "music_128k" | "music_256k" | "studio_510k" | "pcm_16" | "pcm_24"
+  bytes target_node_id = 7;
 }
 
 message VoiceActionResponse {
   bool active = 1;
   bool muted = 2;
+  bool deafened = 3;
+  bool ptt_mode = 4;
+  float master_volume = 5;
+  float vad_threshold_db = 6;
+  string quality_preset = 7;
 }
 
 message ScreenShareActionRequest {
@@ -39,4 +51,7 @@ message MediaTelemetryEvent {
   float fec_overhead_percent = 6;
   float voice_level_db = 7;
   bool zero_copy_active = 8;
+  bool deafened = 9;
+  bool transmitting = 10;
+  float tx_bitrate_kbps = 11;
 }

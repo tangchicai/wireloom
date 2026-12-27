@@ -675,6 +675,30 @@ void WireLoomBridge::selectBindAdapter(const QString& adapterIdOrIp) {
     sendRequest(req);
 }
 
+void WireLoomBridge::forzaAction(const QString& action, int demoHz, bool hasImperial, bool useImperial) {
+    Request req;
+    auto* fz = req.mutable_forza_action();
+    fz->set_action(action.toStdString());
+    fz->set_demo_hz(static_cast<uint32_t>(std::max(0, demoHz)));
+    if (hasImperial) fz->set_use_imperial(useImperial);
+    fz->set_channel_id(m_activeChannel.toStdString());
+    sendRequest(req);
+}
+
+void WireLoomBridge::launchForzaHud() {
+    QStringList args{QStringLiteral("--mode"), QStringLiteral("hud")};
+    if (!m_forzaShmPath.isEmpty()) {
+        args << QStringLiteral("--forza-shm") << m_forzaShmPath;
+    }
+    QProcess::startDetached(QStringLiteral("wireloom-viewer"), args);
+}
+
+void WireLoomBridge::diagnoseRoutes() {
+    Request req;
+    req.mutable_diagnose_routes();
+    sendRequest(req);
+}
+
 void WireLoomBridge::voiceAction(const QString& action) {
     Request req;
     auto* va = req.mutable_voice_action();
@@ -917,6 +941,35 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         Q_EMIT stateChanged();
         break;
     }
+    case Response::kForzaAction: {
+        const auto& fz = resp.forza_action();
+        m_forzaStreaming = fz.active();
+        m_forzaUdpListening = fz.udp_listening();
+        m_forzaDemoActive = fz.demo_active();
+        m_forzaDemoDual = fz.demo_dual();
+        m_forzaUseImperial = fz.use_imperial();
+        if (!fz.shm_path().empty()) m_forzaShmPath = QString::fromStdString(fz.shm_path());
+        Q_EMIT forzaStateChanged();
+        break;
+    }
+    case Response::kDiagnoseRoutes: {
+        const auto& dr = resp.diagnose_routes();
+        QStringList lines;
+        for (const auto& e : dr.results()) {
+            lines.append(QStringLiteral("[%1] %2 (%3) -> %4 : %5")
+                .arg(QString::fromStdString(e.status()),
+                     QString::fromStdString(e.target_label()),
+                     QString::fromStdString(e.target_ip()),
+                     QString::fromStdString(e.actual_interface_name()),
+                     QString::fromStdString(e.message())));
+        }
+        for (const auto& w : dr.warnings()) lines.append(QString::fromStdString(w));
+        m_routeDiagSummary = lines.join(QChar('\n'));
+        m_routeDiagJson = QString::fromStdString(dr.sing_box_exclude_json());
+        m_routeHasHijack = dr.has_hijack();
+        Q_EMIT routeDiagChanged();
+        break;
+    }
     case Response::kScreenShareAction: {
         const auto& s = resp.screen_share_action();
         m_screenSharing = s.sharing();
@@ -983,6 +1036,17 @@ void WireLoomBridge::handleEvent(const Event& ev) {
             .arg(p.bytes_per_sec() / 1024)
             .arg(p.active_sources());
         Q_EMIT stateChanged();
+        break;
+    }
+    case Event::kForzaStateChanged: {
+        const auto& fz = ev.forza_state_changed();
+        m_forzaStreaming = fz.active();
+        m_forzaUdpListening = fz.udp_listening();
+        m_forzaDemoActive = fz.demo_active();
+        m_forzaDemoDual = fz.demo_dual();
+        m_forzaUseImperial = fz.use_imperial();
+        if (!fz.shm_path().empty()) m_forzaShmPath = QString::fromStdString(fz.shm_path());
+        Q_EMIT forzaStateChanged();
         break;
     }
     case Event::kMediaTelemetry: {

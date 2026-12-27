@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:WireLoom.Avalonia.ViewModels"
+        xmlns:fz="using:WireLoom.Avalonia.Forza"
         x:Class="WireLoom.Avalonia.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="WireLoom — Avalonia 12"
@@ -11,6 +12,7 @@
       <DockPanel>
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <TextBlock Text="{Binding ScalingDiagnostics}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
+          <Button Content="{Binding ForzaModeLabel}" Command="{Binding ToggleForzaModeCommand}" />
           <Button Content="{Binding Str.Reconnect}" Command="{Binding ReconnectCommand}" />
           <Button Content="{Binding Str.Refresh}" Command="{Binding RefreshAllCommand}" />
         </StackPanel>
@@ -37,8 +39,62 @@
       </DockPanel>
     </Border>
 
-    <!-- Main 3-Column Layout -->
-    <Grid ColumnDefinitions="280,*,355" ColumnSpacing="10">
+    <!-- Main Dual-Mode Layout: Daily Chat vs Forza Monitoring Collaboration -->
+    <Grid>
+      <Grid ColumnDefinitions="2*,1*" ColumnSpacing="10" IsVisible="{Binding ForzaMode}">
+        <DockPanel Grid.Column="0">
+          <Border DockPanel.Dock="Top" Padding="6" Margin="0,0,0,6" CornerRadius="6" Background="#131720" BorderBrush="#283140" BorderThickness="1">
+            <StackPanel Spacing="6">
+              <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
+                  <Button Content="{Binding ForzaPkLabel}" Command="{Binding ToggleForzaDualPkCommand}" FontSize="11" />
+                  <TextBlock Text="{Binding ForzaLiveBadge}" FontSize="11" Foreground="#23E685" VerticalAlignment="Center" />
+                  <Button Content="Report" Command="{Binding SendForzaActionCommand}" CommandParameter="send_report|120" FontSize="11" />
+                  <Button Content="HUD" Command="{Binding LaunchForzaHudCommand}" FontSize="11" />
+                  <Button Content="Controls" Command="{Binding ToggleForzaControlsCommand}" FontSize="11" />
+                </StackPanel>
+                <TextBlock Text="{Binding ForzaCarBadge}" FontWeight="SemiBold" Foreground="#F1F5F9" VerticalAlignment="Center" />
+              </DockPanel>
+              <StackPanel Orientation="Horizontal" Spacing="4" IsVisible="{Binding ForzaControlsOpen}">
+                <Button Content="{Binding ForzaUdpLabel}" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_udp|120" FontSize="11" />
+                <Button Content="{Binding ForzaDemoSingleLabel}" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_demo|120" FontSize="11" />
+                <Button Content="{Binding ForzaDemoDualLabel}" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_dual|120" FontSize="11" />
+                <Button Content="120Hz" Command="{Binding SendForzaActionCommand}" CommandParameter="start_demo|120" FontSize="10" />
+                <Button Content="144Hz" Command="{Binding SendForzaActionCommand}" CommandParameter="start_demo|144" FontSize="10" />
+                <Button Content="240Hz" Command="{Binding SendForzaActionCommand}" CommandParameter="start_demo|240" FontSize="10" />
+                <Button Content="{Binding ForzaUnitLabel}" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_unit|120" FontSize="10" />
+                <Button Content="Reset" Command="{Binding SendForzaActionCommand}" CommandParameter="reset_stats|120" FontSize="10" />
+              </StackPanel>
+            </StackPanel>
+          </Border>
+          <Border CornerRadius="6" ClipToBounds="True" BorderBrush="#283140" BorderThickness="1">
+            <fz:ForzaDashboardView x:Name="ForzaDashControl" />
+          </Border>
+        </DockPanel>
+
+        <!-- Permanent right chat mirror in Forza Mode (read-only quick stream + reply) -->
+        <Border Grid.Column="1" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
+          <DockPanel>
+            <TextBlock DockPanel.Dock="Top" Text="{Binding ActiveChannelTitle}" FontWeight="SemiBold" Margin="0,0,0,6" />
+            <DockPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
+              <Button DockPanel.Dock="Right" Content="{Binding Str.Send}" Command="{Binding SendMessageCommand}" Margin="6,0,0,0" />
+              <TextBox Text="{Binding ComposerText}" PlaceholderText="{Binding Str.ComposerPlaceholder}" AcceptsReturn="True" MaxHeight="80" />
+            </DockPanel>
+            <ListBox ItemsSource="{Binding Messages}">
+              <ListBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:MessageRow">
+                  <StackPanel Spacing="2" Margin="0,2">
+                    <TextBlock Text="{Binding Sender}" FontSize="11" Foreground="#60A5FA" FontWeight="SemiBold" />
+                    <TextBlock Text="{Binding Body}" FontSize="12" TextWrapping="Wrap" />
+                  </StackPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </DockPanel>
+        </Border>
+      </Grid>
+
+      <Grid ColumnDefinitions="280,*,355" ColumnSpacing="10" IsVisible="{Binding !ForzaMode}">
       <!-- Left: Channels + Peers + Cluster Invites -->
       <Border Grid.Column="0" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
         <DockPanel>
@@ -319,12 +375,18 @@
               <Button Content="{Binding LangZhHansButtonLabel}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
                       Command="{Binding SetLanguageCommand}" CommandParameter="zh-Hans" />
               <Border Height="1" Background="#30363D" Margin="0,4" />
+              <TextBlock Text="Route Health &amp; sing-box Bypass" FontWeight="SemiBold" Foreground="#86EFAC" />
+              <Button Content="Diagnose Routes" HorizontalAlignment="Stretch" Command="{Binding DiagnoseRoutesCommand}" />
+              <TextBlock Text="{Binding RouteDiagSummary}" IsVisible="{Binding HasRouteDiag}" FontSize="11" Foreground="#CBD5E1" TextWrapping="Wrap" />
+              <TextBox Text="{Binding RouteDiagJson}" IsVisible="{Binding HasRouteJson}" IsReadOnly="True" AcceptsReturn="True" MaxHeight="90" FontSize="10" />
+              <Border Height="1" Background="#30363D" Margin="0,4" />
               <TextBlock Text="{Binding Str.SettingsNotificationsNote}" FontSize="11.5" Foreground="#94A3B8" TextWrapping="Wrap" />
               <TextBlock Text="{Binding Str.SettingsShortcutsNote}" FontSize="11.5" Foreground="#94A3B8" TextWrapping="Wrap" />
             </StackPanel>
           </TabItem>
         </TabControl>
       </Border>
+      </Grid>
     </Grid>
   </DockPanel>
 </Window>

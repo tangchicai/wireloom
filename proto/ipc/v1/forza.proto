@@ -1,0 +1,48 @@
+syntax = "proto3";
+package wireloom.ipc.v1;
+
+// On-demand Forza Horizon / Motorsport telemetry control over IPC.
+// Actual 60..240+ Hz frames flow strictly through lock-free `forza-telemetry.shm` (zero JSON/IPC polling).
+message ForzaActionRequest {
+  // "get_state" | "start_udp" | "stop_udp" | "start_demo" | "start_demo_dual" | "stop_demo"
+  // | "set_options" | "select_drivers" | "reset_stats" | "set_car_name" | "set_driver_alias"
+  // | "send_report"
+  string action = 1;
+  uint32 demo_hz = 2;              // 60 | 120 | 144 | 240
+  string game_profile = 3;         // "auto" | "fh6" | "fh5" | "fh4" | "fm"
+  optional bool use_imperial = 4;
+  optional bool recording = 5;
+  string primary_driver_id = 6;
+  string secondary_driver_id = 7;
+  int32 car_ordinal = 8;
+  string custom_name = 9;
+  string channel_id = 10;          // target channel for "send_report"
+}
+
+message ForzaActionResponse {
+  bool active = 1;
+  bool udp_listening = 2;
+  bool demo_active = 3;
+  bool demo_dual = 4;
+  uint32 demo_hz = 5;
+  bool use_imperial = 6;
+  bool recording = 7;
+  string game_profile = 8;
+  string shm_path = 9;
+  repeated uint32 udp_ports = 10;
+  uint32 driver_count = 11;
+}
+
+// Edge-triggered IPC event emitted ONLY on active <-> idle / option transitions (never per frame).
+message ForzaStateChanged {
+  bool active = 1;
+  bool udp_listening = 2;
+  bool demo_active = 3;
+  bool demo_dual = 4;
+  uint32 demo_hz = 5;
+  bool use_imperial = 6;
+  bool recording = 7;
+  string game_profile = 8;
+  string shm_path = 9;
+  uint32 driver_count = 10;
+}

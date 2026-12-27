@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import WireLoom 1.0
 
 ApplicationWindow {
     id: root
@@ -18,6 +19,8 @@ ApplicationWindow {
     property int unreadBelow: 0
     property bool needsChannelScrollRestore: true
     property string lastSavedChannel: "general"
+    property bool forzaMode: false
+    property bool forzaControlsOpen: false
 
     function isTimestampExpanded(id) {
         return !!expandedTimestamps[id]
@@ -98,6 +101,13 @@ ApplicationWindow {
                     font.pixelSize: 11
                     text: wireloom.platformTag + " | " + winDpr.toFixed(2) + "x"
                 }
+                Button {
+                    text: root.forzaMode ? "● Forza" : "Forza"
+                    onClicked: {
+                        root.forzaMode = !root.forzaMode
+                        if (root.forzaMode) wireloom.forzaAction("get_state", 120)
+                    }
+                }
                 Button { text: wireloom.tr.reconnect; onClicked: wireloom.reconnect() }
                 Button { text: wireloom.tr.refresh; onClicked: wireloom.refreshAll(searchField.text, false) }
             }
@@ -109,8 +119,9 @@ ApplicationWindow {
             Layout.fillHeight: true
             spacing: 8
 
-            // Left: Channels + Peers + Cluster Invites
+            // Left: Channels + Peers + Cluster Invites (hidden in Forza Mode to maximize dashboard stage!)
             Rectangle {
+                visible: !root.forzaMode
                 Layout.preferredWidth: 280
                 Layout.fillHeight: true
                 radius: 6
@@ -240,6 +251,58 @@ ApplicationWindow {
                             }
                         }
                     }
+                }
+            }
+
+            // Forza dynamic-VSync monitoring stage (Qt Scene Graph FrameAnimation — NEVER QTimer!)
+            ColumnLayout {
+                visible: root.forzaMode
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                spacing: 6
+
+                Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: 38
+                    radius: 6
+                    color: "#131720"
+                    border.color: "#283140"
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        spacing: 6
+                        Label { text: forzaDash.carBadge; color: "#f1f5f9"; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Button { text: forzaDash.dualPkMode ? "Single" : "Dual PK"; onClicked: forzaDash.dualPkMode = !forzaDash.dualPkMode }
+                        Label { text: forzaDash.liveBadge; color: wireloom.forzaStreaming ? "#23e685" : "#94a3b8"; font.pixelSize: 11 }
+                        Button { text: "Report"; onClicked: wireloom.forzaAction("send_report", 120) }
+                        Button { text: "HUD"; onClicked: wireloom.launchForzaHud() }
+                        Button { text: "Controls"; onClicked: root.forzaControlsOpen = !root.forzaControlsOpen }
+                    }
+                }
+
+                RowLayout {
+                    visible: root.forzaControlsOpen
+                    spacing: 4
+                    Button { text: wireloom.forzaUdpListening ? "Stop UDP" : "Listen UDP"; onClicked: wireloom.forzaAction(wireloom.forzaUdpListening ? "stop_udp" : "start_udp", 120) }
+                    Button { text: (wireloom.forzaDemoActive && !wireloom.forzaDemoDual) ? "Stop Demo" : "Demo"; onClicked: wireloom.forzaAction((wireloom.forzaDemoActive && !wireloom.forzaDemoDual) ? "stop_demo" : "start_demo", 120) }
+                    Button { text: (wireloom.forzaDemoActive && wireloom.forzaDemoDual) ? "Stop Demo" : "Demo PK"; onClicked: wireloom.forzaAction((wireloom.forzaDemoActive && wireloom.forzaDemoDual) ? "stop_demo" : "start_demo_dual", 120) }
+                    Button { text: "120Hz"; onClicked: wireloom.forzaAction("start_demo", 120) }
+                    Button { text: "144Hz"; onClicked: wireloom.forzaAction("start_demo", 144) }
+                    Button { text: "240Hz"; onClicked: wireloom.forzaAction("start_demo", 240) }
+                    Button { text: wireloom.forzaUseImperial ? "mph" : "km/h"; onClicked: wireloom.forzaAction("set_options", 120, true, !wireloom.forzaUseImperial) }
+                    Button { text: "Reset"; onClicked: wireloom.forzaAction("reset_stats", 120) }
+                }
+
+                ForzaDashboardItem {
+                    id: forzaDash
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    shmPath: wireloom.forzaShmPath
+                }
+
+                FrameAnimation {
+                    running: root.forzaMode && wireloom.forzaStreaming
+                    onTriggered: forzaDash.onVsyncFrame()
                 }
             }
 
@@ -560,6 +623,7 @@ ApplicationWindow {
 
             // Right: 4-Tab Utility Panel (Files / Media / Network / Settings)
             Rectangle {
+                visible: !root.forzaMode
                 Layout.preferredWidth: 355
                 Layout.fillHeight: true
                 radius: 6
@@ -755,6 +819,30 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 text: (wireloom.languagePref === "zh-Hans" ? "● " : "  ") + wireloom.tr.langZhHans
                                 onClicked: wireloom.languagePref = "zh-Hans"
+                            }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
+                            Label {
+                                text: "Route Health & sing-box Bypass"
+                                color: wireloom.routeHasHijack ? "#f87171" : "#86efac"
+                                font.bold: true
+                            }
+                            Button {
+                                Layout.fillWidth: true
+                                text: "Diagnose Routes"
+                                onClicked: wireloom.diagnoseRoutes()
+                            }
+                            Label {
+                                visible: wireloom.routeDiagSummary.length > 0
+                                text: wireloom.routeDiagSummary
+                                color: "#cbd5e1"
+                                font.pixelSize: 10
+                                wrapMode: Text.Wrap
+                                Layout.fillWidth: true
+                            }
+                            Button {
+                                visible: wireloom.routeDiagJson.length > 0
+                                text: "Copy sing-box Snippet"
+                                onClicked: wireloom.copyToClipboard(wireloom.routeDiagJson, false)
                             }
                             Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
                             Label { text: wireloom.tr.settingsNotificationsNote; color: "#94a3b8"; font.pixelSize: 11; wrapMode: Text.Wrap; Layout.fillWidth: true }

@@ -4,6 +4,9 @@
 compile_error!("wireloom-ui-gtk4 targets Linux Wayland exclusively (no X11/Windows/macOS support).");
 
 #[cfg(target_os = "linux")]
+mod forza_view;
+
+#[cfg(target_os = "linux")]
 mod wayland_app {
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
@@ -29,8 +32,10 @@ mod wayland_app {
     };
     use wireloom_ui_common::{
         ChannelScrollState, LanguagePref, MdBlock, Strings, UiState, format_date_pill,
-        format_full_time, format_short_time, parse_markdown, spans_to_pango,
+        format_full_time, format_short_time, parse_markdown, spawn_forza_hud_process,
+        spans_to_pango,
     };
+    use super::forza_view;
 
     type EditTarget = Rc<RefCell<Option<(Vec<u8>, String)>>>;
 
@@ -147,6 +152,14 @@ mod wayland_app {
             #[allow(dead_code)]
             room_id: String,
         },
+        ForzaAction {
+            action: String,
+            demo_hz: u32,
+            use_imperial: Option<bool>,
+            recording: Option<bool>,
+            channel_id: String,
+        },
+        DiagnoseRoutes,
         ScreenShareAction {
             action: String,
             bitrate_mbps: u32,
@@ -170,6 +183,21 @@ mod wayland_app {
         VoiceState {
             active: bool,
             muted: bool,
+        },
+        ForzaState {
+            active: bool,
+            udp_listening: bool,
+            demo_active: bool,
+            demo_dual: bool,
+            demo_hz: u32,
+            use_imperial: bool,
+            recording: bool,
+            shm_path: String,
+        },
+        RouteDiag {
+            summary: String,
+            sing_box_json: String,
+            has_hijack: bool,
         },
         ScreenState {
             sharing: bool,
@@ -253,10 +281,12 @@ mod wayland_app {
 
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         let header = adw::HeaderBar::new();
+        let forza_mode_btn = gtk4::Button::with_label(&format!("🏎 {}", s0.nav_forza));
         let reconnect_btn = gtk4::Button::with_label(s0.reconnect);
         let refresh_btn = gtk4::Button::with_label(s0.refresh);
         header.pack_end(&refresh_btn);
         header.pack_end(&reconnect_btn);
+        header.pack_end(&forza_mode_btn);
         root_box.append(&header);
 
         let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -462,6 +492,19 @@ mod wayland_app {
 
         // Tab 1: Files
         let files_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let share_hdr = gtk4::Label::new(Some(s0.share_center_header));
+        share_hdr.set_halign(gtk4::Align::Start);
+        let share_res = gtk4::Label::new(Some(&format!(
+            "• {} — {}\n• {} — {}\n• {} — {}",
+            s0.share_clipboard_reserved, s0.reserved_phase2,
+            s0.share_video_lib_reserved, s0.reserved_phase2,
+            s0.share_xiangqi_reserved, s0.reserved_phase2,
+        )));
+        share_res.set_halign(gtk4::Align::Start);
+        share_res.set_wrap(true);
+        files_tab.append(&share_hdr);
+        files_tab.append(&share_res);
+        files_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         let files_title = gtk4::Label::new(Some(s0.files_header));
         files_title.set_halign(gtk4::Align::Start);
         files_tab.append(&files_title);
@@ -597,17 +640,268 @@ mod wayland_app {
         settings_tab.append(&lang_en_btn);
         settings_tab.append(&lang_zh_btn);
         settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        let route_diag_title = gtk4::Label::new(Some(s0.route_diag_header));
+        route_diag_title.set_halign(gtk4::Align::Start);
+        let route_diag_btn = gtk4::Button::with_label(s0.diagnose_routes);
+        let route_diag_lbl = gtk4::Label::new(None);
+        route_diag_lbl.set_halign(gtk4::Align::Start);
+        route_diag_lbl.set_wrap(true);
+        let route_diag_copy_btn = gtk4::Button::with_label(s0.copy_snippet);
+        route_diag_copy_btn.set_visible(false);
+        let route_diag_json = Rc::new(RefCell::new(String::new()));
+        settings_tab.append(&route_diag_title);
+        settings_tab.append(&route_diag_btn);
+        settings_tab.append(&route_diag_lbl);
+        settings_tab.append(&route_diag_copy_btn);
+        settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         settings_tab.append(&notif_note_lbl);
         settings_tab.append(&shortcuts_note_lbl);
         let settings_page =
             right_stack.add_titled(&settings_tab, Some("settings"), s0.tab_settings);
 
+        {
+            let tx = cmd_tx.clone();
+            route_diag_btn.connect_clicked(move |_| {
+                let _ = tx.send(DaemonCmd::DiagnoseRoutes);
+            });
+        }
+        {
+            let json = route_diag_json.clone();
+            let win = window.clone();
+            route_diag_copy_btn.connect_clicked(move |_| {
+                let txt = json.borrow().clone();
+                if !txt.is_empty() {
+                    win.clipboard().set_text(&txt);
+                }
+            });
+        }
+
+        // Forza dynamic-VSync monitoring panel (Cairo DrawingArea + GdkFrameClock tick callback)
+        let forza_state = Rc::new(RefCell::new(forza_view::ForzaGtkState::default()));
+        let forza_mode = Rc::new(Cell::new(false));
+        let forza_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        forza_panel.set_hexpand(true);
+        forza_panel.set_vexpand(true);
+        forza_panel.set_visible(false);
+
+        let forza_topbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let forza_car_lbl = gtk4::Label::new(Some("—"));
+        forza_car_lbl.set_hexpand(true);
+        forza_car_lbl.set_halign(gtk4::Align::Start);
+        let forza_pk_btn = gtk4::Button::with_label(s0.forza_dual_pk_view);
+        let forza_badge_lbl = gtk4::Label::new(Some(&format!("○ {}", s0.forza_idle)));
+        let forza_report_btn = gtk4::Button::with_label(&format!("📸 {}", s0.forza_send_report));
+        let forza_hud_btn = gtk4::Button::with_label(s0.forza_hud);
+        let forza_mirror_btn = gtk4::Button::with_label(&format!("⇄ {}", s0.forza_mirror_chat));
+        let forza_ctrl_btn = gtk4::Button::with_label(&format!("⚙ {}", s0.forza_controls));
+        forza_topbar.append(&forza_car_lbl);
+        forza_topbar.append(&forza_pk_btn);
+        forza_topbar.append(&forza_badge_lbl);
+        forza_topbar.append(&forza_report_btn);
+        forza_topbar.append(&forza_hud_btn);
+        forza_topbar.append(&forza_mirror_btn);
+        forza_topbar.append(&forza_ctrl_btn);
+        forza_panel.append(&forza_topbar);
+
+        let forza_ctrl_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        forza_ctrl_row.set_visible(false);
+        let fz_udp_btn = gtk4::Button::with_label(s0.forza_udp_start);
+        let fz_demo_btn = gtk4::Button::with_label(s0.forza_demo_single);
+        let fz_dual_btn = gtk4::Button::with_label(s0.forza_demo_dual);
+        let fz_120_btn = gtk4::Button::with_label("120Hz");
+        let fz_144_btn = gtk4::Button::with_label("144Hz");
+        let fz_240_btn = gtk4::Button::with_label("240Hz");
+        let fz_unit_btn = gtk4::Button::with_label(s0.forza_units_metric);
+        let fz_reset_btn = gtk4::Button::with_label(s0.forza_reset_stats);
+        forza_ctrl_row.append(&fz_udp_btn);
+        forza_ctrl_row.append(&fz_demo_btn);
+        forza_ctrl_row.append(&fz_dual_btn);
+        forza_ctrl_row.append(&fz_120_btn);
+        forza_ctrl_row.append(&fz_144_btn);
+        forza_ctrl_row.append(&fz_240_btn);
+        forza_ctrl_row.append(&fz_unit_btn);
+        forza_ctrl_row.append(&fz_reset_btn);
+        forza_panel.append(&forza_ctrl_row);
+
+        let forza_area = gtk4::DrawingArea::new();
+        forza_area.set_hexpand(true);
+        forza_area.set_vexpand(true);
+        forza_area.set_content_width(640);
+        forza_area.set_content_height(360);
+        let ui_st_for_draw = ui_state.clone();
+        forza_view::attach_draw_func(
+            &forza_area,
+            forza_state.clone(),
+            Rc::new(move || Strings::for_pref(ui_st_for_draw.borrow().language)),
+        );
+        forza_panel.append(&forza_area);
+
+        main_row.append(&forza_panel);
         main_row.append(&left_box);
-        main_row.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+        let sep_left = gtk4::Separator::new(gtk4::Orientation::Vertical);
+        main_row.append(&sep_left);
         main_row.append(&center_box);
-        main_row.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+        let sep_right = gtk4::Separator::new(gtk4::Orientation::Vertical);
+        main_row.append(&sep_right);
         main_row.append(&right_box);
         content_box.append(&main_row);
+
+        // Forza control signal wiring
+        {
+            let fm = forza_mode.clone();
+            let fp = forza_panel.clone();
+            let lb = left_box.clone();
+            let sl = sep_left.clone();
+            let rb = right_box.clone();
+            let sr = sep_right.clone();
+            let btn = forza_mode_btn.clone();
+            let ui_st = ui_state.clone();
+            let tx = cmd_tx.clone();
+            let ch = active_channel.clone();
+            let fs = forza_state.clone();
+            let fa = forza_area.clone();
+            let fb = forza_badge_lbl.clone();
+            let fc = forza_car_lbl.clone();
+            let main_r = main_row.clone();
+            let cb = center_box.clone();
+            forza_mode_btn.connect_clicked(move |_| {
+                let on = !fm.get();
+                fm.set(on);
+                fp.set_visible(on);
+                lb.set_visible(!on);
+                sl.set_visible(!on);
+                rb.set_visible(!on);
+                sr.set_visible(!on);
+                let s = Strings::for_pref(ui_st.borrow().language);
+                btn.set_label(&if on { format!("● {}", s.nav_forza) } else { format!("🏎 {}", s.nav_forza) });
+                if on {
+                    if ui_st.borrow().forza_chat_mirrored {
+                        main_r.reorder_child_after(&fp, Some(&cb));
+                    } else {
+                        main_r.reorder_child_after(&cb, Some(&fp));
+                    }
+                    let _ = tx.send(DaemonCmd::ForzaAction {
+                        action: "get_state".into(),
+                        demo_hz: fs.borrow().demo_hz,
+                        use_imperial: None,
+                        recording: None,
+                        channel_id: ch.borrow().clone(),
+                    });
+                    if fs.borrow().streaming {
+                        let u2 = ui_st.clone();
+                        forza_view::ensure_tick_running(&fa, &fs, &fb, &fc, move || Strings::for_pref(u2.borrow().language));
+                    }
+                }
+            });
+        }
+        {
+            let cr = forza_ctrl_row.clone();
+            forza_ctrl_btn.connect_clicked(move |_| cr.set_visible(!cr.is_visible()));
+        }
+        {
+            let fs = forza_state.clone();
+            let fa = forza_area.clone();
+            let pk = forza_pk_btn.clone();
+            let ui_st = ui_state.clone();
+            forza_pk_btn.connect_clicked(move |_| {
+                let mut g = fs.borrow_mut();
+                g.dual_pk_mode = !g.dual_pk_mode;
+                let s = Strings::for_pref(ui_st.borrow().language);
+                pk.set_label(if g.dual_pk_mode { s.forza_single_view } else { s.forza_dual_pk_view });
+                fa.queue_draw();
+            });
+        }
+        {
+            let ui_st = ui_state.clone();
+            let main_r = main_row.clone();
+            let fp = forza_panel.clone();
+            let cb = center_box.clone();
+            forza_mirror_btn.connect_clicked(move |_| {
+                let mut st = ui_st.borrow_mut();
+                st.forza_chat_mirrored = !st.forza_chat_mirrored;
+                let mirrored = st.forza_chat_mirrored;
+                st.save();
+                drop(st);
+                if mirrored {
+                    main_r.reorder_child_after(&fp, Some(&cb));
+                } else {
+                    main_r.reorder_child_after(&cb, Some(&fp));
+                }
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let ch = active_channel.clone();
+            let fs = forza_state.clone();
+            forza_report_btn.connect_clicked(move |_| {
+                let _ = tx.send(DaemonCmd::ForzaAction {
+                    action: "send_report".into(),
+                    demo_hz: fs.borrow().demo_hz,
+                    use_imperial: None,
+                    recording: None,
+                    channel_id: ch.borrow().clone(),
+                });
+            });
+        }
+        {
+            let fs = forza_state.clone();
+            forza_hud_btn.connect_clicked(move |_| {
+                spawn_forza_hud_process(fs.borrow().shm_path.as_deref());
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let fs = forza_state.clone();
+            let ch = active_channel.clone();
+            fz_udp_btn.connect_clicked(move |_| {
+                let action = if fs.borrow().udp_listening { "stop_udp" } else { "start_udp" };
+                let _ = tx.send(DaemonCmd::ForzaAction { action: action.into(), demo_hz: fs.borrow().demo_hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let fs = forza_state.clone();
+            let ch = active_channel.clone();
+            fz_demo_btn.connect_clicked(move |_| {
+                let g = fs.borrow();
+                let action = if g.demo_active && !g.demo_dual { "stop_demo" } else { "start_demo" };
+                let _ = tx.send(DaemonCmd::ForzaAction { action: action.into(), demo_hz: g.demo_hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let fs = forza_state.clone();
+            let ch = active_channel.clone();
+            fz_dual_btn.connect_clicked(move |_| {
+                let g = fs.borrow();
+                let action = if g.demo_active && g.demo_dual { "stop_demo" } else { "start_demo_dual" };
+                let _ = tx.send(DaemonCmd::ForzaAction { action: action.into(), demo_hz: g.demo_hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+            });
+        }
+        for (btn, hz) in [(&fz_120_btn, 120u32), (&fz_144_btn, 144), (&fz_240_btn, 240)] {
+            let tx = cmd_tx.clone();
+            let ch = active_channel.clone();
+            btn.connect_clicked(move |_| {
+                let _ = tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let fs = forza_state.clone();
+            let ch = active_channel.clone();
+            fz_unit_btn.connect_clicked(move |_| {
+                let next = !fs.borrow().use_imperial;
+                let _ = tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: fs.borrow().demo_hz, use_imperial: Some(next), recording: None, channel_id: ch.borrow().clone() });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let fs = forza_state.clone();
+            let ch = active_channel.clone();
+            fz_reset_btn.connect_clicked(move |_| {
+                let _ = tx.send(DaemonCmd::ForzaAction { action: "reset_stats".into(), demo_hz: fs.borrow().demo_hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+            });
+        }
 
         // Bottom Stateful Bar
         content_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
@@ -1536,6 +1830,61 @@ mod wayland_app {
                         voice_muted_cell.set(muted);
                         apply_language_labels();
                     }
+                    DaemonUpdate::ForzaState {
+                        active,
+                        udp_listening,
+                        demo_active,
+                        demo_dual,
+                        demo_hz,
+                        use_imperial,
+                        recording,
+                        shm_path,
+                    } => {
+                        {
+                            let mut g = forza_state.borrow_mut();
+                            g.streaming = active;
+                            g.udp_listening = udp_listening;
+                            g.demo_active = demo_active;
+                            g.demo_dual = demo_dual;
+                            g.demo_hz = demo_hz;
+                            g.use_imperial = use_imperial;
+                            g.recording = recording;
+                            if !shm_path.is_empty() {
+                                g.shm_path = Some(shm_path);
+                            }
+                            g.last_gen = 0;
+                            let _ = g.poll_shm();
+                        }
+                        fz_udp_btn.set_label(if udp_listening { s.forza_udp_stop } else { s.forza_udp_start });
+                        fz_demo_btn.set_label(if demo_active && !demo_dual { s.forza_demo_stop } else { s.forza_demo_single });
+                        fz_dual_btn.set_label(if demo_active && demo_dual { s.forza_demo_stop } else { s.forza_demo_dual });
+                        fz_unit_btn.set_label(if use_imperial { s.forza_units_imperial } else { s.forza_units_metric });
+                        forza_area.queue_draw();
+                        if active && forza_mode.get() {
+                            let u2 = ui_state.clone();
+                            forza_view::ensure_tick_running(
+                                &forza_area,
+                                &forza_state,
+                                &forza_badge_lbl,
+                                &forza_car_lbl,
+                                move || Strings::for_pref(u2.borrow().language),
+                            );
+                        }
+                    }
+                    DaemonUpdate::RouteDiag {
+                        summary,
+                        sing_box_json,
+                        has_hijack,
+                    } => {
+                        route_diag_lbl.set_text(&if has_hijack {
+                            format!("⚠ {}\n{summary}", s.route_hijacked)
+                        } else {
+                            format!("✓ {}\n{summary}", s.route_healthy)
+                        });
+                        let has_json = !sing_box_json.is_empty();
+                        *route_diag_json.borrow_mut() = sing_box_json;
+                        route_diag_copy_btn.set_visible(has_json);
+                    }
                     DaemonUpdate::ScreenState {
                         sharing,
                         watching,
@@ -2019,12 +2368,56 @@ mod wayland_app {
                                     payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
                                         action,
                                         room_id: "general".into(),
+                                        ..Default::default()
                                     })),
                                 }).await {
                                     if r.ok && let Some(response::Payload::VoiceAction(v)) = r.payload {
                                         let _ = upd_tx.send(DaemonUpdate::VoiceState { active: v.active, muted: v.muted });
                                     } else if let Some(e) = r.error {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message)));
+                                    }
+                                }
+                            }
+                            DaemonCmd::ForzaAction { action, demo_hz, use_imperial, recording, channel_id } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::ForzaAction(ipc::ForzaActionRequest {
+                                        action,
+                                        demo_hz,
+                                        use_imperial,
+                                        recording,
+                                        channel_id,
+                                        ..Default::default()
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::ForzaAction(fz)) = r.payload {
+                                        let _ = upd_tx.send(DaemonUpdate::ForzaState {
+                                            active: fz.active,
+                                            udp_listening: fz.udp_listening,
+                                            demo_active: fz.demo_active,
+                                            demo_dual: fz.demo_dual,
+                                            demo_hz: fz.demo_hz,
+                                            use_imperial: fz.use_imperial,
+                                            recording: fz.recording,
+                                            shm_path: fz.shm_path,
+                                        });
+                                    }
+                                }
+                            }
+                            DaemonCmd::DiagnoseRoutes => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::DiagnoseRoutes(ipc::DiagnoseRoutesRequest::default())),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::DiagnoseRoutes(dr)) = r.payload {
+                                        let mut parts = Vec::new();
+                                        for e in dr.results {
+                                            parts.push(format!("[{}] {} ({}) -> {} : {}", e.status, e.target_label, e.target_ip, e.actual_interface_name, e.message));
+                                        }
+                                        parts.extend(dr.warnings);
+                                        let _ = upd_tx.send(DaemonUpdate::RouteDiag {
+                                            summary: parts.join("\n"),
+                                            sing_box_json: dr.sing_box_exclude_json,
+                                            has_hijack: dr.has_hijack,
+                                        });
                                     }
                                 }
                             }
@@ -2104,6 +2497,18 @@ mod wayland_app {
                                         if t.zero_copy_active { "ON" } else { "OFF" }
                                     ))));
                                 }
+                            }
+                            Some(ipc_event::Payload::ForzaStateChanged(fz)) => {
+                                let _ = upd_tx.send(DaemonUpdate::ForzaState {
+                                    active: fz.active,
+                                    udp_listening: fz.udp_listening,
+                                    demo_active: fz.demo_active,
+                                    demo_dual: fz.demo_dual,
+                                    demo_hz: fz.demo_hz,
+                                    use_imperial: fz.use_imperial,
+                                    recording: fz.recording,
+                                    shm_path: fz.shm_path,
+                                });
                             }
                             _ => {}
                         }

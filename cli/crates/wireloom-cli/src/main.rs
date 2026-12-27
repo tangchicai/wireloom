@@ -1164,6 +1164,7 @@ async fn handle_rpc_command(client: IpcClient, cmd: Commands, as_json: bool) -> 
                     payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
                         action: act_str.to_string(),
                         room_id: room_id.clone(),
+                        ..Default::default()
                     })),
                 },
             )

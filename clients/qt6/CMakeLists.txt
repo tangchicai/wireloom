@@ -32,6 +32,7 @@ set(IPC_PROTOS
     ipc/v1/chat.proto
     ipc/v1/storage.proto
     ipc/v1/media.proto
+    ipc/v1/forza.proto
 )
 
 set(GENERATED_PROTO_SRCS)
@@ -60,6 +61,9 @@ qt_add_executable(wireloom-ui-qt6
     src/unix_domain_channel.cpp
     src/wireloom_bridge.h
     src/wireloom_bridge.cpp
+    src/forza_shm_reader.h
+    src/forza_item.h
+    src/forza_item.cpp
     ${GENERATED_PROTO_SRCS}
     ${GENERATED_PROTO_HDRS}
 )

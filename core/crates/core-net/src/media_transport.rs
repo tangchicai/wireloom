@@ -62,6 +62,7 @@ pub enum MediaPacketKind {
     MediaControl = 1,
     VideoChunk = 2,
     VideoFec = 3,
+    ForzaTelemetry = 4,
 }
 
 impl MediaPacketKind {
@@ -71,6 +72,7 @@ impl MediaPacketKind {
             1 => Ok(Self::MediaControl),
             2 => Ok(Self::VideoChunk),
             3 => Ok(Self::VideoFec),
+            4 => Ok(Self::ForzaTelemetry),
             other => Err(MediaTransportError::UnknownKind(other)),
         }
     }
@@ -79,7 +81,7 @@ impl MediaPacketKind {
         match self {
             Self::VoiceOpus => MediaPriority::P0Voice,
             Self::MediaControl => MediaPriority::P1Control,
-            Self::VideoChunk | Self::VideoFec => MediaPriority::P2Video,
+            Self::VideoChunk | Self::VideoFec | Self::ForzaTelemetry => MediaPriority::P2Video,
         }
     }
 }
@@ -590,6 +592,7 @@ pub struct MediaRxChannels {
     pub control_rx: mpsc::Receiver<ReceivedMediaPacket>,
     pub video_rx: mpsc::Receiver<ReceivedMediaPacket>,
     pub video_control_rx: mpsc::Receiver<ReceivedMediaPacket>,
+    pub forza_rx: mpsc::Receiver<ReceivedMediaPacket>,
 }
 
 /// Unified UDP media transport shared by M4 Voice (`P0`), Control (`P1`), and M5 Video/FEC (`P2`).
@@ -638,6 +641,7 @@ impl MediaTransport {
         let (control_tx, control_rx) = mpsc::channel(256);
         let (video_tx, video_rx) = mpsc::channel(4096);
         let (video_control_tx, video_control_rx) = mpsc::channel(512);
+        let (forza_tx, forza_rx) = mpsc::channel(256);
 
         let rx_cipher = cipher.clone();
         let rx_shutdown = shutdown.clone();
@@ -702,6 +706,9 @@ impl MediaTransport {
                     MediaPacketKind::VideoChunk | MediaPacketKind::VideoFec => {
                         let _ = video_tx.try_send(pkt);
                     }
+                    MediaPacketKind::ForzaTelemetry => {
+                        let _ = forza_tx.try_send(pkt);
+                    }
                 }
             }
         });
@@ -722,6 +729,7 @@ impl MediaTransport {
                 control_rx,
                 video_rx,
                 video_control_rx,
+                forza_rx,
             },
         ))
     }

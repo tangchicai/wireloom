@@ -169,6 +169,28 @@ message SelectBindAdapterResponse {
   repeated NetworkAdapterInfo adapters = 4;
 }
 
+message RouteDiagnosisEntry {
+  string target_label = 1;
+  string target_ip = 2;
+  string purpose = 3; // "underlay" | "overlay"
+  string actual_interface_name = 4;
+  AdapterKind actual_kind = 5;
+  string next_hop = 6;
+  string status = 7;  // "healthy" | "hijacked" | "wrong_interface" | "unreachable" | "unknown"
+  string message = 8;
+}
+
+message DiagnoseRoutesRequest {
+  repeated string extra_endpoints = 1;
+}
+
+message DiagnoseRoutesResponse {
+  repeated RouteDiagnosisEntry results = 1;
+  repeated string warnings = 2;
+  string sing_box_exclude_json = 3;
+  bool has_hijack = 4;
+}
+
 // Events
 message PeerPresenceChanged {
   PeerInfo peer = 1;

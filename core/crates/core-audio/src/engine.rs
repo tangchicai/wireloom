@@ -52,10 +52,64 @@ impl Default for VoiceConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VoiceQualityPreset {
+    #[default]
+    Voip32k,
+    Voip64k,
+    Music128k,
+    Music256k,
+    Studio510k,
+    Pcm16,
+    Pcm24,
+}
+
+impl VoiceQualityPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Voip32k => "voip_32k",
+            Self::Voip64k => "voip_64k",
+            Self::Music128k => "music_128k",
+            Self::Music256k => "music_256k",
+            Self::Studio510k => "studio_510k",
+            Self::Pcm16 => "pcm_16",
+            Self::Pcm24 => "pcm_24",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "voip_64k" | "64k" => Self::Voip64k,
+            "music_128k" | "128k" => Self::Music128k,
+            "music_256k" | "256k" => Self::Music256k,
+            "studio_510k" | "510k" => Self::Studio510k,
+            "pcm_16" | "pcm16" => Self::Pcm16,
+            "pcm_24" | "pcm24" => Self::Pcm24,
+            _ => Self::Voip32k,
+        }
+    }
+
+    pub const fn target_bitrate_bps(self) -> i32 {
+        match self {
+            Self::Voip32k => 32_000,
+            Self::Voip64k => 64_000,
+            Self::Music128k => 128_000,
+            Self::Music256k => 256_000,
+            Self::Studio510k | Self::Pcm16 | Self::Pcm24 => 510_000,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VoiceStatus {
     pub active: bool,
     pub muted: bool,
+    pub deafened: bool,
+    pub ptt_mode: bool,
+    pub ptt_pressed: bool,
+    pub master_volume: f32,
+    pub vad_threshold_db: f32,
+    pub quality_preset: VoiceQualityPreset,
     pub room_id: String,
     pub active_peers: usize,
     pub frame_duration_ms: u32,
@@ -65,6 +119,8 @@ pub struct VoiceStatus {
 pub struct VoiceTelemetrySnapshot {
     pub active: bool,
     pub muted: bool,
+    pub deafened: bool,
+    pub transmitting: bool,
     pub rtt_ms: u32,
     pub effective_mtu: u32,
     pub packet_loss_percent: f32,
@@ -75,6 +131,7 @@ pub struct VoiceTelemetrySnapshot {
     pub packets_sent: u64,
     pub packets_received: u64,
     pub active_peers: u32,
+    pub tx_bitrate_kbps: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +140,8 @@ struct VoicePeerEndpoint {
     udp_addr: SocketAddr,
     room_id: String,
     last_rtt_ms: u32,
+    local_volume: f32,
+    local_muted: bool,
 }
 
 struct RemotePeerDecoderState {
@@ -99,7 +158,13 @@ struct EngineShared {
     transport: MediaTransport,
     active: AtomicBool,
     muted: AtomicBool,
+    deafened: AtomicBool,
+    ptt_mode: AtomicBool,
+    ptt_pressed: AtomicBool,
     shutdown: AtomicBool,
+    master_volume: RwLock<f32>,
+    vad_threshold_db: RwLock<f32>,
+    quality_preset: RwLock<VoiceQualityPreset>,
     room_id: RwLock<String>,
     peers: Mutex<HashMap<NodeId, VoicePeerEndpoint>>,
     remote_streams: Mutex<HashMap<[u8; 8], RemotePeerDecoderState>>,
@@ -138,7 +203,13 @@ impl VoiceEngine {
             transport,
             active: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
+            ptt_mode: AtomicBool::new(false),
+            ptt_pressed: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            master_volume: RwLock::new(1.0),
+            vad_threshold_db: RwLock::new(-55.0),
+            quality_preset: RwLock::new(VoiceQualityPreset::Voip32k),
             room_id: RwLock::new("general".into()),
             peers: Mutex::new(HashMap::new()),
             remote_streams: Mutex::new(HashMap::new()),
@@ -181,6 +252,12 @@ impl VoiceEngine {
         VoiceStatus {
             active: self.shared.active.load(Ordering::Relaxed),
             muted: self.shared.muted.load(Ordering::Relaxed),
+            deafened: self.shared.deafened.load(Ordering::Relaxed),
+            ptt_mode: self.shared.ptt_mode.load(Ordering::Relaxed),
+            ptt_pressed: self.shared.ptt_pressed.load(Ordering::Relaxed),
+            master_volume: *self.shared.master_volume.read().expect("master_vol"),
+            vad_threshold_db: *self.shared.vad_threshold_db.read().expect("vad_db"),
+            quality_preset: *self.shared.quality_preset.read().expect("quality"),
             room_id,
             active_peers,
             frame_duration_ms: self.shared.config.frame_duration.as_ms(),
@@ -242,6 +319,47 @@ impl VoiceEngine {
         self.status()
     }
 
+    pub fn set_deafened(&self, deafened: bool) -> VoiceStatus {
+        self.shared.deafened.store(deafened, Ordering::Relaxed);
+        self.status()
+    }
+
+    pub fn set_ptt_mode(&self, enabled: bool) -> VoiceStatus {
+        self.shared.ptt_mode.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.shared.ptt_pressed.store(false, Ordering::Relaxed);
+        }
+        self.status()
+    }
+
+    pub fn set_ptt_pressed(&self, pressed: bool) -> VoiceStatus {
+        self.shared.ptt_pressed.store(pressed, Ordering::Relaxed);
+        self.status()
+    }
+
+    pub fn set_master_volume(&self, volume: f32) -> VoiceStatus {
+        *self.shared.master_volume.write().expect("master_vol") = volume.clamp(0.0, 2.0);
+        self.status()
+    }
+
+    pub fn set_vad_threshold_db(&self, db: f32) -> VoiceStatus {
+        *self.shared.vad_threshold_db.write().expect("vad_db") = db.clamp(-80.0, -10.0);
+        self.status()
+    }
+
+    pub fn set_quality_preset(&self, preset: VoiceQualityPreset) -> VoiceStatus {
+        *self.shared.quality_preset.write().expect("quality") = preset;
+        self.status()
+    }
+
+    pub fn set_peer_mix(&self, peer_id: &NodeId, volume: f32, local_muted: bool) {
+        let mut peers = self.shared.peers.lock().expect("peers lock");
+        if let Some(p) = peers.get_mut(peer_id) {
+            p.local_volume = volume.clamp(0.0, 2.0);
+            p.local_muted = local_muted;
+        }
+    }
+
     pub fn toggle_mute(&self) -> VoiceStatus {
         let prev = self.shared.muted.fetch_xor(true, Ordering::Relaxed);
         let _ = prev;
@@ -263,6 +381,10 @@ impl VoiceEngine {
         let changed = peers
             .get(&peer_id)
             .is_none_or(|prev| prev.udp_addr != udp_addr || prev.room_id != room);
+        let (local_volume, local_muted) = peers
+            .get(&peer_id)
+            .map(|p| (p.local_volume, p.local_muted))
+            .unwrap_or((1.0, false));
         peers.insert(
             peer_id,
             VoicePeerEndpoint {
@@ -270,6 +392,8 @@ impl VoiceEngine {
                 udp_addr,
                 room_id: room.clone(),
                 last_rtt_ms: 0,
+                local_volume,
+                local_muted,
             },
         );
         if changed {
@@ -438,9 +562,11 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
     let mut probe_seq: u64 = 1;
     let mut last_probe = Instant::now() - Duration::from_secs(1);
     let mut last_telemetry = Instant::now();
+    let mut vad_hangover_until = Instant::now();
     let mut capture_buf = vec![0.0f32; frame_samples];
     let mut mixed_render = vec![0.0f32; frame_samples];
     let mut dest_peers: Vec<(SocketAddr, [u8; 8], u32)> = Vec::with_capacity(16);
+    let mut peer_gains: Vec<([u8; 8], f32, bool)> = Vec::with_capacity(16);
 
     loop {
         if !shared.active.load(Ordering::Acquire) {
@@ -490,13 +616,28 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
         let mut agg_rx = 0u64;
         let mut active_rx_streams = 0u32;
 
+        let deafened = shared.deafened.load(Ordering::Relaxed);
+        let master_vol = *shared.master_volume.read().expect("master_vol");
+        peer_gains.clear();
+        {
+            let peers = shared.peers.lock().expect("peers lock");
+            for p in peers.values() {
+                peer_gains.push((p.short_id, p.local_volume, p.local_muted));
+            }
+        }
+
         {
             let mut streams = shared.remote_streams.lock().expect("streams lock");
             // Drop stale inactive streams (>15s silent)
             let now = Instant::now();
             streams.retain(|_, st| now.duration_since(st.last_rx) < Duration::from_secs(15));
 
-            for state in streams.values_mut() {
+            for (short_id, state) in streams.iter_mut() {
+                let (peer_vol, peer_muted) = peer_gains
+                    .iter()
+                    .find(|(id, _, _)| id == short_id)
+                    .map(|&(_, v, m)| (v, m))
+                    .unwrap_or((1.0, false));
                 let action = state.jitter.pop_next();
                 let mut produced = false;
                 match action {
@@ -521,13 +662,15 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
                     }
                     PlayoutAction::Silence => {}
                 }
-                if produced {
+                if produced && !deafened && !peer_muted && peer_vol > 0.001 {
                     let n = state.decode_buf.len().min(frame_samples);
                     if mixed_count == 0 {
-                        mixed_render[..n].copy_from_slice(&state.decode_buf[..n]);
+                        for i in 0..n {
+                            mixed_render[i] = state.decode_buf[i] * peer_vol;
+                        }
                     } else {
                         for i in 0..n {
-                            mixed_render[i] += state.decode_buf[i];
+                            mixed_render[i] += state.decode_buf[i] * peer_vol;
                         }
                     }
                     mixed_count += 1;
@@ -542,25 +685,53 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
             }
         }
 
-        if mixed_count > 1 {
+        if mixed_count > 0 {
+            if (master_vol - 1.0).abs() > 0.01 {
+                for s in mixed_render.iter_mut() {
+                    *s *= master_vol;
+                }
+            }
+            // Soft-limiter knee at 0.85 prevents clipping on multi-speaker or >100% gain.
             for s in mixed_render.iter_mut() {
                 if s.abs() > 0.85 {
                     *s = s.tanh();
                 }
             }
-        }
-        if mixed_count > 0 {
             io.push_playback_frame(&mixed_render);
         }
         let _ = apm.process_render(&mixed_render);
 
-        // 2. Capture near-end microphone -> HPF + AEC3 + NS + AGC2 -> Opus P0 TX
+        // 2. Capture near-end microphone -> HPF + AEC3 + NS + AGC2 -> VAD(250ms hangover)/PTT -> Opus P0 TX
         let muted = shared.muted.load(Ordering::Relaxed);
+        let ptt_mode = shared.ptt_mode.load(Ordering::Relaxed);
+        let ptt_pressed = shared.ptt_pressed.load(Ordering::Relaxed);
+        let vad_db = *shared.vad_threshold_db.read().expect("vad_db");
+        let preset_bitrate = shared
+            .quality_preset
+            .read()
+            .expect("quality")
+            .target_bitrate_bps();
+        if encoder.config().bitrate_bps != preset_bitrate {
+            let _ = encoder.set_bitrate(preset_bitrate);
+        }
+
         let _has_capture = io.pop_capture_frame(frame_samples, &mut capture_buf);
-        let level_db = if muted {
+        let level_db = if muted || deafened {
             -90.0
         } else {
             apm.process_capture(&mut capture_buf).unwrap_or(-90.0)
+        };
+
+        let now_vad = Instant::now();
+        let transmitting = if muted || deafened {
+            false
+        } else if ptt_mode {
+            ptt_pressed
+        } else if level_db >= vad_db {
+            vad_hangover_until = now_vad + Duration::from_millis(250);
+            true
+        } else {
+            now_vad < vad_hangover_until
         };
 
         let stream_id = {
@@ -575,7 +746,7 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
             room_stream_id(&room)
         };
 
-        if !muted && !dest_peers.is_empty() {
+        if transmitting && !dest_peers.is_empty() {
             // Adapt encoder FEC strength to live observed loss rate
             let target_loss_hint = (agg_loss_pct.ceil() as i32).clamp(5, 30);
             if (encoder.config().expected_packet_loss_perc - target_loss_hint).abs() >= 5 {
@@ -665,6 +836,8 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
             let snap = VoiceTelemetrySnapshot {
                 active: true,
                 muted,
+                deafened,
+                transmitting,
                 rtt_ms: max_rtt,
                 effective_mtu: shared.transport.local_mtu(),
                 packet_loss_percent: agg_loss_pct,
@@ -675,6 +848,11 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
                 packets_sent: tx_packets_total,
                 packets_received: agg_rx,
                 active_peers: active_rx_streams.max(dest_peers.len() as u32),
+                tx_bitrate_kbps: if transmitting {
+                    preset_bitrate as f32 / 1000.0
+                } else {
+                    0.0
+                },
             };
             *shared.telemetry.write().expect("telemetry rwlock") = snap;
             let _ = shared.telemetry_tx.send(snap);

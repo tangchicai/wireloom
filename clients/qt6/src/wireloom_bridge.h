@@ -35,6 +35,15 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(bool voiceMuted READ voiceMuted NOTIFY mediaStateChanged)
     Q_PROPERTY(bool screenSharing READ screenSharing NOTIFY mediaStateChanged)
     Q_PROPERTY(QString screenInfo READ screenInfo NOTIFY mediaStateChanged)
+    Q_PROPERTY(bool forzaStreaming READ forzaStreaming NOTIFY forzaStateChanged)
+    Q_PROPERTY(bool forzaUdpListening READ forzaUdpListening NOTIFY forzaStateChanged)
+    Q_PROPERTY(bool forzaDemoActive READ forzaDemoActive NOTIFY forzaStateChanged)
+    Q_PROPERTY(bool forzaDemoDual READ forzaDemoDual NOTIFY forzaStateChanged)
+    Q_PROPERTY(bool forzaUseImperial READ forzaUseImperial NOTIFY forzaStateChanged)
+    Q_PROPERTY(QString forzaShmPath READ forzaShmPath NOTIFY forzaStateChanged)
+    Q_PROPERTY(QString routeDiagSummary READ routeDiagSummary NOTIFY routeDiagChanged)
+    Q_PROPERTY(QString routeDiagJson READ routeDiagJson NOTIFY routeDiagChanged)
+    Q_PROPERTY(bool routeHasHijack READ routeHasHijack NOTIFY routeDiagChanged)
     Q_PROPERTY(QString platformTag READ platformTag CONSTANT)
     Q_PROPERTY(QString languagePref READ languagePref WRITE setLanguagePref NOTIFY languageChanged)
     Q_PROPERTY(QString effectiveLocale READ effectiveLocale NOTIFY languageChanged)
@@ -59,6 +68,15 @@ public:
     bool voiceMuted() const { return m_voiceMuted; }
     bool screenSharing() const { return m_screenSharing; }
     QString screenInfo() const;
+    bool forzaStreaming() const { return m_forzaStreaming; }
+    bool forzaUdpListening() const { return m_forzaUdpListening; }
+    bool forzaDemoActive() const { return m_forzaDemoActive; }
+    bool forzaDemoDual() const { return m_forzaDemoDual; }
+    bool forzaUseImperial() const { return m_forzaUseImperial; }
+    QString forzaShmPath() const { return m_forzaShmPath; }
+    QString routeDiagSummary() const { return m_routeDiagSummary; }
+    QString routeDiagJson() const { return m_routeDiagJson; }
+    bool routeHasHijack() const { return m_routeHasHijack; }
     QString platformTag() const;
 
     QString languagePref() const { return m_languagePref; }
@@ -83,6 +101,9 @@ public:
     Q_INVOKABLE void selectBindAdapter(const QString& adapterIdOrIp);
     Q_INVOKABLE void voiceAction(const QString& action);
     Q_INVOKABLE void screenShareAction(const QString& action, int bitrateMbps = 50, int fps = 60);
+    Q_INVOKABLE void forzaAction(const QString& action, int demoHz = 120, bool hasImperial = false, bool useImperial = false);
+    Q_INVOKABLE void launchForzaHud();
+    Q_INVOKABLE void diagnoseRoutes();
     Q_INVOKABLE void copyToClipboard(const QString& text, bool isCode = false);
     Q_INVOKABLE QString clipboardText() const;
     Q_INVOKABLE QVariantMap getChannelScroll(const QString& channelId) const;
@@ -98,6 +119,8 @@ Q_SIGNALS:
     void filesChanged();
     void adaptersChanged();
     void mediaStateChanged();
+    void forzaStateChanged();
+    void routeDiagChanged();
     void languageChanged();
 
 private Q_SLOTS:
@@ -141,4 +164,13 @@ private:
     QString m_screenCodec;
     uint32_t m_screenMtu = 1408;
     bool m_screenZeroCopy = false;
+    bool m_forzaStreaming = false;
+    bool m_forzaUdpListening = false;
+    bool m_forzaDemoActive = false;
+    bool m_forzaDemoDual = false;
+    bool m_forzaUseImperial = false;
+    QString m_forzaShmPath;
+    QString m_routeDiagSummary;
+    QString m_routeDiagJson;
+    bool m_routeHasHijack = false;
 };

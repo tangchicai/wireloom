@@ -92,7 +92,7 @@ pub struct OpusVoiceEncoder {
 impl OpusVoiceEncoder {
     pub fn new(config: OpusConfig) -> Result<Self, CodecError> {
         let mut encoder = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)?;
-        let bps = config.bitrate_bps.clamp(12_000, 128_000) as u32;
+        let bps = config.bitrate_bps.clamp(12_000, 510_000) as u32;
         encoder.set_bitrate(Bitrate::BitsPerSecond(
             NonZeroU32::new(bps).expect("clamped bitrate > 0"),
         ));
@@ -128,7 +128,7 @@ impl OpusVoiceEncoder {
     }
 
     pub fn set_bitrate(&mut self, bitrate_bps: i32) -> Result<(), CodecError> {
-        let clamped = bitrate_bps.clamp(12_000, 128_000);
+        let clamped = bitrate_bps.clamp(12_000, 510_000);
         self.config.bitrate_bps = clamped;
         self.encoder.set_bitrate(Bitrate::BitsPerSecond(
             NonZeroU32::new(clamped as u32).expect("clamped bitrate > 0"),

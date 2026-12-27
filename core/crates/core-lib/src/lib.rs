@@ -6,17 +6,24 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokio::sync::broadcast;
-use wireloom_audio::{FrameDuration, VoiceConfig, VoiceEngine, VoiceError};
+use wireloom_audio::{FrameDuration, VoiceConfig, VoiceEngine, VoiceError, VoiceQualityPreset};
+use wireloom_forza::{
+    ForzaDriverSlot, ForzaEdgeState, ForzaHub, ForzaHubConfig, ForzaShmReader, GameProfile,
+    default_forza_shm_path, format_battle_report_markdown,
+};
 use wireloom_chunks::{ChunkError, ChunkStore, DEFAULT_LIGHT_NODE_CACHE_BYTES};
 use wireloom_crypto::{
     ClusterSecret, CryptoError, INVITE_VERSION, NodeId, decode_and_verify_invite, encode_invite,
     now_unix_ms,
 };
 use wireloom_net::{
-    AdapterInfo, AdapterKind, AdapterSettings, LivePeerSnapshot, MediaTransport,
-    MediaTransportConfig, MediaTransportError, MeshConfig, MeshEngine, MeshError, MeshEvent,
-    PeerConnState, enumerate_system_adapters, resolve_bind_targets, select_primary_wireguard,
+    AdapterInfo, AdapterKind, AdapterSettings, LivePeerSnapshot, MediaPacketHeader,
+    MediaPacketKind, MediaTransport, MediaTransportConfig, MediaTransportError, MeshConfig,
+    MeshEngine, MeshError, MeshEvent, PeerConnState, enumerate_system_adapters,
+    node_short_id, resolve_bind_targets, select_primary_wireguard,
 };
+use wireloom_net::route_bypass::build_route_bypass_plan;
+use wireloom_net::route_diag::{RouteDiagnosisStatus, RoutePurpose, evaluate_target_route};
 use wireloom_proto::ipc::v1::{
     self as ipc, ErrorInfo, Event, Request, Response, event, request, response,
 };
@@ -148,6 +155,7 @@ pub struct WireLoomCore {
     media_transport: MediaTransport,
     voice: VoiceEngine,
     video: VideoEngine,
+    forza: ForzaHub,
     adapter_settings: Arc<RwLock<AdapterSettings>>,
     adapters_cache: Arc<RwLock<Vec<AdapterInfo>>>,
     events_tx: broadcast::Sender<Event>,
@@ -337,6 +345,31 @@ impl WireLoomCore {
             video_cfg,
         );
 
+        let forza_shm_path = if let Some(tmp) = &ephemeral_dir {
+            tmp.path().join("forza-telemetry.shm")
+        } else {
+            default_forza_shm_path()
+        };
+        let forza_custom_cars = if config.in_memory {
+            None
+        } else {
+            Some(
+                config
+                    .data_dir
+                    .clone()
+                    .unwrap_or_else(default_data_dir)
+                    .join("custom_cars.json"),
+            )
+        };
+        let forza = ForzaHub::new(ForzaHubConfig {
+            shm_path: forza_shm_path,
+            udp_ports: vec![5300, 5555],
+            custom_cars_path: forza_custom_cars,
+            recordings_dir: None,
+            local_driver_name: config.display_name.clone(),
+            bind_ip: Ipv4Addr::UNSPECIFIED,
+        });
+
         let (events_tx, _) = broadcast::channel(512);
         let event_seq = Arc::new(AtomicU64::new(1));
 
@@ -347,6 +380,7 @@ impl WireLoomCore {
             media_transport,
             voice,
             video,
+            forza,
             adapter_settings: Arc::new(RwLock::new(settings)),
             adapters_cache: Arc::new(RwLock::new(adapters)),
             events_tx,
@@ -354,6 +388,87 @@ impl WireLoomCore {
             light_node_cache_bytes: config.light_node_cache_bytes,
             _ephemeral_chunks_dir: ephemeral_dir,
         };
+
+        // Edge-triggered Forza state events (never periodic).
+        let core_for_forza_ev = core.clone();
+        core.forza.set_state_callback(Arc::new(move |st: ForzaEdgeState| {
+            core_for_forza_ev.emit_event(event::Payload::ForzaStateChanged(
+                ipc::ForzaStateChanged {
+                    active: st.active,
+                    udp_listening: st.udp_listening,
+                    demo_active: st.demo_active,
+                    demo_dual: st.demo_dual,
+                    demo_hz: st.demo_hz,
+                    use_imperial: st.use_imperial,
+                    recording: st.recording,
+                    game_profile: st.game_profile.as_str().to_string(),
+                    shm_path: st.shm_path.to_string_lossy().to_string(),
+                    driver_count: st.driver_count,
+                },
+            ));
+        }));
+
+        // Forward local Forza UDP packets to online WireGuard cluster peers at P2 priority.
+        let core_for_forza_tx = core.clone();
+        let local_short = node_short_id(&local_state.identity.node_id());
+        let forza_tx_seq = Arc::new(AtomicU64::new(1));
+        core.forza.set_outbound_callback(Arc::new(move |raw: &[u8]| {
+            let core_tx = core_for_forza_tx.clone();
+            let seq = forza_tx_seq.fetch_add(1, Ordering::Relaxed) as u32;
+            let payload = raw.to_vec();
+            tokio::spawn(async move {
+                let peers = core_tx.mesh.live_peer_snapshots().await;
+                if peers.is_empty() {
+                    return;
+                }
+                let hdr = MediaPacketHeader {
+                    kind: MediaPacketKind::ForzaTelemetry,
+                    flags: 0,
+                    reserved: 0,
+                    sender_short_id: local_short,
+                    stream_id: 0x465A_0001, // "FZ"
+                    seq,
+                    timestamp: 0,
+                    sent_at_us: now_unix_ms().saturating_mul(1000),
+                };
+                for (_nid, snap) in peers {
+                    if let Ok(dest) = snap.active_endpoint.parse::<SocketAddr>() {
+                        let _ = core_tx.media_transport.send_packet(dest, hdr, &payload);
+                    }
+                }
+            });
+        }));
+
+        // Inbound remote Forza telemetry packets over WireGuard P2 channel.
+        let core_for_forza_rx = core.clone();
+        let mut forza_rx = media_rx.forza_rx;
+        tokio::spawn(async move {
+            while let Some(pkt) = forza_rx.recv().await {
+                if pkt.payload.len() < 232 || pkt.header.sender_short_id == local_short {
+                    continue;
+                }
+                let short = pkt.header.sender_short_id;
+                let mut drv_id = String::with_capacity(19);
+                drv_id.push_str("wg-");
+                for b in short {
+                    use std::fmt::Write;
+                    let _ = write!(&mut drv_id, "{b:02x}");
+                }
+                let display = core_for_forza_rx
+                    .store
+                    .list_peers()
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|p| node_short_id(&p.node_id) == short)
+                            .map(|p| p.display_name)
+                    })
+                    .unwrap_or_else(|| drv_id.clone());
+                core_for_forza_rx
+                    .forza
+                    .ingest_remote_packet(drv_id, display, pkt.payload);
+            }
+        });
 
         core.spawn_mesh_event_bridge();
         core.spawn_media_telemetry_bridge();
@@ -407,6 +522,9 @@ impl WireLoomCore {
                     fec_overhead_percent: vid.fec_overhead_percent,
                     voice_level_db: v.voice_level_db,
                     zero_copy_active: vid.zero_copy_active,
+                    deafened: v.deafened,
+                    transmitting: v.transmitting,
+                    tx_bitrate_kbps: v.tx_bitrate_kbps,
                 }));
             }
         });
@@ -677,6 +795,7 @@ impl WireLoomCore {
 
     pub async fn shutdown(&self) {
         self.video.shutdown();
+        self.forza.shutdown();
         self.voice.shutdown();
         self.media_transport.shutdown();
         self.mesh.shutdown().await;
@@ -1389,10 +1508,30 @@ impl WireLoomCore {
             "mute" => self.voice.set_muted(true),
             "unmute" => self.voice.set_muted(false),
             "toggle_mute" => self.voice.toggle_mute(),
+            "deafen" => self.voice.set_deafened(true),
+            "undeafen" => self.voice.set_deafened(false),
+            "toggle_deafen" => {
+                let cur = self.voice.status().deafened;
+                self.voice.set_deafened(!cur)
+            }
+            "set_ptt_mode" => self.voice.set_ptt_mode(req.flag),
+            "set_ptt_pressed" => self.voice.set_ptt_pressed(req.flag),
+            "set_master_volume" => self.voice.set_master_volume(req.volume),
+            "set_vad_threshold" => self.voice.set_vad_threshold_db(req.vad_threshold_db),
+            "set_quality" => {
+                let preset = VoiceQualityPreset::from_str_lossy(&req.quality_preset);
+                self.voice.set_quality_preset(preset)
+            }
+            "set_peer_mix" => {
+                if let Ok(nid) = NodeId::from_slice(&req.target_node_id) {
+                    self.voice.set_peer_mix(&nid, req.volume, req.flag);
+                }
+                self.voice.status()
+            }
             "status" => self.voice.status(),
             other => {
                 return Err(CoreError::InvalidArgument(format!(
-                    "unsupported voice action '{other}' (expected join|leave|mute|unmute|toggle_mute|toggle_join|status)"
+                    "unsupported voice action '{other}'"
                 )));
             }
         };
@@ -1400,6 +1539,179 @@ impl WireLoomCore {
         Ok(ipc::VoiceActionResponse {
             active: status.active,
             muted: status.muted,
+            deafened: status.deafened,
+            ptt_mode: status.ptt_mode,
+            master_volume: status.master_volume,
+            vad_threshold_db: status.vad_threshold_db,
+            quality_preset: status.quality_preset.as_str().to_string(),
+        })
+    }
+
+    // --- Forza Telemetry & Route Diagnostics ---
+
+    pub async fn forza_action(
+        &self,
+        req: ipc::ForzaActionRequest,
+    ) -> Result<ipc::ForzaActionResponse, CoreError> {
+        let action = req.action.trim().to_ascii_lowercase();
+        let st = match action.as_str() {
+            "get_state" | "status" => self.forza.edge_state(),
+            "start_udp" => self.forza.set_udp_enabled(true),
+            "stop_udp" => self.forza.set_udp_enabled(false),
+            "start_demo" => self.forza.set_demo(true, false, req.demo_hz),
+            "start_demo_dual" => self.forza.set_demo(true, true, req.demo_hz),
+            "stop_demo" => self.forza.set_demo(false, false, req.demo_hz),
+            "set_options" => {
+                let profile = (!req.game_profile.trim().is_empty())
+                    .then(|| GameProfile::from_str_lossy(&req.game_profile));
+                self.forza.set_options(profile, req.use_imperial, req.recording)
+            }
+            "select_drivers" => {
+                let p = (!req.primary_driver_id.trim().is_empty())
+                    .then(|| req.primary_driver_id.trim().to_string());
+                let s = (!req.secondary_driver_id.trim().is_empty())
+                    .then(|| req.secondary_driver_id.trim().to_string());
+                self.forza.select_drivers(p, s);
+                self.forza.edge_state()
+            }
+            "reset_stats" => {
+                self.forza.reset_stats();
+                self.forza.edge_state()
+            }
+            "set_car_name" => {
+                self.forza.set_custom_car_name(req.car_ordinal, &req.custom_name);
+                self.forza.edge_state()
+            }
+            "set_driver_alias" => {
+                self.forza
+                    .set_driver_alias(&req.primary_driver_id, &req.custom_name);
+                self.forza.edge_state()
+            }
+            "send_report" => {
+                let channel_id = if req.channel_id.trim().is_empty() {
+                    "general".to_string()
+                } else {
+                    req.channel_id.trim().to_string()
+                };
+                if let Ok(reader) = ForzaShmReader::open(self.forza.shm_path()) {
+                    let hdr = reader.read_header();
+                    let mut slot_a = ForzaDriverSlot::default();
+                    if reader.read_driver_into(hdr.primary_driver_idx as usize, &mut slot_a) {
+                        let mut slot_b = ForzaDriverSlot::default();
+                        let b_opt = (hdr.secondary_driver_idx != u32::MAX
+                            && reader.read_driver_into(hdr.secondary_driver_idx as usize, &mut slot_b))
+                        .then_some(&slot_b);
+                        let md = format_battle_report_markdown(&slot_a, b_opt, hdr.use_imperial);
+                        let _ = self
+                            .send_message(ipc::SendMessageRequest {
+                                channel_id,
+                                body_text: md,
+                                attachment_file_id: Vec::new(),
+                            })
+                            .await;
+                    }
+                }
+                self.forza.edge_state()
+            }
+            other => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "unsupported forza action '{other}'"
+                )));
+            }
+        };
+
+        Ok(ipc::ForzaActionResponse {
+            active: st.active,
+            udp_listening: st.udp_listening,
+            demo_active: st.demo_active,
+            demo_dual: st.demo_dual,
+            demo_hz: st.demo_hz,
+            use_imperial: st.use_imperial,
+            recording: st.recording,
+            game_profile: st.game_profile.as_str().to_string(),
+            shm_path: st.shm_path.to_string_lossy().to_string(),
+            udp_ports: st.udp_ports.into_iter().map(|p| p as u32).collect(),
+            driver_count: st.driver_count,
+        })
+    }
+
+    pub async fn diagnose_routes(
+        &self,
+        req: ipc::DiagnoseRoutesRequest,
+    ) -> Result<ipc::DiagnoseRoutesResponse, CoreError> {
+        let adapters = self.adapters_cache.read().expect("adapters rwlock").clone();
+        let peers = self.mesh.live_peer_snapshots().await;
+        let stored_peers = self.store.list_peers().unwrap_or_default();
+        let mut peer_eps: Vec<(String, Ipv4Addr)> = Vec::new();
+        for (nid, snap) in &peers {
+            let label = stored_peers
+                .iter()
+                .find(|sp| &sp.node_id == nid)
+                .map(|sp| sp.display_name.clone())
+                .unwrap_or_else(|| nid.to_string());
+            if let Ok(ep) = snap.active_endpoint.parse::<SocketAddr>()
+                && let std::net::IpAddr::V4(ip) = ep.ip()
+            {
+                peer_eps.push((label, ip));
+            }
+        }
+        for raw in &req.extra_endpoints {
+            let host = raw.split(':').next().unwrap_or(raw).trim();
+            if let Ok(ip) = host.parse::<Ipv4Addr>() {
+                peer_eps.push((raw.clone(), ip));
+            }
+        }
+
+        let mut results = Vec::new();
+        let mut has_hijack = false;
+        for (label, ip) in &peer_eps {
+            let purpose = if ip.octets()[0] == 10 && ip.octets()[1] == 240 {
+                RoutePurpose::WgOverlaySubnet
+            } else {
+                RoutePurpose::WgUnderlayEndpoint
+            };
+            let diag = evaluate_target_route(label.clone(), *ip, purpose, &adapters);
+            if diag.status == RouteDiagnosisStatus::HijackedByProxyTun {
+                has_hijack = true;
+            }
+            let status_str = match diag.status {
+                RouteDiagnosisStatus::Healthy => "healthy",
+                RouteDiagnosisStatus::HijackedByProxyTun => "hijacked",
+                RouteDiagnosisStatus::WrongInterface => "wrong_interface",
+                RouteDiagnosisStatus::Unreachable => "unreachable",
+                RouteDiagnosisStatus::Unknown => "unknown",
+            };
+            let purpose_str = match diag.purpose {
+                RoutePurpose::WgUnderlayEndpoint => "underlay",
+                RoutePurpose::WgOverlaySubnet => "overlay",
+            };
+            let actual_kind_proto = match diag.actual_kind {
+                AdapterKind::ProxyTun => ipc::AdapterKind::ProxyTun,
+                AdapterKind::WireGuardTun => ipc::AdapterKind::WireguardTun,
+                AdapterKind::PhysicalLan => ipc::AdapterKind::PhysicalLan,
+                AdapterKind::VirtualBridge => ipc::AdapterKind::VirtualBridge,
+                AdapterKind::Loopback => ipc::AdapterKind::Loopback,
+                AdapterKind::Other => ipc::AdapterKind::Other,
+            };
+            results.push(ipc::RouteDiagnosisEntry {
+                target_label: diag.target_label,
+                target_ip: diag.target_ip,
+                purpose: purpose_str.to_string(),
+                actual_interface_name: diag.actual_interface_name,
+                actual_kind: actual_kind_proto as i32,
+                next_hop: diag.next_hop,
+                status: status_str.to_string(),
+                message: diag.message,
+            });
+        }
+
+        let wg_cidrs = vec!["10.240.0.0/24".to_string()];
+        let plan = build_route_bypass_plan(&adapters, &wg_cidrs, &peer_eps);
+        Ok(ipc::DiagnoseRoutesResponse {
+            results,
+            warnings: plan.warnings,
+            sing_box_exclude_json: plan.sing_box_exclude_json,
+            has_hijack,
         })
     }
 
@@ -1698,6 +2010,16 @@ impl WireLoomCore {
                 .screen_share_action(r)
                 .await
                 .map(response::Payload::ScreenShareAction),
+
+            // Forza Telemetry & Route Diagnostics
+            request::Payload::ForzaAction(r) => self
+                .forza_action(r)
+                .await
+                .map(response::Payload::ForzaAction),
+            request::Payload::DiagnoseRoutes(r) => self
+                .diagnose_routes(r)
+                .await
+                .map(response::Payload::DiagnoseRoutes),
         };
 
         match result {
@@ -2052,6 +2374,7 @@ mod tests {
                     payload: Some(request::Payload::VoiceAction(ipc::VoiceActionRequest {
                         action: "join".into(),
                         room_id: "general".into(),
+                        ..Default::default()
                     })),
                 },
                 1,
@@ -2062,7 +2385,8 @@ mod tests {
             join_a.payload,
             Some(response::Payload::VoiceAction(ipc::VoiceActionResponse {
                 active: true,
-                muted: false
+                muted: false,
+                ..
             }))
         ));
 
@@ -2072,6 +2396,7 @@ mod tests {
                     payload: Some(request::Payload::VoiceAction(ipc::VoiceActionRequest {
                         action: "join".into(),
                         room_id: "general".into(),
+                        ..Default::default()
                     })),
                 },
                 1,
@@ -2128,6 +2453,7 @@ mod tests {
             .voice_action(ipc::VoiceActionRequest {
                 action: "toggle_mute".into(),
                 room_id: "general".into(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2137,6 +2463,7 @@ mod tests {
             .voice_action(ipc::VoiceActionRequest {
                 action: "leave".into(),
                 room_id: "general".into(),
+                ..Default::default()
             })
             .await
             .unwrap();

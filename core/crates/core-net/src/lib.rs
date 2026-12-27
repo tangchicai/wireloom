@@ -3,6 +3,8 @@ pub mod dns;
 pub mod framing;
 pub mod media_transport;
 pub mod mesh;
+pub mod route_bypass;
+pub mod route_diag;
 pub mod socket_bind;
 pub mod tls;
 
@@ -22,5 +24,13 @@ pub use media_transport::{
 };
 pub use mesh::{
     FetchSummary, LivePeerSnapshot, MeshConfig, MeshEngine, MeshError, MeshEvent, PeerConnState,
+};
+pub use route_bypass::{
+    DesiredRouteEntry, RouteBypassPlan, WgPeerConfig, build_route_bypass_plan,
+    is_usable_underlay_ipv4, parse_peers_from_wg_conf,
+};
+pub use route_diag::{
+    BestRouteLookup, RouteDiagnosisResult, RouteDiagnosisStatus, RoutePurpose,
+    evaluate_target_route, query_best_route,
 };
 pub use tls::run_tls_pq_self_test;

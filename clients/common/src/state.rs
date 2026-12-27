@@ -24,6 +24,24 @@ pub struct UiState {
     pub language: LanguagePref,
     #[serde(default)]
     pub channel_scroll: HashMap<String, ChannelScrollState>,
+    #[serde(default)]
+    pub forza_chat_mirrored: bool,
+    #[serde(default = "default_forza_split_ratio")]
+    pub forza_split_ratio: f32,
+    #[serde(default = "default_voice_preset")]
+    pub voice_quality_preset: String,
+    #[serde(default = "default_master_volume")]
+    pub voice_master_volume: f32,
+}
+
+fn default_forza_split_ratio() -> f32 {
+    0.66
+}
+fn default_voice_preset() -> String {
+    "voip_32k".to_string()
+}
+fn default_master_volume() -> f32 {
+    1.0
 }
 
 impl UiState {

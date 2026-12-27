@@ -3,6 +3,7 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -25,5 +26,6 @@
     <Protobuf Include="..\..\..\..\proto\ipc\v1\chat.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
     <Protobuf Include="..\..\..\..\proto\ipc\v1\storage.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
     <Protobuf Include="..\..\..\..\proto\ipc\v1\media.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
+    <Protobuf Include="..\..\..\..\proto\ipc\v1\forza.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
   </ItemGroup>
 </Project>

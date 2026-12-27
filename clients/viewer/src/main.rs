@@ -1,3 +1,5 @@
+mod forza_hud;
+
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
@@ -117,6 +119,14 @@ struct Args {
     #[arg(long)]
     passive: bool,
 
+    /// Launch mode: "viewer" (default screen-share viewer) or "hud" (transparent Forza telemetry HUD)
+    #[arg(long, default_value = "viewer")]
+    mode: String,
+
+    /// Optional path to Forza shared-memory telemetry ring (for --mode hud)
+    #[arg(long)]
+    forza_shm: Option<PathBuf>,
+
     /// Verify WGSL shader & SHM reader configuration and exit without creating a window
     #[arg(long)]
     check: bool,
@@ -125,6 +135,7 @@ struct Args {
 #[derive(Clone, Debug, Default)]
 struct LiveHudState {
     connected: bool,
+    watch_ready: bool,
     status_note: String,
     shm_path: Option<PathBuf>,
     video_bitrate_kbps: u32,
@@ -456,6 +467,10 @@ impl GpuPresenter {
         }
     }
 
+    fn clear_frame(&mut self) {
+        self.active_mode = 0;
+    }
+
     fn render(&mut self, tick: u32) {
         let surf_aspect = (self.config.width as f32) / (self.config.height.max(1) as f32);
         let vid_aspect = if self.active_mode == 0 {
@@ -640,6 +655,7 @@ struct ViewerApp {
     hud: Arc<Mutex<LiveHudState>>,
     cmd_tx: tokio_mpsc::UnboundedSender<IpcCommand>,
     explicit_shm: Option<PathBuf>,
+    passive: bool,
     window: Option<Arc<Window>>,
     gpu: Option<GpuPresenter>,
     shm_reader: Option<FrameRingReader>,
@@ -656,16 +672,28 @@ struct ViewerApp {
 
 impl ViewerApp {
     fn try_attach_shm(&mut self) {
+        let (watch_ready, hud_shm) = {
+            let h = self.hud.lock().expect("hud lock");
+            (h.watch_ready, h.shm_path.clone())
+        };
+        // Avoid racing ahead of `wireloomd`'s `start_watch()` SHM reset on startup.
+        if !self.passive && self.explicit_shm.is_none() && !watch_ready {
+            return;
+        }
+
         let desired = self
             .explicit_shm
             .clone()
-            .or_else(|| self.hud.lock().expect("hud lock").shm_path.clone())
+            .or(hud_shm)
             .unwrap_or_else(default_frame_shm_path);
 
         if self.opened_shm_path.as_ref() == Some(&desired) && self.shm_reader.is_some() {
             return;
         }
-        if let Ok(reader) = FrameRingReader::open(&desired) {
+        if let Ok(mut reader) = FrameRingReader::open(&desired) {
+            if !self.passive && !reader.read_telemetry().watching {
+                reader.skip_existing();
+            }
             self.shm_reader = Some(reader);
             self.opened_shm_path = Some(desired);
         }
@@ -831,7 +859,14 @@ impl ApplicationHandler for ViewerApp {
                 self.tick = self.tick.wrapping_add(1);
                 self.try_attach_shm();
                 if let Some(reader) = self.shm_reader.as_mut() {
-                    if let Some(meta) = reader.read_latest_into(&mut self.frame_buf) {
+                    if reader.current_seq() == 0 {
+                        reader.reset_cursor();
+                        if self.last_meta.take().is_some()
+                            && let Some(gpu) = self.gpu.as_mut()
+                        {
+                            gpu.clear_frame();
+                        }
+                    } else if let Some(meta) = reader.read_latest_into(&mut self.frame_buf) {
                         if let Some(gpu) = self.gpu.as_mut() {
                             gpu.upload_frame(meta, &self.frame_buf);
                         }
@@ -863,7 +898,8 @@ impl ApplicationHandler for ViewerApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.try_attach_shm();
         if let Some(reader) = self.shm_reader.as_ref() {
-            if reader.has_new_frame() {
+            let cleared_while_showing = reader.current_seq() == 0 && self.last_meta.is_some();
+            if reader.has_new_frame() || cleared_while_showing {
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
@@ -922,6 +958,7 @@ fn spawn_ipc_background(
                     Ok(c) => c,
                     Err(e) => {
                         let mut h = hud.lock().expect("hud lock");
+                        h.watch_ready = true;
                         h.status_note = format!("Daemon offline ({e}); watching local SHM");
                         return;
                     }
@@ -963,6 +1000,9 @@ fn spawn_ipc_background(
                         "Watching (MTU {} | codec={})",
                         sa.negotiated_mtu, sa.codec
                     );
+                }
+                {
+                    hud.lock().expect("hud lock").watch_ready = true;
                 }
 
                 let mut events_rx = client.take_event_receiver();
@@ -1055,6 +1095,11 @@ fn main() {
         return;
     }
 
+    if args.mode.eq_ignore_ascii_case("hud") {
+        forza_hud::run_forza_hud(args.forza_shm);
+        return;
+    }
+
     let hud = Arc::new(Mutex::new(LiveHudState {
         status_note: "Connecting to wireloomd...".into(),
         shm_path: args.shm.clone(),
@@ -1069,6 +1114,7 @@ fn main() {
         hud,
         cmd_tx,
         explicit_shm: args.shm,
+        passive: args.passive,
         window: None,
         gpu: None,
         shm_reader: None,

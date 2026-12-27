@@ -13,6 +13,7 @@ wireloom-ui-common = { path = "../common", features = ["dbus-notify"] }
 iced = { version = "0.14.0", default-features = false, features = [
     "wgpu",
     "tiny-skia",
+    "canvas",
     "crisp",
     "web-colors",
     "thread-pool",

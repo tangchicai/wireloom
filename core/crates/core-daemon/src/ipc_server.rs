@@ -221,6 +221,7 @@ fn event_matches_subs(ev: &wireloom_proto::ipc::v1::Event, subs: &HashSet<String
         Some(event::Payload::ChatMessageReceived(_)) => subs.contains("chat"),
         Some(event::Payload::ChunkTransferProgress(_)) => subs.contains("storage"),
         Some(event::Payload::MediaTelemetry(_)) => subs.contains("media") || subs.contains("voice"),
+        Some(event::Payload::ForzaStateChanged(_)) => subs.contains("media") || subs.contains("forza"),
         None => false,
     }
 }

@@ -11,7 +11,9 @@ pub use codec::{
     OpusVoiceDecoder, OpusVoiceEncoder, VOICE_SAMPLE_RATE,
 };
 pub use device::{AudioDeviceInfo, AudioIoSession};
-pub use engine::{VoiceConfig, VoiceEngine, VoiceError, VoiceStatus, VoiceTelemetrySnapshot};
+pub use engine::{
+    VoiceConfig, VoiceEngine, VoiceError, VoiceQualityPreset, VoiceStatus, VoiceTelemetrySnapshot,
+};
 pub use jitter::{
     AdaptiveJitterBuffer, JitterBufferConfig, JitterPacket, JitterStats, PlayoutAction,
 };

@@ -216,6 +216,20 @@ impl FrameRingWriter {
         unsafe { &*(self.mmap.as_ptr().add(off) as *const AtomicU32) }
     }
 
+    /// Resets the ring metadata so no stale frame from a previous watch session is exposed.
+    /// Called only on explicit `start_watch()` / `stop_watch()` transitions (never while idle).
+    pub fn clear(&mut self) {
+        self.atomic_u64(16).store(0, Ordering::Release);
+        self.atomic_u32(24).store(0, Ordering::Release);
+        for slot in 0..FRAME_RING_SLOTS {
+            let base = slot_offset(slot, self.slot_capacity);
+            write_u64_le(&mut self.mmap, base, 0);
+        }
+        fence(Ordering::Release);
+        self.next_seq = 0;
+        self.active_slot = FRAME_RING_SLOTS - 1;
+    }
+
     pub fn write_telemetry(&self, t: SharedTelemetryHeader) {
         self.atomic_u32(32)
             .store(t.video_bitrate_kbps, Ordering::Relaxed);
@@ -339,8 +353,20 @@ impl FrameRingReader {
         self.atomic_u64(16).load(Ordering::Acquire)
     }
 
+    /// Marks whatever sequence is currently in the ring as already seen so stale pre-open
+    /// frames are skipped until a brand-new frame is written.
+    pub fn skip_existing(&mut self) {
+        self.last_seq = self.current_seq();
+    }
+
+    /// Resets the reader cursor back to 0 after observing a cleared ring (`current_seq() == 0`).
+    pub fn reset_cursor(&mut self) {
+        self.last_seq = 0;
+    }
+
     pub fn has_new_frame(&self) -> bool {
-        self.current_seq() > self.last_seq
+        let seq = self.current_seq();
+        seq != 0 && seq != self.last_seq
     }
 
     pub fn read_telemetry(&self) -> SharedTelemetryHeader {
@@ -465,5 +491,34 @@ mod tests {
         assert_eq!(tel.effective_mtu, 1408);
         assert!(tel.zero_copy_active);
         assert!(tel.watching);
+
+        // Clearing the ring hides stale frames and allows subsequent streams starting at seq=1.
+        writer.clear();
+        assert_eq!(reader.current_seq(), 0);
+        assert!(!reader.has_new_frame());
+        reader.reset_cursor();
+        let seq2 = writer
+            .write_frame(
+                223456,
+                320,
+                180,
+                PixelFormat::Rgba8,
+                320 * 4,
+                0,
+                3,
+                frame_flags::KEYFRAME,
+                &payload,
+            )
+            .unwrap();
+        assert_eq!(seq2, 1);
+        assert!(reader.has_new_frame());
+        let meta2 = reader.read_latest_into(&mut buf).expect("fresh frame after clear");
+        assert_eq!(meta2.frame_seq, 1);
+
+        // Re-opening and calling skip_existing() ignores the already-present frame.
+        let mut reader2 = FrameRingReader::open(&path).unwrap();
+        reader2.skip_existing();
+        assert!(!reader2.has_new_frame());
+        assert!(reader2.read_latest_into(&mut buf).is_none());
     }
 }
