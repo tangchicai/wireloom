@@ -12,7 +12,7 @@ pkgname=(
   wireloom-ui-qt6
 )
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc='Private WireGuard-mesh IM, low-latency Opus voice, 50Mbps screen share, and Local-First ChunkStore (x86-64-v3)'
 arch=('x86_64' 'x86_64_v3')
 url='https://github.com/tangchicai/wireloom'

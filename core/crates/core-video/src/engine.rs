@@ -177,6 +177,7 @@ struct EngineShared {
     watching: AtomicBool,
     shutdown: AtomicBool,
     force_keyframe: AtomicBool,
+    reset_rx_epoch: AtomicU64,
     effective_mtu: AtomicU32,
 
     share_cfg: RwLock<ActiveShareConfig>,
@@ -250,6 +251,7 @@ impl VideoEngine {
             watching: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             force_keyframe: AtomicBool::new(false),
+            reset_rx_epoch: AtomicU64::new(0),
             effective_mtu: AtomicU32::new(initial_mtu),
             share_cfg: RwLock::new(ActiveShareConfig {
                 target_bitrate_mbps: 50,
@@ -448,6 +450,7 @@ impl VideoEngine {
         if let Some(pair) = sharer {
             *self.shared.sharer_peer.lock().expect("sharer lock") = Some(pair);
         }
+        self.shared.reset_rx_epoch.fetch_add(1, Ordering::AcqRel);
         self.shared.watching.store(true, Ordering::Release);
         // Proactively ask sharer for an immediate IDR keyframe if known.
         self.send_pli_to_sharer(0, 2);
@@ -458,6 +461,7 @@ impl VideoEngine {
 
     pub fn stop_watch(&self) -> VideoStatus {
         self.shared.watching.store(false, Ordering::Release);
+        self.shared.reset_rx_epoch.fetch_add(1, Ordering::AcqRel);
         *self.shared.sharer_peer.lock().expect("sharer lock") = None;
         self.publish_telemetry_snapshot();
         info!("video watch mode stopped");
@@ -484,7 +488,14 @@ impl VideoEngine {
     }
 
     pub fn set_sharer_peer(&self, peer_id: NodeId, udp_addr: SocketAddr) {
-        *self.shared.sharer_peer.lock().expect("sharer lock") = Some((peer_id, udp_addr));
+        let mut guard = self.shared.sharer_peer.lock().expect("sharer lock");
+        let changed = guard
+            .as_ref()
+            .is_none_or(|(prev_id, prev_addr)| *prev_id != peer_id || *prev_addr != udp_addr);
+        *guard = Some((peer_id, udp_addr));
+        if changed {
+            self.shared.reset_rx_epoch.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub fn active_sharer_peer(&self) -> Option<(NodeId, SocketAddr)> {
@@ -627,35 +638,36 @@ fn video_tx_thread(shared: Arc<EngineShared>) {
         }
 
         let cfg = shared.share_cfg.read().expect("share_cfg rwlock").clone();
-        let frame_interval = Duration::from_secs_f64(1.0 / (cfg.target_fps.clamp(15, 120) as f64));
-        let now = Instant::now();
-        if now < last_tick + frame_interval {
-            let rem = (last_tick + frame_interval).saturating_duration_since(now);
-            std::thread::sleep(rem.min(Duration::from_millis(8)));
-            continue;
+        let has_native = shared.native_capture.lock().expect("cap lock").is_some();
+
+        // For synthetic TestPattern, pace generation at target_fps.
+        // For real H.264/HEVC capture (already frame-paced by ffmpeg/gst), drain strictly ONE frame
+        // at a time in FIFO order without discarding intermediate P-frames (which causes H.264 mosaic!).
+        if !has_native {
+            let frame_interval =
+                Duration::from_secs_f64(1.0 / (cfg.target_fps.clamp(15, 120) as f64));
+            let now = Instant::now();
+            if now < last_tick + frame_interval {
+                let rem = (last_tick + frame_interval).saturating_duration_since(now);
+                std::thread::sleep(rem.min(Duration::from_millis(8)));
+                continue;
+            }
+            last_tick = Instant::now();
         }
-        last_tick = Instant::now();
 
         let force_idr = shared.force_keyframe.swap(false, Ordering::AcqRel);
         let pts_us = start_epoch.elapsed().as_micros() as u64;
 
-        // Pull from active Wayland/DXGI capture handle if present, else synthesize high-bitrate test frame.
         let mut capture_disconnected = false;
         let maybe_native_au: Option<EncodedAccessUnit> = {
             let guard = shared.native_capture.lock().expect("cap lock");
-            guard.as_ref().and_then(|h| {
-                let mut latest = None;
-                loop {
-                    match h.rx.try_recv() {
-                        Ok(au) => latest = Some(au),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            capture_disconnected = true;
-                            break;
-                        }
-                    }
+            guard.as_ref().and_then(|h| match h.rx.try_recv() {
+                Ok(au) => Some(au),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    capture_disconnected = true;
+                    None
                 }
-                latest
             })
         };
 
@@ -671,15 +683,15 @@ fn video_tx_thread(shared: Arc<EngineShared>) {
         }
 
         let au = match maybe_native_au {
-            Some(mut native) => {
-                if force_idr {
-                    native.is_keyframe = true;
-                }
+            Some(native) => {
+                // NEVER forge `is_keyframe = true` on a non-IDR H.264/HEVC P-frame —
+                // only genuine IDR frames (SPS+PPS+IDR from AnnexBFrameSplitter) carry the keyframe flag.
                 native
             }
             None => {
                 if shared.native_capture.lock().expect("cap lock").is_some() {
-                    // Wait for real portal frame rather than mixing synthetic frames into an H.264 stream
+                    // Wait briefly for next real encoded frame without busy-spinning or mixing synthetic frames.
+                    std::thread::sleep(Duration::from_millis(2));
                     continue;
                 }
                 synthetic.next_frame(
@@ -858,10 +870,16 @@ async fn inbound_video_rx_loop(
     let mut reassembler = FrameReassembler::default();
     let mut maint_tick = tokio::time::interval(Duration::from_millis(10));
     let mut last_tel_emit = Instant::now();
+    let mut last_reset_epoch = shared.reset_rx_epoch.load(Ordering::Acquire);
+    let mut last_sender_src: Option<SocketAddr> = None;
+    let mut last_frame_completed_at = Instant::now();
+    let mut last_keepalive_pli_at = Instant::now();
 
     // Offload video decoding & shared-memory frame writes to a dedicated OS thread so the
     // Tokio async network reactor NEVER stalls behind frame decoding (protecting P0 voice RX!).
-    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<crate::reassembly::AssembledVideoFrame>(2);
+    // Deep FIFO (24 encoded AUs) prevents dropping H.264 P-frames during heavy motion decode bursts.
+    let (dec_tx, dec_rx) =
+        std::sync::mpsc::sync_channel::<crate::reassembly::AssembledVideoFrame>(24);
     let dec_shared = shared.clone();
     let _ = std::thread::Builder::new()
         .name("wl-video-dec".into())
@@ -870,6 +888,14 @@ async fn inbound_video_rx_loop(
     loop {
         if shared.shutdown.load(Ordering::Relaxed) {
             break;
+        }
+
+        let cur_epoch = shared.reset_rx_epoch.load(Ordering::Acquire);
+        if cur_epoch != last_reset_epoch {
+            last_reset_epoch = cur_epoch;
+            reassembler.reset();
+            last_sender_src = None;
+            last_frame_completed_at = Instant::now();
         }
 
         let events = tokio::select! {
@@ -882,6 +908,15 @@ async fn inbound_video_rx_loop(
                 let Ok((sh, shard_data)) = decode_video_shard_payload(&pkt.payload) else {
                     continue;
                 };
+                // Reset reassembler cleanly whenever the video source changes or a sharer restarts
+                // from frame_id=1 so old high frame_ids never drop the new stream!
+                if last_sender_src.is_some_and(|prev| prev != pkt.src)
+                    || (reassembler.last_completed_frame_id() > 120
+                        && sh.frame_id.saturating_add(120) < reassembler.last_completed_frame_id())
+                {
+                    reassembler.reset();
+                }
+                last_sender_src = Some(pkt.src);
                 // Remember active sharer address for P1 NACK/PLI feedback even before QUIC answer settles.
                 {
                     let mut guard = shared.sharer_peer.lock().expect("sharer lock");
@@ -897,6 +932,15 @@ async fn inbound_video_rx_loop(
                     continue;
                 }
                 let src = shared.sharer_peer.lock().expect("sharer lock").map(|(_, a)| a);
+                // Periodic PLI keepalive while watching with no frames arriving (punches UDP NAT/firewall
+                // conntrack on Windows/Arch and prompts an immediate IDR keyframe).
+                if let Some(dest) = src
+                    && last_frame_completed_at.elapsed() >= Duration::from_secs(1)
+                    && last_keepalive_pli_at.elapsed() >= Duration::from_secs(1)
+                {
+                    last_keepalive_pli_at = Instant::now();
+                    send_pli_packet(&shared, dest, reassembler.last_completed_frame_id(), 4);
+                }
                 (src, reassembler.poll_maintenance(Instant::now()))
             }
         };
@@ -912,6 +956,7 @@ async fn inbound_video_rx_loop(
         }
 
         for frame in ev.completed_frames {
+            last_frame_completed_at = Instant::now();
             let zc_dec = shared.caps.read().expect("caps rwlock").zero_copy_decode_capable;
             {
                 let mut t = shared.telemetry.write().expect("telemetry rwlock");

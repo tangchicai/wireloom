@@ -157,7 +157,7 @@ pub struct FrameReassembler {
 impl Default for FrameReassembler {
     fn default() -> Self {
         Self::new(
-            Duration::from_millis(85),
+            Duration::from_millis(140),
             Duration::from_millis(8),
             Duration::from_millis(180),
         )
@@ -200,6 +200,10 @@ impl FrameReassembler {
         self.last_completed_frame_id = 0;
         self.awaiting_keyframe = false;
         self.last_pli_at = None;
+    }
+
+    pub fn last_completed_frame_id(&self) -> u32 {
+        self.last_completed_frame_id
     }
 
     pub fn on_shard(
@@ -296,18 +300,39 @@ impl FrameReassembler {
             self.has_completed_any = true;
             self.last_completed_frame_id = header.frame_id;
 
-            events.completed_frames.push(AssembledVideoFrame {
-                frame_id: header.frame_id,
-                codec: frame_state.header.codec,
-                width: frame_state.header.width,
-                height: frame_state.header.height,
-                is_keyframe: frame_state.header.is_keyframe(),
-                zero_copy_src: frame_state.header.is_zero_copy(),
-                fps_x10: frame_state.header.fps_x10,
-                pts_us: frame_state.pts_us,
-                used_fec_recovery: used_fec,
-                bytes,
-            });
+            // For inter-frame codecs (H.264/HEVC/AV1), after a dropped frame do NOT feed broken
+            // delta P-frames into the decoder (which smears mosaic across moving areas). Hold the
+            // last clean frame briefly until the next real IDR keyframe clears `awaiting_keyframe`.
+            let suppress_corrupt_delta = self.awaiting_keyframe
+                && frame_state.header.codec != VideoCodec::WireLoomTest
+                && !frame_state.header.is_keyframe();
+
+            if !suppress_corrupt_delta {
+                events.completed_frames.push(AssembledVideoFrame {
+                    frame_id: header.frame_id,
+                    codec: frame_state.header.codec,
+                    width: frame_state.header.width,
+                    height: frame_state.header.height,
+                    is_keyframe: frame_state.header.is_keyframe(),
+                    zero_copy_src: frame_state.header.is_zero_copy(),
+                    fps_x10: frame_state.header.fps_x10,
+                    pts_us: frame_state.pts_us,
+                    used_fec_recovery: used_fec,
+                    bytes,
+                });
+            } else {
+                let pli_ready = self
+                    .last_pli_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= self.pli_cooldown);
+                if pli_ready {
+                    self.last_pli_at = Some(now);
+                    self.plis_sent += 1;
+                    events.plis.push(PliPayload {
+                        last_good_frame_id: self.last_completed_frame_id,
+                        reason: 1,
+                    });
+                }
+            }
         }
 
         // Keep in-flight window bounded (max 8 concurrent frames) so memory stays minimal.

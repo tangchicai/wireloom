@@ -43,6 +43,7 @@ pub struct VideoCapabilities {
     pub has_gst_launch: bool,
     pub has_pipewiresrc: bool,
     pub has_gst_videoconvert: bool,
+    pub has_gst_videorate: bool,
     pub gst_hw_encoder: Option<String>,
     pub gst_sw_encoder: Option<String>,
     pub has_ffmpeg: bool,
@@ -67,6 +68,7 @@ pub fn probe_video_capabilities() -> VideoCapabilities {
             caps.has_pipewiresrc = gst_element_exists("pipewiresrc");
             caps.has_gst_videoconvert =
                 gst_element_exists("videoconvert") && gst_element_exists("videoscale");
+            caps.has_gst_videorate = gst_element_exists("videorate");
             let has_render_node = std::path::Path::new("/dev/dri/renderD128").exists();
             let va_driver_ok = has_render_node && probe_vaapi_usable();
             if va_driver_ok {
@@ -577,9 +579,12 @@ pub async fn try_start_wayland_portal_capture(
         return Err("gst-launch-1.0 with pipewiresrc is not installed".into());
     }
 
+    // Prefer hardware GStreamer encoder -> GStreamer x264enc -> PipeWire->FFmpeg libx264 bridge -> openh264enc.
+    // Specifically avoid choosing openh264enc when ffmpeg libx264 is available (openh264 fails on 4K/high bitrate).
+    let use_gst_x264 = caps.gst_sw_encoder.as_deref() == Some("x264enc");
     let use_ffmpeg_bridge =
-        caps.gst_hw_encoder.is_none() && caps.gst_sw_encoder.is_none();
-    if use_ffmpeg_bridge && !(caps.has_gst_videoconvert && caps.has_ffmpeg) {
+        caps.gst_hw_encoder.is_none() && !use_gst_x264 && caps.has_gst_videoconvert && caps.has_ffmpeg;
+    if caps.gst_hw_encoder.is_none() && !use_ffmpeg_bridge && caps.gst_sw_encoder.is_none() {
         return Err(
             "no GStreamer H.264/HEVC encoder element (and no videoconvert+ffmpeg bridge) found"
                 .into(),
@@ -595,6 +600,10 @@ pub async fn try_start_wayland_portal_capture(
             VideoCodec::H264
         };
         (hw.clone(), c, true)
+    } else if use_gst_x264 {
+        ("x264enc".to_string(), VideoCodec::H264, false)
+    } else if use_ffmpeg_bridge {
+        ("ffmpeg-libx264".to_string(), VideoCodec::H264, false)
     } else if let Some(sw) = &caps.gst_sw_encoder {
         (sw.clone(), VideoCodec::H264, false)
     } else {
@@ -674,11 +683,21 @@ pub async fn try_start_wayland_portal_capture(
             "!".into(),
             "videoscale".into(),
             "!".into(),
-            format!("video/x-raw,format=NV12,width={enc_w},height={enc_h}"),
-            "!".into(),
-            "fdsink".into(),
-            "fd=1".into(),
         ]);
+        if caps.has_gst_videorate {
+            args.extend([
+                "videorate".into(),
+                "!".into(),
+                format!("video/x-raw,format=NV12,width={enc_w},height={enc_h},framerate={fps}/1"),
+                "!".into(),
+            ]);
+        } else {
+            args.extend([
+                format!("video/x-raw,format=NV12,width={enc_w},height={enc_h}"),
+                "!".into(),
+            ]);
+        }
+        args.extend(["fdsink".into(), "fd=1".into()]);
     } else if zero_copy && encoder_name.starts_with("va") {
         // Avoid forcing strict `video/x-raw(memory:DMABuf)` capsfilter so both DMABuf and MemFd
         // PipeWire buffers negotiate smoothly without `not-negotiated` pipeline exits.
@@ -692,11 +711,18 @@ pub async fn try_start_wayland_portal_capture(
             "!".into(),
         ]);
     } else if encoder_name == "x264enc" {
+        args.extend(["videoconvert".into(), "!".into()]);
+        if caps.has_gst_videorate {
+            args.extend([
+                "videorate".into(),
+                "!".into(),
+                format!("video/x-raw,format=NV12,framerate={fps}/1"),
+                "!".into(),
+            ]);
+        } else {
+            args.extend(["video/x-raw,format=NV12".into(), "!".into()]);
+        }
         args.extend([
-            "videoconvert".into(),
-            "!".into(),
-            format!("video/x-raw,format=NV12,framerate={fps}/1"),
-            "!".into(),
             "x264enc".into(),
             "tune=zerolatency".into(),
             "speed-preset=ultrafast".into(),
@@ -706,11 +732,18 @@ pub async fn try_start_wayland_portal_capture(
             "!".into(),
         ]);
     } else if encoder_name == "openh264enc" {
+        args.extend(["videoconvert".into(), "!".into()]);
+        if caps.has_gst_videorate {
+            args.extend([
+                "videorate".into(),
+                "!".into(),
+                format!("video/x-raw,format=I420,framerate={fps}/1"),
+                "!".into(),
+            ]);
+        } else {
+            args.extend(["video/x-raw,format=I420".into(), "!".into()]);
+        }
         args.extend([
-            "videoconvert".into(),
-            "!".into(),
-            format!("video/x-raw,format=I420,framerate={fps}/1"),
-            "!".into(),
             "openh264enc".into(),
             format!("bitrate={}", bitrate_kbps * 1000),
             "complexity=low".into(),
@@ -781,7 +814,9 @@ pub async fn try_start_wayland_portal_capture(
         .ok_or_else(|| "gst-launch-1.0 stdout unavailable".to_string())?;
 
     let (mut stdout, primary_child, aux_child_opt) = if use_ffmpeg_bridge {
-        let mbps_str = format!("{}M", target_bitrate_mbps.clamp(2, 100));
+        let mbps_clamped = target_bitrate_mbps.clamp(2, 100);
+        let mbps_str = format!("{mbps_clamped}M");
+        let bufsize_str = format!("{}M", (mbps_clamped / 2).max(2));
         let mut ff_cmd = Command::new("ffmpeg");
         ff_cmd
             .args([
@@ -815,7 +850,7 @@ pub async fn try_start_wayland_portal_capture(
                 "-maxrate",
                 &mbps_str,
                 "-bufsize",
-                &mbps_str,
+                &bufsize_str,
                 "-f",
                 "h264",
                 "pipe:1",
@@ -842,7 +877,7 @@ pub async fn try_start_wayland_portal_capture(
     };
 
     // Keep portal session + pw_fd alive on the reader thread for the duration of capture.
-    let (tx, rx) = mpsc::sync_channel::<EncodedAccessUnit>(8);
+    let (tx, rx) = mpsc::sync_channel::<EncodedAccessUnit>(32);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
     let child_arc = Arc::new(std::sync::Mutex::new(Some(primary_child)));
@@ -924,7 +959,9 @@ pub async fn try_start_wayland_portal_capture(
     if !caps.has_ffmpeg {
         return Err("ffmpeg not found in PATH for Windows Desktop capture".into());
     }
-    let bitrate = format!("{}M", target_bitrate_mbps.clamp(2, 100));
+    let mbps_clamped = target_bitrate_mbps.clamp(2, 100);
+    let bitrate = format!("{mbps_clamped}M");
+    let bufsize = format!("{}M", (mbps_clamped / 2).max(2));
     let fps = target_fps.clamp(15, 120);
     let gop = fps.to_string();
     let out_w: u16 = 1920;
@@ -969,6 +1006,10 @@ pub async fn try_start_wayland_portal_capture(
             encoder.to_string(),
             "-b:v".into(),
             bitrate.clone(),
+            "-maxrate".into(),
+            bitrate.clone(),
+            "-bufsize".into(),
+            bufsize.clone(),
             "-g".into(),
             gop.clone(),
             "-bf".into(),
@@ -984,7 +1025,14 @@ pub async fn try_start_wayland_portal_capture(
                 format!("repeat-headers=1:keyint={fps}:min-keyint={fps}"),
             ]);
         } else if encoder.contains("nvenc") {
-            args.extend(["-preset".into(), "p1".into(), "-tune".into(), "ull".into()]);
+            args.extend([
+                "-preset".into(),
+                "p1".into(),
+                "-tune".into(),
+                "ull".into(),
+                "-rc".into(),
+                "cbr".into(),
+            ]);
         }
         if probe_one {
             args.extend(["-frames:v".into(), "1".into(), "-f".into(), "null".into(), "-".into()]);
@@ -1079,7 +1127,7 @@ pub async fn try_start_wayland_portal_capture(
         .take()
         .ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
 
-    let (tx, rx) = mpsc::sync_channel::<EncodedAccessUnit>(8);
+    let (tx, rx) = mpsc::sync_channel::<EncodedAccessUnit>(32);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
     let child_arc = Arc::new(std::sync::Mutex::new(Some(child)));
