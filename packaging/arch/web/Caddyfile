@@ -17,15 +17,15 @@ http://10.240.0.2:8088 {
 	bind 10.240.0.2
 	root * /srv/wireloom-repo
 
-	# Always serve fresh repository databases, bootstrap artifacts, checksums, and snippets
+	# Always serve fresh repository databases, bootstrap artifacts, manifests, installers, checksums, and snippets
 	@mutable {
-		path *.db *.db.* *.files *.files.* *.snippet *.sha256 /bootstrap/*
+		path *.db *.db.* *.files *.files.* *.snippet *.sha256 *.json *.ps1 *.sh /bootstrap/*
 	}
 	header @mutable Cache-Control "no-cache, must-revalidate"
 
-	# Immutable versioned packages & detached signatures inside tier repos
+	# Immutable versioned packages, detached signatures, and release archives
 	@packages {
-		path *.pkg.tar.zst *.pkg.tar.zst.sig
+		path *.pkg.tar.zst *.pkg.tar.zst.sig /releases/*/*.zip /releases/*/*.tar.gz
 		not path /bootstrap/*
 	}
 	header @packages Cache-Control "public, max-age=31536000, immutable"

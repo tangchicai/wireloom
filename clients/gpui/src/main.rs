@@ -13,8 +13,8 @@ use gpui::{
 };
 use gpui_platform::application;
 use ime_input::{
-    Backspace, Copy, Cut, Delete, End, Home, ImeInput, ImeInputEvent, Left, Newline, Paste, Right,
-    SelectAll, SelectLeft, SelectRight, Submit,
+    Backspace, Copy, Cut, Delete, Down, End, Home, ImeInput, ImeInputEvent, Left, Newline, Paste,
+    Redo, Right, SelectAll, SelectLeft, SelectRight, Submit, Undo, Up,
 };
 use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
@@ -941,17 +941,106 @@ fn btn(label: impl Into<SharedString>, id: impl Into<gpui::ElementId>) -> gpui::
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(4.0))
-        .bg(rgb(0x1f2937))
+        .px(px(9.0))
+        .py(px(4.5))
+        .rounded(px(6.0))
+        .bg(rgb(0x1a2333))
         .border_1()
-        .border_color(rgb(0x374151))
+        .border_color(rgb(0x2a384f))
         .text_size(px(12.0))
-        .text_color(rgb(0xf1f5f9))
+        .text_color(rgb(0xe2e8f0))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x334155)))
+        .hover(|s| s.bg(rgb(0x25334a)).border_color(rgb(0x3b4f6e)))
         .child(label.into())
+}
+
+fn btn_ghost(
+    label: impl Into<SharedString>,
+    id: impl Into<gpui::ElementId>,
+    danger: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .text_size(px(10.5))
+        .text_color(rgb(0x8b9bb4))
+        .cursor_pointer()
+        .hover(move |s| {
+            if danger {
+                s.bg(rgb(0x3b1520)).text_color(rgb(0xfca5a5))
+            } else {
+                s.bg(rgb(0x1f2d42)).text_color(rgb(0xf1f5f9))
+            }
+        })
+        .child(label.into())
+}
+
+fn btn_tab(
+    label: impl Into<SharedString>,
+    id: impl Into<gpui::ElementId>,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .flex()
+        .justify_center()
+        .items_center()
+        .whitespace_nowrap()
+        .px(px(6.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .bg(if active { rgb(0x162d4d) } else { rgb(0x111827) })
+        .border_1()
+        .border_color(if active { rgb(0x38bdf8) } else { rgb(0x1f2b3e) })
+        .text_size(px(11.5))
+        .text_color(if active { rgb(0xe0f2fe) } else { rgb(0x94a3b8) })
+        .cursor_pointer()
+        .hover(move |s| {
+            if active {
+                s.bg(rgb(0x1b375e))
+            } else {
+                s.bg(rgb(0x1a2436)).text_color(rgb(0xe2e8f0))
+            }
+        })
+        .child(label.into())
+}
+
+fn btn_stateful(
+    label: impl Into<SharedString>,
+    id: impl Into<gpui::ElementId>,
+    bg_hex: u32,
+    border_hex: u32,
+    text_hex: u32,
+    hover_hex: u32,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(7.0))
+        .bg(rgb(bg_hex))
+        .border_1()
+        .border_color(rgb(border_hex))
+        .text_size(px(12.0))
+        .text_color(rgb(text_hex))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover_hex)))
+        .child(label.into())
+}
+
+fn sender_initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string())
 }
 
 fn csd_btn(label: &'static str, id: &'static str, is_close: bool) -> gpui::Stateful<gpui::Div> {
@@ -1674,11 +1763,13 @@ impl Render for WireLoomGpuiView {
                 };
                 let eid_ts = m.event_id.clone();
 
+                let initial = sender_initial(&m.sender);
                 let mut hdr = div()
                     .flex()
                     .flex_row()
                     .justify_between()
                     .items_center()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
@@ -1687,8 +1778,21 @@ impl Render for WireLoomGpuiView {
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(11.0))
+                                    .bg(if m.is_self { rgb(0x0369a1) } else { rgb(0x243247) })
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xf0f9ff))
+                                    .child(initial),
+                            )
+                            .child(
+                                div()
                                     .text_size(px(12.5))
-                                    .text_color(rgb(0x60a5fa))
+                                    .text_color(if m.is_self { rgb(0x7dd3fc) } else { rgb(0x60a5fa) })
                                     .child(m.sender.clone()),
                             )
                             .child(
@@ -1708,13 +1812,13 @@ impl Render for WireLoomGpuiView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(rgb(0xfbbf24))
                                     .child(tag_str),
                             ),
                     );
                 if !m.is_deleted {
-                    let mut right_btns = div().flex().flex_row().gap(px(4.0));
+                    let mut right_btns = div().flex().flex_row().items_center().gap(px(2.0));
                     let r_eid = m.event_id.clone();
                     let r_sender = m.sender.clone();
                     let r_prev: String = if !m.body.trim().is_empty() {
@@ -1725,11 +1829,14 @@ impl Render for WireLoomGpuiView {
                         String::new()
                     };
                     right_btns = right_btns.child(
-                        btn(s.reply, ("msg-rp", idx)).on_click(cx.listener(move |v, _, _, cx| {
-                            v.editing_target = None;
-                            v.reply_target = Some((r_eid.clone(), r_sender.clone(), r_prev.clone()));
-                            cx.notify();
-                        })),
+                        btn_ghost(s.reply, ("msg-rp", idx), false).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                v.editing_target = None;
+                                v.reply_target =
+                                    Some((r_eid.clone(), r_sender.clone(), r_prev.clone()));
+                                cx.notify();
+                            },
+                        )),
                     );
                     if m.is_self {
                         let eid = m.event_id.clone();
@@ -1738,7 +1845,7 @@ impl Render for WireLoomGpuiView {
                         let del_id = m.event_id.clone();
                         let tx_del = self.cmd_tx.clone();
                         right_btns = right_btns
-                            .child(btn(s.edit, ("msg-ed", idx)).on_click(cx.listener(
+                            .child(btn_ghost(s.edit, ("msg-ed", idx), false).on_click(cx.listener(
                                 move |v, _, win, cx| {
                                     v.reply_target = None;
                                     v.editing_target = Some((eid.clone(), short.clone()));
@@ -1748,16 +1855,18 @@ impl Render for WireLoomGpuiView {
                                     cx.notify();
                                 },
                             )))
-                            .child(btn(s.delete, ("msg-dl", idx)).on_click(move |_, _, _| {
-                                let _ = tx_del.send(DaemonCmd::DeleteMessage {
-                                    event_id: del_id.clone(),
-                                });
-                            }));
+                            .child(btn_ghost(s.delete, ("msg-dl", idx), true).on_click(
+                                move |_, _, _| {
+                                    let _ = tx_del.send(DaemonCmd::DeleteMessage {
+                                        event_id: del_id.clone(),
+                                    });
+                                },
+                            ));
                     }
                     hdr = hdr.child(right_btns);
                 }
 
-                let mut body_col = div().flex().flex_col().gap(px(4.0));
+                let mut body_col = div().flex().flex_col().w_full().min_w_0().gap(px(5.0)).pl(px(30.0));
                 if !m.is_deleted && !m.reply_to_preview.is_empty() {
                     body_col = body_col.child(
                         div()
@@ -1897,30 +2006,36 @@ impl Render for WireLoomGpuiView {
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .w_full()
+                                            .min_w_0()
                                             .gap(px(8.0))
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgb(0x162032))
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(0x162236))
                                             .border_l_2()
                                             .border_color(rgb(0x38bdf8))
-                                            .child(entity.clone()),
+                                            .child(div().flex_1().min_w_0().child(entity.clone())),
                                     );
                                 } else if let Some(b) = bullet {
                                     body_col = body_col.child(
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .w_full()
+                                            .min_w_0()
                                             .gap(px(6.0))
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_color(rgb(0x60a5fa))
                                                     .child(b.clone()),
                                             )
-                                            .child(entity.clone()),
+                                            .child(div().flex_1().min_w_0().child(entity.clone())),
                                     );
                                 } else {
-                                    body_col = body_col.child(entity.clone());
+                                    body_col =
+                                        body_col.child(div().w_full().min_w_0().child(entity.clone()));
                                 }
                             }
                         }
@@ -1956,7 +2071,15 @@ impl Render for WireLoomGpuiView {
                     .id(("msg-row", idx))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(4.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(10.0))
+                    .bg(if m.is_self { rgb(0x0f213a) } else { rgb(0x121a29) })
+                    .border_1()
+                    .border_color(if m.is_self { rgb(0x1e3d66) } else { rgb(0x1e2b3f) })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |v, _, _, cx| {
@@ -2228,11 +2351,31 @@ impl Render for WireLoomGpuiView {
                         ContextMenuTarget::Upload => self.upload_path_input.clone(),
                         _ => unreachable!(),
                     };
+                    let i_undo = inp_ent.clone();
+                    let i_redo = inp_ent.clone();
                     let i_cut = inp_ent.clone();
                     let i_cp = inp_ent.clone();
                     let i_ps = inp_ent.clone();
                     let i_sa = inp_ent.clone();
                     actions_row = actions_row
+                        .child(btn(s.menu_undo, "ctx-undo").on_click(cx.listener(
+                            move |v, _, win, cx| {
+                                i_undo.update(cx, |i, cx| {
+                                    i.undo_edit(win, cx);
+                                });
+                                v.context_menu = None;
+                                cx.notify();
+                            },
+                        )))
+                        .child(btn(s.menu_redo, "ctx-redo").on_click(cx.listener(
+                            move |v, _, win, cx| {
+                                i_redo.update(cx, |i, cx| {
+                                    i.redo_edit(win, cx);
+                                });
+                                v.context_menu = None;
+                                cx.notify();
+                            },
+                        )))
                         .child(btn(s.menu_cut, "ctx-cut").on_click(cx.listener(
                             move |v, _, win, cx| {
                                 i_cut.update(cx, |i, cx| {
@@ -2370,22 +2513,27 @@ impl Render for WireLoomGpuiView {
                 .flex()
                 .flex_row()
                 .items_end()
-                .gap(px(6.0))
+                .gap(px(8.0))
+                .p(px(6.0))
+                .rounded(px(10.0))
+                .bg(rgb(0x0d1320))
+                .border_1()
+                .border_color(rgb(0x23324a))
                 .child(
                     div()
                         .id("btn-pick-img")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(0x162235))
+                        .px(px(11.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0x162438))
                         .border_1()
-                        .border_color(rgb(0x334155))
+                        .border_color(rgb(0x2a3f5c))
                         .text_size(px(12.0))
                         .text_color(rgb(0x38bdf8))
                         .cursor_pointer()
-                        .hover(|st| st.bg(rgb(0x1e3a5f)))
+                        .hover(|st| st.bg(rgb(0x1e3a5f)).border_color(rgb(0x38bdf8)))
                         .on_click(cx.listener(|_v, _, _, cx| {
                             cx.spawn(async move |this, cx| {
                                 let picked = cx
@@ -2409,13 +2557,13 @@ impl Render for WireLoomGpuiView {
                         .id("btn-send-chat")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
                         .bg(rgb(0x2563eb))
                         .border_1()
                         .border_color(rgb(0x3b82f6))
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .text_color(rgb(0xffffff))
                         .cursor_pointer()
                         .hover(|st| st.bg(rgb(0x1d4ed8)))
@@ -2445,17 +2593,9 @@ impl Render for WireLoomGpuiView {
                                 cx.notify();
                             }
                         }))
-                        .child(s.send),
+                        .child(if self.editing_target.is_some() { s.save } else { s.send }),
                 ),
         );
-
-        let tab_label = |active: bool, txt: &str| -> String {
-            if active {
-                format!("[{txt}]")
-            } else {
-                txt.to_string()
-            }
-        };
 
         let content = div()
             .flex()
@@ -2567,14 +2707,43 @@ impl Render for WireLoomGpuiView {
                                     .overflow_y_scroll()
                                     .gap(px(4.0))
                                     .children(self.channels.iter().enumerate().map(|(idx, c)| {
-                                        let label = if c.id == self.active_channel {
-                                            format!("▸ #{}", c.name)
-                                        } else {
-                                            format!("  #{}", c.name)
-                                        };
+                                        let is_active = c.id == self.active_channel;
                                         let cid = c.id.clone();
-                                        btn(label, ("ch-btn", idx)).on_click(cx.listener(
-                                            move |v, _, _, cx| {
+                                        div()
+                                            .id(("ch-btn", idx))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .w_full()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(7.0))
+                                            .bg(if is_active {
+                                                rgb(0x142845)
+                                            } else {
+                                                rgb(0x111827)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_active {
+                                                rgb(0x38bdf8)
+                                            } else {
+                                                rgb(0x1c2638)
+                                            })
+                                            .text_size(px(12.5))
+                                            .text_color(if is_active {
+                                                rgb(0xe0f2fe)
+                                            } else {
+                                                rgb(0xb8c5d6)
+                                            })
+                                            .cursor_pointer()
+                                            .hover(move |st| {
+                                                if is_active {
+                                                    st.bg(rgb(0x193257))
+                                                } else {
+                                                    st.bg(rgb(0x1a2436)).text_color(rgb(0xf1f5f9))
+                                                }
+                                            })
+                                            .on_click(cx.listener(move |v, _, _, cx| {
                                                 if cid != v.active_channel {
                                                     v.save_scroll_state();
                                                     v.active_channel = cid.clone();
@@ -2594,8 +2763,8 @@ impl Render for WireLoomGpuiView {
                                                     });
                                                     cx.notify();
                                                 }
-                                            },
-                                        ))
+                                            }))
+                                            .child(format!("# {}", c.name))
                                     })),
                             )
                             .child(self.new_channel_input.clone())
@@ -2632,7 +2801,17 @@ impl Render for WireLoomGpuiView {
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(1.0))
+                                            .gap(px(2.0))
+                                            .px(px(8.0))
+                                            .py(px(6.0))
+                                            .rounded(px(7.0))
+                                            .bg(rgb(0x111a29))
+                                            .border_1()
+                                            .border_color(if p.online {
+                                                rgb(0x1f3649)
+                                            } else {
+                                                rgb(0x1c2536)
+                                            })
                                             .child(
                                                 div()
                                                     .flex()
@@ -2644,6 +2823,7 @@ impl Render for WireLoomGpuiView {
                                                         div()
                                                             .flex()
                                                             .flex_row()
+                                                            .items_center()
                                                             .gap(px(6.0))
                                                             .min_w_0()
                                                             .overflow_hidden()
@@ -2652,7 +2832,7 @@ impl Render for WireLoomGpuiView {
                                                                     .text_color(if p.online {
                                                                         rgb(0x22c55e)
                                                                     } else {
-                                                                        rgb(0x94a3b8)
+                                                                        rgb(0x64748b)
                                                                     })
                                                                     .child(if p.online {
                                                                         "●"
@@ -2660,10 +2840,14 @@ impl Render for WireLoomGpuiView {
                                                                         "○"
                                                                     }),
                                                             )
-                                                            .child(div().text_size(px(13.0)).child(display))
+                                                            .child(div().text_size(px(12.5)).child(display))
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(11.0))
+                                                                    .px(px(4.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(rgb(0x17253b))
+                                                                    .text_size(px(10.0))
                                                                     .text_color(rgb(0x93c5fd))
                                                                     .whitespace_nowrap()
                                                                     .child(role),
@@ -2671,7 +2855,7 @@ impl Render for WireLoomGpuiView {
                                                     )
                                                     .when(!p.is_self, |row_el| {
                                                         row_el.child(
-                                                            btn("✕", ("btn-rm-peer", pidx))
+                                                            btn_ghost("✕", ("btn-rm-peer", pidx), true)
                                                                 .on_click(move |_, _, _| {
                                                                     let _ = tx_rm.send(
                                                                         DaemonCmd::RemovePeer {
@@ -2889,9 +3073,10 @@ impl Render for WireLoomGpuiView {
                                     .flex_row()
                                     .gap(px(4.0))
                                     .child(
-                                        btn(
-                                            tab_label(self.right_tab == RightTab::Files, s.tab_files),
+                                        btn_tab(
+                                            s.tab_files,
                                             "tab-files",
+                                            self.right_tab == RightTab::Files,
                                         )
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.right_tab = RightTab::Files;
@@ -2899,9 +3084,10 @@ impl Render for WireLoomGpuiView {
                                         })),
                                     )
                                     .child(
-                                        btn(
-                                            tab_label(self.right_tab == RightTab::Media, s.tab_media),
+                                        btn_tab(
+                                            s.tab_media,
                                             "tab-media",
+                                            self.right_tab == RightTab::Media,
                                         )
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.right_tab = RightTab::Media;
@@ -2909,12 +3095,10 @@ impl Render for WireLoomGpuiView {
                                         })),
                                     )
                                     .child(
-                                        btn(
-                                            tab_label(
-                                                self.right_tab == RightTab::Network,
-                                                s.tab_network,
-                                            ),
+                                        btn_tab(
+                                            s.tab_network,
                                             "tab-net",
+                                            self.right_tab == RightTab::Network,
                                         )
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.right_tab = RightTab::Network;
@@ -2931,12 +3115,10 @@ impl Render for WireLoomGpuiView {
                                         })),
                                     )
                                     .child(
-                                        btn(
-                                            tab_label(
-                                                self.right_tab == RightTab::Settings,
-                                                s.tab_settings,
-                                            ),
+                                        btn_tab(
+                                            s.tab_settings,
                                             "tab-settings",
+                                            self.right_tab == RightTab::Settings,
                                         )
                                         .on_click(cx.listener(|v, _, _, cx| {
                                             v.right_tab = RightTab::Settings;
@@ -2966,13 +3148,17 @@ impl Render for WireLoomGpuiView {
                             .flex_row()
                             .gap(px(8.0))
                             .child(
-                                btn(
+                                btn_stateful(
                                     if self.voice_active {
                                         format!("● {}", s.leave_voice)
                                     } else {
                                         s.join_voice.to_string()
                                     },
                                     "btn-vj",
+                                    if self.voice_active { 0x0d2b1d } else { 0x1a2333 },
+                                    if self.voice_active { 0x22c55e } else { 0x2a384f },
+                                    if self.voice_active { 0x86efac } else { 0xe2e8f0 },
+                                    if self.voice_active { 0x143d2a } else { 0x25334a },
                                 )
                                 .on_click(move |_, _, _| {
                                     let _ = cmd_vj.send(DaemonCmd::VoiceAction {
@@ -2982,13 +3168,17 @@ impl Render for WireLoomGpuiView {
                                 }),
                             )
                             .child(
-                                btn(
+                                btn_stateful(
                                     if self.voice_muted {
                                         format!("🔇 {}", s.unmute)
                                     } else {
                                         s.mute.to_string()
                                     },
                                     "btn-vm",
+                                    if self.voice_muted { 0x33220a } else { 0x1a2333 },
+                                    if self.voice_muted { 0xf59e0b } else { 0x2a384f },
+                                    if self.voice_muted { 0xfde68a } else { 0xe2e8f0 },
+                                    if self.voice_muted { 0x472f0e } else { 0x25334a },
                                 )
                                 .on_click(move |_, _, _| {
                                     let _ = cmd_vm.send(DaemonCmd::VoiceAction {
@@ -2998,13 +3188,17 @@ impl Render for WireLoomGpuiView {
                                 }),
                             )
                             .child(
-                                btn(
+                                btn_stateful(
                                     if self.screen_sharing {
                                         format!("■ {}", s.stop_share_short)
                                     } else {
                                         s.start_share_short.to_string()
                                     },
                                     "btn-ss",
+                                    if self.screen_sharing { 0x3b131d } else { 0x1a2333 },
+                                    if self.screen_sharing { 0xef4444 } else { 0x2a384f },
+                                    if self.screen_sharing { 0xfca5a5 } else { 0xe2e8f0 },
+                                    if self.screen_sharing { 0x521927 } else { 0x25334a },
                                 )
                                 .on_click(move |_, _, _| {
                                     let _ = cmd_ss.send(DaemonCmd::ScreenShareAction {
@@ -3157,12 +3351,19 @@ fn main() {
             KeyBinding::new("delete", Delete, Some("WlInput")),
             KeyBinding::new("left", Left, Some("WlInput")),
             KeyBinding::new("right", Right, Some("WlInput")),
+            KeyBinding::new("up", Up, Some("WlInput")),
+            KeyBinding::new("down", Down, Some("WlInput")),
             KeyBinding::new("shift-left", SelectLeft, Some("WlInput")),
             KeyBinding::new("shift-right", SelectRight, Some("WlInput")),
             KeyBinding::new("ctrl-a", SelectAll, Some("WlInput")),
             KeyBinding::new("ctrl-v", Paste, Some("WlInput")),
             KeyBinding::new("ctrl-c", Copy, Some("WlInput")),
             KeyBinding::new("ctrl-x", Cut, Some("WlInput")),
+            KeyBinding::new("ctrl-z", Undo, Some("WlInput")),
+            KeyBinding::new("ctrl-shift-z", Redo, Some("WlInput")),
+            KeyBinding::new("ctrl-y", Redo, Some("WlInput")),
+            KeyBinding::new("cmd-z", Undo, Some("WlInput")),
+            KeyBinding::new("cmd-shift-z", Redo, Some("WlInput")),
             KeyBinding::new("home", Home, Some("WlInput")),
             KeyBinding::new("end", End, Some("WlInput")),
             KeyBinding::new("shift-enter", Newline, Some("WlInput")),

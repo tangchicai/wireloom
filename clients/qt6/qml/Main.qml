@@ -9,7 +9,7 @@ ApplicationWindow {
     visible: true
     width: 1340
     height: 860
-    color: "#0b0f17"
+    color: "#090d16"
     title: "WireLoom — Qt 6 QML"
 
     property string editingEventId: ""
@@ -145,16 +145,39 @@ ApplicationWindow {
                         clip: true
                         spacing: 4
                         model: wireloom.channels
-                        delegate: Button {
+                        delegate: Rectangle {
                             width: ListView.view.width
-                            text: (modelData.id === wireloom.activeChannel ? "▸ #" : "  #") + modelData.name
-                            onClicked: {
-                                root.saveCurrentChannelScroll()
-                                root.lastSavedChannel = modelData.id
-                                root.editingEventId = ""
-                                root.unreadBelow = 0
-                                root.needsChannelScrollRestore = true
-                                wireloom.selectChannel(modelData.id)
+                            implicitHeight: 30
+                            radius: 7
+                            readonly property bool isActiveCh: modelData.id === wireloom.activeChannel
+                            color: isActiveCh ? "#142845" : (chMouse.containsMouse ? "#1a2436" : "#111827")
+                            border.color: isActiveCh ? "#38bdf8" : "#1c2638"
+                            border.width: 1
+                            Label {
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.left: parent.left
+                                anchors.leftMargin: 10
+                                anchors.right: parent.right
+                                anchors.rightMargin: 8
+                                text: "# " + modelData.name
+                                color: isActiveCh ? "#e0f2fe" : "#b8c5d6"
+                                font.bold: isActiveCh
+                                font.pixelSize: 12.5
+                                elide: Text.ElideRight
+                            }
+                            MouseArea {
+                                id: chMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    root.saveCurrentChannelScroll()
+                                    root.lastSavedChannel = modelData.id
+                                    root.editingEventId = ""
+                                    root.unreadBelow = 0
+                                    root.needsChannelScrollRestore = true
+                                    wireloom.selectChannel(modelData.id)
+                                }
                             }
                         }
                     }
@@ -196,28 +219,39 @@ ApplicationWindow {
                         clip: true
                         spacing: 6
                         model: wireloom.peers
-                        delegate: ColumnLayout {
+                        delegate: Rectangle {
                             width: ListView.view.width
-                            spacing: 1
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 6
-                                Label { text: modelData.online ? "●" : "○"; color: modelData.online ? "#22c55e" : "#94a3b8" }
-                                Label { text: modelData.name; color: "#f8fafc"; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
-                                Label { text: modelData.role; color: "#93c5fd"; font.pixelSize: 11 }
-                                Button {
-                                    visible: !modelData.isSelf
-                                    text: "✕"
-                                    font.pixelSize: 10
-                                    implicitWidth: 24
-                                    implicitHeight: 22
-                                    ToolTip.visible: hovered
-                                    ToolTip.text: wireloom.tr.removePeer
-                                    onClicked: wireloom.removePeer(modelData.nodeIdHex)
+                            implicitHeight: peerCol.implicitHeight + 12
+                            radius: 7
+                            color: "#111a29"
+                            border.color: modelData.online ? "#1f3649" : "#1c2536"
+                            border.width: 1
+                            ColumnLayout {
+                                id: peerCol
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                spacing: 2
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+                                    Label { text: modelData.online ? "●" : "○"; color: modelData.online ? "#22c55e" : "#64748b" }
+                                    Label { text: modelData.name; color: "#f8fafc"; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
+                                    Label { text: modelData.role; color: "#93c5fd"; font.pixelSize: 10.5 }
+                                    Button {
+                                        visible: !modelData.isSelf
+                                        flat: true
+                                        text: "✕"
+                                        font.pixelSize: 10
+                                        implicitWidth: 22
+                                        implicitHeight: 20
+                                        ToolTip.visible: hovered
+                                        ToolTip.text: wireloom.tr.removePeer
+                                        onClicked: wireloom.removePeer(modelData.nodeIdHex)
+                                    }
                                 }
+                                Label { text: modelData.metrics; color: "#94a3b8"; font.pixelSize: 11 }
+                                Label { text: modelData.endpoints; color: "#64748b"; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
                             }
-                            Label { text: modelData.metrics; color: "#94a3b8"; font.pixelSize: 11 }
-                            Label { text: modelData.endpoints; color: "#64748b"; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
                         }
                     }
 
@@ -431,15 +465,41 @@ ApplicationWindow {
                                 return wireloom.messages[idx].dateLabel || ""
                             }
 
-                            delegate: ColumnLayout {
-                                id: msgDelegate
+                            delegate: Rectangle {
+                                id: msgCard
                                 width: ListView.view.width - 12
-                                spacing: 3
+                                implicitHeight: msgDelegate.implicitHeight + 18
+                                radius: 10
+                                color: modelData.canMutate ? "#0f213a" : "#121a29"
+                                border.color: modelData.canMutate ? "#1e3d66" : "#1e2b3f"
+                                border.width: 1
+
+                                ColumnLayout {
+                                    id: msgDelegate
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    anchors.topMargin: 9
+                                    anchors.bottomMargin: 9
+                                    spacing: 4
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 8
-                                    Label { text: modelData.sender; color: "#60a5fa"; font.bold: true }
+                                    spacing: 7
+                                    Rectangle {
+                                        width: 22
+                                        height: 22
+                                        radius: 11
+                                        color: modelData.canMutate ? "#0369a1" : "#243247"
+                                        Label {
+                                            anchors.centerIn: parent
+                                            text: modelData.sender && modelData.sender.length > 0 ? modelData.sender.trim().charAt(0).toUpperCase() : "?"
+                                            color: "#f0f9ff"
+                                            font.pixelSize: 11
+                                            font.bold: true
+                                        }
+                                    }
+                                    Label { text: modelData.sender; color: modelData.canMutate ? "#7dd3fc" : "#60a5fa"; font.bold: true }
                                     Label {
                                         text: root.isTimestampExpanded(modelData.eventIdHex) ? modelData.fullTime : modelData.shortTime
                                         color: "#94a3b8"
@@ -454,8 +514,9 @@ ApplicationWindow {
                                     Item { Layout.fillWidth: true }
                                     Button {
                                         visible: !modelData.isDeleted
+                                        flat: true
                                         text: wireloom.tr.reply
-                                        font.pixelSize: 10
+                                        font.pixelSize: 10.5
                                         onClicked: {
                                             root.editingEventId = ""
                                             root.replyEventId = modelData.eventIdHex
@@ -465,14 +526,16 @@ ApplicationWindow {
                                     }
                                     Button {
                                         visible: modelData.firstCode && modelData.firstCode.length > 0
+                                        flat: true
                                         text: wireloom.tr.menuCopyCode
-                                        font.pixelSize: 10
+                                        font.pixelSize: 10.5
                                         onClicked: wireloom.copyToClipboard(modelData.firstCode, true)
                                     }
                                     Button {
                                         visible: modelData.canMutate
+                                        flat: true
                                         text: wireloom.tr.edit
-                                        font.pixelSize: 10
+                                        font.pixelSize: 10.5
                                         onClicked: {
                                             root.editingEventId = modelData.eventIdHex
                                             root.editingShortId = modelData.shortId
@@ -481,8 +544,9 @@ ApplicationWindow {
                                     }
                                     Button {
                                         visible: modelData.canMutate
+                                        flat: true
                                         text: wireloom.tr.delete
-                                        font.pixelSize: 10
+                                        font.pixelSize: 10.5
                                         onClicked: wireloom.deleteMessage(modelData.eventIdHex)
                                     }
                                 }
@@ -599,6 +663,7 @@ ApplicationWindow {
                                         }
                                     }
                                 }
+                                }
                             }
                         }
 
@@ -713,6 +778,9 @@ ApplicationWindow {
                                 }
                                 Menu {
                                     id: composerMenu
+                                    MenuItem { text: wireloom.tr.menuUndo; enabled: composer.canUndo; onTriggered: composer.undo() }
+                                    MenuItem { text: wireloom.tr.menuRedo; enabled: composer.canRedo; onTriggered: composer.redo() }
+                                    MenuSeparator {}
                                     MenuItem { text: wireloom.tr.menuCut; onTriggered: composer.cut() }
                                     MenuItem { text: wireloom.tr.menuCopy; onTriggered: composer.copy() }
                                     MenuItem {

@@ -83,7 +83,8 @@ public partial class MainWindow : Window
 
         string platform = OperatingSystem.IsLinux()
             ? (Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") is { Length: > 0 } ? "Linux Wayland" : "Linux")
-            : OperatingSystem.IsWindows() ? "Windows Win32" : "Desktop";
+            : OperatingSystem.IsWindows() ? "Windows Win32"
+            : OperatingSystem.IsMacOS() ? "macOS" : "Desktop";
         _boundVm.UpdateScalingDiagnostics(RenderScaling, Bounds.Width, Bounds.Height, platform);
     }
 
@@ -142,7 +143,10 @@ public partial class MainWindow : Window
                     "clipboard-images");
                 Directory.CreateDirectory(dir);
                 string path = Path.Combine(dir, $"clip-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}.png");
-                bmp.Save(path);
+                using (FileStream fs = File.Create(path))
+                {
+                    bmp.Save(fs, new global::Avalonia.Media.Imaging.PngBitmapEncoderOptions());
+                }
                 return path;
             }
         }
@@ -208,6 +212,16 @@ public partial class MainWindow : Window
 
             if (!readOnly)
             {
+                var undo = new MenuItem { Header = s.MenuUndo, IsEnabled = box.CanUndo };
+                undo.Click += (_, _) => box.Undo();
+                menu.Items.Add(undo);
+
+                var redo = new MenuItem { Header = s.MenuRedo, IsEnabled = box.CanRedo };
+                redo.Click += (_, _) => box.Redo();
+                menu.Items.Add(redo);
+
+                menu.Items.Add(new Separator());
+
                 var cut = new MenuItem { Header = s.MenuCut };
                 cut.Click += (_, _) => box.Cut();
                 menu.Items.Add(cut);

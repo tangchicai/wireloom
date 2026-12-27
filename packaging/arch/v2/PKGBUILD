@@ -13,7 +13,7 @@ pkgname=(
   wireloom-ui-avalonia
 )
 pkgver=0.1.0
-pkgrel=9
+pkgrel=10
 pkgdesc='Private WireGuard-mesh IM, low-latency Opus voice, 50Mbps screen share, and Local-First ChunkStore (x86-64-v2)'
 arch=('x86_64')
 url='https://github.com/tangchicai/wireloom'
@@ -225,7 +225,7 @@ package_wireloom-ui-qt6() {
 }
 
 package_wireloom-ui-avalonia() {
-  pkgdesc='WireLoom cross-platform Avalonia 12 (.NET 11) thin GUI head (x86-64-v2 legacy-safe)'
+  pkgdesc='WireLoom cross-platform Avalonia 12 (.NET 11 framework-dependent) thin GUI head (x86-64-v2 legacy-safe)'
   depends=('wireloom-core' 'dotnet-runtime' 'glibc' 'gcc-libs' 'fontconfig')
   optdepends=(
     'wireloom-viewer: standalone 50Mbps screen share viewer'
@@ -234,12 +234,16 @@ package_wireloom-ui-avalonia() {
   cd "${srcdir}/wireloom-${pkgver}"
   install -dm755 "${pkgdir}/usr/lib/wireloom-avalonia"
   cp -a clients/avalonia/publish-pkg/. "${pkgdir}/usr/lib/wireloom-avalonia/"
-  chmod 755 "${pkgdir}/usr/lib/wireloom-avalonia/WireLoom.Avalonia"
+  # Strict Linux x64 framework-dependent hygiene: prune non-linux-x64 native runtimes & PDBs
+  if [[ -d "${pkgdir}/usr/lib/wireloom-avalonia/runtimes" ]]; then
+    find "${pkgdir}/usr/lib/wireloom-avalonia/runtimes" -mindepth 1 -maxdepth 1 ! -name 'linux-x64' -exec rm -rf {} +
+  fi
+  rm -f "${pkgdir}/usr/lib/wireloom-avalonia/"*.pdb "${pkgdir}/usr/lib/wireloom-avalonia/WireLoom.Avalonia"
 
   install -dm755 "${pkgdir}/usr/bin"
   cat > "${pkgdir}/usr/bin/wireloom-ui-avalonia" <<'EOF'
 #!/usr/bin/env bash
-exec /usr/lib/wireloom-avalonia/WireLoom.Avalonia "$@"
+exec dotnet /usr/lib/wireloom-avalonia/WireLoom.Avalonia.dll "$@"
 EOF
   chmod 755 "${pkgdir}/usr/bin/wireloom-ui-avalonia"
 

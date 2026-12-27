@@ -86,6 +86,13 @@ public sealed partial class MessageRow : ObservableObject
     public bool IsSelf { get; }
     public bool CanMutate => IsSelf && !IsDeleted;
     public bool CanReply => !IsDeleted;
+    public string SenderInitial => string.IsNullOrWhiteSpace(Sender)
+        ? "?"
+        : Sender.Trim()[..1].ToUpperInvariant();
+    public string CardBackground => IsSelf ? "#0F213A" : "#121A29";
+    public string CardBorder => IsSelf ? "#1E3D66" : "#1E2B3F";
+    public string AvatarBackground => IsSelf ? "#0369A1" : "#243247";
+    public string SenderBrush => IsSelf ? "#7DD3FC" : "#60A5FA";
     public string ReplyToSender { get; }
     public string ReplyToPreview { get; }
     public bool HasReplyQuote => !IsDeleted && !string.IsNullOrEmpty(ReplyToPreview);

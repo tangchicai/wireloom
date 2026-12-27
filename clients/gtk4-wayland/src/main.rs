@@ -90,8 +90,51 @@ mod wayland_app {
             font-size: 11px;
             color: #94a3b8;
         }
+        .wl-msg-card {
+            background-color: #121a29;
+            border: 1px solid #1e2b3f;
+            border-radius: 10px;
+            padding: 8px 12px;
+        }
+        .wl-msg-card-self {
+            background-color: #0f213a;
+            border: 1px solid #1e3d66;
+            border-radius: 10px;
+            padding: 8px 12px;
+        }
+        .wl-avatar {
+            background-color: #243247;
+            color: #f0f9ff;
+            border-radius: 11px;
+            min-width: 22px;
+            min-height: 22px;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        .wl-avatar-self {
+            background-color: #0369a1;
+            color: #f0f9ff;
+            border-radius: 11px;
+            min-width: 22px;
+            min-height: 22px;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        .wl-msg-action {
+            padding: 1px 6px;
+            min-height: 0;
+            min-width: 0;
+            font-size: 11px;
+            color: #8b9bb4;
+        }
+        .wl-composer-dock {
+            background-color: #0d1320;
+            border: 1px solid #23324a;
+            border-radius: 10px;
+            padding: 6px;
+        }
         .wl-composer {
-            background-color: #0f172a;
+            background-color: #0b1019;
             color: #f1f5f9;
             padding: 6px;
             border-radius: 6px;
@@ -512,9 +555,11 @@ mod wayland_app {
         img_bar.set_visible(false);
         center_box.append(&img_bar);
 
-        // Multiline GTK4 TextView Composer (native right-click menu + Shift+Enter newline + Enter send!)
-        let composer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        // Multiline GTK4 TextView Composer (native right-click menu + Ctrl+Z undo + Shift+Enter newline + Enter send!)
+        let composer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        composer_row.add_css_class("wl-composer-dock");
         let composer_view = gtk4::TextView::new();
+        composer_view.buffer().set_enable_undo(true);
         composer_view.set_wrap_mode(gtk4::WrapMode::WordChar);
         composer_view.set_accepts_tab(false);
         composer_view.add_css_class("wl-composer");
@@ -2317,16 +2362,39 @@ mod wayland_app {
         comp: &gtk4::TextView,
         banner_lbl: &gtk4::Label,
     ) {
-        let box_row = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let box_row = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
         box_row.set_margin_top(4);
         box_row.set_margin_bottom(4);
         box_row.set_margin_start(6);
         box_row.set_margin_end(6);
+        box_row.add_css_class(if m.is_self {
+            "wl-msg-card-self"
+        } else {
+            "wl-msg-card"
+        });
 
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let init_str: String = m
+            .sender_name
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let avatar_lbl = gtk4::Label::new(Some(&init_str));
+        avatar_lbl.set_halign(gtk4::Align::Center);
+        avatar_lbl.set_valign(gtk4::Align::Center);
+        avatar_lbl.add_css_class(if m.is_self {
+            "wl-avatar-self"
+        } else {
+            "wl-avatar"
+        });
+        top.append(&avatar_lbl);
+
         let sender_lbl = gtk4::Label::new(None);
+        let sender_col = if m.is_self { "#7dd3fc" } else { "#60a5fa" };
         sender_lbl.set_markup(&format!(
-            "<b><span foreground=\"#60a5fa\">{}</span></b>",
+            "<b><span foreground=\"{sender_col}\">{}</span></b>",
             glib::markup_escape_text(&m.sender_name)
         ));
         sender_lbl.set_halign(gtk4::Align::Start);
@@ -2373,9 +2441,11 @@ mod wayland_app {
 
         let copy_msg_btn = gtk4::Button::with_label(s.menu_copy);
         copy_msg_btn.add_css_class("flat");
+        copy_msg_btn.add_css_class("wl-msg-action");
         if !m.is_deleted {
             let reply_btn = gtk4::Button::with_label(s.reply);
             reply_btn.add_css_class("flat");
+            reply_btn.add_css_class("wl-msg-action");
             let eid = m.event_id.clone();
             let sender = m.sender_name.clone();
             let preview: String = if !m.body_text.trim().is_empty() {
@@ -2414,7 +2484,11 @@ mod wayland_app {
 
         if m.is_self && !m.is_deleted {
             let edit_btn = gtk4::Button::with_label(s.edit);
+            edit_btn.add_css_class("flat");
+            edit_btn.add_css_class("wl-msg-action");
             let del_btn = gtk4::Button::with_label(s.delete);
+            del_btn.add_css_class("flat");
+            del_btn.add_css_class("wl-msg-action");
             let eid = m.event_id.clone();
             let short: String = encode_hex(&m.event_id).chars().take(12).collect();
             let body_clone = m.body_text.clone();

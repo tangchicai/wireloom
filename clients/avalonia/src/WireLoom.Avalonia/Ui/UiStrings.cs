@@ -61,6 +61,8 @@ public sealed class UiStrings
     public string MenuCut { get; init; } = "";
     public string MenuPaste { get; init; } = "";
     public string MenuSelectAll { get; init; } = "";
+    public string MenuUndo { get; init; } = "";
+    public string MenuRedo { get; init; } = "";
     public string MenuToggleTimestamp { get; init; } = "";
     public string CodeCopied { get; init; } = "";
     public string TextCopied { get; init; } = "";
@@ -172,6 +174,8 @@ public sealed class UiStrings
         MenuCut = "Cut",
         MenuPaste = "Paste",
         MenuSelectAll = "Select All",
+        MenuUndo = "Undo",
+        MenuRedo = "Redo",
         MenuToggleTimestamp = "Toggle Full Timestamp",
         CodeCopied = "Code copied to clipboard",
         TextCopied = "Copied to clipboard",
@@ -284,6 +288,8 @@ public sealed class UiStrings
         MenuCut = "剪切",
         MenuPaste = "粘贴",
         MenuSelectAll = "全选",
+        MenuUndo = "撤销",
+        MenuRedo = "重做",
         MenuToggleTimestamp = "切换完整时间",
         CodeCopied = "代码已复制到剪贴板",
         TextCopied = "已复制到剪贴板",

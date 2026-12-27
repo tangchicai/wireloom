@@ -596,6 +596,8 @@ enum Message {
     SearchChanged(String),
     SearchSubmit,
     ComposerAction(text_editor::Action),
+    ComposerUndo,
+    ComposerRedo,
     MessageBlockAction {
         msg_idx: usize,
         block_idx: usize,
@@ -708,6 +710,10 @@ struct App {
     right_tab: RightTab,
     search_query: String,
     composer_content: text_editor::Content,
+    composer_undo_stack: Vec<String>,
+    composer_redo_stack: Vec<String>,
+    composer_last_edit_at: Option<std::time::Instant>,
+    composer_last_was_delete: bool,
     editing_target: Option<(Vec<u8>, String)>,
     reply_target: Option<(Vec<u8>, String, String)>,
     pending_image_path: Option<String>,
@@ -745,9 +751,59 @@ struct App {
     ime_preedit_active: bool,
 }
 
+fn iced_ghost_btn(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if hovered {
+                Some(Background::Color(if danger {
+                    Color::from_rgb(0.24, 0.08, 0.12)
+                } else {
+                    Color::from_rgb(0.12, 0.18, 0.27)
+                }))
+            } else {
+                None
+            },
+            text_color: if hovered {
+                if danger {
+                    Color::from_rgb(0.99, 0.65, 0.65)
+                } else {
+                    Color::from_rgb(0.95, 0.97, 1.0)
+                }
+            } else {
+                Color::from_rgb(0.55, 0.62, 0.72)
+            },
+            border: Border {
+                radius: 5.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
 impl App {
     fn strings(&self) -> &'static Strings {
         Strings::for_pref(self.ui_state.language)
+    }
+
+    fn record_composer_undo(&mut self, prev: String, is_delete: bool, force_boundary: bool) {
+        let now = std::time::Instant::now();
+        let coalesce = !force_boundary
+            && is_delete == self.composer_last_was_delete
+            && self
+                .composer_last_edit_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= std::time::Duration::from_millis(700))
+            && !self.composer_undo_stack.is_empty();
+        if !coalesce && self.composer_undo_stack.last().map(String::as_str) != Some(prev.as_str()) {
+            self.composer_undo_stack.push(prev);
+            if self.composer_undo_stack.len() > 128 {
+                self.composer_undo_stack.remove(0);
+            }
+        }
+        self.composer_redo_stack.clear();
+        self.composer_last_edit_at = Some(now);
+        self.composer_last_was_delete = is_delete;
     }
 
     fn boot(socket_path: PathBuf) -> (Self, Task<Message>) {
@@ -787,6 +843,10 @@ impl App {
             right_tab: RightTab::Files,
             search_query: String::new(),
             composer_content: text_editor::Content::new(),
+            composer_undo_stack: Vec::new(),
+            composer_redo_stack: Vec::new(),
+            composer_last_edit_at: None,
+            composer_last_was_delete: false,
             editing_target: None,
             reply_target: None,
             pending_image_path: None,
@@ -1140,7 +1200,66 @@ impl App {
             Message::SearchChanged(q) => self.search_query = q,
             Message::ComposerAction(action) => {
                 self.context_menu = None;
+                let is_edit = action.is_edit();
+                let (prev_text, is_del, force_boundary) = if is_edit {
+                    let is_d = matches!(
+                        action,
+                        text_editor::Action::Edit(
+                            text_editor::Edit::Backspace | text_editor::Edit::Delete
+                        )
+                    );
+                    let force = matches!(
+                        action,
+                        text_editor::Action::Edit(
+                            text_editor::Edit::Enter | text_editor::Edit::Paste(_)
+                        )
+                    ) || matches!(
+                        action,
+                        text_editor::Action::Edit(text_editor::Edit::Insert(c))
+                            if c.is_whitespace()
+                    ) || self.composer_content.selection().is_some_and(|s| !s.is_empty());
+                    (Some(self.composer_content.text()), is_d, force)
+                } else {
+                    (None, false, false)
+                };
                 self.composer_content.perform(action);
+                if let Some(prev) = prev_text
+                    && self.composer_content.text() != prev
+                {
+                    self.record_composer_undo(prev, is_del, force_boundary);
+                }
+            }
+            Message::ComposerUndo => {
+                self.context_menu = None;
+                if let Some(prev) = self.composer_undo_stack.pop() {
+                    let cur = self.composer_content.text();
+                    if self.composer_redo_stack.last().map(String::as_str) != Some(cur.as_str()) {
+                        self.composer_redo_stack.push(cur);
+                        if self.composer_redo_stack.len() > 128 {
+                            self.composer_redo_stack.remove(0);
+                        }
+                    }
+                    self.composer_content = text_editor::Content::with_text(&prev);
+                    self.composer_content
+                        .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                    self.composer_last_edit_at = None;
+                }
+            }
+            Message::ComposerRedo => {
+                self.context_menu = None;
+                if let Some(next) = self.composer_redo_stack.pop() {
+                    let cur = self.composer_content.text();
+                    if self.composer_undo_stack.last().map(String::as_str) != Some(cur.as_str()) {
+                        self.composer_undo_stack.push(cur);
+                        if self.composer_undo_stack.len() > 128 {
+                            self.composer_undo_stack.remove(0);
+                        }
+                    }
+                    self.composer_content = text_editor::Content::with_text(&next);
+                    self.composer_content
+                        .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                    self.composer_last_edit_at = None;
+                }
             }
             Message::MessageBlockAction {
                 msg_idx,
@@ -1189,6 +1308,9 @@ impl App {
                     });
                 }
                 self.composer_content = text_editor::Content::new();
+                self.composer_undo_stack.clear();
+                self.composer_redo_stack.clear();
+                self.composer_last_edit_at = None;
             }
             Message::StartEdit {
                 event_id,
@@ -1199,10 +1321,16 @@ impl App {
                 self.reply_target = None;
                 self.editing_target = Some((event_id, short_id));
                 self.composer_content = text_editor::Content::with_text(&body);
+                self.composer_undo_stack.clear();
+                self.composer_redo_stack.clear();
+                self.composer_last_edit_at = None;
             }
             Message::CancelEdit => {
                 self.editing_target = None;
                 self.composer_content = text_editor::Content::new();
+                self.composer_undo_stack.clear();
+                self.composer_redo_stack.clear();
+                self.composer_last_edit_at = None;
             }
             Message::StartReply {
                 event_id,
@@ -1315,8 +1443,10 @@ impl App {
             Message::ContextComposerCut => {
                 self.context_menu = None;
                 if let Some(sel) = self.composer_content.selection().filter(|s| !s.is_empty()) {
+                    let prev = self.composer_content.text();
                     self.composer_content
                         .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                    self.record_composer_undo(prev, true, true);
                     self.action_banner = self.strings().text_copied.to_string();
                     return iced::clipboard::write(sel);
                 }
@@ -1356,9 +1486,11 @@ impl App {
                             if let Some(img_path) = extract_image_path_from_text(&clip) {
                                 self.pending_image_path = Some(img_path);
                             } else {
+                                let prev = self.composer_content.text();
                                 self.composer_content.perform(text_editor::Action::Edit(
                                     text_editor::Edit::Paste(Arc::new(clip)),
                                 ));
+                                self.record_composer_undo(prev, false, true);
                             }
                         }
                         ContextMenuTarget::Search => self.search_query.push_str(clip.trim()),
@@ -1667,14 +1799,38 @@ impl App {
         // Left Pane: Channels + Online Peers + Cluster Invites
         let mut ch_list = column![].spacing(4);
         for ch in &self.channels {
-            let label = if ch.id == self.active_channel {
-                format!("▸ #{}", ch.name)
-            } else {
-                format!("  #{}", ch.name)
-            };
+            let active = ch.id == self.active_channel;
             ch_list = ch_list.push(
-                button(text(label).size(13))
+                button(text(format!("# {}", ch.name)).size(13))
                     .width(Fill)
+                    .padding([6, 10])
+                    .style(move |_, status| {
+                        let hovered = matches!(status, button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if active {
+                                Color::from_rgb(0.08, 0.16, 0.27)
+                            } else if hovered {
+                                Color::from_rgb(0.10, 0.14, 0.21)
+                            } else {
+                                Color::from_rgb(0.07, 0.09, 0.14)
+                            })),
+                            text_color: if active {
+                                Color::from_rgb(0.88, 0.95, 1.0)
+                            } else {
+                                Color::from_rgb(0.75, 0.80, 0.88)
+                            },
+                            border: Border {
+                                color: if active {
+                                    Color::from_rgb(0.22, 0.74, 0.97)
+                                } else {
+                                    Color::from_rgb(0.11, 0.15, 0.22)
+                                },
+                                width: 1.0,
+                                radius: 7.0.into(),
+                            },
+                            ..Default::default()
+                        }
+                    })
                     .on_press(Message::SelectChannel(ch.id.clone())),
             );
         }
@@ -1685,7 +1841,7 @@ impl App {
             let dot_col = if p.online {
                 Color::from_rgb(0.13, 0.77, 0.37)
             } else {
-                Color::from_rgb(0.58, 0.64, 0.72)
+                Color::from_rgb(0.45, 0.51, 0.60)
             };
             let display = if p.is_self {
                 format!("{} {}", p.display_name, s.self_suffix)
@@ -1695,10 +1851,21 @@ impl App {
             let role_txt = if p.is_light { s.role_light } else { s.role_full };
             let mut peer_hdr = row![
                 text(dot).color(dot_col),
-                text(display).size(13),
-                text(role_txt)
-                    .size(10)
-                    .color(Color::from_rgb(0.58, 0.77, 0.99)),
+                text(display).size(12.5),
+                container(
+                    text(role_txt)
+                        .size(10)
+                        .color(Color::from_rgb(0.58, 0.77, 0.99)),
+                )
+                .padding([1, 5])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.09, 0.15, 0.23))),
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
                 iced::widget::space::horizontal(),
             ]
             .spacing(6)
@@ -1707,20 +1874,39 @@ impl App {
                 peer_hdr = peer_hdr.push(
                     button(text("✕").size(10))
                         .padding([1, 5])
+                        .style(iced_ghost_btn(true))
                         .on_press(Message::RemovePeer(p.node_id.clone())),
                 );
             }
+            let online_border = p.online;
             peer_list = peer_list.push(
-                column![
-                    peer_hdr,
-                    text(format!("{} | {}ms | MTU {}", p.link, p.rtt_ms, p.effective_mtu))
-                        .size(11)
-                        .color(Color::from_rgb(0.65, 0.70, 0.78)),
-                    text(&p.endpoints)
-                        .size(10)
-                        .color(Color::from_rgb(0.45, 0.50, 0.58)),
-                ]
-                .spacing(2),
+                container(
+                    column![
+                        peer_hdr,
+                        text(format!("{} | {}ms | MTU {}", p.link, p.rtt_ms, p.effective_mtu))
+                            .size(11)
+                            .color(Color::from_rgb(0.62, 0.68, 0.77)),
+                        text(&p.endpoints)
+                            .size(10)
+                            .color(Color::from_rgb(0.45, 0.51, 0.60)),
+                    ]
+                    .spacing(2),
+                )
+                .width(Fill)
+                .padding([6, 8])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.07, 0.10, 0.16))),
+                    border: Border {
+                        color: if online_border {
+                            Color::from_rgb(0.12, 0.21, 0.29)
+                        } else {
+                            Color::from_rgb(0.11, 0.15, 0.21)
+                        },
+                        width: 1.0,
+                        radius: 7.0.into(),
+                    },
+                    ..Default::default()
+                }),
             );
         }
 
@@ -1816,13 +2002,42 @@ impl App {
             })
             .on_press(Message::ToggleTimestamp(m.event_id.clone()));
 
+            let sender_init: String = m
+                .sender
+                .trim()
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            let is_self_msg = m.is_self;
+            let avatar = container(text(sender_init).size(11).color(Color::from_rgb(0.94, 0.98, 1.0)))
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if is_self_msg {
+                        Color::from_rgb(0.01, 0.41, 0.63)
+                    } else {
+                        Color::from_rgb(0.14, 0.20, 0.28)
+                    })),
+                    border: Border {
+                        radius: 11.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+
             let mut header = row![
-                text(&m.sender)
-                    .size(13)
-                    .color(Color::from_rgb(0.38, 0.65, 0.98)),
+                avatar,
+                text(&m.sender).size(13).color(if m.is_self {
+                    Color::from_rgb(0.49, 0.83, 0.99)
+                } else {
+                    Color::from_rgb(0.38, 0.65, 0.98)
+                }),
                 ts_btn,
                 text(tag_str)
-                    .size(11)
+                    .size(10.5)
                     .color(Color::from_rgb(0.98, 0.75, 0.14)),
                 iced::widget::space::horizontal(),
             ]
@@ -1838,8 +2053,9 @@ impl App {
                     String::new()
                 };
                 header = header.push(
-                    button(text(s.reply).size(10))
+                    button(text(s.reply).size(10.5))
                         .padding([2, 6])
+                        .style(iced_ghost_btn(false))
                         .on_press(Message::StartReply {
                             event_id: m.event_id.clone(),
                             sender: m.sender.clone(),
@@ -1849,16 +2065,20 @@ impl App {
             }
             if m.is_self && !m.is_deleted {
                 header = header
-                    .push(button(text(s.edit).size(10)).padding([2, 6]).on_press(
-                        Message::StartEdit {
-                            event_id: m.event_id.clone(),
-                            short_id: m.short_id.clone(),
-                            body: m.body.clone(),
-                        },
-                    ))
                     .push(
-                        button(text(s.delete).size(10))
+                        button(text(s.edit).size(10.5))
                             .padding([2, 6])
+                            .style(iced_ghost_btn(false))
+                            .on_press(Message::StartEdit {
+                                event_id: m.event_id.clone(),
+                                short_id: m.short_id.clone(),
+                                body: m.body.clone(),
+                            }),
+                    )
+                    .push(
+                        button(text(s.delete).size(10.5))
+                            .padding([2, 6])
+                            .style(iced_ghost_btn(true))
                             .on_press(Message::DeleteChat(m.event_id.clone())),
                     );
             }
@@ -2070,7 +2290,27 @@ impl App {
                 }
             }
 
-            let wrapped_msg = mouse_area(msg_col)
+            let msg_card = container(msg_col)
+                .width(Fill)
+                .padding([9, 12])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if is_self_msg {
+                        Color::from_rgb(0.06, 0.13, 0.23)
+                    } else {
+                        Color::from_rgb(0.07, 0.10, 0.16)
+                    })),
+                    border: Border {
+                        color: if is_self_msg {
+                            Color::from_rgb(0.12, 0.24, 0.40)
+                        } else {
+                            Color::from_rgb(0.12, 0.17, 0.25)
+                        },
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    ..Default::default()
+                });
+            let wrapped_msg = mouse_area(msg_card)
                 .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Message {
                     msg_idx,
                 }));
@@ -2242,6 +2482,8 @@ impl App {
             match target {
                 ContextMenuTarget::Composer => {
                     menu_row = menu_row
+                        .push(button(text(s.menu_undo).size(11)).on_press(Message::ComposerUndo))
+                        .push(button(text(s.menu_redo).size(11)).on_press(Message::ComposerRedo))
                         .push(button(text(s.menu_cut).size(11)).on_press(Message::ContextComposerCut))
                         .push(button(text(s.menu_copy).size(11)).on_press(Message::ContextComposerCopy))
                         .push(button(text(s.menu_paste).size(11)).on_press(Message::ContextComposerPaste))
@@ -2346,7 +2588,7 @@ impl App {
             );
         }
 
-        // Multiline Composer (`text_editor`: Enter sends when !Shift & !IME preedit, Shift+Enter newline)
+        // Multiline Composer (`text_editor`: Enter sends when !Shift & !IME preedit, Shift+Enter newline, Ctrl+Z undo)
         let ime_active = self.ime_preedit_active;
         let composer = mouse_area(
             text_editor(&self.composer_content)
@@ -2368,6 +2610,20 @@ impl App {
                     {
                         return Some(text_editor::Binding::Custom(Message::ContextComposerPaste));
                     }
+                    if key_press.modifiers.command()
+                        && !key_press.modifiers.shift()
+                        && matches!(key_press.key.as_ref(), Key::Character("z" | "Z"))
+                    {
+                        return Some(text_editor::Binding::Custom(Message::ComposerUndo));
+                    }
+                    if (key_press.modifiers.command()
+                        && key_press.modifiers.shift()
+                        && matches!(key_press.key.as_ref(), Key::Character("z" | "Z")))
+                        || (key_press.modifiers.command()
+                            && matches!(key_press.key.as_ref(), Key::Character("y" | "Y")))
+                    {
+                        return Some(text_editor::Binding::Custom(Message::ComposerRedo));
+                    }
                     text_editor::Binding::from_key_press(key_press)
                 }),
         )
@@ -2378,44 +2634,111 @@ impl App {
         } else {
             s.send
         };
-        center_col = center_col.push(
+        let composer_dock = container(
             row![
                 button(text(format!("+ {}", s.send_image)).size(12))
                     .height(Length::Fixed(48.0))
-                    .padding([0, 10])
+                    .padding([0, 12])
+                    .style(|_, status| {
+                        let hovered = matches!(status, button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if hovered {
+                                Color::from_rgb(0.12, 0.23, 0.37)
+                            } else {
+                                Color::from_rgb(0.09, 0.14, 0.22)
+                            })),
+                            text_color: Color::from_rgb(0.22, 0.74, 0.97),
+                            border: Border {
+                                color: if hovered {
+                                    Color::from_rgb(0.22, 0.74, 0.97)
+                                } else {
+                                    Color::from_rgb(0.16, 0.25, 0.36)
+                                },
+                                width: 1.0,
+                                radius: 8.0.into(),
+                            },
+                            ..Default::default()
+                        }
+                    })
                     .on_press(Message::PickImage),
                 composer,
                 button(text(submit_label).size(13))
                     .height(Length::Fixed(48.0))
-                    .padding([0, 14])
+                    .padding([0, 16])
+                    .style(|_, status| {
+                        let hovered = matches!(status, button::Status::Hovered);
+                        button::Style {
+                            background: Some(Background::Color(if hovered {
+                                Color::from_rgb(0.11, 0.31, 0.85)
+                            } else {
+                                Color::from_rgb(0.15, 0.39, 0.92)
+                            })),
+                            text_color: Color::WHITE,
+                            border: Border {
+                                color: Color::from_rgb(0.23, 0.51, 0.96),
+                                width: 1.0,
+                                radius: 8.0.into(),
+                            },
+                            ..Default::default()
+                        }
+                    })
                     .on_press(Message::SubmitChat),
             ]
-            .spacing(6),
-        );
+            .spacing(8),
+        )
+        .padding(6)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.05, 0.08, 0.13))),
+            border: Border {
+                color: Color::from_rgb(0.14, 0.20, 0.29),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        });
+        center_col = center_col.push(composer_dock);
 
         let center_pane = container(center_col).width(Fill).padding(8);
 
         // Right Pane: 4-Tab Utility Panel (Files / Media / Network / Settings)
-        let tab_label = |active: bool, label: &str| -> String {
-            if active {
-                format!("[{label}]")
-            } else {
-                label.to_string()
-            }
+        let tab_btn = |active: bool, label: &'static str, tab: RightTab| {
+            button(text(label).size(11.5))
+                .width(Fill)
+                .padding([5, 6])
+                .style(move |_, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(if active {
+                            Color::from_rgb(0.09, 0.18, 0.30)
+                        } else if hovered {
+                            Color::from_rgb(0.10, 0.14, 0.21)
+                        } else {
+                            Color::from_rgb(0.07, 0.09, 0.15)
+                        })),
+                        text_color: if active {
+                            Color::from_rgb(0.88, 0.95, 1.0)
+                        } else {
+                            Color::from_rgb(0.58, 0.64, 0.72)
+                        },
+                        border: Border {
+                            color: if active {
+                                Color::from_rgb(0.22, 0.74, 0.97)
+                            } else {
+                                Color::from_rgb(0.12, 0.17, 0.24)
+                            },
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                })
+                .on_press(Message::SelectTab(tab))
         };
         let tab_bar = row![
-            button(text(tab_label(self.right_tab == RightTab::Files, s.tab_files)).size(11))
-                .width(Fill)
-                .on_press(Message::SelectTab(RightTab::Files)),
-            button(text(tab_label(self.right_tab == RightTab::Media, s.tab_media)).size(11))
-                .width(Fill)
-                .on_press(Message::SelectTab(RightTab::Media)),
-            button(text(tab_label(self.right_tab == RightTab::Network, s.tab_network)).size(11))
-                .width(Fill)
-                .on_press(Message::SelectTab(RightTab::Network)),
-            button(text(tab_label(self.right_tab == RightTab::Settings, s.tab_settings)).size(11))
-                .width(Fill)
-                .on_press(Message::SelectTab(RightTab::Settings)),
+            tab_btn(self.right_tab == RightTab::Files, s.tab_files, RightTab::Files),
+            tab_btn(self.right_tab == RightTab::Media, s.tab_media, RightTab::Media),
+            tab_btn(self.right_tab == RightTab::Network, s.tab_network, RightTab::Network),
+            tab_btn(self.right_tab == RightTab::Settings, s.tab_settings, RightTab::Settings),
         ]
         .spacing(4);
 

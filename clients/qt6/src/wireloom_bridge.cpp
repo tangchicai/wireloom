@@ -310,6 +310,8 @@ QVariantMap WireLoomBridge::strings() const {
     put("menuCut", "Cut", "剪切");
     put("menuPaste", "Paste", "粘贴");
     put("menuSelectAll", "Select All", "全选");
+    put("menuUndo", "Undo", "撤销");
+    put("menuRedo", "Redo", "重做");
     put("menuToggleTimestamp", "Toggle Full Timestamp", "切换完整时间");
     put("codeCopied", "Code copied to clipboard", "代码已复制到剪贴板");
     put("textCopied", "Copied to clipboard", "已复制到剪贴板");
