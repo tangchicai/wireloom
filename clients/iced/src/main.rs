@@ -69,6 +69,8 @@ struct ChannelView {
 
 #[derive(Clone, Debug)]
 struct PeerView {
+    node_id: Vec<u8>,
+    is_self: bool,
     name: String,
     role: String,
     online: bool,
@@ -188,6 +190,7 @@ enum DaemonCmd {
     },
     ScreenShareAction {
         action: String,
+        target_node_id: Vec<u8>,
         bitrate_mbps: u32,
         fps: u32,
     },
@@ -232,6 +235,7 @@ enum Message {
     },
     SetBitrate(u32),
     SetFps(u32),
+    CycleMediaTarget,
     VoiceAction(String),
     ScreenShareAction(String),
     RefreshAdapters,
@@ -269,6 +273,8 @@ struct App {
     screen_info: String,
     share_bitrate_mbps: u32,
     share_fps: u32,
+    media_target_node_id: Vec<u8>,
+    media_target_label: String,
     telemetry_summary: String,
     action_banner: String,
     ime_preedit_active: bool,
@@ -310,6 +316,8 @@ impl App {
             screen_info: "Idle".into(),
             share_bitrate_mbps: 50,
             share_fps: 60,
+            media_target_node_id: Vec::new(),
+            media_target_label: "All Peers (on-demand Watch)".into(),
             telemetry_summary: "Telemetry: Idle".into(),
             action_banner: String::new(),
             ime_preedit_active: false,
@@ -528,12 +536,40 @@ impl App {
             }
             Message::SetBitrate(mbps) => self.share_bitrate_mbps = mbps,
             Message::SetFps(fps) => self.share_fps = fps,
+            Message::CycleMediaTarget => {
+                let remote_peers: Vec<&PeerView> =
+                    self.peers.iter().filter(|p| !p.is_self).collect();
+                if remote_peers.is_empty() {
+                    self.media_target_node_id.clear();
+                    self.media_target_label = "All Peers (on-demand Watch)".into();
+                } else if self.media_target_node_id.is_empty() {
+                    let first = remote_peers[0];
+                    self.media_target_node_id = first.node_id.clone();
+                    self.media_target_label = first.name.clone();
+                } else if let Some(pos) = remote_peers
+                    .iter()
+                    .position(|p| p.node_id == self.media_target_node_id)
+                {
+                    if pos + 1 < remote_peers.len() {
+                        let next = remote_peers[pos + 1];
+                        self.media_target_node_id = next.node_id.clone();
+                        self.media_target_label = next.name.clone();
+                    } else {
+                        self.media_target_node_id.clear();
+                        self.media_target_label = "All Peers (on-demand Watch)".into();
+                    }
+                } else {
+                    self.media_target_node_id.clear();
+                    self.media_target_label = "All Peers (on-demand Watch)".into();
+                }
+            }
             Message::VoiceAction(action) => self.send_cmd(DaemonCmd::VoiceAction {
                 action,
-                room_id: self.active_channel.clone(),
+                room_id: "general".into(),
             }),
             Message::ScreenShareAction(action) => self.send_cmd(DaemonCmd::ScreenShareAction {
                 action,
+                target_node_id: self.media_target_node_id.clone(),
                 bitrate_mbps: self.share_bitrate_mbps,
                 fps: self.share_fps,
             }),
@@ -927,6 +963,16 @@ impl App {
                     text(&self.screen_info)
                         .size(12)
                         .color(Color::from_rgb(0.65, 0.95, 0.99)),
+                    row![
+                        text(format!("Target: {}", self.media_target_label))
+                            .size(11)
+                            .color(Color::from_rgb(0.99, 0.88, 0.28)),
+                        iced::widget::space::horizontal(),
+                        button(text("Switch Target").size(11))
+                            .padding([2, 8])
+                            .on_press(Message::CycleMediaTarget),
+                    ]
+                    .spacing(6),
                     br_row,
                     fps_row,
                     button(if self.screen_sharing {
@@ -1336,11 +1382,11 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
-                            DaemonCmd::ScreenShareAction { action, bitrate_mbps, fps } => {
+                            DaemonCmd::ScreenShareAction { action, target_node_id, bitrate_mbps, fps } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::ScreenShareAction(ScreenShareActionRequest {
                                         action: action.clone(),
-                                        target_node_id: vec![],
+                                        target_node_id,
                                         target_bitrate_mbps: bitrate_mbps,
                                         target_fps: fps,
                                         mtu_override: 0,
@@ -1496,6 +1542,8 @@ async fn fetch_snapshot(
                 _ => "OTHER",
             };
             PeerView {
+                node_id: p.node_id,
+                is_self: p.is_self,
                 name: if p.is_self {
                     format!("{} (self)", p.display_name)
                 } else {

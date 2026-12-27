@@ -42,6 +42,7 @@ pub struct VideoCapabilities {
     pub wayland_session: bool,
     pub has_gst_launch: bool,
     pub has_pipewiresrc: bool,
+    pub has_gst_videoconvert: bool,
     pub gst_hw_encoder: Option<String>,
     pub gst_sw_encoder: Option<String>,
     pub has_ffmpeg: bool,
@@ -64,6 +65,8 @@ pub fn probe_video_capabilities() -> VideoCapabilities {
         caps.has_gst_launch = command_exists("gst-launch-1.0");
         if command_exists("gst-inspect-1.0") {
             caps.has_pipewiresrc = gst_element_exists("pipewiresrc");
+            caps.has_gst_videoconvert =
+                gst_element_exists("videoconvert") && gst_element_exists("videoscale");
             let has_render_node = std::path::Path::new("/dev/dri/renderD128").exists();
             let va_driver_ok = has_render_node && probe_vaapi_usable();
             if va_driver_ok {
@@ -93,10 +96,15 @@ pub fn probe_video_capabilities() -> VideoCapabilities {
         }
 
         caps.has_ffmpeg = command_exists("ffmpeg");
-        if caps.has_ffmpeg && probe_vaapi_usable() {
-            caps.ffmpeg_hw_decoder = Some("vaapi".to_string());
-            caps.ffmpeg_hw_encoder = Some("h264_vaapi".to_string());
-            caps.zero_copy_decode_capable = true;
+        if caps.has_ffmpeg {
+            if probe_vaapi_usable() {
+                caps.ffmpeg_hw_encoder = Some("h264_vaapi".to_string());
+            }
+            // Only advertise VAAPI hardware decode if the exact `-vaapi_device` decode pipeline succeeds!
+            if probe_vaapi_decode_usable() {
+                caps.ffmpeg_hw_decoder = Some("vaapi".to_string());
+                caps.zero_copy_decode_capable = true;
+            }
         }
     }
 
@@ -104,10 +112,13 @@ pub fn probe_video_capabilities() -> VideoCapabilities {
     {
         caps.has_ffmpeg = command_exists("ffmpeg");
         if caps.has_ffmpeg {
-            if let Ok(out) = Command::new("ffmpeg")
-                .args(["-hide_banner", "-encoders"])
-                .output()
-            {
+            if let Ok(out) = {
+                use std::os::windows::process::CommandExt;
+                Command::new("ffmpeg")
+                    .args(["-hide_banner", "-encoders"])
+                    .creation_flags(0x0800_0000)
+                    .output()
+            } {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 for cand in ["h264_nvenc", "hevc_nvenc", "h264_amf", "h264_qsv", "h264_mf"] {
                     if txt.contains(cand) {
@@ -117,8 +128,10 @@ pub fn probe_video_capabilities() -> VideoCapabilities {
                     }
                 }
             }
-            caps.ffmpeg_hw_decoder = Some("d3d11va".to_string());
-            caps.zero_copy_decode_capable = true;
+            // Software H.264/HEVC decode to NV12 avoids D3D11VA + software scale filter incompatibilities
+            // across heterogeneous Windows GPU drivers while staying <3ms per 1080p60 frame.
+            caps.ffmpeg_hw_decoder = None;
+            caps.zero_copy_decode_capable = false;
         }
     }
 
@@ -191,6 +204,58 @@ fn probe_vaapi_usable() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_vaapi_decode_usable() -> bool {
+    if !std::path::Path::new("/dev/dri/renderD128").exists() {
+        return false;
+    }
+    if !command_exists("ffmpeg") {
+        return false;
+    }
+    // Verify `-hwaccel vaapi -vaapi_device /dev/dri/renderD128` can actually initialize libva
+    // on this node before enabling hardware decode in `VideoDecoderSession`.
+    Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-vaapi_device",
+            "/dev/dri/renderD128",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=0.04:r=25",
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn spawn_stderr_logger(tag: &'static str, stderr: Option<std::process::ChildStderr>) {
+    let Some(err) = stderr else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name(format!("wl-err-{tag}"))
+        .spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let reader = BufReader::new(err);
+            for line in reader.lines().map_while(Result::ok).take(40) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    warn!("{tag} stderr: {trimmed}");
+                }
+            }
+        });
 }
 
 /// Encoded video Access Unit emitted by either native portal/HW pipeline or synthetic generator.
@@ -454,8 +519,8 @@ pub fn decode_wltest_to_rgba(raw: &[u8], dst: &mut Vec<u8>) -> Option<(u32, u32)
     Some((w, h))
 }
 
-/// Active native capture subprocess handle (Wayland Portal + PipeWire GStreamer on Linux,
-/// or DXGI/DDAGRAB FFmpeg on Windows).
+/// Active native capture subprocess handle (Wayland Portal + PipeWire GStreamer/FFmpeg on Linux,
+/// or DXGI/GDI FFmpeg on Windows).
 pub struct NativeCaptureHandle {
     pub codec: VideoCodec,
     pub width: u16,
@@ -465,6 +530,7 @@ pub struct NativeCaptureHandle {
     pub rx: mpsc::Receiver<EncodedAccessUnit>,
     stop: Arc<AtomicBool>,
     child: Arc<std::sync::Mutex<Option<Child>>>,
+    aux_child: Arc<std::sync::Mutex<Option<Child>>>,
     _reader: Option<JoinHandle<()>>,
 }
 
@@ -472,6 +538,10 @@ impl NativeCaptureHandle {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(mut c) = self.child.lock().expect("child lock").take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(mut c) = self.aux_child.lock().expect("aux child lock").take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -507,6 +577,15 @@ pub async fn try_start_wayland_portal_capture(
         return Err("gst-launch-1.0 with pipewiresrc is not installed".into());
     }
 
+    let use_ffmpeg_bridge =
+        caps.gst_hw_encoder.is_none() && caps.gst_sw_encoder.is_none();
+    if use_ffmpeg_bridge && !(caps.has_gst_videoconvert && caps.has_ffmpeg) {
+        return Err(
+            "no GStreamer H.264/HEVC encoder element (and no videoconvert+ffmpeg bridge) found"
+                .into(),
+        );
+    }
+
     let (encoder_name, codec, zero_copy) = if let Some(hw) = &caps.gst_hw_encoder {
         let c = if hw.contains("hevc") {
             VideoCodec::Hevc
@@ -519,7 +598,7 @@ pub async fn try_start_wayland_portal_capture(
     } else if let Some(sw) = &caps.gst_sw_encoder {
         (sw.clone(), VideoCodec::H264, false)
     } else {
-        return Err("no GStreamer H.264/HEVC encoder element found".into());
+        ("ffmpeg-libx264".to_string(), VideoCodec::H264, false)
     };
 
     let proxy = Screencast::new()
@@ -566,7 +645,18 @@ pub async fn try_start_wayland_portal_capture(
 
     let bitrate_kbps = target_bitrate_mbps.clamp(2, 100) * 1000;
     let fps = target_fps.clamp(15, 120);
-    let key_int = fps * 2;
+    let key_int = fps;
+
+    // For software PipeWire->FFmpeg bridge, cap resolution cleanly to <= 1920x1080 even dims
+    // so 4K Wayland monitors encode smoothly at 60fps without saturating CPU.
+    let (enc_w, enc_h) = if use_ffmpeg_bridge && (width > 1920 || height > 1080) {
+        let scale = (1920.0 / width as f64).min(1080.0 / height as f64);
+        let sw = (((width as f64 * scale) as u16) & !1).max(320);
+        let sh = (((height as f64 * scale) as u16) & !1).max(180);
+        (sw, sh)
+    } else {
+        ((width & !1).max(320), (height & !1).max(180))
+    };
 
     let mut args: Vec<String> = vec![
         "-q".into(),
@@ -578,10 +668,21 @@ pub async fn try_start_wayland_portal_capture(
         "!".into(),
     ];
 
-    if zero_copy && encoder_name.starts_with("va") {
+    if use_ffmpeg_bridge {
         args.extend([
-            "video/x-raw(memory:DMABuf)".into(),
+            "videoconvert".into(),
             "!".into(),
+            "videoscale".into(),
+            "!".into(),
+            format!("video/x-raw,format=NV12,width={enc_w},height={enc_h}"),
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+        ]);
+    } else if zero_copy && encoder_name.starts_with("va") {
+        // Avoid forcing strict `video/x-raw(memory:DMABuf)` capsfilter so both DMABuf and MemFd
+        // PipeWire buffers negotiate smoothly without `not-negotiated` pipeline exits.
+        args.extend([
             "vapostproc".into(),
             "!".into(),
             encoder_name.clone(),
@@ -626,28 +727,30 @@ pub async fn try_start_wayland_portal_capture(
         ]);
     }
 
-    match codec {
-        VideoCodec::Hevc => {
-            args.extend([
-                "h265parse".into(),
-                "config-interval=-1".into(),
-                "!".into(),
-                "video/x-h265,stream-format=byte-stream,alignment=au".into(),
-                "!".into(),
-                "fdsink".into(),
-                "fd=1".into(),
-            ]);
-        }
-        _ => {
-            args.extend([
-                "h264parse".into(),
-                "config-interval=-1".into(),
-                "!".into(),
-                "video/x-h264,stream-format=byte-stream,alignment=au".into(),
-                "!".into(),
-                "fdsink".into(),
-                "fd=1".into(),
-            ]);
+    if !use_ffmpeg_bridge {
+        match codec {
+            VideoCodec::Hevc => {
+                args.extend([
+                    "h265parse".into(),
+                    "config-interval=-1".into(),
+                    "!".into(),
+                    "video/x-h265,stream-format=byte-stream,alignment=au".into(),
+                    "!".into(),
+                    "fdsink".into(),
+                    "fd=1".into(),
+                ]);
+            }
+            _ => {
+                args.extend([
+                    "h264parse".into(),
+                    "config-interval=-1".into(),
+                    "!".into(),
+                    "video/x-h264,stream-format=byte-stream,alignment=au".into(),
+                    "!".into(),
+                    "fdsink".into(),
+                    "fd=1".into(),
+                ]);
+            }
         }
     }
 
@@ -655,7 +758,7 @@ pub async fn try_start_wayland_portal_capture(
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     // SAFETY: `pre_exec` only clears FD_CLOEXEC on `raw_fd` so `gst-launch-1.0` inherits the PipeWire FD.
     unsafe {
@@ -668,23 +771,86 @@ pub async fn try_start_wayland_portal_capture(
         });
     }
 
-    let mut child = cmd
+    let mut gst_child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn gst-launch-1.0: {e}"))?;
-    let mut stdout = child
+    spawn_stderr_logger("gst-cap", gst_child.stderr.take());
+    let gst_stdout = gst_child
         .stdout
         .take()
         .ok_or_else(|| "gst-launch-1.0 stdout unavailable".to_string())?;
+
+    let (mut stdout, primary_child, aux_child_opt) = if use_ffmpeg_bridge {
+        let mbps_str = format!("{}M", target_bitrate_mbps.clamp(2, 100));
+        let mut ff_cmd = Command::new("ffmpeg");
+        ff_cmd
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "nv12",
+                "-s",
+                &format!("{enc_w}x{enc_h}"),
+                "-r",
+                &fps.to_string(),
+                "-i",
+                "pipe:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-bf",
+                "0",
+                "-g",
+                &key_int.to_string(),
+                "-x264-params",
+                &format!("repeat-headers=1:keyint={key_int}:min-keyint={key_int}"),
+                "-b:v",
+                &mbps_str,
+                "-maxrate",
+                &mbps_str,
+                "-bufsize",
+                &mbps_str,
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdin(Stdio::from(gst_stdout))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut ff_child = match ff_cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = gst_child.kill();
+                let _ = gst_child.wait();
+                return Err(format!("failed to spawn ffmpeg Wayland encoder bridge: {e}"));
+            }
+        };
+        spawn_stderr_logger("ffmpeg-cap", ff_child.stderr.take());
+        let ff_stdout = ff_child
+            .stdout
+            .take()
+            .ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
+        (ff_stdout, ff_child, Some(gst_child))
+    } else {
+        (gst_stdout, gst_child, None)
+    };
 
     // Keep portal session + pw_fd alive on the reader thread for the duration of capture.
     let (tx, rx) = mpsc::sync_channel::<EncodedAccessUnit>(8);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
-    let child_arc = Arc::new(std::sync::Mutex::new(Some(child)));
+    let child_arc = Arc::new(std::sync::Mutex::new(Some(primary_child)));
+    let aux_arc = Arc::new(std::sync::Mutex::new(aux_child_opt));
     let start_instant = Instant::now();
 
     info!(
-        "Wayland ScreenCast Portal active (pw_node={pw_node_id}, {width}x{height}@{fps}, encoder={encoder_name}, zero_copy={zero_copy})"
+        "Wayland ScreenCast Portal active (pw_node={pw_node_id}, {enc_w}x{enc_h}@{fps}, encoder={encoder_name}, zero_copy={zero_copy})"
     );
 
     let reader = std::thread::Builder::new()
@@ -702,8 +868,8 @@ pub async fn try_start_wayland_portal_capture(
                         for (au_bytes, is_keyframe) in splitter.push_bytes(&io_buf[..n]) {
                             let au = EncodedAccessUnit {
                                 codec,
-                                width,
-                                height,
+                                width: enc_w,
+                                height: enc_h,
                                 is_keyframe,
                                 zero_copy_src: zero_copy,
                                 pts_us,
@@ -723,13 +889,14 @@ pub async fn try_start_wayland_portal_capture(
 
     Ok(NativeCaptureHandle {
         codec,
-        width,
-        height,
+        width: enc_w,
+        height: enc_h,
         zero_copy_active: zero_copy,
-        source_label: format!("Wayland Portal {width}x{height} ({encoder_name})"),
+        source_label: format!("Wayland Portal {enc_w}x{enc_h} ({encoder_name})"),
         rx,
         stop,
         child: child_arc,
+        aux_child: aux_arc,
         _reader: reader,
     })
 }
@@ -744,8 +911,8 @@ pub async fn try_start_wayland_portal_capture(
     Err("built without wayland-portal feature (headless mode)".into())
 }
 
-/// Windows Full Primary Desktop capture via DXGI Desktop Duplication (`ddagrab`) with
-/// automatic `gdigrab` fallback + hardware encode (`h264_nvenc`/`amf`/`qsv`/`mf`/`libx264`).
+/// Windows Primary Monitor / Full Desktop capture via DXGI Desktop Duplication (`ddagrab`)
+/// with probed automatic fallback to `gdigrab` + hardware/software H.264 encode.
 #[cfg(windows)]
 pub async fn try_start_wayland_portal_capture(
     target_bitrate_mbps: u32,
@@ -757,19 +924,9 @@ pub async fn try_start_wayland_portal_capture(
     if !caps.has_ffmpeg {
         return Err("ffmpeg not found in PATH for Windows Desktop capture".into());
     }
-    let encoder = caps
-        .ffmpeg_hw_encoder
-        .clone()
-        .unwrap_or_else(|| "libx264".into());
-    let zero_copy = caps.ffmpeg_hw_encoder.is_some();
-    let codec = if encoder.contains("hevc") {
-        VideoCodec::Hevc
-    } else {
-        VideoCodec::H264
-    };
     let bitrate = format!("{}M", target_bitrate_mbps.clamp(2, 100));
     let fps = target_fps.clamp(15, 120);
-    let gop = (fps * 2).to_string();
+    let gop = fps.to_string();
     let out_w: u16 = 1920;
     let out_h: u16 = 1080;
 
@@ -780,70 +937,143 @@ pub async fn try_start_wayland_portal_capture(
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("ddagrab"))
         .unwrap_or(false);
 
-    let mut args = vec![
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-    ];
-    let capture_kind = if has_ddagrab {
-        args.extend([
-            "-filter_complex".into(),
-            format!(
-                "ddagrab=framerate={fps}:output_idx=0,hwdownload,format=bgra,scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,format=nv12"
-            ),
-        ]);
-        "Win Desktop #0 DXGI"
-    } else {
-        args.extend([
-            "-f".into(),
-            "gdigrab".into(),
-            "-framerate".into(),
-            fps.to_string(),
-            "-i".into(),
-            "desktop".into(),
-            "-vf".into(),
-            format!(
-                "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,format=nv12"
-            ),
-        ]);
-        "Win Full Desktop GDI"
-    };
-    args.extend([
-        "-c:v".into(),
-        encoder.clone(),
-        "-b:v".into(),
-        bitrate,
-        "-g".into(),
-        gop,
-    ]);
-    if encoder == "libx264" {
-        args.extend([
-            "-preset".into(),
-            "ultrafast".into(),
-            "-tune".into(),
-            "zerolatency".into(),
-        ]);
-    } else if encoder.contains("nvenc") {
-        args.extend(["-preset".into(), "p1".into(), "-tune".into(), "ull".into()]);
-    }
-    args.extend([
-        "-f".into(),
-        if codec == VideoCodec::Hevc {
-            "hevc".into()
+    let build_win_args = |use_ddagrab: bool, encoder: &str, codec: VideoCodec, probe_one: bool| {
+        let mut args = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+        ];
+        if use_ddagrab {
+            args.extend([
+                "-filter_complex".into(),
+                format!(
+                    "ddagrab=framerate={fps}:output_idx=0,hwdownload,format=bgra,scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,format=nv12"
+                ),
+            ]);
         } else {
-            "h264".into()
-        },
-        "pipe:1".into(),
-    ]);
+            args.extend([
+                "-f".into(),
+                "gdigrab".into(),
+                "-framerate".into(),
+                fps.to_string(),
+                "-i".into(),
+                "desktop".into(),
+                "-vf".into(),
+                format!(
+                    "scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,format=nv12"
+                ),
+            ]);
+        }
+        args.extend([
+            "-c:v".into(),
+            encoder.to_string(),
+            "-b:v".into(),
+            bitrate.clone(),
+            "-g".into(),
+            gop.clone(),
+            "-bf".into(),
+            "0".into(),
+        ]);
+        if encoder == "libx264" {
+            args.extend([
+                "-preset".into(),
+                "ultrafast".into(),
+                "-tune".into(),
+                "zerolatency".into(),
+                "-x264-params".into(),
+                format!("repeat-headers=1:keyint={fps}:min-keyint={fps}"),
+            ]);
+        } else if encoder.contains("nvenc") {
+            args.extend(["-preset".into(), "p1".into(), "-tune".into(), "ull".into()]);
+        }
+        if probe_one {
+            args.extend(["-frames:v".into(), "1".into(), "-f".into(), "null".into(), "-".into()]);
+        } else {
+            args.extend([
+                "-bsf:v".into(),
+                "dump_extra".into(),
+                "-f".into(),
+                if codec == VideoCodec::Hevc {
+                    "hevc".into()
+                } else {
+                    "h264".into()
+                },
+                "pipe:1".into(),
+            ]);
+        }
+        args
+    };
+
+    // Build ordered candidate list and probe 1 frame so we NEVER spawn a silently-failing pipeline.
+    let mut candidates: Vec<(bool, String)> = Vec::new();
+    if let Some(hw) = &caps.ffmpeg_hw_encoder {
+        if has_ddagrab {
+            candidates.push((true, hw.clone()));
+        }
+    }
+    if has_ddagrab {
+        candidates.push((true, "libx264".into()));
+    }
+    if let Some(hw) = &caps.ffmpeg_hw_encoder {
+        candidates.push((false, hw.clone()));
+    }
+    candidates.push((false, "libx264".into()));
+
+    let mut chosen: Option<(bool, String, VideoCodec)> = None;
+    let mut last_err = String::new();
+    for (use_dda, enc) in candidates {
+        let c = if enc.contains("hevc") {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::H264
+        };
+        let probe_args = build_win_args(use_dda, &enc, c, true);
+        match Command::new("ffmpeg")
+            .args(&probe_args)
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                chosen = Some((use_dda, enc, c));
+                break;
+            }
+            Ok(out) => {
+                let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                warn!(
+                    "Windows capture probe ({}, {enc}) failed: {err_txt}",
+                    if use_dda { "ddagrab" } else { "gdigrab" }
+                );
+                last_err = err_txt;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+
+    let (use_ddagrab, encoder, codec) = chosen.ok_or_else(|| {
+        format!("all Windows Desktop capture pipelines failed (last error: {last_err})")
+    })?;
+    let zero_copy = encoder != "libx264";
+    let capture_kind = if use_ddagrab {
+        "Win Primary Monitor #0 (DXGI)"
+    } else {
+        "Win Full Desktop (GDI)"
+    };
+    let args = build_win_args(use_ddagrab, &encoder, codec, false);
 
     let mut child = Command::new("ffmpeg")
         .args(&args)
         .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to spawn Windows Desktop ffmpeg capture: {e}"))?;
+    spawn_stderr_logger("ffmpeg-win-cap", child.stderr.take());
     let mut stdout = child
         .stdout
         .take()
@@ -853,6 +1083,7 @@ pub async fn try_start_wayland_portal_capture(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = stop.clone();
     let child_arc = Arc::new(std::sync::Mutex::new(Some(child)));
+    let aux_arc = Arc::new(std::sync::Mutex::new(None));
     let start_instant = Instant::now();
 
     let reader = std::thread::Builder::new()
@@ -892,6 +1123,7 @@ pub async fn try_start_wayland_portal_capture(
         rx,
         stop,
         child: child_arc,
+        aux_child: aux_arc,
         _reader: reader,
     })
 }
@@ -921,6 +1153,10 @@ pub struct VideoDecoderSession {
     codec: VideoCodec,
     width: u32,
     height: u32,
+    has_ffmpeg: bool,
+    hw_decoder: Option<String>,
+    waiting_for_keyframe: bool,
+    skipped_non_kf: u32,
     ffmpeg_child: Option<Child>,
     ffmpeg_stdin: Option<std::process::ChildStdin>,
     decoded_rx: Option<mpsc::Receiver<Vec<u8>>>,
@@ -934,6 +1170,10 @@ impl VideoDecoderSession {
             codec,
             width: width.max(64),
             height: height.max(64),
+            has_ffmpeg: caps.has_ffmpeg,
+            hw_decoder: caps.ffmpeg_hw_decoder.clone(),
+            waiting_for_keyframe: codec != VideoCodec::WireLoomTest,
+            skipped_non_kf: 0,
             ffmpeg_child: None,
             ffmpeg_stdin: None,
             decoded_rx: None,
@@ -941,12 +1181,23 @@ impl VideoDecoderSession {
             scratch_rgba: Vec::new(),
         };
         if codec != VideoCodec::WireLoomTest && caps.has_ffmpeg {
-            session.spawn_ffmpeg_decoder(caps);
+            session.spawn_ffmpeg_decoder();
         }
         session
     }
 
-    fn spawn_ffmpeg_decoder(&mut self, caps: &VideoCapabilities) {
+    fn kill_ffmpeg_decoder(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.ffmpeg_stdin.take();
+        self.decoded_rx.take();
+        if let Some(mut c) = self.ffmpeg_child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.stop = Arc::new(AtomicBool::new(false));
+    }
+
+    fn spawn_ffmpeg_decoder(&mut self) {
         let fmt = match self.codec {
             VideoCodec::Hevc => "hevc",
             VideoCodec::Av1 => "av1",
@@ -965,8 +1216,11 @@ impl VideoDecoderSession {
             "-analyzeduration".into(),
             "100000".into(),
         ];
-        if let Some(hw) = &caps.ffmpeg_hw_decoder {
+        if let Some(hw) = &self.hw_decoder {
             args.extend(["-hwaccel".into(), hw.clone()]);
+            if hw == "vaapi" {
+                args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+            }
         }
         args.extend([
             "-f".into(),
@@ -987,18 +1241,18 @@ impl VideoDecoderSession {
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             dec_cmd.creation_flags(0x0800_0000);
         }
-        let Ok(mut child) = dec_cmd.spawn()
-        else {
+        let Ok(mut child) = dec_cmd.spawn() else {
             warn!("failed to spawn ffmpeg low-latency decoder for {fmt}");
             return;
         };
 
+        spawn_stderr_logger("ffmpeg-dec", child.stderr.take());
         let stdin = child.stdin.take();
         let mut stdout = match child.stdout.take() {
             Some(s) => s,
@@ -1030,7 +1284,11 @@ impl VideoDecoderSession {
     }
 
     /// Feeds one complete reassembled Access Unit and returns a borrowed decoded frame whenever ready.
-    pub fn decode_access_unit(&mut self, au_bytes: &[u8]) -> Option<DecodedFrameRef<'_>> {
+    pub fn decode_access_unit(
+        &mut self,
+        au_bytes: &[u8],
+        is_keyframe: bool,
+    ) -> Option<DecodedFrameRef<'_>> {
         if self.codec == VideoCodec::WireLoomTest {
             let (w, h) = decode_wltest_to_rgba(au_bytes, &mut self.scratch_rgba)?;
             return Some(DecodedFrameRef {
@@ -1043,10 +1301,40 @@ impl VideoDecoderSession {
             });
         }
 
-        if let Some(stdin) = self.ffmpeg_stdin.as_mut() {
-            let _ = stdin.write_all(au_bytes);
-            let _ = stdin.flush();
+        if self.waiting_for_keyframe {
+            if is_keyframe || self.skipped_non_kf >= 30 {
+                self.waiting_for_keyframe = false;
+                self.skipped_non_kf = 0;
+            } else {
+                self.skipped_non_kf += 1;
+                return None;
+            }
         }
+
+        let mut write_failed = false;
+        if let Some(stdin) = self.ffmpeg_stdin.as_mut() {
+            if stdin.write_all(au_bytes).is_err() || stdin.flush().is_err() {
+                write_failed = true;
+            }
+        } else if self.has_ffmpeg {
+            write_failed = true;
+        }
+
+        if write_failed && self.has_ffmpeg {
+            let had_hw = self.hw_decoder.take().is_some();
+            warn!(
+                "ffmpeg decoder pipe closed (had_hw={had_hw}); respawning pure-software NV12 decoder"
+            );
+            self.kill_ffmpeg_decoder();
+            self.spawn_ffmpeg_decoder();
+            self.waiting_for_keyframe = !is_keyframe;
+            self.skipped_non_kf = 0;
+            if is_keyframe && let Some(stdin) = self.ffmpeg_stdin.as_mut() {
+                let _ = stdin.write_all(au_bytes);
+                let _ = stdin.flush();
+            }
+        }
+
         if let Some(rx) = self.decoded_rx.as_ref() {
             let mut latest = None;
             while let Ok(frame) = rx.try_recv() {
@@ -1070,12 +1358,7 @@ impl VideoDecoderSession {
 
 impl Drop for VideoDecoderSession {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.ffmpeg_stdin.take();
-        if let Some(mut c) = self.ffmpeg_child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        self.kill_ffmpeg_decoder();
     }
 }
 

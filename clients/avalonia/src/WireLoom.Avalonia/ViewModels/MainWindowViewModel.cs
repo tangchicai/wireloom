@@ -604,7 +604,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (_client is null) return;
         Response resp = await _client.RequestAsync(new Request
         {
-            VoiceAction = new VoiceActionRequest { Action = action, RoomId = ActiveChannel }
+            VoiceAction = new VoiceActionRequest { Action = action, RoomId = "general" }
         });
         if (resp.Ok && resp.VoiceAction is { } va)
         {

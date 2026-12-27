@@ -135,6 +135,7 @@ enum DaemonCmd {
     SelectBindAdapter(String),
     VoiceAction {
         action: String,
+        #[allow(dead_code)]
         room_id: String,
     },
     ScreenShareAction {
@@ -1816,29 +1817,6 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
-                        DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
-                            current_channel = "general".into();
-                            if let Ok(r) = client.request(Request {
-                                payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
-                                    channel_id: channel_id.clone(),
-                                    move_messages_to_general,
-                                })),
-                            }).await {
-                                if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
-                                    let note = if move_messages_to_general {
-                                        format!("Deleted #{channel_id} ({} msgs moved -> #general)", dc.affected_messages)
-                                    } else {
-                                        format!("Deleted #{channel_id} ({} msgs purged)", dc.affected_messages)
-                                    };
-                                    let _ = upd_tx.send(DaemonUpdate::Banner(note));
-                                } else if let Some(err) = r.error {
-                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
-                                }
-                                if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
-                                    let _ = upd_tx.send(snap);
-                                }
-                            }
-                        }
                         DaemonCmd::FetchFile { file_id, filename } => {
                             let dir = default_export_dir();
                             let _ = std::fs::create_dir_all(&dir);
@@ -1939,11 +1917,11 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
-                        DaemonCmd::VoiceAction { action, room_id } => {
+                        DaemonCmd::VoiceAction { action, room_id: _ } => {
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
                                     action,
-                                    room_id,
+                                    room_id: "general".into(),
                                 })),
                             }).await {
                                 if r.ok && let Some(response::Payload::VoiceAction(v)) = r.payload {

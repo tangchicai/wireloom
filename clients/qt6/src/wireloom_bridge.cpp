@@ -274,7 +274,7 @@ void WireLoomBridge::voiceAction(const QString& action) {
     Request req;
     auto* va = req.mutable_voice_action();
     va->set_action(action.toStdString());
-    va->set_room_id(m_activeChannel.toStdString());
+    va->set_room_id("general");
     sendRequest(req);
 }
 

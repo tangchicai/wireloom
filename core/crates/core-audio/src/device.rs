@@ -168,24 +168,82 @@ fn push_ring(ring_arc: &Arc<Mutex<VecDeque<f32>>>, samples: &[f32]) {
 }
 
 #[cfg(feature = "audio-devices")]
+fn pick_preferred_input_config(device: &cpal::Device) -> Option<cpal::SupportedStreamConfig> {
+    if let Ok(configs) = device.supported_input_configs() {
+        let mut best: Option<cpal::SupportedStreamConfig> = None;
+        for range in configs {
+            if range.sample_format() == SampleFormat::F32
+                && range.min_sample_rate() <= VOICE_SAMPLE_RATE
+                && range.max_sample_rate() >= VOICE_SAMPLE_RATE
+            {
+                let cand = range.with_sample_rate(VOICE_SAMPLE_RATE);
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => cand.channels() < prev.channels(),
+                };
+                if replace {
+                    best = Some(cand);
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    device.default_input_config().ok()
+}
+
+#[cfg(feature = "audio-devices")]
+fn pick_preferred_output_config(device: &cpal::Device) -> Option<cpal::SupportedStreamConfig> {
+    if let Ok(configs) = device.supported_output_configs() {
+        let mut best: Option<cpal::SupportedStreamConfig> = None;
+        for range in configs {
+            if range.sample_format() == SampleFormat::F32
+                && range.min_sample_rate() <= VOICE_SAMPLE_RATE
+                && range.max_sample_rate() >= VOICE_SAMPLE_RATE
+            {
+                let cand = range.with_sample_rate(VOICE_SAMPLE_RATE);
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => cand.channels() == 2 && prev.channels() != 2,
+                };
+                if replace {
+                    best = Some(cand);
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    device.default_output_config().ok()
+}
+
+#[cfg(feature = "audio-devices")]
 fn open_input_stream(
     host: &cpal::Host,
     capture_ring: Arc<Mutex<VecDeque<f32>>>,
 ) -> (Option<String>, Option<Stream>) {
     let Some(device) = host.default_input_device() else {
+        warn!("cpal: no default input device found");
         return (None, None);
     };
     let dev_name = device
         .description()
         .map(|d| d.name().to_string())
         .ok();
-    let Ok(supported) = device.default_input_config() else {
+    let Some(supported) = pick_preferred_input_config(&device) else {
+        warn!("cpal: failed to query input config for {dev_name:?}");
         return (dev_name, None);
     };
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let channels = config.channels.max(1) as usize;
     let src_rate = config.sample_rate;
+    info!(
+        "cpal opening input {:?}: fmt={:?}, rate={}Hz, ch={}",
+        dev_name, sample_format, src_rate, channels
+    );
 
     let err_fn = |err| warn!("cpal input stream error: {err}");
     let stream_res = match sample_format {
@@ -196,6 +254,48 @@ fn open_input_stream(
                 config,
                 move |data: &[f32], _| {
                     let mono = downmix_f32(data, channels);
+                    let resampled = resampler.process(&mono);
+                    push_ring(&ring, &resampled);
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::F64 => {
+            let ring = capture_ring.clone();
+            let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            device.build_input_stream(
+                config,
+                move |data: &[f64], _| {
+                    let mono = downmix_f64(data, channels);
+                    let resampled = resampler.process(&mono);
+                    push_ring(&ring, &resampled);
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I32 => {
+            let ring = capture_ring.clone();
+            let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            device.build_input_stream(
+                config,
+                move |data: &[i32], _| {
+                    let mono = downmix_i32(data, channels);
+                    let resampled = resampler.process(&mono);
+                    push_ring(&ring, &resampled);
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U32 => {
+            let ring = capture_ring.clone();
+            let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            device.build_input_stream(
+                config,
+                move |data: &[u32], _| {
+                    let mono = downmix_u32(data, channels);
                     let resampled = resampler.process(&mono);
                     push_ring(&ring, &resampled);
                 },
@@ -231,6 +331,34 @@ fn open_input_stream(
                 None,
             )
         }
+        SampleFormat::I8 => {
+            let ring = capture_ring.clone();
+            let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            device.build_input_stream(
+                config,
+                move |data: &[i8], _| {
+                    let mono = downmix_i8(data, channels);
+                    let resampled = resampler.process(&mono);
+                    push_ring(&ring, &resampled);
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U8 => {
+            let ring = capture_ring.clone();
+            let mut resampler = LinearResampler::new(src_rate, VOICE_SAMPLE_RATE);
+            device.build_input_stream(
+                config,
+                move |data: &[u8], _| {
+                    let mono = downmix_u8(data, channels);
+                    let resampled = resampler.process(&mono);
+                    push_ring(&ring, &resampled);
+                },
+                err_fn,
+                None,
+            )
+        }
         other => {
             warn!("unsupported cpal input sample format: {other:?}");
             return (dev_name, None);
@@ -258,19 +386,25 @@ fn open_output_stream(
     playback_ring: Arc<Mutex<VecDeque<f32>>>,
 ) -> (Option<String>, Option<Stream>) {
     let Some(device) = host.default_output_device() else {
+        warn!("cpal: no default output device found");
         return (None, None);
     };
     let dev_name = device
         .description()
         .map(|d| d.name().to_string())
         .ok();
-    let Ok(supported) = device.default_output_config() else {
+    let Some(supported) = pick_preferred_output_config(&device) else {
+        warn!("cpal: failed to query output config for {dev_name:?}");
         return (dev_name, None);
     };
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let channels = config.channels.max(1) as usize;
     let dst_rate = config.sample_rate;
+    info!(
+        "cpal opening output {:?}: fmt={:?}, rate={}Hz, ch={}",
+        dev_name, sample_format, dst_rate, channels
+    );
 
     let err_fn = |err| warn!("cpal output stream error: {err}");
     let stream_res = match sample_format {
@@ -285,6 +419,63 @@ fn open_output_stream(
                     for (i, &s) in mono.iter().enumerate() {
                         for ch in 0..channels {
                             data[i * channels + ch] = s;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::F64 => {
+            let ring = playback_ring.clone();
+            let mut puller = PlaybackResampler::new(VOICE_SAMPLE_RATE, dst_rate);
+            device.build_output_stream(
+                config,
+                move |data: &mut [f64], _| {
+                    let frames = data.len() / channels;
+                    let mono = puller.pull_frames(&ring, frames);
+                    for (i, &s) in mono.iter().enumerate() {
+                        let sample = s.clamp(-1.0, 1.0) as f64;
+                        for ch in 0..channels {
+                            data[i * channels + ch] = sample;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I32 => {
+            let ring = playback_ring.clone();
+            let mut puller = PlaybackResampler::new(VOICE_SAMPLE_RATE, dst_rate);
+            device.build_output_stream(
+                config,
+                move |data: &mut [i32], _| {
+                    let frames = data.len() / channels;
+                    let mono = puller.pull_frames(&ring, frames);
+                    for (i, &s) in mono.iter().enumerate() {
+                        let sample = (s.clamp(-1.0, 1.0) as f64 * 2_147_483_647.0) as i32;
+                        for ch in 0..channels {
+                            data[i * channels + ch] = sample;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U32 => {
+            let ring = playback_ring.clone();
+            let mut puller = PlaybackResampler::new(VOICE_SAMPLE_RATE, dst_rate);
+            device.build_output_stream(
+                config,
+                move |data: &mut [u32], _| {
+                    let frames = data.len() / channels;
+                    let mono = puller.pull_frames(&ring, frames);
+                    for (i, &s) in mono.iter().enumerate() {
+                        let sample = ((s.clamp(-1.0, 1.0) as f64 * 0.5 + 0.5) * 4_294_967_295.0) as u32;
+                        for ch in 0..channels {
+                            data[i * channels + ch] = sample;
                         }
                     }
                 },
@@ -330,6 +521,44 @@ fn open_output_stream(
                 None,
             )
         }
+        SampleFormat::I8 => {
+            let ring = playback_ring.clone();
+            let mut puller = PlaybackResampler::new(VOICE_SAMPLE_RATE, dst_rate);
+            device.build_output_stream(
+                config,
+                move |data: &mut [i8], _| {
+                    let frames = data.len() / channels;
+                    let mono = puller.pull_frames(&ring, frames);
+                    for (i, &s) in mono.iter().enumerate() {
+                        let sample = (s.clamp(-1.0, 1.0) * 127.0) as i8;
+                        for ch in 0..channels {
+                            data[i * channels + ch] = sample;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U8 => {
+            let ring = playback_ring.clone();
+            let mut puller = PlaybackResampler::new(VOICE_SAMPLE_RATE, dst_rate);
+            device.build_output_stream(
+                config,
+                move |data: &mut [u8], _| {
+                    let frames = data.len() / channels;
+                    let mono = puller.pull_frames(&ring, frames);
+                    for (i, &s) in mono.iter().enumerate() {
+                        let sample = ((s.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0) as u8;
+                        for ch in 0..channels {
+                            data[i * channels + ch] = sample;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
         other => {
             warn!("unsupported cpal output sample format: {other:?}");
             return (dev_name, None);
@@ -364,6 +593,35 @@ fn downmix_f32(interleaved: &[f32], channels: usize) -> Vec<f32> {
 }
 
 #[cfg(feature = "audio-devices")]
+fn downmix_f64(interleaved: &[f64], channels: usize) -> Vec<f32> {
+    let scale = 1.0 / channels as f64;
+    interleaved
+        .chunks_exact(channels)
+        .map(|frame| (frame.iter().sum::<f64>() * scale) as f32)
+        .collect()
+}
+
+#[cfg(feature = "audio-devices")]
+fn downmix_i32(interleaved: &[i32], channels: usize) -> Vec<f32> {
+    let scale = 1.0 / (channels as f64 * 2_147_483_648.0);
+    interleaved
+        .chunks_exact(channels)
+        .map(|frame| (frame.iter().map(|&s| s as f64).sum::<f64>() * scale) as f32)
+        .collect()
+}
+
+#[cfg(feature = "audio-devices")]
+fn downmix_u32(interleaved: &[u32], channels: usize) -> Vec<f32> {
+    let scale = 1.0 / (channels as f64 * 2_147_483_648.0);
+    interleaved
+        .chunks_exact(channels)
+        .map(|frame| {
+            (frame.iter().map(|&s| s as f64 - 2_147_483_648.0).sum::<f64>() * scale) as f32
+        })
+        .collect()
+}
+
+#[cfg(feature = "audio-devices")]
 fn downmix_i16(interleaved: &[i16], channels: usize) -> Vec<f32> {
     let scale = 1.0 / (channels as f32 * 32768.0);
     interleaved
@@ -378,6 +636,24 @@ fn downmix_u16(interleaved: &[u16], channels: usize) -> Vec<f32> {
     interleaved
         .chunks_exact(channels)
         .map(|frame| frame.iter().map(|&s| s as f32 - 32768.0).sum::<f32>() * scale)
+        .collect()
+}
+
+#[cfg(feature = "audio-devices")]
+fn downmix_i8(interleaved: &[i8], channels: usize) -> Vec<f32> {
+    let scale = 1.0 / (channels as f32 * 128.0);
+    interleaved
+        .chunks_exact(channels)
+        .map(|frame| frame.iter().map(|&s| s as f32).sum::<f32>() * scale)
+        .collect()
+}
+
+#[cfg(feature = "audio-devices")]
+fn downmix_u8(interleaved: &[u8], channels: usize) -> Vec<f32> {
+    let scale = 1.0 / (channels as f32 * 128.0);
+    interleaved
+        .chunks_exact(channels)
+        .map(|frame| frame.iter().map(|&s| s as f32 - 128.0).sum::<f32>() * scale)
         .collect()
 }
 

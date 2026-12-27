@@ -485,6 +485,11 @@ impl WireLoomCore {
                     }
                     MeshEvent::OpLogSynced { message_ids, .. } => {
                         let local_id = core.local_node_id();
+                        if message_ids.is_empty() {
+                            // Channel create/delete or file manifest ops have no message_ids;
+                            // emit ClusterStateChanged so open GUIs refresh their channel/file lists immediately.
+                            core.emit_cluster_state_changed();
+                        }
                         for mid in message_ids {
                             if let Ok(Some(msg)) = core.store.get_message(&mid) {
                                 core.emit_event(event::Payload::ChatMessageReceived(
@@ -602,6 +607,36 @@ impl WireLoomCore {
             timestamp_ms: now_unix_ms(),
             payload: Some(payload),
         });
+    }
+
+    fn emit_cluster_state_changed(&self) {
+        if let Ok(local) = self.store.load_local_state() {
+            self.emit_event(event::Payload::ClusterStateChanged(
+                ipc::ClusterStateChanged {
+                    initialized: local.cluster_secret.is_some(),
+                    cluster_id_hex: local
+                        .cluster_secret
+                        .as_ref()
+                        .map(ClusterSecret::cluster_id_hex)
+                        .unwrap_or_default(),
+                    endpoint_seq: local.endpoint_seq,
+                },
+            ));
+        }
+    }
+
+    fn peer_display_name(&self, peer_id: &NodeId) -> String {
+        if let Ok(local) = self.store.load_local_state()
+            && local.identity.node_id() == *peer_id
+        {
+            return format!("{} (self)", local.display_name);
+        }
+        if let Ok(peers) = self.store.list_peers()
+            && let Some(p) = peers.into_iter().find(|p| p.node_id == *peer_id)
+        {
+            return p.display_name;
+        }
+        peer_id.fingerprint()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
@@ -1082,6 +1117,7 @@ impl WireLoomCore {
             self.store
                 .append_create_channel(&req.channel_id, &req.name, &req.topic)?;
         self.mesh.broadcast_oplog_entries(vec![entry], None).await;
+        self.emit_cluster_state_changed();
         Ok(ipc::CreateChannelResponse {
             channel: Some(channel_to_proto(&ch)),
         })
@@ -1105,6 +1141,7 @@ impl WireLoomCore {
             .store
             .append_delete_channel(&req.channel_id, req.move_messages_to_general)?;
         self.mesh.broadcast_oplog_entries(vec![entry], None).await;
+        self.emit_cluster_state_changed();
         Ok(ipc::DeleteChannelResponse {
             deleted: true,
             affected_messages: affected,
@@ -1443,6 +1480,10 @@ impl WireLoomCore {
                     let ans = self.build_video_control("answer");
                     if let Some(pid) = target_peer {
                         let _ = self.mesh.send_media_control(pid, ans).await;
+                    } else if let Some((sharer_id, _)) = self.video.active_sharer_peer()
+                        && sharer_id != local_id
+                    {
+                        let _ = self.mesh.send_media_control(sharer_id, ans).await;
                     } else {
                         self.mesh.broadcast_media_control(ans).await;
                     }
@@ -1480,6 +1521,10 @@ impl WireLoomCore {
                         let ans = self.build_video_control("answer");
                         if let Some(pid) = target_peer {
                             let _ = self.mesh.send_media_control(pid, ans).await;
+                        } else if let Some((sharer_id, _)) = self.video.active_sharer_peer()
+                            && sharer_id != local_id
+                        {
+                            let _ = self.mesh.send_media_control(sharer_id, ans).await;
                         } else {
                             self.mesh.broadcast_media_control(ans).await;
                         }
@@ -1507,7 +1552,28 @@ impl WireLoomCore {
         };
 
         let codec_info = if status.sharing && !status.source_label.is_empty() {
-            format!("{} [{}]", status.codec.as_str(), status.source_label)
+            let viewers = self.video.active_viewer_ids();
+            let dest_desc = if let Some(pid) = target_peer {
+                format!("to {}", self.peer_display_name(&pid))
+            } else if !viewers.is_empty() {
+                let names: Vec<String> = viewers
+                    .iter()
+                    .map(|id| self.peer_display_name(id))
+                    .collect();
+                format!("-> {}", names.join(", "))
+            } else {
+                "waiting for Watch".to_string()
+            };
+            format!("{} [{} | {}]", status.codec.as_str(), status.source_label, dest_desc)
+        } else if status.watching {
+            let src_desc = if let Some(pid) = target_peer {
+                format!("from {}", self.peer_display_name(&pid))
+            } else if let Some((sharer_id, _)) = self.video.active_sharer_peer() {
+                format!("from {}", self.peer_display_name(&sharer_id))
+            } else {
+                "waiting for sharer".to_string()
+            };
+            format!("{} [{}]", status.codec.as_str(), src_desc)
         } else {
             status.codec.as_str().to_string()
         };
@@ -2236,5 +2302,99 @@ mod tests {
 
         core_a.shutdown().await;
         core_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ipc_create_and_delete_channel_keep_and_purge() {
+        let core = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "ch-del-test".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            voice_virtual_io: true,
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Create two custom channels and post a message in each
+        for ch in ["temp-keep", "temp-purge"] {
+            let r = core
+                .handle_request(
+                    Request {
+                        payload: Some(request::Payload::CreateChannel(ipc::CreateChannelRequest {
+                            channel_id: ch.into(),
+                            name: ch.into(),
+                            topic: String::new(),
+                        })),
+                    },
+                    1,
+                )
+                .await;
+            assert!(r.ok);
+
+            let m = core
+                .handle_request(
+                    Request {
+                        payload: Some(request::Payload::SendMessage(ipc::SendMessageRequest {
+                            channel_id: ch.into(),
+                            body_text: format!("msg in {ch}"),
+                            attachment_file_id: vec![],
+                        })),
+                    },
+                    1,
+                )
+                .await;
+            assert!(m.ok);
+        }
+
+        // Delete temp-keep moving messages -> #general
+        let del_keep = core
+            .handle_request(
+                Request {
+                    payload: Some(request::Payload::DeleteChannel(ipc::DeleteChannelRequest {
+                        channel_id: "temp-keep".into(),
+                        move_messages_to_general: true,
+                    })),
+                },
+                1,
+            )
+            .await;
+        assert!(del_keep.ok);
+        let Some(response::Payload::DeleteChannel(dk)) = del_keep.payload else {
+            panic!("expected DeleteChannel response");
+        };
+        assert!(dk.deleted && dk.affected_messages == 1);
+
+        // Delete temp-purge deleting messages
+        let del_purge = core
+            .handle_request(
+                Request {
+                    payload: Some(request::Payload::DeleteChannel(ipc::DeleteChannelRequest {
+                        channel_id: "temp-purge".into(),
+                        move_messages_to_general: false,
+                    })),
+                },
+                1,
+            )
+            .await;
+        assert!(del_purge.ok);
+
+        let list = core.list_channels().unwrap();
+        assert_eq!(list.channels.len(), 1);
+        assert_eq!(list.channels[0].channel_id, "general");
+
+        let gen_msgs = core
+            .list_messages(ipc::ListMessagesRequest {
+                channel_id: "general".into(),
+                limit: 50,
+                search_query: String::new(),
+            })
+            .unwrap();
+        assert_eq!(gen_msgs.messages.len(), 1);
+        assert_eq!(gen_msgs.messages[0].body_text, "msg in temp-keep");
+
+        core.shutdown().await;
     }
 }

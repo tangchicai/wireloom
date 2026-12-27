@@ -252,15 +252,21 @@ impl VoiceEngine {
         };
         let short_id = node_short_id(&peer_id);
         let mut peers = self.shared.peers.lock().expect("peers lock");
+        let changed = peers
+            .get(&peer_id)
+            .is_none_or(|prev| prev.udp_addr != udp_addr || prev.room_id != room);
         peers.insert(
             peer_id,
             VoicePeerEndpoint {
                 short_id,
                 udp_addr,
-                room_id: room,
+                room_id: room.clone(),
                 last_rtt_ms: 0,
             },
         );
+        if changed {
+            info!("voice peer endpoint registered: {peer_id} -> {udp_addr} (room=#{room})");
+        }
     }
 
     pub fn remove_peer(&self, peer_id: &NodeId) {
@@ -309,6 +315,10 @@ async fn inbound_voice_rx_loop(
 
         let mut streams = shared.remote_streams.lock().expect("streams lock");
         let entry = streams.entry(pkt.header.sender_short_id).or_insert_with(|| {
+            info!(
+                "voice RX stream started from {} (room=#{current_room})",
+                pkt.src
+            );
             let dur = if (pkt.header.flags & media_flags::FRAME_10MS) != 0 {
                 FrameDuration::Ms10
             } else {
@@ -416,7 +426,7 @@ fn voice_pump_thread(shared: Arc<EngineShared>) {
     let mut tx_packets_total: u64 = 0;
     let mut dtx_keepalive_counter: u32 = 0;
     let mut probe_seq: u64 = 1;
-    let mut last_probe = Instant::now();
+    let mut last_probe = Instant::now() - Duration::from_secs(1);
     let mut last_telemetry = Instant::now();
     let mut capture_buf = vec![0.0f32; frame_samples];
     let mut mixed_render = vec![0.0f32; frame_samples];

@@ -170,7 +170,7 @@ struct EngineShared {
     local_short_id: [u8; 8],
     stream_id: u32,
     config: VideoConfig,
-    caps: VideoCapabilities,
+    caps: RwLock<VideoCapabilities>,
     transport: MediaTransport,
 
     sharing: AtomicBool,
@@ -244,7 +244,7 @@ impl VideoEngine {
             local_short_id: node_short_id(&local_node_id),
             stream_id: room_stream_id("screen-share-v1"),
             config: config.clone(),
-            caps,
+            caps: RwLock::new(caps),
             transport,
             sharing: AtomicBool::new(false),
             watching: AtomicBool::new(false),
@@ -293,8 +293,8 @@ impl VideoEngine {
         Self { shared }
     }
 
-    pub fn capabilities(&self) -> &VideoCapabilities {
-        &self.shared.caps
+    pub fn capabilities(&self) -> VideoCapabilities {
+        self.shared.caps.read().expect("caps rwlock").clone()
     }
 
     pub fn frame_shm_path(&self) -> &Path {
@@ -349,6 +349,15 @@ impl VideoEngine {
         // Stop any previous capture handle first
         *self.shared.native_capture.lock().expect("cap lock") = None;
 
+        // Re-probe capabilities dynamically so WAYLAND_DISPLAY / PipeWire started after daemon boot are seen!
+        let live_caps = if self.shared.config.virtual_capture_only {
+            VideoCapabilities::default()
+        } else {
+            let fresh = probe_video_capabilities();
+            *self.shared.caps.write().expect("caps rwlock") = fresh.clone();
+            fresh
+        };
+
         let effective_mode = if self.shared.config.virtual_capture_only {
             VideoSourceMode::TestPattern
         } else {
@@ -364,7 +373,7 @@ impl VideoEngine {
         match effective_mode {
             VideoSourceMode::NativePortal => {
                 let handle =
-                    try_start_wayland_portal_capture(mbps, fps, &self.shared.caps)
+                    try_start_wayland_portal_capture(mbps, fps, &live_caps)
                         .await
                         .map_err(VideoError::Capture)?;
                 codec = handle.codec;
@@ -375,7 +384,7 @@ impl VideoEngine {
                 *self.shared.native_capture.lock().expect("cap lock") = Some(handle);
             }
             VideoSourceMode::Auto => {
-                match try_start_wayland_portal_capture(mbps, fps, &self.shared.caps).await {
+                match try_start_wayland_portal_capture(mbps, fps, &live_caps).await {
                     Ok(handle) => {
                         codec = handle.codec;
                         source_label = handle.source_label.clone();
@@ -476,6 +485,20 @@ impl VideoEngine {
 
     pub fn set_sharer_peer(&self, peer_id: NodeId, udp_addr: SocketAddr) {
         *self.shared.sharer_peer.lock().expect("sharer lock") = Some((peer_id, udp_addr));
+    }
+
+    pub fn active_sharer_peer(&self) -> Option<(NodeId, SocketAddr)> {
+        *self.shared.sharer_peer.lock().expect("sharer lock")
+    }
+
+    pub fn active_viewer_ids(&self) -> Vec<NodeId> {
+        self.shared
+            .viewer_peers
+            .lock()
+            .expect("viewers lock")
+            .keys()
+            .copied()
+            .collect()
     }
 
     pub fn remove_peer(&self, peer_id: &NodeId) {
@@ -617,16 +640,35 @@ fn video_tx_thread(shared: Arc<EngineShared>) {
         let pts_us = start_epoch.elapsed().as_micros() as u64;
 
         // Pull from active Wayland/DXGI capture handle if present, else synthesize high-bitrate test frame.
+        let mut capture_disconnected = false;
         let maybe_native_au: Option<EncodedAccessUnit> = {
             let guard = shared.native_capture.lock().expect("cap lock");
             guard.as_ref().and_then(|h| {
                 let mut latest = None;
-                while let Ok(au) = h.rx.try_recv() {
-                    latest = Some(au);
+                loop {
+                    match h.rx.try_recv() {
+                        Ok(au) => latest = Some(au),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            capture_disconnected = true;
+                            break;
+                        }
+                    }
                 }
                 latest
             })
         };
+
+        if capture_disconnected {
+            warn!(
+                "native video capture subprocess exited unexpectedly; falling back to diagnostic stream"
+            );
+            *shared.native_capture.lock().expect("cap lock") = None;
+            let mut wcfg = shared.share_cfg.write().expect("share_cfg rwlock");
+            wcfg.codec = VideoCodec::WireLoomTest;
+            wcfg.zero_copy_active = false;
+            wcfg.source_label = "Capture exited (fallback TestPattern)".into();
+        }
 
         let au = match maybe_native_au {
             Some(mut native) => {
@@ -870,12 +912,13 @@ async fn inbound_video_rx_loop(
         }
 
         for frame in ev.completed_frames {
+            let zc_dec = shared.caps.read().expect("caps rwlock").zero_copy_decode_capable;
             {
                 let mut t = shared.telemetry.write().expect("telemetry rwlock");
                 t.codec = frame.codec;
                 t.width = frame.width;
                 t.height = frame.height;
-                t.zero_copy_active = frame.zero_copy_src || shared.caps.zero_copy_decode_capable;
+                t.zero_copy_active = frame.zero_copy_src || zc_dec;
             }
             // Non-blocking handoff to dedicated decode thread (drops stale frame if decode falls behind).
             let _ = dec_tx.try_send(frame);
@@ -939,22 +982,23 @@ fn video_decode_thread(
         }
         let w = frame.width as u32;
         let h = frame.height as u32;
+        let caps_snap = shared.caps.read().expect("caps rwlock").clone();
         let need_new_dec = decoder
             .as_ref()
             .is_none_or(|d| !d.matches(frame.codec, w, h));
         if need_new_dec {
-            decoder = Some(VideoDecoderSession::new(frame.codec, w, h, &shared.caps));
+            decoder = Some(VideoDecoderSession::new(frame.codec, w, h, &caps_snap));
         }
 
         if let Some(dec) = decoder.as_mut()
-            && let Some(decoded) = dec.decode_access_unit(&frame.bytes)
+            && let Some(decoded) = dec.decode_access_unit(&frame.bytes, frame.is_keyframe)
             && let Some(ring) = shared.frame_ring.lock().expect("ring lock").as_mut()
         {
             let mut f = 0u32;
             if frame.is_keyframe {
                 f |= frame_flags::KEYFRAME;
             }
-            if frame.zero_copy_src || shared.caps.zero_copy_decode_capable {
+            if frame.zero_copy_src || caps_snap.zero_copy_decode_capable {
                 f |= frame_flags::ZERO_COPY;
             }
             if let Err(e) = ring.write_frame(

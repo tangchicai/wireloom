@@ -1,8 +1,8 @@
 [Unit]
 Description=WireLoom Core Local Daemon (WireGuard-Mesh IM, Opus Voice, 50Mbps Screen Share, Local-First ChunkStore)
 Documentation=https://github.com/tangchicai/wireloom
-After=network-online.target pipewire.service
-Wants=network-online.target
+After=graphical-session.target pipewire.service wireplumber.service
+Wants=pipewire.service
 
 [Service]
 Type=simple
