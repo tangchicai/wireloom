@@ -29,9 +29,9 @@ use wireloom_proto::ipc::v1::{
     response,
 };
 use wireloom_ui_common::{
-    ChannelScrollState, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings, UiState,
-    extract_image_path_from_text, format_date_pill, format_full_time, format_short_time,
-    open_file_native, open_url_native, parse_markdown, pick_image_file,
+    ChannelScrollState, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings, UI_BUILD_VERSION,
+    UI_GIT_SHA, UiState, extract_image_path_from_text, format_date_pill, format_full_time,
+    format_short_time, open_file_native, open_url_native, parse_markdown, pick_image_file,
     read_clipboard_image_to_file, spawn_forza_hud_process, spans_to_plain,
 };
 
@@ -605,7 +605,9 @@ enum DaemonCmd {
         room_id: String,
         flag: bool,
         volume: f32,
+        vad_threshold_db: f32,
         quality_preset: String,
+        target_node_id: Vec<u8>,
     },
     ForzaAction {
         action: String,
@@ -709,6 +711,14 @@ enum Message {
     VoiceAction(String),
     SetVoiceQuality(String),
     SetVoiceMasterVol(f32),
+    SetVoiceVad(f32),
+    ToggleVoicePttPressed,
+    SetPeerMix {
+        node_id: Vec<u8>,
+        volume: f32,
+        muted: bool,
+    },
+    ForzaCycleProfile,
     ToggleForzaMode,
     ToggleForzaMirror,
     ToggleForzaDualPk,
@@ -779,8 +789,11 @@ struct App {
     voice_muted: bool,
     voice_deafened: bool,
     voice_ptt_mode: bool,
+    voice_ptt_pressed: bool,
     voice_master_vol: f32,
+    voice_vad_db: f32,
     voice_quality: String,
+    peer_mix: HashMap<Vec<u8>, (f32, bool)>,
     forza_mode: bool,
     forza: forza_view::ForzaDashboardState,
     route_diag_lines: Vec<String>,
@@ -916,8 +929,11 @@ impl App {
             voice_muted: false,
             voice_deafened: false,
             voice_ptt_mode: false,
+            voice_ptt_pressed: false,
             voice_master_vol: ui_state_vol_init,
+            voice_vad_db: -45.0,
             voice_quality: ui_state_preset_init,
+            peer_mix: HashMap::new(),
             forza_mode: false,
             forza: forza_view::ForzaDashboardState::default(),
             route_diag_lines: Vec::new(),
@@ -1178,7 +1194,7 @@ impl App {
                     deafened,
                     ptt_mode,
                     master_volume,
-                    vad_threshold_db: _,
+                    vad_threshold_db,
                     quality_preset,
                 } => {
                     self.voice_active = active;
@@ -1186,6 +1202,9 @@ impl App {
                     self.voice_deafened = deafened;
                     self.voice_ptt_mode = ptt_mode;
                     self.voice_master_vol = master_volume;
+                    if vad_threshold_db < -1.0 {
+                        self.voice_vad_db = vad_threshold_db.clamp(-80.0, -10.0);
+                    }
                     self.voice_quality = quality_preset;
                 }
                 DaemonUpdate::ForzaState {
@@ -1731,9 +1750,11 @@ impl App {
             Message::VoiceAction(action) => self.send_cmd(DaemonCmd::VoiceAction {
                 action,
                 room_id: "general".into(),
-                flag: false,
+                flag: self.voice_ptt_mode,
                 volume: self.voice_master_vol,
+                vad_threshold_db: self.voice_vad_db,
                 quality_preset: self.voice_quality.clone(),
+                target_node_id: Vec::new(),
             }),
             Message::SetVoiceQuality(preset) => {
                 self.voice_quality = preset.clone();
@@ -1744,11 +1765,13 @@ impl App {
                     room_id: "general".into(),
                     flag: false,
                     volume: self.voice_master_vol,
+                    vad_threshold_db: self.voice_vad_db,
                     quality_preset: preset,
+                    target_node_id: Vec::new(),
                 });
             }
             Message::SetVoiceMasterVol(vol) => {
-                let v = vol.clamp(0.0, 2.0);
+                let v = (vol.clamp(0.0, 2.0) * 20.0).round() / 20.0;
                 self.voice_master_vol = v;
                 self.ui_state.voice_master_volume = v;
                 self.ui_state.save();
@@ -1757,7 +1780,64 @@ impl App {
                     room_id: "general".into(),
                     flag: false,
                     volume: v,
+                    vad_threshold_db: self.voice_vad_db,
                     quality_preset: self.voice_quality.clone(),
+                    target_node_id: Vec::new(),
+                });
+            }
+            Message::SetVoiceVad(db) => {
+                let next = db.clamp(-80.0, -10.0);
+                self.voice_vad_db = next;
+                self.send_cmd(DaemonCmd::VoiceAction {
+                    action: "set_vad_threshold".into(),
+                    room_id: "general".into(),
+                    flag: false,
+                    volume: self.voice_master_vol,
+                    vad_threshold_db: next,
+                    quality_preset: self.voice_quality.clone(),
+                    target_node_id: Vec::new(),
+                });
+            }
+            Message::ToggleVoicePttPressed => {
+                self.voice_ptt_pressed = !self.voice_ptt_pressed;
+                self.send_cmd(DaemonCmd::VoiceAction {
+                    action: "set_ptt_pressed".into(),
+                    room_id: "general".into(),
+                    flag: self.voice_ptt_pressed,
+                    volume: self.voice_master_vol,
+                    vad_threshold_db: self.voice_vad_db,
+                    quality_preset: self.voice_quality.clone(),
+                    target_node_id: Vec::new(),
+                });
+            }
+            Message::SetPeerMix { node_id, volume, muted } => {
+                let v = (volume.clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                self.peer_mix.insert(node_id.clone(), (v, muted));
+                self.send_cmd(DaemonCmd::VoiceAction {
+                    action: "set_peer_mix".into(),
+                    room_id: "general".into(),
+                    flag: muted,
+                    volume: v,
+                    vad_threshold_db: self.voice_vad_db,
+                    quality_preset: self.voice_quality.clone(),
+                    target_node_id: node_id,
+                });
+            }
+            Message::ForzaCycleProfile => {
+                let order = ["auto", "fh6", "fh5", "fh4", "fm"];
+                let idx = order
+                    .iter()
+                    .position(|&p| p.eq_ignore_ascii_case(&self.forza.game_profile))
+                    .unwrap_or(0);
+                let next = order[(idx + 1) % order.len()].to_string();
+                self.forza.game_profile = next.clone();
+                self.send_cmd(DaemonCmd::ForzaAction {
+                    action: "set_options".into(),
+                    demo_hz: self.forza.demo_hz,
+                    game_profile: next,
+                    use_imperial: None,
+                    recording: None,
+                    channel_id: self.active_channel.clone(),
                 });
             }
             Message::ToggleForzaMode => {
@@ -3090,14 +3170,56 @@ impl App {
                     ]
                     .spacing(4),
                     row![
+                        text(format!("{}: {:.0} dB", s.vad_threshold, self.voice_vad_db)).size(11),
+                        button(text("-").size(10)).padding([1, 6]).on_press(Message::SetVoiceVad(self.voice_vad_db - 5.0)),
+                        button(text("+").size(10)).padding([1, 6]).on_press(Message::SetVoiceVad(self.voice_vad_db + 5.0)),
+                        button(text(if self.voice_ptt_pressed { format!("● {}", s.ptt_hold) } else { s.ptt_hold.to_string() }).size(10))
+                            .padding([1, 6])
+                            .on_press(Message::ToggleVoicePttPressed),
+                    ]
+                    .spacing(4),
+                    row![
                         text(format!("{}:", s.voice_quality)).size(11),
-                        button(text(if self.voice_quality == "voip_32k" { "[32k]" } else { "32k" }).size(10)).on_press(Message::SetVoiceQuality("voip_32k".into())),
-                        button(text(if self.voice_quality == "voip_64k" { "[64k]" } else { "64k" }).size(10)).on_press(Message::SetVoiceQuality("voip_64k".into())),
-                        button(text(if self.voice_quality == "music_128k" { "[128k]" } else { "128k" }).size(10)).on_press(Message::SetVoiceQuality("music_128k".into())),
-                        button(text(if self.voice_quality == "studio_510k" { "[510k]" } else { "510k" }).size(10)).on_press(Message::SetVoiceQuality("studio_510k".into())),
-                        button(text(if self.voice_quality == "pcm_24" { "[PCM24]" } else { "PCM24" }).size(10)).on_press(Message::SetVoiceQuality("pcm_24".into())),
+                        button(text(if self.voice_quality == "voip_32k" { "[32k]" } else { "32k" }).size(10)).padding([2, 4]).on_press(Message::SetVoiceQuality("voip_32k".into())),
+                        button(text(if self.voice_quality == "voip_64k" { "[64k]" } else { "64k" }).size(10)).padding([2, 4]).on_press(Message::SetVoiceQuality("voip_64k".into())),
+                        button(text(if self.voice_quality == "music_128k" { "[128k]" } else { "128k" }).size(10)).padding([2, 4]).on_press(Message::SetVoiceQuality("music_128k".into())),
+                        button(text(if self.voice_quality == "music_256k" { "[256k]" } else { "256k" }).size(10)).padding([2, 4]).on_press(Message::SetVoiceQuality("music_256k".into())),
                     ]
                     .spacing(3),
+                    row![
+                        button(text(if self.voice_quality == "studio_510k" { "[510k]" } else { "510k" }).size(10)).padding([2, 5]).on_press(Message::SetVoiceQuality("studio_510k".into())),
+                        button(text(if self.voice_quality == "pcm_16" { "[PCM16]" } else { "PCM16" }).size(10)).padding([2, 5]).on_press(Message::SetVoiceQuality("pcm_16".into())),
+                        button(text(if self.voice_quality == "pcm_24" { "[PCM24]" } else { "PCM24" }).size(10)).padding([2, 5]).on_press(Message::SetVoiceQuality("pcm_24".into())),
+                    ]
+                    .spacing(3),
+                    text(s.peer_mix_header).size(11).color(Color::from_rgb(0.65, 0.72, 0.80)),
+                    {
+                        let mut mix_col = column![].spacing(3);
+                        let remote_peers: Vec<_> = self.peers.iter().filter(|p| !p.is_self).collect();
+                        if remote_peers.is_empty() {
+                            mix_col = mix_col.push(text(s.peer_mix_empty).size(10.5).color(Color::from_rgb(0.45, 0.52, 0.62)));
+                        } else {
+                            for p in remote_peers {
+                                let (vol, muted) = self.peer_mix.get(&p.node_id).copied().unwrap_or((1.0, false));
+                                let nid1 = p.node_id.clone();
+                                let nid2 = p.node_id.clone();
+                                let nid3 = p.node_id.clone();
+                                mix_col = mix_col.push(
+                                    row![
+                                        text(&p.display_name).size(11),
+                                        iced::widget::space::horizontal(),
+                                        button(text("-").size(10)).padding([1, 5]).on_press(Message::SetPeerMix { node_id: nid1, volume: vol - 0.1, muted }),
+                                        text(format!("{:.0}%", vol * 100.0)).size(10.5),
+                                        button(text("+").size(10)).padding([1, 5]).on_press(Message::SetPeerMix { node_id: nid2, volume: vol + 0.1, muted }),
+                                        button(text(if muted { "🔇" } else { "🔊" }).size(10)).padding([1, 5]).on_press(Message::SetPeerMix { node_id: nid3, volume: vol, muted: !muted }),
+                                    ]
+                                    .spacing(3)
+                                    .align_y(Alignment::Center),
+                                );
+                            }
+                        }
+                        scrollable(mix_col).height(Length::Fixed(92.0))
+                    },
                     rule::horizontal(1),
                     text(s.screen_header).size(14),
                     text(screen_info)
@@ -3243,6 +3365,21 @@ impl App {
                     lbtn(LanguagePref::EnUs, s.lang_en_us),
                     lbtn(LanguagePref::ZhHans, s.lang_zh_hans),
                     rule::horizontal(1),
+                    text(s.version_header).size(13).color(Color::from_rgb(0.22, 0.74, 0.97)),
+                    text(format!("{}: Iced · v{} ({})", s.gui_version_label, UI_BUILD_VERSION, UI_GIT_SHA))
+                        .size(11)
+                        .color(Color::from_rgb(0.88, 0.91, 0.94)),
+                    text(format!(
+                        "{}: {}",
+                        s.core_version_label,
+                        self.connected_version
+                            .as_deref()
+                            .map(|v| format!("wireloomd v{v}"))
+                            .unwrap_or_else(|| s.not_connected.to_string())
+                    ))
+                    .size(11)
+                    .color(Color::from_rgb(0.53, 0.94, 0.67)),
+                    rule::horizontal(1),
                     text(s.route_diag_header).size(13).color(if self.route_has_hijack {
                         Color::from_rgb(0.97, 0.44, 0.44)
                     } else {
@@ -3387,7 +3524,9 @@ impl App {
                     button(text("240Hz").size(10)).on_press(Message::ForzaCmd("start_demo".into(), 240)),
                     button(text(if self.forza.use_imperial { s.forza_units_imperial } else { s.forza_units_metric }).size(10))
                         .on_press(Message::ForzaToggleUnit),
-                    button(text(if self.forza.recording { "● REC" } else { "REC" }).size(10))
+                    button(text(format!("{}:{}", s.forza_profile_label, self.forza.game_profile.to_ascii_uppercase())).size(10))
+                        .on_press(Message::ForzaCycleProfile),
+                    button(text(if self.forza.recording { s.forza_csv_stop } else { s.forza_csv_record }).size(10))
                         .on_press(Message::ForzaToggleRecord),
                     button(text(s.forza_reset_stats).size(10))
                         .on_press(Message::ForzaCmd("reset_stats".into(), self.forza.demo_hz)),
@@ -3750,7 +3889,7 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
-                            DaemonCmd::VoiceAction { action, room_id, flag, volume, quality_preset } => {
+                            DaemonCmd::VoiceAction { action, room_id, flag, volume, vad_threshold_db, quality_preset, target_node_id } => {
                                 let eff_flag = if action == "set_ptt_mode" { !flag } else { flag };
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
@@ -3758,8 +3897,9 @@ fn daemon_worker_stream(
                                         room_id,
                                         flag: eff_flag,
                                         volume,
+                                        vad_threshold_db,
                                         quality_preset,
-                                        ..Default::default()
+                                        target_node_id,
                                     })),
                                 }).await {
                                     if r.ok && let Some(response::Payload::VoiceAction(v)) = r.payload {

@@ -40,14 +40,13 @@ public partial class MainWindow : Window
         ForzaComposerBox.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
 
         ChatScrollViewer.ScrollChanged += OnChatScrollChanged;
-        ForzaDashControl.BadgesUpdated += (live, car) => Dispatcher.UIThread.Post(() =>
+        ForzaDashControl.TelemetryHeaderUpdated += u => Dispatcher.UIThread.Post(() =>
         {
-            if (_boundVm is not null)
-            {
-                _boundVm.ForzaLiveBadge = live;
-                _boundVm.ForzaCarBadge = car;
-            }
+            _boundVm?.ApplyForzaHeaderTelemetry(u);
         });
+        PttHoldButton.AddHandler(PointerPressedEvent, (_, _) => _ = _boundVm?.SetPttPressedAsync(true), RoutingStrategies.Tunnel);
+        PttHoldButton.AddHandler(PointerReleasedEvent, (_, _) => _ = _boundVm?.SetPttPressedAsync(false), RoutingStrategies.Tunnel);
+        PttHoldButton.PointerCaptureLost += (_, _) => _ = _boundVm?.SetPttPressedAsync(false);
 
         AttachTextBoxContextMenu(ComposerBox, readOnly: false);
         AttachTextBoxContextMenu(ForzaComposerBox, readOnly: false);
@@ -68,6 +67,8 @@ public partial class MainWindow : Window
             _boundVm.LanguageChanged -= OnLanguageChanged;
             _boundVm.ForzaShmUpdated -= OnForzaShmUpdated;
             _boundVm.ForzaDualPkChanged -= OnForzaDualPkChanged;
+            _boundVm.ForzaRightModeChanged -= OnForzaRightModeChanged;
+            _boundVm.ForzaChartWindowChanged -= OnForzaChartWindowChanged;
             _boundVm.CaptureCurrentScrollState = null;
         }
 
@@ -80,6 +81,8 @@ public partial class MainWindow : Window
             _boundVm.LanguageChanged += OnLanguageChanged;
             _boundVm.ForzaShmUpdated += OnForzaShmUpdated;
             _boundVm.ForzaDualPkChanged += OnForzaDualPkChanged;
+            _boundVm.ForzaRightModeChanged += OnForzaRightModeChanged;
+            _boundVm.ForzaChartWindowChanged += OnForzaChartWindowChanged;
             _boundVm.CaptureCurrentScrollState = CaptureScrollState;
             _boundVm.SetWindowActive(IsActive);
         }
@@ -90,6 +93,18 @@ public partial class MainWindow : Window
 
     private void OnForzaDualPkChanged(bool dualPk) =>
         ForzaDashControl.SetDualPkMode(dualPk);
+
+    private void OnForzaRightModeChanged(string mode) =>
+        ForzaDashControl.SetRightPanelMode(mode);
+
+    private void OnForzaChartWindowChanged(int minutes) =>
+        ForzaDashControl.SetChartWindowMinutes(minutes);
+
+    private void OnCopyVersionClicked(object? sender, RoutedEventArgs e)
+    {
+        if (_boundVm is null) return;
+        CopyToClipboard(_boundVm.FullVersionCopyText, _boundVm.Str.TextCopied);
+    }
 
     private void UpdateDiagnostics()
     {

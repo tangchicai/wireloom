@@ -298,6 +298,20 @@ pub struct Strings {
     pub delete_file: &'static str,
     pub remove_peer: &'static str,
     pub paste_image_hint: &'static str,
+    // Version & About (Settings)
+    pub version_header: &'static str,
+    pub gui_version_label: &'static str,
+    pub core_version_label: &'static str,
+    pub peer_mix_header: &'static str,
+    pub peer_mix_empty: &'static str,
+    pub forza_profile_label: &'static str,
+    pub forza_csv_record: &'static str,
+    pub forza_csv_stop: &'static str,
+    pub forza_edit_car: &'static str,
+    pub forza_edit_driver: &'static str,
+    pub forza_auto_follow: &'static str,
+    pub forza_swap_pk: &'static str,
+    pub forza_apply_ports: &'static str,
 }
 
 pub const EN_US: Strings = Strings {
@@ -473,6 +487,19 @@ pub const EN_US: Strings = Strings {
     delete_file: "Delete",
     remove_peer: "Remove",
     paste_image_hint: "Image / Ctrl+V",
+    version_header: "About & Versions",
+    gui_version_label: "GUI",
+    core_version_label: "Core",
+    peer_mix_header: "Per-Peer Volume Mix",
+    peer_mix_empty: "No remote peers yet",
+    forza_profile_label: "Profile",
+    forza_csv_record: "CSV Rec",
+    forza_csv_stop: "Stop CSV",
+    forza_edit_car: "Car Name",
+    forza_edit_driver: "Driver Alias",
+    forza_auto_follow: "Auto Follow",
+    forza_swap_pk: "Swap A/B",
+    forza_apply_ports: "Apply",
 };
 
 pub const ZH_HANS: Strings = Strings {
@@ -648,6 +675,19 @@ pub const ZH_HANS: Strings = Strings {
     delete_file: "删除",
     remove_peer: "删除节点",
     paste_image_hint: "图片 / Ctrl+V",
+    version_header: "关于与版本",
+    gui_version_label: "客户端",
+    core_version_label: "核心服务",
+    peer_mix_header: "成员独立混音",
+    peer_mix_empty: "暂无远端节点",
+    forza_profile_label: "游戏",
+    forza_csv_record: "CSV 录制",
+    forza_csv_stop: "停止录制",
+    forza_edit_car: "改车型名",
+    forza_edit_driver: "改车手名",
+    forza_auto_follow: "自动跟随",
+    forza_swap_pk: "互换 A/B",
+    forza_apply_ports: "应用",
 };
 
 impl Strings {

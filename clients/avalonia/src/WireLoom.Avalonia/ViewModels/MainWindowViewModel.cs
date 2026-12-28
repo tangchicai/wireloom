@@ -1,10 +1,14 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Google.Protobuf;
 using Wireloom.Ipc.V1;
+using WireLoom.Avalonia.Forza;
 using WireLoom.Avalonia.Ipc;
 using WireLoom.Avalonia.Ui;
 
@@ -16,6 +20,43 @@ public sealed record ChannelRow(string Id, string Name, bool IsActive)
 }
 
 public sealed record PeerRow(string NodeIdHex, string Fingerprint, string Name, string StateText, string RoleText, string MetricsText, string EndpointsText, bool IsOnline, bool CanRemove);
+
+public sealed partial class PeerMixRow : ObservableObject
+{
+    public PeerMixRow(string nodeIdHex, string name, float volume = 1.0f, bool localMuted = false)
+    {
+        NodeIdHex = nodeIdHex;
+        Name = name;
+        _volume = volume;
+        _localMuted = localMuted;
+    }
+
+    public string NodeIdHex { get; }
+    public string Name { get; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(VolumeLabel))]
+    private float _volume;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(MuteButtonText))]
+    private bool _localMuted;
+
+    public string VolumeLabel => $"{Math.Round(Volume * 100f):0}%";
+    public string MuteButtonText => LocalMuted ? "🔇" : "🔊";
+}
+
+public sealed record ForzaDriverPillRow(
+    string Id,
+    string Name,
+    string CarText,
+    string SpeedText,
+    string DotColor,
+    string PillBackground,
+    string PillBorder)
+{
+    public override string ToString() => Name == Id ? Id : $"{Name} ({Id})";
+}
 
 public sealed partial class MessageRow : ObservableObject
 {
@@ -167,6 +208,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _actionBanner = string.Empty;
     [ObservableProperty] private bool _voiceActive;
     [ObservableProperty] private bool _voiceMuted;
+    [ObservableProperty] private bool _voiceDeafened;
+    [ObservableProperty] private bool _voicePttMode;
+    [ObservableProperty] private bool _voicePttPressed;
+    [ObservableProperty] private float _voiceMasterVolume = 1.0f;
+    [ObservableProperty] private float _voiceVadThresholdDb = -45.0f;
+    [ObservableProperty] private string _voiceQualityPreset = "voip_32k";
     [ObservableProperty] private bool _screenSharing;
     [ObservableProperty] private bool _screenWatching;
     [ObservableProperty] private string _screenInfo = string.Empty;
@@ -175,6 +222,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private bool _isAtBottom = true;
     [ObservableProperty] private int _unreadBelowCount;
     [ObservableProperty] private string _stickyDateText = string.Empty;
+
+    private readonly Dictionary<string, (float Volume, bool Muted)> _peerMixCache = new(StringComparer.Ordinal);
+    public ObservableCollection<PeerMixRow> PeerMixes { get; } = [];
+    public bool HasPeerMixes => PeerMixes.Count > 0;
+
+    private static readonly string _guiInformationalVersion =
+        typeof(MainWindowViewModel).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+        ?? typeof(MainWindowViewModel).Assembly.GetName().Version?.ToString()
+        ?? "0.1.0";
+
+    public string GuiVersionText => $"Avalonia 12 · v{_guiInformationalVersion}";
+    public string CoreVersionText => _isConnected && !string.IsNullOrEmpty(_daemonVersion)
+        ? $"wireloomd v{_daemonVersion}"
+        : Str.NotConnected;
+    public string RuntimeVersionText => $".NET {Environment.Version} · {RuntimeInformation.OSArchitecture} · {(OperatingSystem.IsLinux() ? "Linux Wayland" : OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsMacOS() ? "macOS" : "Desktop")}";
+    public string FullVersionCopyText => $"WireLoom GUI: {GuiVersionText}\nWireLoom Core: {CoreVersionText}\nRuntime: {RuntimeVersionText}";
 
     public event Action<string, ChannelScrollState?>? RestoreChannelScrollRequested;
     public event Action<string>? ScrollToMessageRequested;
@@ -207,6 +270,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public string SubmitButtonLabel => IsEditing ? Str.Save : Str.Send;
     public string VoiceJoinLabel => VoiceActive ? $"● {Str.LeaveVoice}" : Str.JoinVoice;
     public string VoiceMuteLabel => VoiceMuted ? $"🔇 {Str.Unmute}" : Str.Mute;
+    public string VoiceDeafenLabel => VoiceDeafened ? $"🔕 {Str.Undeafen}" : Str.Deafen;
+    public string VoicePttModeLabel => VoicePttMode ? $"● {Str.PttMode}" : Str.PttMode;
+    public string VoicePttHoldLabel => VoicePttPressed ? $"● {Str.PttHold}" : Str.PttHold;
+    public string VoiceMasterVolumeLabel => $"{Str.MasterVolume}: {Math.Round(VoiceMasterVolume * 100f):0}%";
+    public string VoiceVadLabel => $"{Str.VadThreshold}: {VoiceVadThresholdDb:0} dB";
+    public string VoiceQ32Label => VoiceQualityPreset == "voip_32k" ? "[32k]" : "32k";
+    public string VoiceQ64Label => VoiceQualityPreset == "voip_64k" ? "[64k]" : "64k";
+    public string VoiceQ128Label => VoiceQualityPreset == "music_128k" ? "[128k]" : "128k";
+    public string VoiceQ256Label => VoiceQualityPreset == "music_256k" ? "[256k]" : "256k";
+    public string VoiceQ510Label => VoiceQualityPreset == "studio_510k" ? "[510k]" : "510k";
+    public string VoiceQPcm16Label => VoiceQualityPreset == "pcm_16" ? "[PCM16]" : "PCM16";
+    public string VoiceQPcm24Label => VoiceQualityPreset == "pcm_24" ? "[PCM24]" : "PCM24";
     public string ScreenShareLabel => ScreenSharing ? $"■ {Str.StopShareShort}" : Str.StartShareShort;
     public string ScreenShareLongLabel => ScreenSharing ? $"■ {Str.StopScreenShare}" : Str.StartScreenShare;
     public string VoiceStateText =>
@@ -254,6 +329,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         OnPropertyChanged(nameof(VoiceMuteLabel));
         OnPropertyChanged(nameof(VoiceStateText));
+    }
+
+    partial void OnVoiceDeafenedChanged(bool value) => OnPropertyChanged(nameof(VoiceDeafenLabel));
+    partial void OnVoicePttModeChanged(bool value) => OnPropertyChanged(nameof(VoicePttModeLabel));
+    partial void OnVoicePttPressedChanged(bool value) => OnPropertyChanged(nameof(VoicePttHoldLabel));
+    partial void OnVoiceMasterVolumeChanged(float value) => OnPropertyChanged(nameof(VoiceMasterVolumeLabel));
+    partial void OnVoiceVadThresholdDbChanged(float value) => OnPropertyChanged(nameof(VoiceVadLabel));
+    partial void OnVoiceQualityPresetChanged(string value)
+    {
+        OnPropertyChanged(nameof(VoiceQ32Label));
+        OnPropertyChanged(nameof(VoiceQ64Label));
+        OnPropertyChanged(nameof(VoiceQ128Label));
+        OnPropertyChanged(nameof(VoiceQ256Label));
+        OnPropertyChanged(nameof(VoiceQ510Label));
+        OnPropertyChanged(nameof(VoiceQPcm16Label));
+        OnPropertyChanged(nameof(VoiceQPcm24Label));
     }
 
     partial void OnScreenSharingChanged(bool value)
@@ -306,21 +397,72 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private bool _forzaDemoDual;
     [ObservableProperty] private bool _forzaUseImperial;
     [ObservableProperty] private bool _forzaDualPkMode;
+    [ObservableProperty] private bool _forzaRecording;
+    [ObservableProperty] private string _forzaGameProfile = "auto";
+    [ObservableProperty] private string _forzaRightMode = "split";
+    [ObservableProperty] private int _forzaChartWindowMin = 1;
     [ObservableProperty] private string _forzaShmPath = string.Empty;
     [ObservableProperty] private string _forzaLiveBadge = "IDLE";
     [ObservableProperty] private string _forzaCarBadge = "—";
+
+    // Homealo-parity Motorsport Header & Session Strip
+    [ObservableProperty] private string _forzaCarClass = "--";
+    [ObservableProperty] private string _forzaCarClassBg = "#334155";
+    [ObservableProperty] private string _forzaCarPi = "---";
+    [ObservableProperty] private string _forzaCarTitle = "FORZA TELEMETRY";
+    [ObservableProperty] private string _forzaCarSpecs = "FH6 :5555 / FH5 :5300 UDP · 0% Idle CPU";
+    [ObservableProperty] private string _forzaRacePos = "--";
+    [ObservableProperty] private string _forzaLapText = "--";
+    [ObservableProperty] private string _forzaFuelText = "--%";
+    [ObservableProperty] private string _forzaDistText = "0.00 km";
+    [ObservableProperty] private string _forzaLiveStatusText = "IDLE";
+    [ObservableProperty] private string _forzaLiveStatusBg = "#334155";
+    [ObservableProperty] private string _forzaRateBadge = "UDP 0Hz · VSync --";
+    [ObservableProperty] private string _forzaOnlineDriversBadge = "0";
+    [ObservableProperty] private bool _forzaAutoFollow = true;
+    [ObservableProperty] private string _forzaPrimaryDriverId = string.Empty;
+    [ObservableProperty] private string _forzaSecondaryDriverId = string.Empty;
+    [ObservableProperty] private int _forzaCurrentCarOrdinal;
+
+    // Inline Editors: Custom Car Name & Driver Alias + UDP Ports + HUD Options
+    [ObservableProperty] private bool _isEditingForzaCar;
+    [ObservableProperty] private string _editForzaCarOrdinal = string.Empty;
+    [ObservableProperty] private string _editForzaCarName = string.Empty;
+    [ObservableProperty] private bool _isEditingForzaDriver;
+    [ObservableProperty] private string _editForzaDriverId = string.Empty;
+    [ObservableProperty] private string _editForzaDriverAlias = string.Empty;
+    [ObservableProperty] private string _forzaUdpPortsInput = "5300,5555";
+    [ObservableProperty] private string _forzaHudLayout = "standard";
+    [ObservableProperty] private double _forzaHudOpacity = 0.85;
+    [ObservableProperty] private bool _forzaHudLocked;
+
+    public ObservableCollection<ForzaDriverPillRow> ForzaDrivers { get; } = [];
+    public static string[] ForzaHudLayouts { get; } = ["standard", "compact", "dual"];
+
     [ObservableProperty] private string _routeDiagSummary = string.Empty;
     [ObservableProperty] private string _routeDiagJson = string.Empty;
     [ObservableProperty] private bool _routeHasHijack;
 
     public event Action<string, bool>? ForzaShmUpdated;
     public event Action<bool>? ForzaDualPkChanged;
+    public event Action<string>? ForzaRightModeChanged;
+    public event Action<int>? ForzaChartWindowChanged;
     public string ForzaModeLabel => ForzaMode ? "● Forza" : "Forza";
     public string ForzaUdpLabel => ForzaUdpListening ? "Stop UDP" : "Listen UDP";
     public string ForzaDemoSingleLabel => (ForzaDemoActive && !ForzaDemoDual) ? "Stop Demo" : "Demo";
     public string ForzaDemoDualLabel => (ForzaDemoActive && ForzaDemoDual) ? "Stop Demo" : "Demo PK";
-    public string ForzaUnitLabel => ForzaUseImperial ? "mph" : "km/h";
-    public string ForzaPkLabel => ForzaDualPkMode ? "Single" : "Dual PK";
+    public string ForzaUnitLabel => ForzaUseImperial ? "MPH" : "KM/H";
+    public string ForzaProfileLabel => ForzaGameProfile.ToUpperInvariant();
+    public string ForzaCsvLabel => ForzaRecording ? Str.ForzaCsvStop : Str.ForzaCsvRecord;
+    public string ForzaPkLabel => ForzaDualPkMode ? Str.ForzaSingleMode : Str.ForzaDualPkMode;
+    public string ForzaRightSplitLabel => ForzaRightMode == "split" ? "[Split]" : "Split";
+    public string ForzaRightMapLabel => ForzaRightMode == "map" ? "[Map]" : "Map";
+    public string ForzaRightChartLabel => ForzaRightMode == "chart" ? "[Chart]" : "Chart";
+    public string ForzaRightProLabel => ForzaRightMode == "pro" ? "[Pro]" : "Pro";
+    public string ForzaWin1Label => ForzaChartWindowMin == 1 ? "[1m]" : "1m";
+    public string ForzaWin5Label => ForzaChartWindowMin == 5 ? "[5m]" : "5m";
+    public string ForzaWin10Label => ForzaChartWindowMin == 10 ? "[10m]" : "10m";
+    public string ForzaHudOpacityLabel => $"{Str.ForzaHudOpacity}: {Math.Round(ForzaHudOpacity * 100):0}%";
     public bool HasRouteDiag => !string.IsNullOrEmpty(RouteDiagSummary);
     public bool HasRouteJson => !string.IsNullOrEmpty(RouteDiagJson);
 
@@ -329,9 +471,69 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     partial void OnForzaDemoActiveChanged(bool value) { OnPropertyChanged(nameof(ForzaDemoSingleLabel)); OnPropertyChanged(nameof(ForzaDemoDualLabel)); }
     partial void OnForzaDemoDualChanged(bool value) { OnPropertyChanged(nameof(ForzaDemoSingleLabel)); OnPropertyChanged(nameof(ForzaDemoDualLabel)); }
     partial void OnForzaUseImperialChanged(bool value) => OnPropertyChanged(nameof(ForzaUnitLabel));
+    partial void OnForzaGameProfileChanged(string value) => OnPropertyChanged(nameof(ForzaProfileLabel));
+    partial void OnForzaRecordingChanged(bool value) => OnPropertyChanged(nameof(ForzaCsvLabel));
     partial void OnForzaDualPkModeChanged(bool value) => OnPropertyChanged(nameof(ForzaPkLabel));
+    partial void OnForzaRightModeChanged(string value)
+    {
+        OnPropertyChanged(nameof(ForzaRightSplitLabel));
+        OnPropertyChanged(nameof(ForzaRightMapLabel));
+        OnPropertyChanged(nameof(ForzaRightChartLabel));
+        OnPropertyChanged(nameof(ForzaRightProLabel));
+    }
+    partial void OnForzaChartWindowMinChanged(int value)
+    {
+        OnPropertyChanged(nameof(ForzaWin1Label));
+        OnPropertyChanged(nameof(ForzaWin5Label));
+        OnPropertyChanged(nameof(ForzaWin10Label));
+    }
+    partial void OnForzaHudOpacityChanged(double value) => OnPropertyChanged(nameof(ForzaHudOpacityLabel));
     partial void OnRouteDiagSummaryChanged(string value) => OnPropertyChanged(nameof(HasRouteDiag));
     partial void OnRouteDiagJsonChanged(string value) => OnPropertyChanged(nameof(HasRouteJson));
+
+    public void ApplyForzaHeaderTelemetry(ForzaHeaderTelemetryUpdate u)
+    {
+        ForzaCarClass = u.CarClassText;
+        ForzaCarClassBg = u.CarClassBgHex;
+        ForzaCarPi = u.CarPiText;
+        ForzaCarTitle = u.CarTitle;
+        ForzaCarSpecs = u.CarSpecsText;
+        ForzaCurrentCarOrdinal = u.CarOrdinal;
+        if (!string.IsNullOrEmpty(u.PrimaryDriverId)) ForzaPrimaryDriverId = u.PrimaryDriverId;
+        ForzaRacePos = u.RacePosText;
+        ForzaLapText = u.LapText;
+        ForzaFuelText = u.FuelText;
+        ForzaDistText = u.DistText;
+        ForzaLiveStatusText = u.LiveStatusText;
+        ForzaLiveStatusBg = u.LiveStatusBgHex;
+        ForzaRateBadge = u.RateBadgeText;
+        ForzaLiveBadge = u.RateBadgeText;
+        ForzaCarBadge = u.CarTitle;
+        ForzaOnlineDriversBadge = $"{u.Drivers.Count}";
+
+        ForzaDrivers.Clear();
+        bool imp = ForzaUseImperial;
+        foreach (ForzaDriverSummary d in u.Drivers)
+        {
+            float spd = imp ? d.SpeedMph : d.SpeedKph;
+            string spdTxt = d.Online ? $"{Math.Round(spd):0} {(imp ? "mph" : "km/h")}" : "OFF";
+            string dot = !d.Online ? "#64748B" : d.IsDemo ? "#F59E0B" : "#22C55E";
+            string bg = d.IsPrimary ? "#0C4A6E" : "#0F172A";
+            string border = d.IsPrimary ? "#38BDF8" : "#1E293B";
+            ForzaDrivers.Add(new ForzaDriverPillRow(
+                d.Id,
+                d.Name,
+                string.IsNullOrWhiteSpace(d.CarName) ? d.GameName : d.CarName,
+                spdTxt,
+                dot,
+                bg,
+                border));
+        }
+        if (string.IsNullOrEmpty(ForzaSecondaryDriverId) && u.Drivers.Count >= 2)
+        {
+            ForzaSecondaryDriverId = u.Drivers[1].Id;
+        }
+    }
 
     [RelayCommand]
     private async Task ToggleForzaModeAsync()
@@ -359,21 +561,221 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
+    private void SetForzaRightMode(string mode)
+    {
+        if (string.IsNullOrWhiteSpace(mode)) return;
+        ForzaRightMode = mode;
+        ForzaRightModeChanged?.Invoke(mode);
+    }
+
+    [RelayCommand]
+    private void SetForzaChartWindow(string minsStr)
+    {
+        if (int.TryParse(minsStr, out int m) && m is >= 1 and <= 10)
+        {
+            ForzaChartWindowMin = m;
+            ForzaChartWindowChanged?.Invoke(m);
+        }
+    }
+
+    [RelayCommand]
+    private async Task CycleForzaProfileAsync()
+    {
+        string[] order = ["auto", "fh6", "fh5", "fh4", "fm"];
+        int idx = Array.IndexOf(order, ForzaGameProfile.ToLowerInvariant());
+        string next = order[(idx + 1) % order.Length];
+        if (_client is null) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            ForzaAction = new ForzaActionRequest { Action = "set_options", GameProfile = next }
+        });
+        if (resp.Ok && resp.ForzaAction is { } fz)
+            ApplyForzaState(fz);
+    }
+
+    [RelayCommand]
+    private async Task ToggleForzaRecordingAsync()
+    {
+        if (_client is null) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            ForzaAction = new ForzaActionRequest { Action = "set_options", Recording = !ForzaRecording }
+        });
+        if (resp.Ok && resp.ForzaAction is { } fz)
+            ApplyForzaState(fz);
+    }
+
+    [RelayCommand]
+    private async Task ApplyForzaUdpPortsAsync()
+    {
+        if (_client is null) return;
+        var req = new ForzaActionRequest { Action = "set_udp_ports" };
+        foreach (string part in ForzaUdpPortsInput.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (uint.TryParse(part.Trim(), out uint p) && p is >= 1024 and <= 65535)
+                req.UdpPorts.Add(p);
+        }
+        if (req.UdpPorts.Count == 0) return;
+        Response resp = await _client.RequestAsync(new Request { ForzaAction = req });
+        if (resp.Ok && resp.ForzaAction is { } fz)
+        {
+            ApplyForzaState(fz);
+            ActionBanner = $"UDP: {ForzaUdpPortsText}";
+        }
+    }
+
+    [RelayCommand]
+    private async Task SelectForzaAutoFollowAsync()
+    {
+        ForzaAutoFollow = true;
+        if (_client is null) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            ForzaAction = new ForzaActionRequest { Action = "select_drivers", PrimaryDriverId = string.Empty, SecondaryDriverId = ForzaSecondaryDriverId }
+        });
+        if (resp.Ok && resp.ForzaAction is { } fz) ApplyForzaState(fz);
+    }
+
+    [RelayCommand]
+    private async Task SelectForzaDriverAsync(string driverId)
+    {
+        if (string.IsNullOrWhiteSpace(driverId) || _client is null) return;
+        ForzaAutoFollow = false;
+        ForzaPrimaryDriverId = driverId;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            ForzaAction = new ForzaActionRequest
+            {
+                Action = "select_drivers",
+                PrimaryDriverId = driverId,
+                SecondaryDriverId = ForzaSecondaryDriverId
+            }
+        });
+        if (resp.Ok && resp.ForzaAction is { } fz) ApplyForzaState(fz);
+    }
+
+    [RelayCommand]
+    private async Task SwapForzaPkDriversAsync()
+    {
+        if (_client is null) return;
+        string a = ForzaPrimaryDriverId;
+        string b = ForzaSecondaryDriverId;
+        if (string.IsNullOrEmpty(b) && ForzaDrivers.Count >= 2)
+        {
+            a = ForzaDrivers[0].Id;
+            b = ForzaDrivers[1].Id;
+        }
+        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return;
+        ForzaPrimaryDriverId = b;
+        ForzaSecondaryDriverId = a;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            ForzaAction = new ForzaActionRequest
+            {
+                Action = "select_drivers",
+                PrimaryDriverId = ForzaPrimaryDriverId,
+                SecondaryDriverId = ForzaSecondaryDriverId
+            }
+        });
+        if (resp.Ok && resp.ForzaAction is { } fz) ApplyForzaState(fz);
+    }
+
+    [RelayCommand]
+    private void OpenForzaCarEditor()
+    {
+        EditForzaCarOrdinal = ForzaCurrentCarOrdinal > 0 ? ForzaCurrentCarOrdinal.ToString(CultureInfo.InvariantCulture) : string.Empty;
+        EditForzaCarName = ForzaCarTitle;
+        IsEditingForzaDriver = false;
+        IsEditingForzaCar = true;
+    }
+
+    [RelayCommand]
+    private void CancelForzaCarEditor() => IsEditingForzaCar = false;
+
+    [RelayCommand]
+    private async Task SaveForzaCarNameAsync()
+    {
+        if (_client is null || !int.TryParse(EditForzaCarOrdinal.Trim(), out int ord) || ord <= 0) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            ForzaAction = new ForzaActionRequest
+            {
+                Action = "set_car_name",
+                CarOrdinal = ord,
+                CustomName = EditForzaCarName.Trim()
+            }
+        });
+        if (resp.Ok)
+        {
+            IsEditingForzaCar = false;
+            ActionBanner = $"✓ Car #{ord}: {EditForzaCarName.Trim()}";
+        }
+    }
+
+    [RelayCommand]
+    private void OpenForzaDriverEditor()
+    {
+        EditForzaDriverId = string.IsNullOrEmpty(ForzaPrimaryDriverId) ? "127.0.0.1" : ForzaPrimaryDriverId;
+        EditForzaDriverAlias = ForzaDrivers.FirstOrDefault(d => d.Id == EditForzaDriverId)?.Name ?? string.Empty;
+        IsEditingForzaCar = false;
+        IsEditingForzaDriver = true;
+    }
+
+    [RelayCommand]
+    private void CancelForzaDriverEditor() => IsEditingForzaDriver = false;
+
+    [RelayCommand]
+    private async Task SaveForzaDriverAliasAsync()
+    {
+        if (_client is null || string.IsNullOrWhiteSpace(EditForzaDriverId)) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            ForzaAction = new ForzaActionRequest
+            {
+                Action = "set_driver_alias",
+                PrimaryDriverId = EditForzaDriverId.Trim(),
+                CustomName = EditForzaDriverAlias.Trim()
+            }
+        });
+        if (resp.Ok)
+        {
+            IsEditingForzaDriver = false;
+            ActionBanner = $"✓ {EditForzaDriverId.Trim()} -> {EditForzaDriverAlias.Trim()}";
+        }
+    }
+
+    [RelayCommand]
     private void LaunchForzaHud()
     {
-        try
+        string exeName = OperatingSystem.IsWindows() ? "wireloom-viewer.exe" : "wireloom-viewer";
+        string[] candidates =
         {
-            var psi = new System.Diagnostics.ProcessStartInfo("wireloom-viewer") { UseShellExecute = false };
-            psi.ArgumentList.Add("--mode");
-            psi.ArgumentList.Add("hud");
-            if (!string.IsNullOrEmpty(ForzaShmPath))
+            Path.Combine(AppContext.BaseDirectory, exeName),
+            Path.Combine("clients", "viewer", "target", "release", exeName),
+            exeName
+        };
+        foreach (string cand in candidates)
+        {
+            if (cand.Contains(Path.DirectorySeparatorChar) && !File.Exists(cand)) continue;
+            try
             {
-                psi.ArgumentList.Add("--forza-shm");
-                psi.ArgumentList.Add(ForzaShmPath);
+                var psi = new System.Diagnostics.ProcessStartInfo(cand) { UseShellExecute = false };
+                psi.ArgumentList.Add("--mode");
+                psi.ArgumentList.Add("hud");
+                psi.ArgumentList.Add("--hud-layout");
+                psi.ArgumentList.Add(ForzaHudLayout);
+                psi.ArgumentList.Add("--hud-opacity");
+                psi.ArgumentList.Add(ForzaHudOpacity.ToString("0.00", CultureInfo.InvariantCulture));
+                if (ForzaHudLocked) psi.ArgumentList.Add("--hud-locked");
+                if (!string.IsNullOrEmpty(ForzaShmPath))
+                {
+                    psi.ArgumentList.Add("--forza-shm");
+                    psi.ArgumentList.Add(ForzaShmPath);
+                }
+                if (System.Diagnostics.Process.Start(psi) is not null) return;
             }
-            System.Diagnostics.Process.Start(psi);
+            catch { }
         }
-        catch { }
     }
 
     [RelayCommand]
@@ -386,6 +788,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (action == "toggle_udp") action = ForzaUdpListening ? "stop_udp" : "start_udp";
         else if (action == "toggle_demo") action = (ForzaDemoActive && !ForzaDemoDual) ? "stop_demo" : "start_demo";
         else if (action == "toggle_dual") action = (ForzaDemoActive && ForzaDemoDual) ? "stop_demo" : "start_demo_dual";
+        if (action == "start_demo_dual")
+        {
+            ForzaDualPkMode = true;
+            ForzaDualPkChanged?.Invoke(true);
+        }
         var fzReq = new ForzaActionRequest { Action = action, DemoHz = hz, ChannelId = ActiveChannel };
         if (action == "toggle_unit")
         {
@@ -395,7 +802,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         Response resp = await _client.RequestAsync(new Request { ForzaAction = fzReq });
         if (resp.Ok && resp.ForzaAction is { } fz)
         {
-            ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.ShmPath, fz.UdpPorts);
+            ApplyForzaState(fz);
         }
     }
 
@@ -416,21 +823,32 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
     }
 
-    private void ApplyForzaState(bool active, bool udp, bool demo, bool dual, bool imperial, string shmPath, IEnumerable<uint>? udpPorts = null)
+    private void ApplyForzaState(ForzaActionResponse fz) =>
+        ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.Recording, fz.GameProfile, fz.ShmPath, fz.UdpPorts);
+
+    private void ApplyForzaState(bool active, bool udp, bool demo, bool dual, bool imperial, bool recording, string? profile, string shmPath, IEnumerable<uint>? udpPorts = null)
     {
         ForzaStreaming = active;
         ForzaUdpListening = udp;
         ForzaDemoActive = demo;
         ForzaDemoDual = dual;
         ForzaUseImperial = imperial;
+        ForzaRecording = recording;
+        if (!string.IsNullOrWhiteSpace(profile)) ForzaGameProfile = profile;
         if (udpPorts is not null)
         {
             string joined = string.Join(",", udpPorts);
-            if (!string.IsNullOrEmpty(joined)) ForzaUdpPortsText = joined;
+            if (!string.IsNullOrEmpty(joined))
+            {
+                ForzaUdpPortsText = joined;
+                ForzaUdpPortsInput = joined;
+            }
         }
         if (!active)
         {
             ForzaLiveBadge = udp ? $"IDLE | UDP {ForzaUdpPortsText}" : "IDLE";
+            ForzaLiveStatusText = udp ? $"UDP {ForzaUdpPortsText}" : "IDLE";
+            ForzaLiveStatusBg = "#334155";
         }
         if (!string.IsNullOrEmpty(shmPath)) ForzaShmPath = shmPath;
         ForzaShmUpdated?.Invoke(ForzaShmPath, active && ForzaMode);
@@ -499,6 +917,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(SubmitButtonLabel));
         OnPropertyChanged(nameof(VoiceJoinLabel));
         OnPropertyChanged(nameof(VoiceMuteLabel));
+        OnPropertyChanged(nameof(VoiceDeafenLabel));
+        OnPropertyChanged(nameof(VoicePttModeLabel));
+        OnPropertyChanged(nameof(VoicePttHoldLabel));
+        OnPropertyChanged(nameof(VoiceMasterVolumeLabel));
+        OnPropertyChanged(nameof(VoiceVadLabel));
+        OnPropertyChanged(nameof(CoreVersionText));
+        OnPropertyChanged(nameof(ForzaCsvLabel));
+        OnPropertyChanged(nameof(ForzaPkLabel));
+        OnPropertyChanged(nameof(ForzaHudOpacityLabel));
         OnPropertyChanged(nameof(ScreenShareLabel));
         OnPropertyChanged(nameof(ScreenShareLongLabel));
         OnPropertyChanged(nameof(VoiceStateText));
@@ -625,12 +1052,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             _isConnected = true;
             _daemonVersion = client.HelloAck.DaemonVersion;
             ConnectionStatus = $"{Str.Connected} (v{_daemonVersion})";
+            OnPropertyChanged(nameof(CoreVersionText));
             await RefreshCoreAsync(refreshAdapters: false, restoreScroll: true);
+            await SyncVoiceStatusAsync();
         }
         catch (Exception ex)
         {
             _isConnected = false;
             ConnectionStatus = $"{Str.Offline}: {ex.Message}";
+            OnPropertyChanged(nameof(CoreVersionText));
         }
     }
 
@@ -681,10 +1111,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             if (peersResp.Ok && peersResp.ListPeers is { } lp)
             {
                 Peers.Clear();
+                PeerMixes.Clear();
                 foreach (PeerInfo p in lp.Peers)
                 {
-                    Peers.Add(ToPeerRow(p));
+                    PeerRow pr = ToPeerRow(p);
+                    Peers.Add(pr);
+                    if (!p.IsSelf)
+                    {
+                        var (vol, muted) = _peerMixCache.TryGetValue(pr.NodeIdHex, out var cached) ? cached : (1.0f, false);
+                        PeerMixes.Add(new PeerMixRow(pr.NodeIdHex, p.DisplayName, vol, muted));
+                    }
                 }
+                OnPropertyChanged(nameof(HasPeerMixes));
             }
 
             await RefreshMessagesInternalAsync(restoreScroll);
@@ -1286,24 +1724,136 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (uint.TryParse(fpsStr, out uint v)) ShareFps = v;
     }
 
+    private async Task SyncVoiceStatusAsync()
+    {
+        if (_client is null) return;
+        try
+        {
+            Response resp = await _client.RequestAsync(new Request
+            {
+                VoiceAction = new VoiceActionRequest { Action = "status", RoomId = "general" }
+            });
+            if (resp.Ok && resp.VoiceAction is { } va)
+                ApplyVoiceResponse(va);
+        }
+        catch { }
+    }
+
+    private void ApplyVoiceResponse(VoiceActionResponse va)
+    {
+        VoiceActive = va.Active;
+        VoiceMuted = va.Muted;
+        VoiceDeafened = va.Deafened;
+        VoicePttMode = va.PttMode;
+        if (va.MasterVolume > 0.001f || VoiceMasterVolume != 0f)
+            VoiceMasterVolume = Math.Clamp(va.MasterVolume, 0.0f, 2.0f);
+        if (va.VadThresholdDb < -1.0f)
+            VoiceVadThresholdDb = Math.Clamp(va.VadThresholdDb, -80.0f, -10.0f);
+        if (!string.IsNullOrWhiteSpace(va.QualityPreset))
+            VoiceQualityPreset = va.QualityPreset;
+    }
+
     [RelayCommand]
     private async Task TriggerVoiceAsync(string action)
     {
         if (_client is null) return;
-        Response resp = await _client.RequestAsync(new Request
-        {
-            VoiceAction = new VoiceActionRequest { Action = action, RoomId = "general" }
-        });
+        var req = new VoiceActionRequest { Action = action, RoomId = "general" };
+        if (action == "set_ptt_mode") req.Flag = !VoicePttMode;
+        Response resp = await _client.RequestAsync(new Request { VoiceAction = req });
         if (resp.Ok && resp.VoiceAction is { } va)
         {
-            VoiceActive = va.Active;
-            VoiceMuted = va.Muted;
+            ApplyVoiceResponse(va);
             ActionBanner = VoiceStateText;
         }
         else
         {
             ActionBanner = $"{resp.Error?.Code}: {resp.Error?.Message}";
         }
+    }
+
+    [RelayCommand]
+    private async Task AdjustVoiceMasterVolumeAsync(string deltaStr)
+    {
+        if (_client is null || !float.TryParse(deltaStr, CultureInfo.InvariantCulture, out float delta)) return;
+        float next = Math.Clamp(MathF.Round((VoiceMasterVolume + delta) * 20f) / 20f, 0.0f, 2.0f);
+        Response resp = await _client.RequestAsync(new Request
+        {
+            VoiceAction = new VoiceActionRequest { Action = "set_master_volume", RoomId = "general", Volume = next }
+        });
+        if (resp.Ok && resp.VoiceAction is { } va) ApplyVoiceResponse(va);
+    }
+
+    [RelayCommand]
+    private async Task AdjustVoiceVadAsync(string deltaStr)
+    {
+        if (_client is null || !float.TryParse(deltaStr, CultureInfo.InvariantCulture, out float delta)) return;
+        float next = Math.Clamp(VoiceVadThresholdDb + delta, -80.0f, -10.0f);
+        Response resp = await _client.RequestAsync(new Request
+        {
+            VoiceAction = new VoiceActionRequest { Action = "set_vad_threshold", RoomId = "general", VadThresholdDb = next }
+        });
+        if (resp.Ok && resp.VoiceAction is { } va) ApplyVoiceResponse(va);
+    }
+
+    [RelayCommand]
+    private async Task SetVoiceQualityAsync(string preset)
+    {
+        if (_client is null || string.IsNullOrWhiteSpace(preset)) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            VoiceAction = new VoiceActionRequest { Action = "set_quality", RoomId = "general", QualityPreset = preset }
+        });
+        if (resp.Ok && resp.VoiceAction is { } va) ApplyVoiceResponse(va);
+    }
+
+    public async Task SetPttPressedAsync(bool pressed)
+    {
+        VoicePttPressed = pressed;
+        if (_client is null) return;
+        await _client.RequestAsync(new Request
+        {
+            VoiceAction = new VoiceActionRequest { Action = "set_ptt_pressed", RoomId = "general", Flag = pressed }
+        });
+    }
+
+    [RelayCommand]
+    private async Task PeerMixVolumeDownAsync(PeerMixRow? row)
+    {
+        if (row is null) return;
+        await UpdatePeerMixAsync(row, Math.Clamp(row.Volume - 0.1f, 0.0f, 2.0f), row.LocalMuted);
+    }
+
+    [RelayCommand]
+    private async Task PeerMixVolumeUpAsync(PeerMixRow? row)
+    {
+        if (row is null) return;
+        await UpdatePeerMixAsync(row, Math.Clamp(row.Volume + 0.1f, 0.0f, 2.0f), row.LocalMuted);
+    }
+
+    [RelayCommand]
+    private async Task TogglePeerMixMuteAsync(PeerMixRow? row)
+    {
+        if (row is null) return;
+        await UpdatePeerMixAsync(row, row.Volume, !row.LocalMuted);
+    }
+
+    private async Task UpdatePeerMixAsync(PeerMixRow row, float volume, bool muted)
+    {
+        row.Volume = MathF.Round(volume * 20f) / 20f;
+        row.LocalMuted = muted;
+        _peerMixCache[row.NodeIdHex] = (row.Volume, row.LocalMuted);
+        if (_client is null || string.IsNullOrEmpty(row.NodeIdHex)) return;
+        await _client.RequestAsync(new Request
+        {
+            VoiceAction = new VoiceActionRequest
+            {
+                Action = "set_peer_mix",
+                RoomId = "general",
+                TargetNodeId = ByteString.CopyFrom(Convert.FromHexString(row.NodeIdHex)),
+                Volume = row.Volume,
+                Flag = row.LocalMuted
+            }
+        });
     }
 
     [RelayCommand]
@@ -1448,7 +1998,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     ChunkProgress = $"{shortId}: {p.CompletedChunks}/{p.TotalChunks} ({p.BytesPerSec / 1024} KB/s, {p.ActiveSources} src)";
                     break;
                 case Event.PayloadOneofCase.ForzaStateChanged when ev.ForzaStateChanged is { } fz:
-                    ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.ShmPath, fz.UdpPorts);
+                    ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.Recording, fz.GameProfile, fz.ShmPath, fz.UdpPorts);
                     break;
                 case Event.PayloadOneofCase.MediaTelemetry when ev.MediaTelemetry is { } t:
                     bool wasWatching = ScreenWatching;

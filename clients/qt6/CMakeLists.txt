@@ -75,6 +75,14 @@ qt_add_qml_module(wireloom-ui-qt6
         qml/Main.qml
 )
 
+set(WIRELOOM_BUILD_VERSION "${PROJECT_VERSION}" CACHE STRING "WireLoom package build version")
+set(WIRELOOM_GIT_SHA "dev" CACHE STRING "WireLoom git short commit hash")
+
+target_compile_definitions(wireloom-ui-qt6 PRIVATE
+    WIRELOOM_BUILD_VERSION="${WIRELOOM_BUILD_VERSION}"
+    WIRELOOM_GIT_SHA="${WIRELOOM_GIT_SHA}"
+)
+
 target_include_directories(wireloom-ui-qt6 PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${WIRELOOM_PROTO_OUT}"

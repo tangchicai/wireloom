@@ -127,6 +127,41 @@ public sealed class UiStrings
     public string DeleteFile { get; init; } = "";
     public string RemovePeer { get; init; } = "";
     public string PasteImageHint { get; init; } = "";
+    // Voice Advanced & Per-Peer Mix
+    public string Deafen { get; init; } = "";
+    public string Undeafen { get; init; } = "";
+    public string PttMode { get; init; } = "";
+    public string PttHold { get; init; } = "";
+    public string MasterVolume { get; init; } = "";
+    public string VadThreshold { get; init; } = "";
+    public string VoiceQuality { get; init; } = "";
+    public string PeerMixHeader { get; init; } = "";
+    public string PeerMixEmpty { get; init; } = "";
+    // Version & About
+    public string VersionHeader { get; init; } = "";
+    public string GuiVersionLabel { get; init; } = "";
+    public string CoreVersionLabel { get; init; } = "";
+    public string RuntimeLabel { get; init; } = "";
+    public string CopyVersion { get; init; } = "";
+    // Forza Homealo Parity
+    public string ForzaProfile { get; init; } = "";
+    public string ForzaCsvRecord { get; init; } = "";
+    public string ForzaCsvStop { get; init; } = "";
+    public string ForzaEditCar { get; init; } = "";
+    public string ForzaEditDriver { get; init; } = "";
+    public string ForzaAutoFollow { get; init; } = "";
+    public string ForzaSingleMode { get; init; } = "";
+    public string ForzaDualPkMode { get; init; } = "";
+    public string ForzaSwapPk { get; init; } = "";
+    public string ForzaUdpPorts { get; init; } = "";
+    public string ForzaApply { get; init; } = "";
+    public string ForzaHudLayout { get; init; } = "";
+    public string ForzaHudOpacity { get; init; } = "";
+    public string ForzaHudLock { get; init; } = "";
+    public string ForzaClearTracks { get; init; } = "";
+    public string ForzaSendReport { get; init; } = "";
+    public string ForzaControls { get; init; } = "";
+    public string ForzaReset { get; init; } = "";
 
     public static readonly UiStrings EnUs = new()
     {
@@ -240,6 +275,38 @@ public sealed class UiStrings
         DeleteFile = "Delete",
         RemovePeer = "Remove",
         PasteImageHint = "Image / Ctrl+V",
+        Deafen = "Deafen",
+        Undeafen = "Undeafen",
+        PttMode = "PTT Mode",
+        PttHold = "Hold to Talk",
+        MasterVolume = "Master Volume",
+        VadThreshold = "VAD Threshold",
+        VoiceQuality = "Voice Quality",
+        PeerMixHeader = "Per-Peer Volume Mix",
+        PeerMixEmpty = "No remote peers yet",
+        VersionHeader = "About & Versions",
+        GuiVersionLabel = "GUI",
+        CoreVersionLabel = "Core",
+        RuntimeLabel = "Runtime",
+        CopyVersion = "Copy Version",
+        ForzaProfile = "Profile",
+        ForzaCsvRecord = "CSV Rec",
+        ForzaCsvStop = "Stop CSV",
+        ForzaEditCar = "Car Name",
+        ForzaEditDriver = "Driver Alias",
+        ForzaAutoFollow = "Auto Follow",
+        ForzaSingleMode = "Single Car",
+        ForzaDualPkMode = "Dual PK",
+        ForzaSwapPk = "Swap",
+        ForzaUdpPorts = "UDP Ports",
+        ForzaApply = "Apply",
+        ForzaHudLayout = "HUD",
+        ForzaHudOpacity = "Opacity",
+        ForzaHudLock = "Click-Through Lock",
+        ForzaClearTracks = "Clear",
+        ForzaSendReport = "Report",
+        ForzaControls = "Controls",
+        ForzaReset = "Reset",
     };
 
     public static readonly UiStrings ZhHans = new()
@@ -354,6 +421,38 @@ public sealed class UiStrings
         DeleteFile = "删除",
         RemovePeer = "删除节点",
         PasteImageHint = "图片 / Ctrl+V",
+        Deafen = "关闭听筒",
+        Undeafen = "开启听筒",
+        PttMode = "按键说话",
+        PttHold = "按住说话",
+        MasterVolume = "总音量",
+        VadThreshold = "VAD 门限",
+        VoiceQuality = "音质档位",
+        PeerMixHeader = "成员独立混音",
+        PeerMixEmpty = "暂无远端节点",
+        VersionHeader = "关于与版本",
+        GuiVersionLabel = "客户端",
+        CoreVersionLabel = "核心服务",
+        RuntimeLabel = "运行环境",
+        CopyVersion = "复制版本信息",
+        ForzaProfile = "游戏配置",
+        ForzaCsvRecord = "CSV 录制",
+        ForzaCsvStop = "停止录制",
+        ForzaEditCar = "改车型名",
+        ForzaEditDriver = "改车手名",
+        ForzaAutoFollow = "自动跟随",
+        ForzaSingleMode = "单车仪表",
+        ForzaDualPkMode = "双车 PK",
+        ForzaSwapPk = "互换",
+        ForzaUdpPorts = "UDP 端口",
+        ForzaApply = "应用",
+        ForzaHudLayout = "HUD",
+        ForzaHudOpacity = "透明度",
+        ForzaHudLock = "锁定穿透",
+        ForzaClearTracks = "清轨迹",
+        ForzaSendReport = "发战报",
+        ForzaControls = "控制",
+        ForzaReset = "重置",
     };
 
     public static string ToCode(LanguagePref pref) => pref switch

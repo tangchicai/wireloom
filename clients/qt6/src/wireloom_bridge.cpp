@@ -1,5 +1,7 @@
 #include "wireloom_bridge.h"
 
+#include <algorithm>
+#include <cmath>
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
@@ -385,7 +387,37 @@ QVariantMap WireLoomBridge::strings() const {
     put("displayNameLabel", "Display Name", "节点昵称");
     put("displayNamePlaceholder", "Enter new display name...", "输入新的显示名称...");
     put("saveDisplayName", "Save Name", "修改名字");
+    put("deafen", "Deafen", "关闭听筒");
+    put("undeafen", "Undeafen", "开启听筒");
+    put("pttMode", "PTT Mode", "按键说话");
+    put("pttHold", "Hold to Talk", "按住说话");
+    put("masterVolume", "Master Volume", "总音量");
+    put("vadThreshold", "VAD Threshold", "VAD 门限");
+    put("voiceQuality", "Voice Quality", "音质档位");
+    put("peerMixHeader", "Per-Peer Volume Mix", "成员独立混音");
+    put("versionHeader", "About & Versions", "关于与版本");
+    put("guiVersionLabel", "GUI", "客户端");
+    put("coreVersionLabel", "Core", "核心服务");
+    put("forzaCsvRec", "CSV Rec", "CSV 录制");
+    put("forzaCsvStop", "Stop CSV", "停止录制");
     return m;
+}
+
+QString WireLoomBridge::guiVersionText() const {
+#ifndef WIRELOOM_BUILD_VERSION
+#define WIRELOOM_BUILD_VERSION "0.1.0"
+#endif
+#ifndef WIRELOOM_GIT_SHA
+#define WIRELOOM_GIT_SHA "dev"
+#endif
+    return QStringLiteral("Qt6 QML · v%1 (%2)").arg(QStringLiteral(WIRELOOM_BUILD_VERSION), QStringLiteral(WIRELOOM_GIT_SHA));
+}
+
+QString WireLoomBridge::coreVersionText() const {
+    if (!m_connectedVersion.isEmpty()) {
+        return QStringLiteral("wireloomd v%1").arg(m_connectedVersion);
+    }
+    return strings().value(QStringLiteral("notConnected")).toString();
 }
 
 QString WireLoomBridge::connectionStatus() const {
@@ -894,12 +926,14 @@ void WireLoomBridge::selectBindAdapter(const QString& adapterIdOrIp) {
     sendRequest(req);
 }
 
-void WireLoomBridge::forzaAction(const QString& action, int demoHz, bool hasImperial, bool useImperial) {
+void WireLoomBridge::forzaAction(const QString& action, int demoHz, bool hasImperial, bool useImperial, const QString& gameProfile, bool hasRecording, bool recording) {
     Request req;
     auto* fz = req.mutable_forza_action();
     fz->set_action(action.toStdString());
     fz->set_demo_hz(static_cast<uint32_t>(std::max(0, demoHz)));
     if (hasImperial) fz->set_use_imperial(useImperial);
+    if (!gameProfile.isEmpty()) fz->set_game_profile(gameProfile.toStdString());
+    if (hasRecording) fz->set_recording(recording);
     fz->set_channel_id(m_activeChannel.toStdString());
     sendRequest(req);
 }
@@ -923,7 +957,78 @@ void WireLoomBridge::voiceAction(const QString& action) {
     auto* va = req.mutable_voice_action();
     va->set_action(action.toStdString());
     va->set_room_id("general");
+    if (action == QStringLiteral("set_ptt_mode")) {
+        va->set_flag(!m_voicePttMode);
+    }
     sendRequest(req);
+}
+
+void WireLoomBridge::setVoiceMasterVolume(double volume) {
+    m_voiceMasterVolume = std::clamp(std::round(volume * 20.0) / 20.0, 0.0, 2.0);
+    Request req;
+    auto* va = req.mutable_voice_action();
+    va->set_action("set_master_volume");
+    va->set_room_id("general");
+    va->set_volume(static_cast<float>(m_voiceMasterVolume));
+    sendRequest(req);
+    Q_EMIT mediaStateChanged();
+}
+
+void WireLoomBridge::setVoiceVadThreshold(double db) {
+    m_voiceVadThresholdDb = std::clamp(db, -80.0, -10.0);
+    Request req;
+    auto* va = req.mutable_voice_action();
+    va->set_action("set_vad_threshold");
+    va->set_room_id("general");
+    va->set_vad_threshold_db(static_cast<float>(m_voiceVadThresholdDb));
+    sendRequest(req);
+    Q_EMIT mediaStateChanged();
+}
+
+void WireLoomBridge::setVoiceQuality(const QString& preset) {
+    m_voiceQualityPreset = preset;
+    Request req;
+    auto* va = req.mutable_voice_action();
+    va->set_action("set_quality");
+    va->set_room_id("general");
+    va->set_quality_preset(preset.toStdString());
+    sendRequest(req);
+    Q_EMIT mediaStateChanged();
+}
+
+void WireLoomBridge::setVoicePttPressed(bool pressed) {
+    m_voicePttPressed = pressed;
+    Request req;
+    auto* va = req.mutable_voice_action();
+    va->set_action("set_ptt_pressed");
+    va->set_room_id("general");
+    va->set_flag(pressed);
+    sendRequest(req);
+    Q_EMIT mediaStateChanged();
+}
+
+void WireLoomBridge::setPeerMix(const QString& nodeIdHex, double volume, bool localMuted) {
+    const double clamped = std::clamp(std::round(volume * 20.0) / 20.0, 0.0, 2.0);
+    m_peerMixCache[nodeIdHex] = qMakePair(clamped, localMuted);
+    for (auto& item : m_peerMixes) {
+        QVariantMap map = item.toMap();
+        if (map.value(QStringLiteral("nodeIdHex")).toString() == nodeIdHex) {
+            map[QStringLiteral("volume")] = clamped;
+            map[QStringLiteral("muted")] = localMuted;
+            item = map;
+            break;
+        }
+    }
+    Request req;
+    auto* va = req.mutable_voice_action();
+    va->set_action("set_peer_mix");
+    va->set_room_id("general");
+    const QByteArray rawId = QByteArray::fromHex(nodeIdHex.toLatin1());
+    va->set_target_node_id(rawId.constData(), static_cast<size_t>(rawId.size()));
+    va->set_volume(static_cast<float>(clamped));
+    va->set_flag(localMuted);
+    sendRequest(req);
+    Q_EMIT peersChanged();
 }
 
 void WireLoomBridge::screenShareAction(const QString& action, int bitrateMbps, int fps) {
@@ -952,6 +1057,7 @@ void WireLoomBridge::onEnvelopeReceived(QByteArray raw) {
         m_offlineReason.clear();
         Q_EMIT stateChanged();
         refreshAll(m_activeSearchQuery, true);
+        voiceAction(QStringLiteral("status"));
         break;
     }
     case IpcEnvelope::kResponse:
@@ -1022,11 +1128,14 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         break;
     case Response::kListPeers: {
         m_peers.clear();
+        m_peerMixes.clear();
         for (const auto& p : resp.list_peers().peers()) {
             QVariantMap row;
-            QString name = QString::fromStdString(p.display_name());
+            const QString nodeHex = toHexFull(p.node_id());
+            const QString rawName = QString::fromStdString(p.display_name());
+            QString name = rawName;
             if (p.is_self()) name += QStringLiteral(" ") + t.value(QStringLiteral("selfSuffix")).toString();
-            row.insert(QStringLiteral("nodeIdHex"), toHexFull(p.node_id()));
+            row.insert(QStringLiteral("nodeIdHex"), nodeHex);
             row.insert(QStringLiteral("isSelf"), p.is_self());
             row.insert(QStringLiteral("name"), name);
             row.insert(QStringLiteral("role"), p.role() == NODE_ROLE_LIGHT
@@ -1038,6 +1147,15 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             for (const auto& ep : p.endpoints()) eps.append(QString::fromStdString(ep));
             row.insert(QStringLiteral("endpoints"), eps.join(QStringLiteral(", ")));
             m_peers.append(row);
+            if (!p.is_self()) {
+                const auto cached = m_peerMixCache.value(nodeHex, qMakePair(1.0, false));
+                QVariantMap mrow;
+                mrow.insert(QStringLiteral("nodeIdHex"), nodeHex);
+                mrow.insert(QStringLiteral("name"), rawName);
+                mrow.insert(QStringLiteral("volume"), cached.first);
+                mrow.insert(QStringLiteral("muted"), cached.second);
+                m_peerMixes.append(mrow);
+            }
         }
         Q_EMIT peersChanged();
         break;
@@ -1193,6 +1311,17 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         const auto& v = resp.voice_action();
         m_voiceActive = v.active();
         m_voiceMuted = v.muted();
+        m_voiceDeafened = v.deafened();
+        m_voicePttMode = v.ptt_mode();
+        if (v.master_volume() > 0.001f || m_voiceMasterVolume != 0.0) {
+            m_voiceMasterVolume = std::clamp(static_cast<double>(v.master_volume()), 0.0, 2.0);
+        }
+        if (v.vad_threshold_db() < -1.0f) {
+            m_voiceVadThresholdDb = std::clamp(static_cast<double>(v.vad_threshold_db()), -80.0, -10.0);
+        }
+        if (!v.quality_preset().empty()) {
+            m_voiceQualityPreset = QString::fromStdString(v.quality_preset());
+        }
         Q_EMIT mediaStateChanged();
         Q_EMIT stateChanged();
         break;
@@ -1204,6 +1333,8 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         m_forzaDemoActive = fz.demo_active();
         m_forzaDemoDual = fz.demo_dual();
         m_forzaUseImperial = fz.use_imperial();
+        m_forzaRecording = fz.recording();
+        if (!fz.game_profile().empty()) m_forzaGameProfile = QString::fromStdString(fz.game_profile());
         if (!fz.shm_path().empty()) m_forzaShmPath = QString::fromStdString(fz.shm_path());
         if (fz.udp_ports_size() > 0) {
             QStringList ps;
@@ -1317,6 +1448,8 @@ void WireLoomBridge::handleEvent(const Event& ev) {
         m_forzaDemoActive = fz.demo_active();
         m_forzaDemoDual = fz.demo_dual();
         m_forzaUseImperial = fz.use_imperial();
+        m_forzaRecording = fz.recording();
+        if (!fz.game_profile().empty()) m_forzaGameProfile = QString::fromStdString(fz.game_profile());
         if (!fz.shm_path().empty()) m_forzaShmPath = QString::fromStdString(fz.shm_path());
         if (fz.udp_ports_size() > 0) {
             QStringList ps;

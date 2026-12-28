@@ -35,6 +35,13 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(QVariantList adapters READ adapters NOTIFY adaptersChanged)
     Q_PROPERTY(bool voiceActive READ voiceActive NOTIFY mediaStateChanged)
     Q_PROPERTY(bool voiceMuted READ voiceMuted NOTIFY mediaStateChanged)
+    Q_PROPERTY(bool voiceDeafened READ voiceDeafened NOTIFY mediaStateChanged)
+    Q_PROPERTY(bool voicePttMode READ voicePttMode NOTIFY mediaStateChanged)
+    Q_PROPERTY(bool voicePttPressed READ voicePttPressed NOTIFY mediaStateChanged)
+    Q_PROPERTY(double voiceMasterVolume READ voiceMasterVolume NOTIFY mediaStateChanged)
+    Q_PROPERTY(double voiceVadThresholdDb READ voiceVadThresholdDb NOTIFY mediaStateChanged)
+    Q_PROPERTY(QString voiceQualityPreset READ voiceQualityPreset NOTIFY mediaStateChanged)
+    Q_PROPERTY(QVariantList peerMixes READ peerMixes NOTIFY peersChanged)
     Q_PROPERTY(bool screenSharing READ screenSharing NOTIFY mediaStateChanged)
     Q_PROPERTY(QString screenInfo READ screenInfo NOTIFY mediaStateChanged)
     Q_PROPERTY(bool forzaStreaming READ forzaStreaming NOTIFY forzaStateChanged)
@@ -42,8 +49,12 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(bool forzaDemoActive READ forzaDemoActive NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaDemoDual READ forzaDemoDual NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaUseImperial READ forzaUseImperial NOTIFY forzaStateChanged)
+    Q_PROPERTY(bool forzaRecording READ forzaRecording NOTIFY forzaStateChanged)
+    Q_PROPERTY(QString forzaGameProfile READ forzaGameProfile NOTIFY forzaStateChanged)
     Q_PROPERTY(QString forzaShmPath READ forzaShmPath NOTIFY forzaStateChanged)
     Q_PROPERTY(QString forzaUdpPortsText READ forzaUdpPortsText NOTIFY forzaStateChanged)
+    Q_PROPERTY(QString guiVersionText READ guiVersionText CONSTANT)
+    Q_PROPERTY(QString coreVersionText READ coreVersionText NOTIFY stateChanged)
     Q_PROPERTY(QString routeDiagSummary READ routeDiagSummary NOTIFY routeDiagChanged)
     Q_PROPERTY(QString routeDiagJson READ routeDiagJson NOTIFY routeDiagChanged)
     Q_PROPERTY(bool routeHasHijack READ routeHasHijack NOTIFY routeDiagChanged)
@@ -71,6 +82,13 @@ public:
     QVariantList adapters() const { return m_adapters; }
     bool voiceActive() const { return m_voiceActive; }
     bool voiceMuted() const { return m_voiceMuted; }
+    bool voiceDeafened() const { return m_voiceDeafened; }
+    bool voicePttMode() const { return m_voicePttMode; }
+    bool voicePttPressed() const { return m_voicePttPressed; }
+    double voiceMasterVolume() const { return m_voiceMasterVolume; }
+    double voiceVadThresholdDb() const { return m_voiceVadThresholdDb; }
+    QString voiceQualityPreset() const { return m_voiceQualityPreset; }
+    QVariantList peerMixes() const { return m_peerMixes; }
     bool screenSharing() const { return m_screenSharing; }
     QString screenInfo() const;
     bool forzaStreaming() const { return m_forzaStreaming; }
@@ -78,8 +96,12 @@ public:
     bool forzaDemoActive() const { return m_forzaDemoActive; }
     bool forzaDemoDual() const { return m_forzaDemoDual; }
     bool forzaUseImperial() const { return m_forzaUseImperial; }
+    bool forzaRecording() const { return m_forzaRecording; }
+    QString forzaGameProfile() const { return m_forzaGameProfile; }
     QString forzaShmPath() const { return m_forzaShmPath; }
     QString forzaUdpPortsText() const { return m_forzaUdpPortsText; }
+    QString guiVersionText() const;
+    QString coreVersionText() const;
     QString routeDiagSummary() const { return m_routeDiagSummary; }
     QString routeDiagJson() const { return m_routeDiagJson; }
     bool routeHasHijack() const { return m_routeHasHijack; }
@@ -109,8 +131,13 @@ public:
     Q_INVOKABLE void reconnectPeers();
     Q_INVOKABLE void selectBindAdapter(const QString& adapterIdOrIp);
     Q_INVOKABLE void voiceAction(const QString& action);
+    Q_INVOKABLE void setVoiceMasterVolume(double volume);
+    Q_INVOKABLE void setVoiceVadThreshold(double db);
+    Q_INVOKABLE void setVoiceQuality(const QString& preset);
+    Q_INVOKABLE void setVoicePttPressed(bool pressed);
+    Q_INVOKABLE void setPeerMix(const QString& nodeIdHex, double volume, bool localMuted);
     Q_INVOKABLE void screenShareAction(const QString& action, int bitrateMbps = 50, int fps = 60);
-    Q_INVOKABLE void forzaAction(const QString& action, int demoHz = 120, bool hasImperial = false, bool useImperial = false);
+    Q_INVOKABLE void forzaAction(const QString& action, int demoHz = 120, bool hasImperial = false, bool useImperial = false, const QString& gameProfile = QString(), bool hasRecording = false, bool recording = false);
     Q_INVOKABLE void launchForzaHud();
     Q_INVOKABLE void diagnoseRoutes();
     Q_INVOKABLE void copyToClipboard(const QString& text, bool isCode = false);
@@ -177,6 +204,14 @@ private:
     QVariantList m_adapters;
     bool m_voiceActive = false;
     bool m_voiceMuted = false;
+    bool m_voiceDeafened = false;
+    bool m_voicePttMode = false;
+    bool m_voicePttPressed = false;
+    double m_voiceMasterVolume = 1.0;
+    double m_voiceVadThresholdDb = -45.0;
+    QString m_voiceQualityPreset = QStringLiteral("voip_32k");
+    QVariantList m_peerMixes;
+    QHash<QString, QPair<double, bool>> m_peerMixCache;
     bool m_screenSharing = false;
     bool m_screenWatching = false;
     QString m_screenCodec;
@@ -187,6 +222,8 @@ private:
     bool m_forzaDemoActive = false;
     bool m_forzaDemoDual = false;
     bool m_forzaUseImperial = false;
+    bool m_forzaRecording = false;
+    QString m_forzaGameProfile = QStringLiteral("auto");
     QString m_forzaShmPath;
     QString m_forzaUdpPortsText = QStringLiteral("5300,5555");
     QString m_routeDiagSummary;

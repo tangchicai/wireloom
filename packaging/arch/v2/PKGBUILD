@@ -13,7 +13,7 @@ pkgname=(
   wireloom-ui-avalonia
 )
 pkgver=0.1.0
-pkgrel=14
+pkgrel=15
 pkgdesc='Private WireGuard-mesh IM, low-latency Opus voice, 50Mbps screen share, and Local-First ChunkStore (x86-64-v2)'
 arch=('x86_64')
 url='https://github.com/tangchicai/wireloom'
@@ -70,6 +70,8 @@ _cargo_release() {
 build() {
   cd "${srcdir}/wireloom-${pkgver}"
   _apply_v2_flags
+  export WIRELOOM_BUILD_VERSION="${pkgver}-${pkgrel}"
+  export WIRELOOM_GIT_SHA="${WIRELOOM_GIT_SHA:-pkg}"
 
   _cargo_release Cargo.toml -p wireloom-daemon -p wireloom-cli
   _cargo_release clients/viewer/Cargo.toml
@@ -77,7 +79,9 @@ build() {
   _cargo_release clients/gtk4-wayland/Cargo.toml
   _cargo_release clients/gpui/Cargo.toml
 
-  cmake -S clients/qt6 -B clients/qt6/build-pkg -G Ninja -DCMAKE_BUILD_TYPE=Release
+  cmake -S clients/qt6 -B clients/qt6/build-pkg -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DWIRELOOM_BUILD_VERSION="${WIRELOOM_BUILD_VERSION}" \
+    -DWIRELOOM_GIT_SHA="${WIRELOOM_GIT_SHA}"
   cmake --build clients/qt6/build-pkg -j
 
   local dotnet_extra=()
@@ -97,6 +101,7 @@ build() {
   dotnet publish clients/avalonia/src/WireLoom.Avalonia/WireLoom.Avalonia.csproj \
     -c Release -r linux-x64 --no-restore --no-self-contained \
     -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true \
+    -p:InformationalVersion="${WIRELOOM_BUILD_VERSION}+${WIRELOOM_GIT_SHA}" \
     -o clients/avalonia/publish-pkg
 }
 

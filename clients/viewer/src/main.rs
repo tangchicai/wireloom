@@ -127,6 +127,18 @@ struct Args {
     #[arg(long)]
     forza_shm: Option<PathBuf>,
 
+    /// HUD layout mode: "standard" | "compact" | "dual" (for --mode hud)
+    #[arg(long, default_value = "standard")]
+    hud_layout: String,
+
+    /// HUD backdrop opacity 0.25..1.0 (for --mode hud)
+    #[arg(long, default_value_t = 0.85)]
+    hud_opacity: f32,
+
+    /// Start HUD in click-through locked mode (for --mode hud; press L to toggle)
+    #[arg(long)]
+    hud_locked: bool,
+
     /// Verify WGSL shader & SHM reader configuration and exit without creating a window
     #[arg(long)]
     check: bool,
@@ -1108,7 +1120,12 @@ fn main() {
     }
 
     if args.mode.eq_ignore_ascii_case("hud") {
-        forza_hud::run_forza_hud(args.forza_shm);
+        forza_hud::run_forza_hud(
+            args.forza_shm,
+            &args.hud_layout,
+            args.hud_opacity,
+            args.hud_locked,
+        );
         return;
     }
 

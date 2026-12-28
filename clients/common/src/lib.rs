@@ -6,6 +6,9 @@ pub mod notify;
 pub mod state;
 pub mod time_fmt;
 
+pub const UI_BUILD_VERSION: &str = env!("WIRELOOM_BUILD_VERSION");
+pub const UI_GIT_SHA: &str = env!("WIRELOOM_GIT_SHA");
+
 pub use forza_shm::{
     RefreshRateMeter, format_lap_time, spawn_forza_hud_process, tire_temp_rgb,
 };

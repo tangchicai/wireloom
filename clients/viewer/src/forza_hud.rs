@@ -26,6 +26,10 @@ struct HudUniform {
     flags: f32,       // bit0=abs, bit1=spin, bit2=air
     aspect: f32,
     close_hover: f32,
+    opacity: f32,     // 0.25..1.0 backdrop opacity
+    layout_mode: f32, // 0=standard, 1=compact, 2=dual
+    speed_b_disp: f32,
+    rpm_b_norm: f32,
 };
 
 @group(0) @binding(0) var<uniform> h: HudUniform;
@@ -88,15 +92,16 @@ fn draw_7seg(p: vec2<f32>, digit: i32) -> f32 {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
+    let op = clamp(h.opacity, 0.25, 1.0);
     // Translucent dark carbon backdrop pill
     var col = vec3<f32>(0.04, 0.06, 0.09);
-    var alpha = 0.72;
+    var alpha = 0.72 * op;
 
     // 1px accent frame
     let border = (uv.x < 0.006 || uv.x > 0.994 || uv.y < 0.015 || uv.y > 0.985);
     if (border) {
         col = select(vec3<f32>(0.22, 0.28, 0.36), vec3<f32>(0.0, 0.85, 0.95), h.streaming > 0.5);
-        alpha = 0.9;
+        alpha = 0.9 * op;
     }
 
     // 24-LED shift bar across top (leaving top-right corner clear for close button)
@@ -188,21 +193,48 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         alpha = 0.94;
     }
 
-    // Mini G-Force radar circle (right)
-    let gcenter = vec2<f32>(0.855, 0.57);
-    let gscale = vec2<f32>(h.aspect, 1.0);
-    let gd = (uv - gcenter) * gscale;
-    let r = length(gd);
-    if (r < 0.24) {
-        col = vec3<f32>(0.06, 0.09, 0.14);
-        if (abs(r - 0.23) < 0.012 || abs(r - 0.115) < 0.008 || abs(gd.x) < 0.006 || abs(gd.y) < 0.006) {
-            col = vec3<f32>(0.22, 0.34, 0.44);
+    // Mini G-Force radar circle (standard) OR Rival B speed readout (dual PK mode)
+    if (h.layout_mode > 1.5) {
+        // Dual PK mode: show Rival B 3-digit speed (red tint) + RPM bar on the right
+        let spdb = i32(clamp(round(h.speed_b_disp), 0.0, 999.0));
+        let b2 = (spdb / 100) % 10;
+        let b1 = (spdb / 10) % 10;
+        let b0 = spdb % 10;
+        let rcol = select(vec3<f32>(0.42, 0.36, 0.40), vec3<f32>(1.0, 0.36, 0.42), h.streaming > 0.5);
+        if (uv.y >= 0.34 && uv.y <= 0.72) {
+            let sy = (uv.y - 0.34) / 0.38;
+            if (uv.x >= 0.74 && uv.x <= 0.81 && b2 > 0) {
+                let v = draw_7seg(vec2<f32>((uv.x - 0.74) / 0.07, sy), b2);
+                if (v > 0.5) { col = rcol; alpha = 1.0; }
+            } else if (uv.x >= 0.825 && uv.x <= 0.895 && (b2 > 0 || b1 > 0)) {
+                let v = draw_7seg(vec2<f32>((uv.x - 0.825) / 0.07, sy), b1);
+                if (v > 0.5) { col = rcol; alpha = 1.0; }
+            } else if (uv.x >= 0.91 && uv.x <= 0.98) {
+                let v = draw_7seg(vec2<f32>((uv.x - 0.91) / 0.07, sy), b0);
+                if (v > 0.5) { col = rcol; alpha = 1.0; }
+            }
         }
-        let dot = vec2<f32>(clamp(h.g_lat / 2.2, -1.0, 1.0), clamp(-h.g_long / 2.2, -1.0, 1.0)) * 0.21;
-        if (length(gd - dot) < 0.035) {
-            col = vec3<f32>(1.0, 0.75, 0.12);
+        if (uv.y >= 0.78 && uv.y <= 0.84 && uv.x >= 0.74 && uv.x <= 0.98) {
+            let lx = (uv.x - 0.74) / 0.24;
+            col = select(vec3<f32>(0.12, 0.14, 0.20), vec3<f32>(1.0, 0.28, 0.36), lx <= clamp(h.rpm_b_norm, 0.0, 1.0));
+            alpha = 0.92;
         }
-        alpha = 0.94;
+    } else if (h.layout_mode < 0.5) {
+        let gcenter = vec2<f32>(0.855, 0.57);
+        let gscale = vec2<f32>(h.aspect, 1.0);
+        let gd = (uv - gcenter) * gscale;
+        let r = length(gd);
+        if (r < 0.24) {
+            col = vec3<f32>(0.06, 0.09, 0.14);
+            if (abs(r - 0.23) < 0.012 || abs(r - 0.115) < 0.008 || abs(gd.x) < 0.006 || abs(gd.y) < 0.006) {
+                col = vec3<f32>(0.22, 0.34, 0.44);
+            }
+            let dot = vec2<f32>(clamp(h.g_lat / 2.2, -1.0, 1.0), clamp(-h.g_long / 2.2, -1.0, 1.0)) * 0.21;
+            if (length(gd - dot) < 0.035) {
+                col = vec3<f32>(1.0, 0.75, 0.12);
+            }
+            alpha = 0.94 * op;
+        }
     }
 
     // Steering bar along bottom
@@ -235,6 +267,10 @@ struct HudUniform {
     flags: f32,
     aspect: f32,
     close_hover: f32,
+    opacity: f32,
+    layout_mode: f32,
+    speed_b_disp: f32,
+    rpm_b_norm: f32,
 }
 
 impl HudUniform {
@@ -435,9 +471,13 @@ struct ForzaHudApp {
     gpu: Option<HudGpu>,
     window: Option<Arc<Window>>,
     slot_scratch: ForzaDriverSlot,
+    slot_b_scratch: ForzaDriverSlot,
     last_gen: u64,
     was_streaming: bool,
     close_hovered: bool,
+    opacity: f32,
+    layout_mode: u8, // 0=standard, 1=compact, 2=dual
+    locked: bool,
 }
 
 impl ForzaHudApp {
@@ -445,30 +485,32 @@ impl ForzaHudApp {
         (0.905..=0.995).contains(&u) && (0.01..=0.27).contains(&v)
     }
 
+    fn size_for_layout(mode: u8) -> LogicalSize<f64> {
+        match mode {
+            1 => LogicalSize::new(360.0, 96.0),
+            2 => LogicalSize::new(500.0, 148.0),
+            _ => LogicalSize::new(430.0, 142.0),
+        }
+    }
+
     fn sample_uniform(&mut self) -> (HudUniform, bool) {
         if self.reader.is_none() {
             self.reader = ForzaShmReader::open(&self.shm_path).ok();
         }
         let close_hover = if self.close_hovered { 1.0 } else { 0.0 };
+        let base_u = HudUniform {
+            close_hover,
+            opacity: self.opacity,
+            layout_mode: self.layout_mode as f32,
+            ..HudUniform::default()
+        };
         let Some(reader) = self.reader.as_ref() else {
-            return (
-                HudUniform {
-                    close_hover,
-                    ..HudUniform::default()
-                },
-                false,
-            );
+            return (base_u, false);
         };
         let hdr = reader.read_header();
         let streaming = hdr.is_streaming();
         if !reader.read_driver_into(hdr.primary_driver_idx as usize, &mut self.slot_scratch) {
-            return (
-                HudUniform {
-                    close_hover,
-                    ..HudUniform::default()
-                },
-                streaming,
-            );
+            return (base_u, streaming);
         }
         let f = &self.slot_scratch.curr;
         let rpm_norm = if f.max_rpm > 1.0 {
@@ -486,6 +528,24 @@ impl ForzaHudApp {
         } else {
             f.speed_kph
         };
+        let (speed_b_disp, rpm_b_norm) = if hdr.secondary_driver_idx != u32::MAX
+            && reader.read_driver_into(hdr.secondary_driver_idx as usize, &mut self.slot_b_scratch)
+        {
+            let fb = &self.slot_b_scratch.curr;
+            let sb = if hdr.use_imperial {
+                fb.speed_mph
+            } else {
+                fb.speed_kph
+            };
+            let rb = if fb.max_rpm > 1.0 {
+                (fb.rpm / fb.max_rpm).clamp(0.0, 1.05)
+            } else {
+                0.0
+            };
+            (sb, rb)
+        } else {
+            (0.0, 0.0)
+        };
         let u = HudUniform {
             rpm_norm,
             throttle: f.throttle,
@@ -499,6 +559,10 @@ impl ForzaHudApp {
             flags: f.flags as f32,
             aspect: 3.0,
             close_hover,
+            opacity: self.opacity,
+            layout_mode: self.layout_mode as f32,
+            speed_b_disp,
+            rpm_b_norm,
         };
         (u, streaming)
     }
@@ -511,12 +575,15 @@ impl ApplicationHandler for ForzaHudApp {
         }
         let attrs = WindowAttributes::default()
             .with_title("WireLoom Forza HUD")
-            .with_inner_size(LogicalSize::new(420.0, 140.0))
+            .with_inner_size(Self::size_for_layout(self.layout_mode))
             .with_transparent(true)
             .with_decorations(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_resizable(true);
         let win = Arc::new(event_loop.create_window(attrs).expect("create hud window"));
+        if self.locked {
+            let _ = win.set_cursor_hittest(false);
+        }
         let gpu = HudGpu::new(win.clone());
         self.window = Some(win);
         self.gpu = Some(gpu);
@@ -579,6 +646,27 @@ impl ApplicationHandler for ForzaHudApp {
                     || matches!(event.logical_key.as_ref(), Key::Character("q" | "Q"))
                 {
                     event_loop.exit();
+                } else if matches!(event.logical_key.as_ref(), Key::Character("l" | "L")) {
+                    self.locked = !self.locked;
+                    if let Some(w) = &self.window {
+                        let _ = w.set_cursor_hittest(!self.locked);
+                    }
+                } else if matches!(event.logical_key.as_ref(), Key::Character("m" | "M")) {
+                    self.layout_mode = (self.layout_mode + 1) % 3;
+                    if let Some(w) = &self.window {
+                        let _ = w.request_inner_size(Self::size_for_layout(self.layout_mode));
+                        w.request_redraw();
+                    }
+                } else if matches!(event.logical_key.as_ref(), Key::Character("+" | "=")) {
+                    self.opacity = (self.opacity + 0.1).min(1.0);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                } else if matches!(event.logical_key.as_ref(), Key::Character("-" | "_")) {
+                    self.opacity = (self.opacity - 0.1).max(0.25);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -629,8 +717,13 @@ impl ApplicationHandler for ForzaHudApp {
     }
 }
 
-pub fn run_forza_hud(shm_path: Option<PathBuf>) {
+pub fn run_forza_hud(shm_path: Option<PathBuf>, layout: &str, opacity: f32, locked: bool) {
     let path = shm_path.unwrap_or_else(default_forza_shm_path);
+    let layout_mode = match layout.trim().to_ascii_lowercase().as_str() {
+        "compact" => 1,
+        "dual" | "dual_pk" | "pk" => 2,
+        _ => 0,
+    };
     let event_loop = EventLoop::new().expect("create HUD event loop");
     let mut app = ForzaHudApp {
         shm_path: path,
@@ -638,9 +731,13 @@ pub fn run_forza_hud(shm_path: Option<PathBuf>) {
         window: None,
         gpu: None,
         slot_scratch: ForzaDriverSlot::default(),
+        slot_b_scratch: ForzaDriverSlot::default(),
         last_gen: 0,
         was_streaming: false,
         close_hovered: false,
+        opacity: opacity.clamp(0.25, 1.0),
+        layout_mode,
+        locked,
     };
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("wireloom-viewer hud exited with error: {e}");

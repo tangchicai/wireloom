@@ -400,10 +400,21 @@ ApplicationWindow {
                     Button { text: wireloom.forzaUdpListening ? "Stop UDP" : "Listen UDP"; onClicked: wireloom.forzaAction(wireloom.forzaUdpListening ? "stop_udp" : "start_udp", 120) }
                     Button { text: (wireloom.forzaDemoActive && !wireloom.forzaDemoDual) ? "Stop Demo" : "Demo"; onClicked: wireloom.forzaAction((wireloom.forzaDemoActive && !wireloom.forzaDemoDual) ? "stop_demo" : "start_demo", 120) }
                     Button { text: (wireloom.forzaDemoActive && wireloom.forzaDemoDual) ? "Stop Demo" : "Demo PK"; onClicked: wireloom.forzaAction((wireloom.forzaDemoActive && wireloom.forzaDemoDual) ? "stop_demo" : "start_demo_dual", 120) }
+                    Button { text: "60Hz"; onClicked: wireloom.forzaAction("start_demo", 60) }
                     Button { text: "120Hz"; onClicked: wireloom.forzaAction("start_demo", 120) }
                     Button { text: "144Hz"; onClicked: wireloom.forzaAction("start_demo", 144) }
                     Button { text: "240Hz"; onClicked: wireloom.forzaAction("start_demo", 240) }
+                    Button {
+                        text: wireloom.forzaGameProfile.toUpperCase()
+                        onClicked: {
+                            var order = ["auto", "fh6", "fh5", "fh4", "fm"]
+                            var idx = order.indexOf(wireloom.forzaGameProfile.toLowerCase())
+                            var next = order[(idx + 1) % order.length]
+                            wireloom.forzaAction("set_options", 120, false, false, next)
+                        }
+                    }
                     Button { text: wireloom.forzaUseImperial ? "mph" : "km/h"; onClicked: wireloom.forzaAction("set_options", 120, true, !wireloom.forzaUseImperial) }
+                    Button { text: wireloom.forzaRecording ? wireloom.tr.forzaCsvStop : wireloom.tr.forzaCsvRec; onClicked: wireloom.forzaAction("set_options", 120, false, false, "", true, !wireloom.forzaRecording) }
                     Button { text: "Reset"; onClicked: wireloom.forzaAction("reset_stats", 120) }
                 }
 
@@ -1045,48 +1056,115 @@ ApplicationWindow {
                         }
 
                         // Tab 1: Media
-                        ColumnLayout {
-                            spacing: 8
-                            Label { text: wireloom.tr.voiceHeader; color: "#f1f5f9"; font.bold: true }
-                            Label {
-                                color: "#86efac"
-                                font.pixelSize: 12
-                                text: wireloom.tr.voiceStatePrefix + ": " + (wireloom.voiceActive ? wireloom.tr.voiceInRoom : wireloom.tr.voiceOff)
-                                      + " | " + wireloom.tr.micPrefix + ": " + (wireloom.voiceMuted ? wireloom.tr.micMuted : wireloom.tr.micLive)
+                        Flickable {
+                            clip: true
+                            contentHeight: mediaCol.implicitHeight
+                            contentWidth: width
+                            ColumnLayout {
+                                id: mediaCol
+                                width: parent.width
+                                spacing: 7
+                                Label { text: wireloom.tr.voiceHeader; color: "#f1f5f9"; font.bold: true }
+                                Label {
+                                    color: "#86efac"
+                                    font.pixelSize: 12
+                                    text: wireloom.tr.voiceStatePrefix + ": " + (wireloom.voiceActive ? wireloom.tr.voiceInRoom : wireloom.tr.voiceOff)
+                                          + " | " + wireloom.tr.micPrefix + ": " + (wireloom.voiceMuted ? wireloom.tr.micMuted : wireloom.tr.micLive)
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Button { Layout.fillWidth: true; text: wireloom.voiceActive ? wireloom.tr.leaveVoice : wireloom.tr.joinVoice; onClicked: wireloom.voiceAction("toggle_join") }
+                                    Button { Layout.fillWidth: true; text: wireloom.voiceMuted ? wireloom.tr.unmute : wireloom.tr.mute; onClicked: wireloom.voiceAction("toggle_mute") }
+                                    Button { Layout.fillWidth: true; text: wireloom.voiceDeafened ? wireloom.tr.undeafen : wireloom.tr.deafen; onClicked: wireloom.voiceAction("toggle_deafen") }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Label { text: wireloom.tr.masterVolume + ": " + Math.round(wireloom.voiceMasterVolume * 100) + "%"; color: "#cbd5e1"; font.pixelSize: 11; Layout.fillWidth: true }
+                                    Button { text: "-"; implicitWidth: 28; onClicked: wireloom.setVoiceMasterVolume(wireloom.voiceMasterVolume - 0.1) }
+                                    Button { text: "+"; implicitWidth: 28; onClicked: wireloom.setVoiceMasterVolume(wireloom.voiceMasterVolume + 0.1) }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Label { text: wireloom.tr.vadThreshold + ": " + Math.round(wireloom.voiceVadThresholdDb) + " dB"; color: "#cbd5e1"; font.pixelSize: 11; Layout.fillWidth: true }
+                                    Button { text: "-"; implicitWidth: 28; onClicked: wireloom.setVoiceVadThreshold(wireloom.voiceVadThresholdDb - 5) }
+                                    Button { text: "+"; implicitWidth: 28; onClicked: wireloom.setVoiceVadThreshold(wireloom.voiceVadThresholdDb + 5) }
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Button { Layout.fillWidth: true; text: (wireloom.voicePttMode ? "● " : "") + wireloom.tr.pttMode; onClicked: wireloom.voiceAction("set_ptt_mode") }
+                                    Button {
+                                        Layout.fillWidth: true
+                                        enabled: wireloom.voicePttMode
+                                        text: (wireloom.voicePttPressed ? "● " : "") + wireloom.tr.pttHold
+                                        onPressed: wireloom.setVoicePttPressed(true)
+                                        onReleased: wireloom.setVoicePttPressed(false)
+                                    }
+                                }
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 4
+                                    Repeater {
+                                        model: [
+                                            { code: "voip_32k", lbl: "32k" },
+                                            { code: "voip_64k", lbl: "64k" },
+                                            { code: "music_128k", lbl: "128k" },
+                                            { code: "music_256k", lbl: "256k" },
+                                            { code: "studio_510k", lbl: "510k" },
+                                            { code: "pcm_16", lbl: "PCM16" },
+                                            { code: "pcm_24", lbl: "PCM24" }
+                                        ]
+                                        Button {
+                                            text: wireloom.voiceQualityPreset === modelData.code ? ("[" + modelData.lbl + "]") : modelData.lbl
+                                            font.pixelSize: 11
+                                            onClicked: wireloom.setVoiceQuality(modelData.code)
+                                        }
+                                    }
+                                }
+                                Label { text: wireloom.tr.peerMixHeader; color: "#94a3b8"; font.pixelSize: 11 }
+                                Repeater {
+                                    model: wireloom.peerMixes
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 3
+                                        Label { text: modelData.name; color: "#e2e8f0"; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                                        Button { text: "-"; implicitWidth: 24; onClicked: wireloom.setPeerMix(modelData.nodeIdHex, modelData.volume - 0.1, modelData.muted) }
+                                        Label { text: Math.round(modelData.volume * 100) + "%"; color: "#cbd5e1"; font.pixelSize: 10; horizontalAlignment: Text.AlignHCenter; Layout.preferredWidth: 34 }
+                                        Button { text: "+"; implicitWidth: 24; onClicked: wireloom.setPeerMix(modelData.nodeIdHex, modelData.volume + 0.1, modelData.muted) }
+                                        Button { text: modelData.muted ? "🔇" : "🔊"; implicitWidth: 30; onClicked: wireloom.setPeerMix(modelData.nodeIdHex, modelData.volume, !modelData.muted) }
+                                    }
+                                }
+                                Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
+                                Label { text: wireloom.tr.screenHeader; color: "#f1f5f9"; font.bold: true }
+                                Label { text: wireloom.screenInfo; color: "#a5f3fc"; font.pixelSize: 12 }
+                                RowLayout {
+                                    spacing: 4
+                                    Label { text: wireloom.tr.bitrateLabel; color: "#cbd5e1"; font.pixelSize: 12 }
+                                    Button { text: root.shareBitrateMbps === 10 ? "[10M]" : "10M"; onClicked: root.shareBitrateMbps = 10 }
+                                    Button { text: root.shareBitrateMbps === 25 ? "[25M]" : "25M"; onClicked: root.shareBitrateMbps = 25 }
+                                    Button { text: root.shareBitrateMbps === 50 ? "[50M]" : "50M"; onClicked: root.shareBitrateMbps = 50 }
+                                    Button { text: root.shareBitrateMbps === 80 ? "[80M]" : "80M"; onClicked: root.shareBitrateMbps = 80 }
+                                }
+                                RowLayout {
+                                    spacing: 6
+                                    Label { text: wireloom.tr.fpsLabel; color: "#cbd5e1"; font.pixelSize: 12 }
+                                    Button { text: root.shareFps === 60 ? "[60fps]" : "60fps"; onClicked: root.shareFps = 60 }
+                                    Button { text: root.shareFps === 120 ? "[120fps]" : "120fps"; onClicked: root.shareFps = 120 }
+                                }
+                                Button {
+                                    Layout.fillWidth: true
+                                    text: wireloom.screenSharing ? wireloom.tr.stopScreenShare : wireloom.tr.startScreenShare
+                                    onClicked: wireloom.screenShareAction("toggle_share", root.shareBitrateMbps, root.shareFps)
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Button { Layout.fillWidth: true; text: wireloom.tr.watchViewer; onClicked: wireloom.screenShareAction("watch", root.shareBitrateMbps, root.shareFps) }
+                                    Button { Layout.fillWidth: true; text: wireloom.tr.requestPli; onClicked: wireloom.screenShareAction("pli", root.shareBitrateMbps, root.shareFps) }
+                                }
                             }
-                            RowLayout {
-                                Layout.fillWidth: true
-                                Button { Layout.fillWidth: true; text: wireloom.voiceActive ? wireloom.tr.leaveVoice : wireloom.tr.joinVoice; onClicked: wireloom.voiceAction("toggle_join") }
-                                Button { Layout.fillWidth: true; text: wireloom.voiceMuted ? wireloom.tr.unmute : wireloom.tr.mute; onClicked: wireloom.voiceAction("toggle_mute") }
-                            }
-                            Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
-                            Label { text: wireloom.tr.screenHeader; color: "#f1f5f9"; font.bold: true }
-                            Label { text: wireloom.screenInfo; color: "#a5f3fc"; font.pixelSize: 12 }
-                            RowLayout {
-                                spacing: 4
-                                Label { text: wireloom.tr.bitrateLabel; color: "#cbd5e1"; font.pixelSize: 12 }
-                                Button { text: root.shareBitrateMbps === 10 ? "[10M]" : "10M"; onClicked: root.shareBitrateMbps = 10 }
-                                Button { text: root.shareBitrateMbps === 25 ? "[25M]" : "25M"; onClicked: root.shareBitrateMbps = 25 }
-                                Button { text: root.shareBitrateMbps === 50 ? "[50M]" : "50M"; onClicked: root.shareBitrateMbps = 50 }
-                                Button { text: root.shareBitrateMbps === 80 ? "[80M]" : "80M"; onClicked: root.shareBitrateMbps = 80 }
-                            }
-                            RowLayout {
-                                spacing: 6
-                                Label { text: wireloom.tr.fpsLabel; color: "#cbd5e1"; font.pixelSize: 12 }
-                                Button { text: root.shareFps === 60 ? "[60fps]" : "60fps"; onClicked: root.shareFps = 60 }
-                                Button { text: root.shareFps === 120 ? "[120fps]" : "120fps"; onClicked: root.shareFps = 120 }
-                            }
-                            Button {
-                                Layout.fillWidth: true
-                                text: wireloom.screenSharing ? wireloom.tr.stopScreenShare : wireloom.tr.startScreenShare
-                                onClicked: wireloom.screenShareAction("toggle_share", root.shareBitrateMbps, root.shareFps)
-                            }
-                            RowLayout {
-                                Layout.fillWidth: true
-                                Button { Layout.fillWidth: true; text: wireloom.tr.watchViewer; onClicked: wireloom.screenShareAction("watch", root.shareBitrateMbps, root.shareFps) }
-                                Button { Layout.fillWidth: true; text: wireloom.tr.requestPli; onClicked: wireloom.screenShareAction("pli", root.shareBitrateMbps, root.shareFps) }
-                            }
-                            Item { Layout.fillHeight: true }
                         }
 
                         // Tab 2: Network
@@ -1169,6 +1247,10 @@ ApplicationWindow {
                                 text: (wireloom.languagePref === "zh-Hans" ? "● " : "  ") + wireloom.tr.langZhHans
                                 onClicked: wireloom.languagePref = "zh-Hans"
                             }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
+                            Label { text: wireloom.tr.versionHeader; color: "#38bdf8"; font.bold: true; font.pixelSize: 12 }
+                            Label { text: wireloom.tr.guiVersionLabel + ": " + wireloom.guiVersionText; color: "#e2e8f0"; font.pixelSize: 11 }
+                            Label { text: wireloom.tr.coreVersionLabel + ": " + wireloom.coreVersionText; color: "#86efac"; font.pixelSize: 11 }
                             Rectangle { Layout.fillWidth: true; height: 1; color: "#2d3748" }
                             Label {
                                 text: "Route Health & sing-box Bypass"

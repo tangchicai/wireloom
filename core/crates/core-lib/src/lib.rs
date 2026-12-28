@@ -34,7 +34,8 @@ use wireloom_video::{
     VideoEngine, VideoError, VideoSourceMode, default_frame_shm_path,
 };
 
-pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DAEMON_VERSION: &str = env!("WIRELOOM_BUILD_VERSION");
+pub const DAEMON_GIT_SHA: &str = env!("WIRELOOM_GIT_SHA");
 const SETTING_PREFERRED_BIND_ADAPTER: &str = "preferred_bind_adapter";
 const SETTING_FORZA_UDP_PORTS: &str = "forza_udp_ports";
 const AUTO_FETCH_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;

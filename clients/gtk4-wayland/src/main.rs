@@ -33,9 +33,10 @@ mod wayland_app {
         event as ipc_event, request, response,
     };
     use wireloom_ui_common::{
-        ChannelScrollState, LanguagePref, MdBlock, OsNotifier, Strings, UiState, format_date_pill,
-        format_full_time, format_short_time, open_file_native, open_url_native, parse_markdown,
-        save_clipboard_image_bytes, spawn_forza_hud_process, spans_to_pango,
+        ChannelScrollState, LanguagePref, MdBlock, OsNotifier, Strings, UI_BUILD_VERSION,
+        UI_GIT_SHA, UiState, format_date_pill, format_full_time, format_short_time,
+        open_file_native, open_url_native, parse_markdown, save_clipboard_image_bytes,
+        spawn_forza_hud_process, spans_to_pango,
     };
     use super::forza_view;
 
@@ -271,10 +272,16 @@ mod wayland_app {
             action: String,
             #[allow(dead_code)]
             room_id: String,
+            flag: bool,
+            volume: f32,
+            vad_threshold_db: f32,
+            quality_preset: String,
+            target_node_id: Vec<u8>,
         },
         ForzaAction {
             action: String,
             demo_hz: u32,
+            game_profile: String,
             use_imperial: Option<bool>,
             recording: Option<bool>,
             channel_id: String,
@@ -310,6 +317,11 @@ mod wayland_app {
         VoiceState {
             active: bool,
             muted: bool,
+            deafened: bool,
+            ptt_mode: bool,
+            master_volume: f32,
+            vad_threshold_db: f32,
+            quality_preset: String,
         },
         ForzaState {
             active: bool,
@@ -319,6 +331,7 @@ mod wayland_app {
             demo_hz: u32,
             use_imperial: bool,
             recording: bool,
+            game_profile: String,
             shm_path: String,
             udp_ports: Vec<u32>,
             #[allow(dead_code)]
@@ -710,8 +723,8 @@ mod wayland_app {
         files_tab.append(&file_scroll);
         let files_page = right_stack.add_titled(&files_tab, Some("files"), s0.tab_files);
 
-        // Tab 2: Media
-        let media_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        // Tab 2: Media (wrapped in ScrolledWindow so full voice + per-peer mix + screen share never clips)
+        let media_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         let voice_title = gtk4::Label::new(Some(s0.voice_header));
         voice_title.set_halign(gtk4::Align::Start);
         let voice_state_lbl = gtk4::Label::new(Some(&format!(
@@ -719,16 +732,75 @@ mod wayland_app {
             s0.voice_state_prefix, s0.voice_off, s0.mic_prefix, s0.mic_live
         )));
         voice_state_lbl.set_halign(gtk4::Align::Start);
-        let media_voice_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let media_voice_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let panel_voice_btn = gtk4::Button::with_label(s0.join_voice);
         panel_voice_btn.set_hexpand(true);
         let panel_mute_btn = gtk4::Button::with_label(s0.mute);
         panel_mute_btn.set_hexpand(true);
+        let panel_deafen_btn = gtk4::Button::with_label(s0.deafen);
+        panel_deafen_btn.set_hexpand(true);
         media_voice_row.append(&panel_voice_btn);
         media_voice_row.append(&panel_mute_btn);
+        media_voice_row.append(&panel_deafen_btn);
+
+        let voice_deafened_cell = Rc::new(Cell::new(false));
+        let voice_ptt_mode_cell = Rc::new(Cell::new(false));
+        let voice_ptt_pressed_cell = Rc::new(Cell::new(false));
+        let voice_vol_cell = Rc::new(Cell::new(1.0_f32));
+        let voice_vad_cell = Rc::new(Cell::new(-45.0_f32));
+        let voice_quality_cell: Rc<RefCell<String>> = Rc::new(RefCell::new("voip_32k".into()));
+        let peer_mix_cache: Rc<RefCell<HashMap<Vec<u8>, (f32, bool)>>> = Rc::new(RefCell::new(HashMap::new()));
+
+        let vol_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let vol_lbl = gtk4::Label::new(Some(&format!("{}: 100%", s0.master_volume)));
+        vol_lbl.set_halign(gtk4::Align::Start);
+        vol_lbl.set_hexpand(true);
+        let vol_down_btn = gtk4::Button::with_label("-");
+        let vol_up_btn = gtk4::Button::with_label("+");
+        let ptt_mode_btn = gtk4::Button::with_label(s0.ptt_mode);
+        vol_row.append(&vol_lbl);
+        vol_row.append(&vol_down_btn);
+        vol_row.append(&vol_up_btn);
+        vol_row.append(&ptt_mode_btn);
+
+        let vad_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let vad_lbl = gtk4::Label::new(Some(&format!("{}: -45 dB", s0.vad_threshold)));
+        vad_lbl.set_halign(gtk4::Align::Start);
+        vad_lbl.set_hexpand(true);
+        let vad_down_btn = gtk4::Button::with_label("-");
+        let vad_up_btn = gtk4::Button::with_label("+");
+        let ptt_hold_btn = gtk4::Button::with_label(s0.ptt_hold);
+        vad_row.append(&vad_lbl);
+        vad_row.append(&vad_down_btn);
+        vad_row.append(&vad_up_btn);
+        vad_row.append(&ptt_hold_btn);
+
+        let vq_row1 = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        let vq_row2 = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        let vq_32 = gtk4::Button::with_label("[32k]");
+        let vq_64 = gtk4::Button::with_label("64k");
+        let vq_128 = gtk4::Button::with_label("128k");
+        let vq_256 = gtk4::Button::with_label("256k");
+        let vq_510 = gtk4::Button::with_label("510k");
+        let vq_p16 = gtk4::Button::with_label("PCM16");
+        let vq_p24 = gtk4::Button::with_label("PCM24");
+        for b in [&vq_32, &vq_64, &vq_128, &vq_256] { vq_row1.append(b); }
+        for b in [&vq_510, &vq_p16, &vq_p24] { vq_row2.append(b); }
+
+        let peer_mix_title = gtk4::Label::new(Some(s0.peer_mix_header));
+        peer_mix_title.set_halign(gtk4::Align::Start);
+        let peer_mix_list = gtk4::ListBox::new();
+        peer_mix_list.set_selection_mode(gtk4::SelectionMode::None);
+
         media_tab.append(&voice_title);
         media_tab.append(&voice_state_lbl);
         media_tab.append(&media_voice_row);
+        media_tab.append(&vol_row);
+        media_tab.append(&vad_row);
+        media_tab.append(&vq_row1);
+        media_tab.append(&vq_row2);
+        media_tab.append(&peer_mix_title);
+        media_tab.append(&peer_mix_list);
         media_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
         let screen_title = gtk4::Label::new(Some(s0.screen_header));
@@ -768,7 +840,12 @@ mod wayland_app {
         media_tab.append(&fps_row);
         media_tab.append(&panel_share_btn);
         media_tab.append(&panel_watch_row);
-        let media_page = right_stack.add_titled(&media_tab, Some("media"), s0.tab_media);
+        let media_scroll = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .child(&media_tab)
+            .build();
+        let media_page = right_stack.add_titled(&media_scroll, Some("media"), s0.tab_media);
 
         // Tab 3: Network
         let net_tab = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -829,6 +906,24 @@ mod wayland_app {
         settings_tab.append(&lang_auto_btn);
         settings_tab.append(&lang_en_btn);
         settings_tab.append(&lang_zh_btn);
+        let ver_header_lbl = gtk4::Label::new(Some(s0.version_header));
+        ver_header_lbl.set_halign(gtk4::Align::Start);
+        let gui_ver_lbl = gtk4::Label::new(Some(&format!(
+            "{}: GTK4 Wayland · v{} ({})",
+            s0.gui_version_label, UI_BUILD_VERSION, UI_GIT_SHA
+        )));
+        gui_ver_lbl.set_halign(gtk4::Align::Start);
+        gui_ver_lbl.set_selectable(true);
+        let core_ver_lbl = gtk4::Label::new(Some(&format!(
+            "{}: {}",
+            s0.core_version_label, s0.not_connected
+        )));
+        core_ver_lbl.set_halign(gtk4::Align::Start);
+        core_ver_lbl.set_selectable(true);
+        settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        settings_tab.append(&ver_header_lbl);
+        settings_tab.append(&gui_ver_lbl);
+        settings_tab.append(&core_ver_lbl);
         settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         let route_diag_title = gtk4::Label::new(Some(s0.route_diag_header));
         route_diag_title.set_halign(gtk4::Align::Start);
@@ -846,8 +941,13 @@ mod wayland_app {
         settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         settings_tab.append(&notif_note_lbl);
         settings_tab.append(&shortcuts_note_lbl);
+        let settings_scroll = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .child(&settings_tab)
+            .build();
         let settings_page =
-            right_stack.add_titled(&settings_tab, Some("settings"), s0.tab_settings);
+            right_stack.add_titled(&settings_scroll, Some("settings"), s0.tab_settings);
 
         {
             let tx = cmd_tx.clone();
@@ -912,6 +1012,11 @@ mod wayland_app {
         forza_ctrl_row.append(&fz_144_btn);
         forza_ctrl_row.append(&fz_240_btn);
         forza_ctrl_row.append(&fz_unit_btn);
+        let forza_profile_cell: Rc<RefCell<String>> = Rc::new(RefCell::new("auto".into()));
+        let fz_prof_btn = gtk4::Button::with_label("AUTO");
+        let fz_rec_btn = gtk4::Button::with_label(s0.forza_csv_record);
+        forza_ctrl_row.append(&fz_prof_btn);
+        forza_ctrl_row.append(&fz_rec_btn);
         forza_ctrl_row.append(&fz_reset_btn);
         forza_panel.append(&forza_ctrl_row);
 
@@ -980,6 +1085,7 @@ mod wayland_app {
                     let _ = tx.send(DaemonCmd::ForzaAction {
                         action: "get_state".into(),
                         demo_hz: fs.borrow().demo_hz,
+                        game_profile: String::new(),
                         use_imperial: None,
                         recording: None,
                         channel_id: ch.borrow().clone(),
@@ -1035,6 +1141,7 @@ mod wayland_app {
                 let _ = tx.send(DaemonCmd::ForzaAction {
                     action: "send_report".into(),
                     demo_hz: fs.borrow().demo_hz,
+                    game_profile: String::new(),
                     use_imperial: None,
                     recording: None,
                     channel_id: ch.borrow().clone(),
@@ -1053,7 +1160,7 @@ mod wayland_app {
             let ch = active_channel.clone();
             fz_udp_btn.connect_clicked(move |_| {
                 let action = if fs.borrow().udp_listening { "stop_udp" } else { "start_udp" };
-                let _ = tx.send(DaemonCmd::ForzaAction { action: action.into(), demo_hz: fs.borrow().demo_hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+                let _ = tx.send(DaemonCmd::ForzaAction { action: action.into(), demo_hz: fs.borrow().demo_hz, game_profile: String::new(), use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
             });
         }
         {
@@ -1063,7 +1170,7 @@ mod wayland_app {
             fz_demo_btn.connect_clicked(move |_| {
                 let g = fs.borrow();
                 let action = if g.demo_active && !g.demo_dual { "stop_demo" } else { "start_demo" };
-                let _ = tx.send(DaemonCmd::ForzaAction { action: action.into(), demo_hz: g.demo_hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+                let _ = tx.send(DaemonCmd::ForzaAction { action: action.into(), demo_hz: g.demo_hz, game_profile: String::new(), use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
             });
         }
         {
@@ -1073,14 +1180,14 @@ mod wayland_app {
             fz_dual_btn.connect_clicked(move |_| {
                 let g = fs.borrow();
                 let action = if g.demo_active && g.demo_dual { "stop_demo" } else { "start_demo_dual" };
-                let _ = tx.send(DaemonCmd::ForzaAction { action: action.into(), demo_hz: g.demo_hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+                let _ = tx.send(DaemonCmd::ForzaAction { action: action.into(), demo_hz: g.demo_hz, game_profile: String::new(), use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
             });
         }
         for (btn, hz) in [(&fz_120_btn, 120u32), (&fz_144_btn, 144), (&fz_240_btn, 240)] {
             let tx = cmd_tx.clone();
             let ch = active_channel.clone();
             btn.connect_clicked(move |_| {
-                let _ = tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+                let _ = tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: hz, game_profile: String::new(), use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
             });
         }
         {
@@ -1089,7 +1196,32 @@ mod wayland_app {
             let ch = active_channel.clone();
             fz_unit_btn.connect_clicked(move |_| {
                 let next = !fs.borrow().use_imperial;
-                let _ = tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: fs.borrow().demo_hz, use_imperial: Some(next), recording: None, channel_id: ch.borrow().clone() });
+                let _ = tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: fs.borrow().demo_hz, game_profile: String::new(), use_imperial: Some(next), recording: None, channel_id: ch.borrow().clone() });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let fs = forza_state.clone();
+            let ch = active_channel.clone();
+            let prof = forza_profile_cell.clone();
+            let btn = fz_prof_btn.clone();
+            fz_prof_btn.connect_clicked(move |_| {
+                let order = ["auto", "fh6", "fh5", "fh4", "fm"];
+                let cur = prof.borrow().clone();
+                let idx = order.iter().position(|&p| p.eq_ignore_ascii_case(&cur)).unwrap_or(0);
+                let next = order[(idx + 1) % order.len()].to_string();
+                *prof.borrow_mut() = next.clone();
+                btn.set_label(&next.to_ascii_uppercase());
+                let _ = tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: fs.borrow().demo_hz, game_profile: next, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let fs = forza_state.clone();
+            let ch = active_channel.clone();
+            fz_rec_btn.connect_clicked(move |_| {
+                let next = !fs.borrow().recording;
+                let _ = tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: fs.borrow().demo_hz, game_profile: String::new(), use_imperial: None, recording: Some(next), channel_id: ch.borrow().clone() });
             });
         }
         {
@@ -1097,7 +1229,7 @@ mod wayland_app {
             let fs = forza_state.clone();
             let ch = active_channel.clone();
             fz_reset_btn.connect_clicked(move |_| {
-                let _ = tx.send(DaemonCmd::ForzaAction { action: "reset_stats".into(), demo_hz: fs.borrow().demo_hz, use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
+                let _ = tx.send(DaemonCmd::ForzaAction { action: "reset_stats".into(), demo_hz: fs.borrow().demo_hz, game_profile: String::new(), use_imperial: None, recording: None, channel_id: ch.borrow().clone() });
             });
         }
 
@@ -1902,6 +2034,11 @@ mod wayland_app {
                 let _ = tx.send(DaemonCmd::VoiceAction {
                     action: "toggle_join".into(),
                     room_id: "general".into(),
+                    flag: false,
+                    volume: 1.0,
+                    vad_threshold_db: -45.0,
+                    quality_preset: String::new(),
+                    target_node_id: Vec::new(),
                 });
             });
         }
@@ -1911,7 +2048,100 @@ mod wayland_app {
                 let _ = tx.send(DaemonCmd::VoiceAction {
                     action: "toggle_mute".into(),
                     room_id: "general".into(),
+                    flag: false,
+                    volume: 1.0,
+                    vad_threshold_db: -45.0,
+                    quality_preset: String::new(),
+                    target_node_id: Vec::new(),
                 });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            panel_deafen_btn.connect_clicked(move |_| {
+                let _ = tx.send(DaemonCmd::VoiceAction {
+                    action: "toggle_deafen".into(),
+                    room_id: "general".into(),
+                    flag: false,
+                    volume: 1.0,
+                    vad_threshold_db: -45.0,
+                    quality_preset: String::new(),
+                    target_node_id: Vec::new(),
+                });
+            });
+        }
+        for (btn, delta) in [(&vol_down_btn, -0.1_f32), (&vol_up_btn, 0.1_f32)] {
+            let tx = cmd_tx.clone();
+            let vc = voice_vol_cell.clone();
+            let vl = vol_lbl.clone();
+            let u = ui_state.clone();
+            btn.connect_clicked(move |_| {
+                let next = ((vc.get() + delta).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                vc.set(next);
+                let s = Strings::for_pref(u.borrow().language);
+                vl.set_text(&format!("{}: {:.0}%", s.master_volume, next * 100.0));
+                let _ = tx.send(DaemonCmd::VoiceAction { action: "set_master_volume".into(), room_id: "general".into(), flag: false, volume: next, vad_threshold_db: -45.0, quality_preset: String::new(), target_node_id: Vec::new() });
+            });
+        }
+        for (btn, delta) in [(&vad_down_btn, -5.0_f32), (&vad_up_btn, 5.0_f32)] {
+            let tx = cmd_tx.clone();
+            let vc = voice_vad_cell.clone();
+            let vl = vad_lbl.clone();
+            let u = ui_state.clone();
+            btn.connect_clicked(move |_| {
+                let next = (vc.get() + delta).clamp(-80.0, -10.0);
+                vc.set(next);
+                let s = Strings::for_pref(u.borrow().language);
+                vl.set_text(&format!("{}: {:.0} dB", s.vad_threshold, next));
+                let _ = tx.send(DaemonCmd::VoiceAction { action: "set_vad_threshold".into(), room_id: "general".into(), flag: false, volume: 1.0, vad_threshold_db: next, quality_preset: String::new(), target_node_id: Vec::new() });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let pc = voice_ptt_mode_cell.clone();
+            let pb = ptt_mode_btn.clone();
+            let u = ui_state.clone();
+            ptt_mode_btn.connect_clicked(move |_| {
+                let next = !pc.get();
+                pc.set(next);
+                let s = Strings::for_pref(u.borrow().language);
+                pb.set_label(&if next { format!("● {}", s.ptt_mode) } else { s.ptt_mode.to_string() });
+                let _ = tx.send(DaemonCmd::VoiceAction { action: "set_ptt_mode".into(), room_id: "general".into(), flag: next, volume: 1.0, vad_threshold_db: -45.0, quality_preset: String::new(), target_node_id: Vec::new() });
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let pc = voice_ptt_pressed_cell.clone();
+            let pb = ptt_hold_btn.clone();
+            let u = ui_state.clone();
+            ptt_hold_btn.connect_clicked(move |_| {
+                let next = !pc.get();
+                pc.set(next);
+                let s = Strings::for_pref(u.borrow().language);
+                pb.set_label(&if next { format!("● {}", s.ptt_hold) } else { s.ptt_hold.to_string() });
+                let _ = tx.send(DaemonCmd::VoiceAction { action: "set_ptt_pressed".into(), room_id: "general".into(), flag: next, volume: 1.0, vad_threshold_db: -45.0, quality_preset: String::new(), target_node_id: Vec::new() });
+            });
+        }
+        let vq_btns: Vec<(gtk4::Button, &'static str, &'static str)> = vec![
+            (vq_32.clone(), "voip_32k", "32k"),
+            (vq_64.clone(), "voip_64k", "64k"),
+            (vq_128.clone(), "music_128k", "128k"),
+            (vq_256.clone(), "music_256k", "256k"),
+            (vq_510.clone(), "studio_510k", "510k"),
+            (vq_p16.clone(), "pcm_16", "PCM16"),
+            (vq_p24.clone(), "pcm_24", "PCM24"),
+        ];
+        for (btn, code, _lbl) in &vq_btns {
+            let tx = cmd_tx.clone();
+            let qc = voice_quality_cell.clone();
+            let all = vq_btns.clone();
+            let preset = (*code).to_string();
+            btn.connect_clicked(move |_| {
+                *qc.borrow_mut() = preset.clone();
+                for (b, c, l) in &all {
+                    b.set_label(&if *c == preset { format!("[{l}]") } else { (*l).to_string() });
+                }
+                let _ = tx.send(DaemonCmd::VoiceAction { action: "set_quality".into(), room_id: "general".into(), flag: false, volume: 1.0, vad_threshold_db: -45.0, quality_preset: preset.clone(), target_node_id: Vec::new() });
             });
         }
         for btn in [&screen_share_btn, &panel_share_btn] {
@@ -2052,9 +2282,11 @@ mod wayland_app {
                 match upd {
                     DaemonUpdate::Connected(ver) => {
                         conn_label.set_text(&format!("{} (v{ver})", s.connected));
+                        core_ver_lbl.set_text(&format!("{}: wireloomd v{ver}", s.core_version_label));
                     }
                     DaemonUpdate::Disconnected(reason) => {
                         conn_label.set_text(&format!("{}: {reason}", s.offline));
+                        core_ver_lbl.set_text(&format!("{}: {}", s.core_version_label, s.not_connected));
                     }
                     DaemonUpdate::Snapshot {
                         node_summary,
@@ -2118,6 +2350,8 @@ mod wayland_app {
                         del_ch_btn_ui.set_visible(cur_ch != "general");
 
                         clear_listbox(&peer_list);
+                        clear_listbox(&peer_mix_list);
+                        let mut remote_mix_count = 0usize;
                         for p in peers {
                             let dot = if p.state == ipc::PeerConnectionState::Online as i32 {
                                 "●"
@@ -2148,6 +2382,7 @@ mod wayland_app {
                             lbl.set_wrap(true);
                             row.append(&lbl);
                             if !p.is_self {
+                                remote_mix_count += 1;
                                 let rm_btn = gtk4::Button::with_label("✕");
                                 rm_btn.set_tooltip_text(Some(s.remove_peer));
                                 rm_btn.add_css_class("flat");
@@ -2160,8 +2395,56 @@ mod wayland_app {
                                     });
                                 });
                                 row.append(&rm_btn);
+
+                                // Per-Peer Voice Mix row
+                                let (pvol, pmut) = peer_mix_cache.borrow().get(&p.node_id).copied().unwrap_or((1.0, false));
+                                let mrow = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+                                let mlbl = gtk4::Label::new(Some(&p.display_name));
+                                mlbl.set_halign(gtk4::Align::Start);
+                                mlbl.set_hexpand(true);
+                                let mvlbl = gtk4::Label::new(Some(&format!("{:.0}%", pvol * 100.0)));
+                                let md_btn = gtk4::Button::with_label("-");
+                                let mu_btn = gtk4::Button::with_label("+");
+                                let mm_btn = gtk4::Button::with_label(if pmut { "🔇" } else { "🔊" });
+                                for (b, dlt) in [(&md_btn, -0.1_f32), (&mu_btn, 0.1_f32)] {
+                                    let nid_c = p.node_id.clone();
+                                    let cache_c = peer_mix_cache.clone();
+                                    let tx_c = cmd_for_ui.clone();
+                                    let vl_c = mvlbl.clone();
+                                    b.connect_clicked(move |_| {
+                                        let cur = cache_c.borrow().get(&nid_c).copied().unwrap_or((1.0, false));
+                                        let nv = ((cur.0 + dlt).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                        cache_c.borrow_mut().insert(nid_c.clone(), (nv, cur.1));
+                                        vl_c.set_text(&format!("{:.0}%", nv * 100.0));
+                                        let _ = tx_c.send(DaemonCmd::VoiceAction { action: "set_peer_mix".into(), room_id: "general".into(), flag: cur.1, volume: nv, vad_threshold_db: -45.0, quality_preset: String::new(), target_node_id: nid_c.clone() });
+                                    });
+                                }
+                                {
+                                    let nid_c = p.node_id.clone();
+                                    let cache_c = peer_mix_cache.clone();
+                                    let tx_c = cmd_for_ui.clone();
+                                    let mb_c = mm_btn.clone();
+                                    mm_btn.connect_clicked(move |_| {
+                                        let cur = cache_c.borrow().get(&nid_c).copied().unwrap_or((1.0, false));
+                                        let nm = !cur.1;
+                                        cache_c.borrow_mut().insert(nid_c.clone(), (cur.0, nm));
+                                        mb_c.set_label(if nm { "🔇" } else { "🔊" });
+                                        let _ = tx_c.send(DaemonCmd::VoiceAction { action: "set_peer_mix".into(), room_id: "general".into(), flag: nm, volume: cur.0, vad_threshold_db: -45.0, quality_preset: String::new(), target_node_id: nid_c.clone() });
+                                    });
+                                }
+                                mrow.append(&mlbl);
+                                mrow.append(&md_btn);
+                                mrow.append(&mvlbl);
+                                mrow.append(&mu_btn);
+                                mrow.append(&mm_btn);
+                                peer_mix_list.append(&mrow);
                             }
                             peer_list.append(&row);
+                        }
+                        if remote_mix_count == 0 {
+                            let empty_lbl = gtk4::Label::new(Some(s.peer_mix_empty));
+                            empty_lbl.set_halign(gtk4::Align::Start);
+                            peer_mix_list.append(&empty_lbl);
                         }
 
                         *loaded_messages.borrow_mut() = messages.clone();
@@ -2427,9 +2710,35 @@ mod wayland_app {
                         }
                     }
                     DaemonUpdate::ChunkProgress(p) => chunk_prog_lbl.set_text(&p),
-                    DaemonUpdate::VoiceState { active, muted } => {
+                    DaemonUpdate::VoiceState {
+                        active,
+                        muted,
+                        deafened,
+                        ptt_mode,
+                        master_volume,
+                        vad_threshold_db,
+                        quality_preset,
+                    } => {
                         voice_active_cell.set(active);
                         voice_muted_cell.set(muted);
+                        voice_deafened_cell.set(deafened);
+                        voice_ptt_mode_cell.set(ptt_mode);
+                        panel_deafen_btn.set_label(if deafened { s.undeafen } else { s.deafen });
+                        ptt_mode_btn.set_label(&if ptt_mode { format!("● {}", s.ptt_mode) } else { s.ptt_mode.to_string() });
+                        if master_volume > 0.001 || voice_vol_cell.get() != 0.0 {
+                            voice_vol_cell.set(master_volume.clamp(0.0, 2.0));
+                            vol_lbl.set_text(&format!("{}: {:.0}%", s.master_volume, voice_vol_cell.get() * 100.0));
+                        }
+                        if vad_threshold_db < -1.0 {
+                            voice_vad_cell.set(vad_threshold_db.clamp(-80.0, -10.0));
+                            vad_lbl.set_text(&format!("{}: {:.0} dB", s.vad_threshold, voice_vad_cell.get()));
+                        }
+                        if !quality_preset.is_empty() {
+                            *voice_quality_cell.borrow_mut() = quality_preset.clone();
+                            for (b, c, l) in &vq_btns {
+                                b.set_label(&if *c == quality_preset { format!("[{l}]") } else { (*l).to_string() });
+                            }
+                        }
                         apply_language_labels();
                     }
                     DaemonUpdate::ForzaState {
@@ -2440,10 +2749,16 @@ mod wayland_app {
                         demo_hz,
                         use_imperial,
                         recording,
+                        game_profile,
                         shm_path,
                         udp_ports,
                         udp_packets_total: _,
                     } => {
+                        if !game_profile.is_empty() {
+                            *forza_profile_cell.borrow_mut() = game_profile.clone();
+                            fz_prof_btn.set_label(&game_profile.to_ascii_uppercase());
+                        }
+                        fz_rec_btn.set_label(if recording { s.forza_csv_stop } else { s.forza_csv_record });
                         {
                             let mut g = forza_state.borrow_mut();
                             g.streaming = active;
@@ -3282,26 +3597,39 @@ mod wayland_app {
                                     }
                                 }
                             }
-                            DaemonCmd::VoiceAction { action, room_id: _ } => {
+                            DaemonCmd::VoiceAction { action, room_id: _, flag, volume, vad_threshold_db, quality_preset, target_node_id } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
                                         action,
                                         room_id: "general".into(),
-                                        ..Default::default()
+                                        flag,
+                                        volume,
+                                        vad_threshold_db,
+                                        quality_preset,
+                                        target_node_id,
                                     })),
                                 }).await {
                                     if r.ok && let Some(response::Payload::VoiceAction(v)) = r.payload {
-                                        let _ = upd_tx.send(DaemonUpdate::VoiceState { active: v.active, muted: v.muted });
+                                        let _ = upd_tx.send(DaemonUpdate::VoiceState {
+                                            active: v.active,
+                                            muted: v.muted,
+                                            deafened: v.deafened,
+                                            ptt_mode: v.ptt_mode,
+                                            master_volume: v.master_volume,
+                                            vad_threshold_db: v.vad_threshold_db,
+                                            quality_preset: v.quality_preset,
+                                        });
                                     } else if let Some(e) = r.error {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message)));
                                     }
                                 }
                             }
-                            DaemonCmd::ForzaAction { action, demo_hz, use_imperial, recording, channel_id } => {
+                            DaemonCmd::ForzaAction { action, demo_hz, game_profile, use_imperial, recording, channel_id } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::ForzaAction(ipc::ForzaActionRequest {
                                         action,
                                         demo_hz,
+                                        game_profile,
                                         use_imperial,
                                         recording,
                                         channel_id,
@@ -3317,6 +3645,7 @@ mod wayland_app {
                                             demo_hz: fz.demo_hz,
                                             use_imperial: fz.use_imperial,
                                             recording: fz.recording,
+                                            game_profile: fz.game_profile,
                                             shm_path: fz.shm_path,
                                             udp_ports: fz.udp_ports,
                                             udp_packets_total: fz.udp_packets_total,
@@ -3436,6 +3765,7 @@ mod wayland_app {
                                     demo_hz: fz.demo_hz,
                                     use_imperial: fz.use_imperial,
                                     recording: fz.recording,
+                                    game_profile: fz.game_profile,
                                     shm_path: fz.shm_path,
                                     udp_ports: fz.udp_ports,
                                     udp_packets_total: fz.udp_packets_total,

@@ -20,7 +20,17 @@ public static class ForzaShmConstants
     public const uint ActiveDemo = 1u << 1;
     public const uint ActiveDemoDual = 1u << 2;
     public const uint ActiveDualPk = 1u << 3;
+    public const uint ActiveRecording = 1u << 4;
+    public const uint ActiveUdpListening = 1u << 5;
+
     public const uint FlagRaceOn = 1u << 0;
+    public const uint FlagAbsLock = 1u << 1;
+    public const uint FlagWheelSpin = 1u << 2;
+    public const uint FlagAirborne = 1u << 3;
+    public const uint FlagOnRumble = 1u << 4;
+    public const uint FlagHasWear = 1u << 5;
+    public const uint FlagIsDemo = 1u << 6;
+    public const uint FlagOnline = 1u << 7;
 
     public const int OffsetDrivers = HeaderSize;
     public const int OffsetTrackA = OffsetDrivers + MaxDrivers * DriverSlotSize;
@@ -37,6 +47,18 @@ public readonly record struct ForzaTrackPoint(float X, float Z, float SpeedKph);
 public readonly record struct ForzaTracePoint(float TSec, float SpeedKph, float RpmNorm, float Throttle);
 public readonly record struct ForzaGPoint(float GLat, float GLong);
 
+public readonly record struct ForzaDriverSummary(
+    int SlotIndex,
+    string Id,
+    string Name,
+    string CarName,
+    string GameName,
+    float SpeedKph,
+    float SpeedMph,
+    bool IsDemo,
+    bool Online,
+    bool IsPrimary);
+
 public struct ForzaHeaderSnapshot
 {
     public uint ActiveFlags;
@@ -48,16 +70,24 @@ public struct ForzaHeaderSnapshot
     public bool UseImperial;
 
     public readonly bool IsStreaming => (ActiveFlags & ForzaShmConstants.ActiveStreaming) != 0;
+    public readonly bool IsRecording => (ActiveFlags & ForzaShmConstants.ActiveRecording) != 0;
     public readonly float UdpHz => UdpHzX10 / 10.0f;
 }
 
 public struct ForzaDriverSnapshot
 {
     public bool Active;
+    public float DriverHz;
     public float TopSpeedKph;
     public float PeakG;
     public float PeakDriftDeg;
+    public float AirCurrentS;
+    public float AirBestS;
+    public float AccelResultS;
+    public uint AccelPhase;
+    public bool ImpactActive;
     public uint GameId;
+    public string Id;
     public string Name;
     public string CarName;
     public float Rpm;
@@ -70,25 +100,100 @@ public struct ForzaDriverSnapshot
     public float Fuel;
     public float GLat;
     public float GLong;
+    public float GVert;
     public float PitchDeg;
     public float RollDeg;
+    public float YawDeg;
     public float PosX;
+    public float PosY;
     public float PosZ;
     public float Throttle;
     public float Brake;
     public float Clutch;
     public float Handbrake;
     public float Steer;
+    public float DriftDeg;
+    public float Balance;
     public float TireTempC0, TireTempC1, TireTempC2, TireTempC3;
     public float TireSlip0, TireSlip1, TireSlip2, TireSlip3;
     public float TireSusp0, TireSusp1, TireSusp2, TireSusp3;
+    public float TireWear0, TireWear1, TireWear2, TireWear3;
+    public float DistanceM;
+    public float BestLapS;
+    public float LastLapS;
+    public float CurrentLapS;
     public uint Flags;
     public uint GearRaw;
-    public int CarPi;
     public int CarOrdinal;
+    public int CarClassRaw;
+    public int CarPi;
+    public int Drivetrain;
+    public int Cylinders;
+    public int LapNumber;
+    public int RacePosition;
 
     public readonly bool IsRaceOn => (Flags & ForzaShmConstants.FlagRaceOn) != 0;
+    public readonly bool AbsLock => (Flags & ForzaShmConstants.FlagAbsLock) != 0;
+    public readonly bool WheelSpin => (Flags & ForzaShmConstants.FlagWheelSpin) != 0;
+    public readonly bool IsAirborne => (Flags & ForzaShmConstants.FlagAirborne) != 0;
+    public readonly bool HasWear => (Flags & ForzaShmConstants.FlagHasWear) != 0;
+    public readonly bool IsDemo => (Flags & ForzaShmConstants.FlagIsDemo) != 0;
+    public readonly bool IsOnline => (Flags & ForzaShmConstants.FlagOnline) != 0 || Active;
     public readonly string GearText => !IsRaceOn || GearRaw == 11 ? "N" : GearRaw == 0 ? "R" : GearRaw <= 10 ? GearRaw.ToString() : "-";
+
+    public readonly string GameName => GameId switch
+    {
+        1 => "SLED",
+        2 => "FM7",
+        3 => "FH4",
+        4 => "FH5",
+        5 => "FH6",
+        6 => "FM23",
+        7 => "FH5/FH6",
+        _ => ""
+    };
+
+    public readonly string DrivetrainText => Drivetrain switch
+    {
+        0 => "FWD",
+        1 => "RWD",
+        2 => "AWD",
+        _ => "-"
+    };
+
+    public readonly string CarClassText => CarClassRaw switch
+    {
+        0 => "D",
+        1 => "C",
+        2 => "B",
+        3 => "A",
+        4 => "S1",
+        5 => "S2",
+        6 => GameId == 5 ? "R" : (GameId is 3 or 4 ? "X" : (CarPi > 0 && CarPi < 999 ? "R" : "X")),
+        7 => "X",
+        _ => "--"
+    };
+
+    public readonly string CarClassColorHex => CarClassText switch
+    {
+        "D" => "#0284C7",
+        "C" => "#CA8A04",
+        "B" => "#EA580C",
+        "A" => "#DC2626",
+        "S1" => "#9333EA",
+        "S2" => "#2563EB",
+        "R" => "#E11D48",
+        "X" => "#16A34A",
+        _ => "#334155"
+    };
+
+    public static string FormatLapTime(float sec)
+    {
+        if (!float.IsFinite(sec) || sec <= 0.01f) return "--:--.---";
+        int mins = (int)(sec / 60f);
+        float rem = sec - mins * 60f;
+        return $"{mins:D2}:{rem:00.000}";
+    }
 }
 
 public sealed unsafe class ForzaShmReader : IDisposable
@@ -183,10 +288,13 @@ public sealed unsafe class ForzaShmReader : IDisposable
             if ((s1 & 1) != 0) continue;
 
             uint active = *(uint*)(slot + 8);
+            uint driverHzX10 = *(uint*)(slot + 12);
+            uint idLen = Math.Min(*(uint*)(slot + 64), 64u);
             uint nameLen = Math.Min(*(uint*)(slot + 68), 64u);
             uint carLen = Math.Min(*(uint*)(slot + 72), 96u);
             uint gameId = *(uint*)(slot + 76);
-            string name = nameLen > 0 ? Encoding.UTF8.GetString(slot + 144, (int)nameLen) : string.Empty;
+            string id = idLen > 0 ? Encoding.UTF8.GetString(slot + 80, (int)idLen) : string.Empty;
+            string name = nameLen > 0 ? Encoding.UTF8.GetString(slot + 144, (int)nameLen) : id;
             string car = carLen > 0 ? Encoding.UTF8.GetString(slot + 208, (int)carLen) : string.Empty;
 
             // `curr` telemetry frame sits at offset 688 within the 1072-byte slot.
@@ -195,10 +303,17 @@ public sealed unsafe class ForzaShmReader : IDisposable
             var res = new ForzaDriverSnapshot
             {
                 Active = active != 0,
+                DriverHz = driverHzX10 / 10.0f,
                 TopSpeedKph = *(float*)(slot + 32),
                 PeakG = *(float*)(slot + 36),
                 PeakDriftDeg = *(float*)(slot + 40),
+                AirCurrentS = *(float*)(slot + 44),
+                AirBestS = *(float*)(slot + 48),
+                AccelResultS = *(float*)(slot + 52),
+                AccelPhase = *(uint*)(slot + 56),
+                ImpactActive = *(uint*)(slot + 60) != 0,
                 GameId = gameId,
+                Id = id,
                 Name = name,
                 CarName = car,
                 Rpm = f[0],
@@ -211,15 +326,20 @@ public sealed unsafe class ForzaShmReader : IDisposable
                 Fuel = f[11],
                 GLat = f[12],
                 GLong = f[13],
+                GVert = f[14],
                 PitchDeg = f[18],
                 RollDeg = f[19],
+                YawDeg = f[20],
                 PosX = f[21],
+                PosY = f[22],
                 PosZ = f[23],
                 Throttle = f[24],
                 Brake = f[25],
                 Clutch = f[26],
                 Handbrake = f[27],
                 Steer = f[28],
+                DriftDeg = f[31],
+                Balance = f[32],
                 TireTempC0 = *(float*)(c + 132),
                 TireTempC1 = *(float*)(c + 136),
                 TireTempC2 = *(float*)(c + 140),
@@ -232,10 +352,23 @@ public sealed unsafe class ForzaShmReader : IDisposable
                 TireSusp1 = *(float*)(c + 200),
                 TireSusp2 = *(float*)(c + 204),
                 TireSusp3 = *(float*)(c + 208),
+                TireWear0 = *(float*)(c + 212),
+                TireWear1 = *(float*)(c + 216),
+                TireWear2 = *(float*)(c + 220),
+                TireWear3 = *(float*)(c + 224),
+                DistanceM = *(float*)(c + 276),
+                BestLapS = *(float*)(c + 280),
+                LastLapS = *(float*)(c + 284),
+                CurrentLapS = *(float*)(c + 288),
                 Flags = *(uint*)(c + 312),
                 GearRaw = *(uint*)(c + 316),
                 CarOrdinal = *(int*)(c + 320),
+                CarClassRaw = *(int*)(c + 324),
                 CarPi = *(int*)(c + 328),
+                Drivetrain = *(int*)(c + 332),
+                Cylinders = *(int*)(c + 336),
+                LapNumber = *(int*)(c + 344),
+                RacePosition = *(int*)(c + 348),
             };
             Thread.MemoryBarrier();
             ulong s2 = Volatile.Read(ref *(ulong*)slot);
@@ -248,69 +381,80 @@ public sealed unsafe class ForzaShmReader : IDisposable
         return false;
     }
 
+    public List<ForzaDriverSummary> ReadActiveDrivers(uint primaryIdx)
+    {
+        var list = new List<ForzaDriverSummary>();
+        if (_ptr == null) return list;
+        for (int i = 0; i < ForzaShmConstants.MaxDrivers; i++)
+        {
+            if (ReadDriver(i, out ForzaDriverSnapshot d) && !string.IsNullOrEmpty(d.Id))
+            {
+                list.Add(new ForzaDriverSummary(
+                    i,
+                    d.Id,
+                    string.IsNullOrEmpty(d.Name) ? d.Id : d.Name,
+                    d.CarName,
+                    d.GameName,
+                    d.SpeedKph,
+                    d.SpeedMph,
+                    d.IsDemo,
+                    d.IsOnline,
+                    i == (int)primaryIdx));
+            }
+        }
+        return list;
+    }
+
     public int ReadTrack(bool secondary, ForzaTrackPoint[] dst, out float minX, out float maxX, out float minZ, out float maxZ, out bool valid)
     {
         minX = maxX = minZ = maxZ = 0;
         valid = false;
         if (_ptr == null) return 0;
-        int bOff = secondary ? ForzaShmConstants.OffsetTrackB : ForzaShmConstants.OffsetTrackA;
-        byte* b = _ptr + bOff;
-        int writeIdx = (int)(*(uint*)b % ForzaShmConstants.TrackPoints);
-        int count = (int)Math.Min(*(uint*)(b + 4), ForzaShmConstants.TrackPoints);
-        minX = *(float*)(b + 8);
-        maxX = *(float*)(b + 12);
-        minZ = *(float*)(b + 16);
-        maxZ = *(float*)(b + 20);
-        valid = *(uint*)(b + 24) != 0;
-        int n = Math.Min(count, dst.Length);
-        int start = count < ForzaShmConstants.TrackPoints
-            ? count - n
-            : (writeIdx + ForzaShmConstants.TrackPoints - n) % ForzaShmConstants.TrackPoints;
-        for (int i = 0; i < n; i++)
+        byte* basePtr = _ptr + (secondary ? ForzaShmConstants.OffsetTrackB : ForzaShmConstants.OffsetTrackA);
+        uint writeIdx = *(uint*)(basePtr + 0);
+        uint count = Math.Min(*(uint*)(basePtr + 4), (uint)Math.Min(ForzaShmConstants.TrackPoints, dst.Length));
+        minX = *(float*)(basePtr + 8);
+        maxX = *(float*)(basePtr + 12);
+        minZ = *(float*)(basePtr + 16);
+        maxZ = *(float*)(basePtr + 20);
+        valid = *(uint*)(basePtr + 24) != 0;
+        ForzaTrackPoint* src = (ForzaTrackPoint*)(basePtr + 32);
+        int start = (int)((writeIdx + ForzaShmConstants.TrackPoints - count) % ForzaShmConstants.TrackPoints);
+        for (int i = 0; i < count; i++)
         {
-            int idx = (start + i) % ForzaShmConstants.TrackPoints;
-            float* p = (float*)(b + 32 + idx * 12);
-            dst[i] = new ForzaTrackPoint(p[0], p[1], p[2]);
+            dst[i] = src[(start + i) % ForzaShmConstants.TrackPoints];
         }
-        return n;
+        return (int)count;
     }
 
     public int ReadTrace(ForzaTracePoint[] dst)
     {
         if (_ptr == null) return 0;
-        byte* b = _ptr + ForzaShmConstants.OffsetTrace;
-        int writeIdx = (int)(*(uint*)b % ForzaShmConstants.TracePoints);
-        int count = (int)Math.Min(*(uint*)(b + 4), ForzaShmConstants.TracePoints);
-        int n = Math.Min(count, dst.Length);
-        int start = count < ForzaShmConstants.TracePoints
-            ? count - n
-            : (writeIdx + ForzaShmConstants.TracePoints - n) % ForzaShmConstants.TracePoints;
-        for (int i = 0; i < n; i++)
+        byte* basePtr = _ptr + ForzaShmConstants.OffsetTrace;
+        uint writeIdx = *(uint*)(basePtr + 0);
+        uint count = Math.Min(*(uint*)(basePtr + 4), (uint)Math.Min(ForzaShmConstants.TracePoints, dst.Length));
+        ForzaTracePoint* src = (ForzaTracePoint*)(basePtr + 32);
+        int start = (int)((writeIdx + ForzaShmConstants.TracePoints - count) % ForzaShmConstants.TracePoints);
+        for (int i = 0; i < count; i++)
         {
-            int idx = (start + i) % ForzaShmConstants.TracePoints;
-            float* p = (float*)(b + 32 + idx * 16);
-            dst[i] = new ForzaTracePoint(p[0], p[1], p[2], p[3]);
+            dst[i] = src[(start + i) % ForzaShmConstants.TracePoints];
         }
-        return n;
+        return (int)count;
     }
 
     public int ReadGTrail(ForzaGPoint[] dst)
     {
         if (_ptr == null) return 0;
-        byte* b = _ptr + ForzaShmConstants.OffsetGTrail;
-        int writeIdx = (int)(*(uint*)b % ForzaShmConstants.GTrailPoints);
-        int count = (int)Math.Min(*(uint*)(b + 4), ForzaShmConstants.GTrailPoints);
-        int n = Math.Min(count, dst.Length);
-        int start = count < ForzaShmConstants.GTrailPoints
-            ? count - n
-            : (writeIdx + ForzaShmConstants.GTrailPoints - n) % ForzaShmConstants.GTrailPoints;
-        for (int i = 0; i < n; i++)
+        byte* basePtr = _ptr + ForzaShmConstants.OffsetGTrail;
+        uint writeIdx = *(uint*)(basePtr + 0);
+        uint count = Math.Min(*(uint*)(basePtr + 4), (uint)Math.Min(ForzaShmConstants.GTrailPoints, dst.Length));
+        ForzaGPoint* src = (ForzaGPoint*)(basePtr + 16);
+        int start = (int)((writeIdx + ForzaShmConstants.GTrailPoints - count) % ForzaShmConstants.GTrailPoints);
+        for (int i = 0; i < count; i++)
         {
-            int idx = (start + i) % ForzaShmConstants.GTrailPoints;
-            float* p = (float*)(b + 16 + idx * 8);
-            dst[i] = new ForzaGPoint(p[0], p[1]);
+            dst[i] = src[(start + i) % ForzaShmConstants.GTrailPoints];
         }
-        return n;
+        return (int)count;
     }
 
     public void Dispose() => Close();

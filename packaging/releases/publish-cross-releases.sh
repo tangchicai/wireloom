@@ -54,6 +54,7 @@ cp -f "${REPO_ROOT}/packaging/macos/uninstall-macos.sh" "${OUT_DIR}/uninstall-ma
 chmod 755 "${OUT_DIR}/install-macos.sh" "${OUT_DIR}/uninstall-macos.sh"
 
 NOW_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+GIT_SHA="${WIRELOOM_GIT_SHA:-$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD 2>/dev/null || echo release)}"
 
 # ------------------------------------------------------------------------------
 # 1. Windows x64 (`win-x64`) native RID framework-dependent publish
@@ -62,7 +63,8 @@ WIN_STAGE="${WORK_DIR}/win-x64"
 echo "==> Publishing Avalonia 12 for win-x64 (.NET 11 framework-dependent, apphost, no PDB)..."
 dotnet restore "${CSPROJ}" -r win-x64 "${DOTNET_RESTORE_EXTRA[@]}"
 dotnet publish "${CSPROJ}" -c Release -r win-x64 --no-restore --no-self-contained \
-  -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true -o "${WIN_STAGE}"
+  -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true \
+  -p:InformationalVersion="${VERSION}+${GIT_SHA}" -o "${WIN_STAGE}"
 
 WIN_HAS_CORE="false"
 if [[ -n "${WIN_CORE_DIR}" && -d "${WIN_CORE_DIR}" ]]; then
@@ -109,7 +111,8 @@ MAC_STAGE="${WORK_DIR}/osx-arm64"
 echo "==> Publishing Avalonia 12 for osx-arm64 (.NET 11 framework-dependent, apphost, no PDB)..."
 dotnet restore "${CSPROJ}" -r osx-arm64 "${DOTNET_RESTORE_EXTRA[@]}"
 dotnet publish "${CSPROJ}" -c Release -r osx-arm64 --no-restore --no-self-contained \
-  -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true -o "${MAC_STAGE}"
+  -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true \
+  -p:InformationalVersion="${VERSION}+${GIT_SHA}" -o "${MAC_STAGE}"
 
 MAC_HAS_CORE="false"
 if [[ -z "${MACOS_CORE_DIR}" && -d "${OUT_DIR}/osx-arm64/core" ]]; then

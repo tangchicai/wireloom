@@ -278,7 +278,8 @@ for tier in "${TIER_LIST[@]}"; do
     cp "${TARBALL}" "${TIER_WORK}/wireloom-${PKGVER}.tar.gz"
 
     echo "==> Building Arch split packages for tier [${tier}]..."
-    run_makepkg "${TIER_WORK}" "WIRELOOM_CARGO_HOME='${SHARED_CARGO_HOME}' WIRELOOM_CARGO_OFFLINE='${CARGO_OFFLINE}' WIRELOOM_NUGET_PACKAGES='${SHARED_NUGET_DIR}'"
+    GIT_SHA="${WIRELOOM_GIT_SHA:-$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD 2>/dev/null || echo release)}"
+    run_makepkg "${TIER_WORK}" "WIRELOOM_CARGO_HOME='${SHARED_CARGO_HOME}' WIRELOOM_CARGO_OFFLINE='${CARGO_OFFLINE}' WIRELOOM_NUGET_PACKAGES='${SHARED_NUGET_DIR}' WIRELOOM_GIT_SHA='${GIT_SHA}'"
 
     rm -rf "${REPO_DIR}"
     mkdir -p "${REPO_DIR}"

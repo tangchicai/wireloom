@@ -1,7 +1,7 @@
 mod forza_view;
 mod ime_input;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -28,9 +28,9 @@ use wireloom_proto::ipc::v1::{
     response,
 };
 use wireloom_ui_common::{
-    ChannelScrollState, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings, UiState,
-    format_date_pill, format_full_time, format_short_time, open_file_native, open_url_native,
-    parse_markdown, pick_image_file, spawn_forza_hud_process, spans_to_plain,
+    ChannelScrollState, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings, UI_BUILD_VERSION,
+    UI_GIT_SHA, UiState, format_date_pill, format_full_time, format_short_time, open_file_native,
+    open_url_native, parse_markdown, pick_image_file, spawn_forza_hud_process, spans_to_plain,
 };
 
 #[derive(Debug, Parser)]
@@ -335,10 +335,16 @@ enum DaemonCmd {
         action: String,
         #[allow(dead_code)]
         room_id: String,
+        flag: bool,
+        volume: f32,
+        vad_threshold_db: f32,
+        quality_preset: String,
+        target_node_id: Vec<u8>,
     },
     ForzaAction {
         action: String,
         demo_hz: u32,
+        game_profile: String,
         use_imperial: Option<bool>,
         recording: Option<bool>,
         channel_id: String,
@@ -374,6 +380,11 @@ enum DaemonUpdate {
     VoiceState {
         active: bool,
         muted: bool,
+        deafened: bool,
+        ptt_mode: bool,
+        master_volume: f32,
+        vad_threshold_db: f32,
+        quality_preset: String,
     },
     ForzaState {
         active: bool,
@@ -383,6 +394,7 @@ enum DaemonUpdate {
         demo_hz: u32,
         use_imperial: bool,
         recording: bool,
+        game_profile: String,
         shm_path: String,
         udp_ports: Vec<u32>,
         udp_packets_total: u64,
@@ -448,6 +460,14 @@ struct WireLoomGpuiView {
     confirm_delete_channel: bool,
     voice_active: bool,
     voice_muted: bool,
+    voice_deafened: bool,
+    voice_ptt_mode: bool,
+    voice_ptt_pressed: bool,
+    voice_master_vol: f32,
+    voice_vad_db: f32,
+    voice_quality: String,
+    peer_mix: HashMap<Vec<u8>, (f32, bool)>,
+    forza_game_profile: String,
     forza_mode: bool,
     forza: forza_view::ForzaGpuiState,
     route_diag_summary: String,
@@ -695,6 +715,14 @@ impl WireLoomGpuiView {
             confirm_delete_channel: false,
             voice_active: false,
             voice_muted: false,
+            voice_deafened: false,
+            voice_ptt_mode: false,
+            voice_ptt_pressed: false,
+            voice_master_vol: 1.0,
+            voice_vad_db: -45.0,
+            voice_quality: "voip_32k".into(),
+            peer_mix: HashMap::new(),
+            forza_game_profile: "auto".into(),
             forza_mode: false,
             forza: forza_view::ForzaGpuiState::default(),
             route_diag_summary: String::new(),
@@ -938,9 +966,28 @@ impl WireLoomGpuiView {
                 }
             }
             DaemonUpdate::ChunkProgress(p) => self.chunk_progress = p.into(),
-            DaemonUpdate::VoiceState { active, muted } => {
+            DaemonUpdate::VoiceState {
+                active,
+                muted,
+                deafened,
+                ptt_mode,
+                master_volume,
+                vad_threshold_db,
+                quality_preset,
+            } => {
                 self.voice_active = active;
                 self.voice_muted = muted;
+                self.voice_deafened = deafened;
+                self.voice_ptt_mode = ptt_mode;
+                if master_volume > 0.001 || self.voice_master_vol != 0.0 {
+                    self.voice_master_vol = master_volume.clamp(0.0, 2.0);
+                }
+                if vad_threshold_db < -1.0 {
+                    self.voice_vad_db = vad_threshold_db.clamp(-80.0, -10.0);
+                }
+                if !quality_preset.is_empty() {
+                    self.voice_quality = quality_preset;
+                }
             }
             DaemonUpdate::ForzaState {
                 active,
@@ -950,6 +997,7 @@ impl WireLoomGpuiView {
                 demo_hz,
                 use_imperial,
                 recording,
+                game_profile,
                 shm_path,
                 udp_ports,
                 udp_packets_total,
@@ -961,6 +1009,9 @@ impl WireLoomGpuiView {
                 self.forza.demo_hz = demo_hz;
                 self.forza.use_imperial = use_imperial;
                 self.forza.recording = recording;
+                if !game_profile.is_empty() {
+                    self.forza_game_profile = game_profile;
+                }
                 if !udp_ports.is_empty() {
                     self.forza_udp_ports = udp_ports;
                 }
@@ -1476,7 +1527,8 @@ impl Render for WireLoomGpuiView {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(6.0))
+                            .flex_wrap()
+                            .gap(px(5.0))
                             .child(
                                 btn(
                                     if self.voice_active {
@@ -1490,6 +1542,11 @@ impl Render for WireLoomGpuiView {
                                     let _ = tx_vj.send(DaemonCmd::VoiceAction {
                                         action: "toggle_join".into(),
                                         room_id: "general".into(),
+                                        flag: false,
+                                        volume: 1.0,
+                                        vad_threshold_db: -45.0,
+                                        quality_preset: String::new(),
+                                        target_node_id: Vec::new(),
                                     });
                                 }),
                             )
@@ -1499,9 +1556,157 @@ impl Render for WireLoomGpuiView {
                                         let _ = tx_vm.send(DaemonCmd::VoiceAction {
                                             action: "toggle_mute".into(),
                                             room_id: "general".into(),
+                                            flag: false,
+                                            volume: 1.0,
+                                            vad_threshold_db: -45.0,
+                                            quality_preset: String::new(),
+                                            target_node_id: Vec::new(),
                                         });
                                     }),
+                            )
+                            .child(
+                                btn(if self.voice_deafened { s.undeafen } else { s.deafen }, "pm-vd")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        let _ = v.cmd_tx.send(DaemonCmd::VoiceAction {
+                                            action: "toggle_deafen".into(),
+                                            room_id: "general".into(),
+                                            flag: false,
+                                            volume: v.voice_master_vol,
+                                            vad_threshold_db: v.voice_vad_db,
+                                            quality_preset: v.voice_quality.clone(),
+                                            target_node_id: Vec::new(),
+                                        });
+                                        cx.notify();
+                                    })),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_size(px(11.0)).child(format!("{}: {:.0}%", s.master_volume, self.voice_master_vol * 100.0)))
+                            .child(btn("-", "pm-vol-m").on_click(cx.listener(|v, _, _, cx| {
+                                let next = ((v.voice_master_vol - 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                v.voice_master_vol = next;
+                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_master_volume".into(), room_id: "general".into(), flag: false, volume: next, vad_threshold_db: v.voice_vad_db, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
+                                cx.notify();
+                            })))
+                            .child(btn("+", "pm-vol-p").on_click(cx.listener(|v, _, _, cx| {
+                                let next = ((v.voice_master_vol + 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                v.voice_master_vol = next;
+                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_master_volume".into(), room_id: "general".into(), flag: false, volume: next, vad_threshold_db: v.voice_vad_db, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
+                                cx.notify();
+                            })))
+                            .child(btn(if self.voice_ptt_mode { format!("● {}", s.ptt_mode) } else { s.ptt_mode.to_string() }, "pm-ptt").on_click(cx.listener(|v, _, _, cx| {
+                                let next = !v.voice_ptt_mode;
+                                v.voice_ptt_mode = next;
+                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_ptt_mode".into(), room_id: "general".into(), flag: next, volume: v.voice_master_vol, vad_threshold_db: v.voice_vad_db, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
+                                cx.notify();
+                            }))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_size(px(11.0)).child(format!("{}: {:.0} dB", s.vad_threshold, self.voice_vad_db)))
+                            .child(btn("-", "pm-vad-m").on_click(cx.listener(|v, _, _, cx| {
+                                let next = (v.voice_vad_db - 5.0).clamp(-80.0, -10.0);
+                                v.voice_vad_db = next;
+                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_vad_threshold".into(), room_id: "general".into(), flag: false, volume: v.voice_master_vol, vad_threshold_db: next, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
+                                cx.notify();
+                            })))
+                            .child(btn("+", "pm-vad-p").on_click(cx.listener(|v, _, _, cx| {
+                                let next = (v.voice_vad_db + 5.0).clamp(-80.0, -10.0);
+                                v.voice_vad_db = next;
+                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_vad_threshold".into(), room_id: "general".into(), flag: false, volume: v.voice_master_vol, vad_threshold_db: next, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
+                                cx.notify();
+                            })))
+                            .child(btn(if self.voice_ptt_pressed { format!("● {}", s.ptt_hold) } else { s.ptt_hold.to_string() }, "pm-ptt-hold").on_click(cx.listener(|v, _, _, cx| {
+                                v.voice_ptt_pressed = !v.voice_ptt_pressed;
+                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_ptt_pressed".into(), room_id: "general".into(), flag: v.voice_ptt_pressed, volume: v.voice_master_vol, vad_threshold_db: v.voice_vad_db, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
+                                cx.notify();
+                            }))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(3.0))
+                            .children([
+                                ("voip_32k", "32k"),
+                                ("voip_64k", "64k"),
+                                ("music_128k", "128k"),
+                                ("music_256k", "256k"),
+                                ("studio_510k", "510k"),
+                                ("pcm_16", "PCM16"),
+                                ("pcm_24", "PCM24"),
+                            ].into_iter().map(|(code, lbl)| {
+                                let txt = if self.voice_quality == code { format!("[{lbl}]") } else { lbl.to_string() };
+                                let id = SharedString::from(format!("pm-q-{code}"));
+                                let preset = code.to_string();
+                                btn(txt, id).on_click(cx.listener(move |v, _, _, cx| {
+                                    v.voice_quality = preset.clone();
+                                    let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_quality".into(), room_id: "general".into(), flag: false, volume: v.voice_master_vol, vad_threshold_db: v.voice_vad_db, quality_preset: preset.clone(), target_node_id: Vec::new() });
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .child(div().text_size(px(11.0)).text_color(rgb(0x94a3b8)).child(s.peer_mix_header))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .children({
+                                let remotes: Vec<_> = self.peers.iter().filter(|p| !p.is_self).cloned().collect();
+                                remotes.into_iter().enumerate().map(|(idx, p)| {
+                                    let (vol, muted) = self.peer_mix.get(&p.node_id).copied().unwrap_or((1.0, false));
+                                    let n1 = p.node_id.clone();
+                                    let n2 = p.node_id.clone();
+                                    let n3 = p.node_id.clone();
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(3.0))
+                                        .child(div().text_size(px(11.0)).child(p.display_name.clone()))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .child(btn("-", SharedString::from(format!("pmix-d-{idx}"))).on_click(cx.listener(move |v, _, _, cx| {
+                                                    let cur = v.peer_mix.get(&n1).copied().unwrap_or((1.0, false));
+                                                    let nv = ((cur.0 - 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                                    v.peer_mix.insert(n1.clone(), (nv, cur.1));
+                                                    let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_peer_mix".into(), room_id: "general".into(), flag: cur.1, volume: nv, vad_threshold_db: v.voice_vad_db, quality_preset: String::new(), target_node_id: n1.clone() });
+                                                    cx.notify();
+                                                })))
+                                                .child(div().text_size(px(10.5)).child(format!("{:.0}%", vol * 100.0)))
+                                                .child(btn("+", SharedString::from(format!("pmix-u-{idx}"))).on_click(cx.listener(move |v, _, _, cx| {
+                                                    let cur = v.peer_mix.get(&n2).copied().unwrap_or((1.0, false));
+                                                    let nv = ((cur.0 + 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                                    v.peer_mix.insert(n2.clone(), (nv, cur.1));
+                                                    let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_peer_mix".into(), room_id: "general".into(), flag: cur.1, volume: nv, vad_threshold_db: v.voice_vad_db, quality_preset: String::new(), target_node_id: n2.clone() });
+                                                    cx.notify();
+                                                })))
+                                                .child(btn(if muted { "🔇" } else { "🔊" }, SharedString::from(format!("pmix-m-{idx}"))).on_click(cx.listener(move |v, _, _, cx| {
+                                                    let cur = v.peer_mix.get(&n3).copied().unwrap_or((1.0, false));
+                                                    let nm = !cur.1;
+                                                    v.peer_mix.insert(n3.clone(), (cur.0, nm));
+                                                    let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_peer_mix".into(), room_id: "general".into(), flag: nm, volume: cur.0, vad_threshold_db: v.voice_vad_db, quality_preset: String::new(), target_node_id: n3.clone() });
+                                                    cx.notify();
+                                                }))),
+                                        )
+                                })
+                            }),
                     )
                     .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
                     .child(div().text_size(px(13.0)).child(s.screen_header))
@@ -1775,6 +1980,27 @@ impl Render for WireLoomGpuiView {
                         btn(lang_lbl(LanguagePref::ZhHans, s.lang_zh_hans), "lang-zh").on_click(
                             cx.listener(|v, _, _, cx| v.set_language(LanguagePref::ZhHans, cx)),
                         ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                    .child(div().text_size(px(12.0)).text_color(rgb(0x38bdf8)).child(s.version_header))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xe2e8f0))
+                            .child(format!("{}: GPUI · v{} ({})", s.gui_version_label, UI_BUILD_VERSION, UI_GIT_SHA)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0x86efac))
+                            .child(format!(
+                                "{}: {}",
+                                s.core_version_label,
+                                self.connected_version
+                                    .as_deref()
+                                    .map(|v| format!("wireloomd v{v}"))
+                                    .unwrap_or_else(|| s.not_connected.to_string())
+                            )),
                     )
                     .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
                     .child(
@@ -2838,6 +3064,7 @@ impl Render for WireLoomGpuiView {
                                     let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
                                         action: "get_state".into(),
                                         demo_hz: v.forza.demo_hz,
+                                        game_profile: String::new(),
                                         use_imperial: None,
                                         recording: None,
                                         channel_id: v.active_channel.clone(),
@@ -3179,6 +3406,7 @@ impl Render for WireLoomGpuiView {
                                                 let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
                                                     action: "send_report".into(),
                                                     demo_hz: v.forza.demo_hz,
+                                                    game_profile: String::new(),
                                                     use_imperial: None,
                                                     recording: None,
                                                     channel_id: v.active_channel.clone(),
@@ -3203,33 +3431,54 @@ impl Render for WireLoomGpuiView {
                                     div()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .gap(px(4.0))
                                         .child(btn(if self.forza.udp_listening { s.forza_udp_stop } else { s.forza_udp_start }, "fz-udp").on_click(cx.listener(move |v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: udp_act.into(), demo_hz: hz_cur, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: udp_act.into(), demo_hz: hz_cur, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
                                             cx.notify();
                                         })))
                                         .child(btn(if self.forza.demo_active && !self.forza.demo_dual { s.forza_demo_stop } else { s.forza_demo_single }, "fz-d1").on_click(cx.listener(move |v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: demo_act.into(), demo_hz: hz_cur, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: demo_act.into(), demo_hz: hz_cur, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
                                             cx.notify();
                                         })))
                                         .child(btn(if self.forza.demo_active && self.forza.demo_dual { s.forza_demo_stop } else { s.forza_demo_dual }, "fz-d2").on_click(cx.listener(move |v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: dual_act.into(), demo_hz: hz_cur, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: dual_act.into(), demo_hz: hz_cur, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn("60Hz", "fz-60").on_click(cx.listener(|v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 60, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
                                             cx.notify();
                                         })))
                                         .child(btn("120Hz", "fz-120").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 120, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 120, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
                                             cx.notify();
                                         })))
                                         .child(btn("144Hz", "fz-144").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 144, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 144, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
                                             cx.notify();
                                         })))
                                         .child(btn("240Hz", "fz-240").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 240, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 240, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn(format!("{}:{}", s.forza_profile_label, self.forza_game_profile.to_ascii_uppercase()), "fz-prof").on_click(cx.listener(|v, _, _, cx| {
+                                            let order = ["auto", "fh6", "fh5", "fh4", "fm"];
+                                            let idx = order.iter().position(|&p| p.eq_ignore_ascii_case(&v.forza_game_profile)).unwrap_or(0);
+                                            let next = order[(idx + 1) % order.len()].to_string();
+                                            v.forza_game_profile = next.clone();
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: v.forza.demo_hz, game_profile: next, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn(if self.forza.use_imperial { s.forza_units_imperial } else { s.forza_units_metric }, "fz-unit").on_click(cx.listener(|v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: v.forza.demo_hz, game_profile: String::new(), use_imperial: Some(!v.forza.use_imperial), recording: None, channel_id: v.active_channel.clone() });
+                                            cx.notify();
+                                        })))
+                                        .child(btn(if self.forza.recording { s.forza_csv_stop } else { s.forza_csv_record }, "fz-rec").on_click(cx.listener(|v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: v.forza.demo_hz, game_profile: String::new(), use_imperial: None, recording: Some(!v.forza.recording), channel_id: v.active_channel.clone() });
                                             cx.notify();
                                         })))
                                         .child(btn(s.forza_reset_stats, "fz-rst").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "reset_stats".into(), demo_hz: v.forza.demo_hz, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
+                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "reset_stats".into(), demo_hz: v.forza.demo_hz, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
                                             cx.notify();
                                         }))),
                                 )
@@ -3348,6 +3597,11 @@ impl Render for WireLoomGpuiView {
                                     let _ = cmd_vj.send(DaemonCmd::VoiceAction {
                                         action: "toggle_join".into(),
                                         room_id: "general".into(),
+                                        flag: false,
+                                        volume: 1.0,
+                                        vad_threshold_db: -45.0,
+                                        quality_preset: String::new(),
+                                        target_node_id: Vec::new(),
                                     });
                                 }),
                             )
@@ -3368,6 +3622,11 @@ impl Render for WireLoomGpuiView {
                                     let _ = cmd_vm.send(DaemonCmd::VoiceAction {
                                         action: "toggle_mute".into(),
                                         room_id: "general".into(),
+                                        flag: false,
+                                        volume: 1.0,
+                                        vad_threshold_db: -45.0,
+                                        quality_preset: String::new(),
+                                        target_node_id: Vec::new(),
                                     });
                                 }),
                             )
@@ -3905,26 +4164,39 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
-                        DaemonCmd::VoiceAction { action, room_id: _ } => {
+                        DaemonCmd::VoiceAction { action, room_id: _, flag, volume, vad_threshold_db, quality_preset, target_node_id } => {
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
                                     action,
                                     room_id: "general".into(),
-                                    ..Default::default()
+                                    flag,
+                                    volume,
+                                    vad_threshold_db,
+                                    quality_preset,
+                                    target_node_id,
                                 })),
                             }).await {
                                 if r.ok && let Some(response::Payload::VoiceAction(v)) = r.payload {
-                                    let _ = upd_tx.send(DaemonUpdate::VoiceState { active: v.active, muted: v.muted }).await;
+                                    let _ = upd_tx.send(DaemonUpdate::VoiceState {
+                                        active: v.active,
+                                        muted: v.muted,
+                                        deafened: v.deafened,
+                                        ptt_mode: v.ptt_mode,
+                                        master_volume: v.master_volume,
+                                        vad_threshold_db: v.vad_threshold_db,
+                                        quality_preset: v.quality_preset,
+                                    }).await;
                                 } else if let Some(e) = r.error {
                                     let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message))).await;
                                 }
                             }
                         }
-                        DaemonCmd::ForzaAction { action, demo_hz, use_imperial, recording, channel_id } => {
+                        DaemonCmd::ForzaAction { action, demo_hz, game_profile, use_imperial, recording, channel_id } => {
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::ForzaAction(ipc::ForzaActionRequest {
                                     action,
                                     demo_hz,
+                                    game_profile,
                                     use_imperial,
                                     recording,
                                     channel_id,
@@ -3940,6 +4212,7 @@ async fn ipc_worker_loop(
                                         demo_hz: fz.demo_hz,
                                         use_imperial: fz.use_imperial,
                                         recording: fz.recording,
+                                        game_profile: fz.game_profile,
                                         shm_path: fz.shm_path,
                                         udp_ports: fz.udp_ports,
                                         udp_packets_total: fz.udp_packets_total,
@@ -4059,6 +4332,7 @@ async fn ipc_worker_loop(
                                 demo_hz: fz.demo_hz,
                                 use_imperial: fz.use_imperial,
                                 recording: fz.recording,
+                                game_profile: fz.game_profile,
                                 shm_path: fz.shm_path,
                                 udp_ports: fz.udp_ports,
                                 udp_packets_total: fz.udp_packets_total,
