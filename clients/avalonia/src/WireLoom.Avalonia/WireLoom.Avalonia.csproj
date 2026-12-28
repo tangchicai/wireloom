@@ -11,6 +11,17 @@
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
   </PropertyGroup>
 
+  <!-- When publishing without debug symbols (-p:DebugSymbols=false / -p:DebugType=None),
+       also strip native NuGet package PDBs (e.g. libSkiaSharp.pdb / libHarfBuzzSharp.pdb on win-x64)
+       inside MSBuild ComputeFilesToPublish instead of manual post-publish deletion. -->
+  <Target Name="ExcludeNativePdbsFromPublish"
+          AfterTargets="ComputeFilesToPublish"
+          Condition="'$(DebugSymbols)' == 'false' Or '$(DebugType)' == 'None' Or '$(CopyOutputSymbolsToPublishDirectory)' == 'false'">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Extension)' == '.pdb'" />
+    </ItemGroup>
+  </Target>
+
   <ItemGroup>
     <PackageReference Include="Avalonia" />
     <PackageReference Include="Avalonia.Desktop" />

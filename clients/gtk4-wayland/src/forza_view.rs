@@ -1,5 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -7,11 +8,28 @@ use gtk4::cairo;
 use gtk4::glib;
 use gtk4::prelude::*;
 use wireloom_ui_common::forza_shm::{
-    DetectedGame, FORZA_G_TRAIL_POINTS, FORZA_TRACE_POINTS, FORZA_TRACK_POINTS, ForzaDriverSlot,
-    ForzaGPoint, ForzaShmHeader, ForzaShmReader, ForzaTracePoint, ForzaTrackBounds,
-    ForzaTrackPoint, car_class_to_str, format_lap_time,
+    DetectedGame, FORZA_G_TRAIL_POINTS, FORZA_MAX_DRIVERS, FORZA_TRACE_POINTS, FORZA_TRACK_POINTS,
+    ForzaDriverSlot, ForzaGPoint, ForzaShmHeader, ForzaShmReader, ForzaTracePoint,
+    ForzaTrackBounds, ForzaTrackPoint, car_class_to_str, drivetrain_to_str, format_lap_time,
 };
-use wireloom_ui_common::{RefreshRateMeter, Strings};
+use wireloom_ui_common::{Locale, RefreshRateMeter, Strings};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForzaPanelMode {
+    Split = 0,
+    Map = 1,
+    Chart = 2,
+    Pro = 3,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForzaDriverSummary {
+    pub driver_id: String,
+    pub display_name: String,
+    pub car_pi: u32,
+    pub is_primary: bool,
+    pub is_secondary: bool,
+}
 
 pub struct ForzaGtkState {
     pub shm_path: Option<String>,
@@ -22,10 +40,13 @@ pub struct ForzaGtkState {
     pub demo_dual: bool,
     pub demo_hz: u32,
     pub dual_pk_mode: bool,
+    pub auto_follow: bool,
+    pub panel_mode: ForzaPanelMode,
     pub use_imperial: bool,
     pub recording: bool,
-    #[allow(dead_code)]
     pub game_profile: String,
+    pub udp_ports: Vec<u32>,
+    pub driver_count: u32,
     pub last_gen: u64,
     pub hdr: ForzaShmHeader,
     pub primary: ForzaDriverSlot,
@@ -47,6 +68,7 @@ pub struct ForzaGtkState {
     last_badge_text: String,
     last_car_text: String,
     last_badge_at: Instant,
+    scratch_slot: ForzaDriverSlot,
 }
 
 impl Default for ForzaGtkState {
@@ -61,9 +83,13 @@ impl Default for ForzaGtkState {
             demo_dual: false,
             demo_hz: 120,
             dual_pk_mode: false,
+            auto_follow: true,
+            panel_mode: ForzaPanelMode::Split,
             use_imperial: false,
             recording: false,
             game_profile: "auto".into(),
+            udp_ports: vec![5300, 5555],
+            driver_count: 0,
             last_gen: 0,
             hdr: ForzaShmHeader::default(),
             primary: ForzaDriverSlot::default(),
@@ -85,6 +111,7 @@ impl Default for ForzaGtkState {
             last_badge_text: String::new(),
             last_car_text: String::new(),
             last_badge_at: now - Duration::from_secs(1),
+            scratch_slot: ForzaDriverSlot::default(),
         }
     }
 }
@@ -109,6 +136,7 @@ impl ForzaGtkState {
         self.hdr = reader.read_header();
         self.streaming = self.hdr.is_streaming();
         self.use_imperial = self.hdr.use_imperial;
+        self.driver_count = self.hdr.driver_count;
         self.has_primary =
             reader.read_driver_into(self.hdr.primary_driver_idx as usize, &mut self.primary);
         self.has_secondary = self.hdr.secondary_driver_idx != u32::MAX
@@ -135,6 +163,63 @@ impl ForzaGtkState {
         true
     }
 
+    pub fn active_drivers(&mut self) -> Vec<ForzaDriverSummary> {
+        let mut out = Vec::new();
+        let Some(reader) = self.reader.as_mut() else {
+            return out;
+        };
+        let p_idx = self.hdr.primary_driver_idx as usize;
+        let s_idx = self.hdr.secondary_driver_idx as usize;
+        for idx in 0..FORZA_MAX_DRIVERS {
+            if reader.read_driver_into(idx, &mut self.scratch_slot)
+                && self.scratch_slot.active != 0
+            {
+                let id = self.scratch_slot.id_str().to_string();
+                let name = self.scratch_slot.name_str().to_string();
+                out.push(ForzaDriverSummary {
+                    driver_id: if id.is_empty() {
+                        format!("driver-{idx}")
+                    } else {
+                        id
+                    },
+                    display_name: if name.is_empty() {
+                        format!("Driver {}", idx + 1)
+                    } else {
+                        name
+                    },
+                    car_pi: self.scratch_slot.curr.car_pi as u32,
+                    is_primary: idx == p_idx,
+                    is_secondary: idx == s_idx,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn primary_driver_id(&self) -> String {
+        if self.has_primary {
+            self.primary.id_str().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn secondary_driver_id(&self) -> String {
+        if self.has_secondary {
+            self.secondary.id_str().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn primary_car_ordinal(&self) -> i32 {
+        if self.has_primary {
+            self.primary.curr.car_ordinal
+        } else {
+            0
+        }
+    }
+
     pub fn car_badge(&self) -> String {
         if !self.has_primary {
             return "—".into();
@@ -145,12 +230,13 @@ impl ForzaGtkState {
             DetectedGame::from_u32(self.primary.game_id),
             f.car_pi,
         );
+        let drive = drivetrain_to_str(f.drivetrain);
         let name = if self.primary.car_name_str().is_empty() {
             format!("#{}", f.car_ordinal)
         } else {
             self.primary.car_name_str().to_string()
         };
-        format!("{cls} {} · {name}", f.car_pi)
+        format!("{cls} {} · {name} · {drive}", f.car_pi)
     }
 }
 
@@ -176,7 +262,7 @@ impl SpeedCardWidgets {
         let driver_lbl = mono_label("—", 12, 0.0);
         driver_lbl.set_hexpand(true);
         driver_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        let top_lbl = mono_label("Top   0", 12, 1.0);
+        let top_lbl = mono_label("0", 12, 1.0);
         top_lbl.add_css_class("wl-fz-amber");
         top_row.append(&driver_lbl);
         top_row.append(&top_lbl);
@@ -221,7 +307,7 @@ impl SpeedCardWidgets {
         }
     }
 
-    fn update(&self, slot: &ForzaDriverSlot, imperial: bool) {
+    fn update(&self, slot: &ForzaDriverSlot, imperial: bool, s: &Strings, buf: &mut String) {
         let f = &slot.curr;
         let spd = if imperial { f.speed_mph } else { f.speed_kph };
         let top = if imperial {
@@ -229,20 +315,29 @@ impl SpeedCardWidgets {
         } else {
             slot.top_speed_kph
         };
-        let unit = if imperial { "mph" } else { "km/h" };
+        let unit = if imperial {
+            s.forza_units_imperial
+        } else {
+            s.forza_units_metric
+        };
         let rn = if f.max_rpm > 1.0 {
             (f.rpm / f.max_rpm).clamp(0.0, 1.0) as f64
         } else {
             0.0
         };
         self.driver_lbl.set_text(slot.name_str());
-        self.top_lbl.set_text(&format!("Top {top:3.0} {unit}"));
-        self.speed_lbl.set_text(&format!("{spd:3.0}"));
+        buf.clear();
+        let _ = write!(buf, "{} {top:3.0} {unit}", s.forza_top_speed);
+        self.top_lbl.set_text(buf);
+        buf.clear();
+        let _ = write!(buf, "{spd:3.0}");
+        self.speed_lbl.set_text(buf);
         self.unit_lbl.set_text(unit);
         self.gear_lbl.set_text(f.gear_str());
         self.rpm_bar.set_fraction(rn);
-        self.rpm_lbl
-            .set_text(&format!("RPM {:5.0}/{:5.0}", f.rpm, f.max_rpm));
+        buf.clear();
+        let _ = write!(buf, "RPM {:5.0}/{:5.0}", f.rpm, f.max_rpm);
+        self.rpm_lbl.set_text(buf);
     }
 }
 
@@ -252,7 +347,7 @@ struct TireCellWidgets {
     temp_lbl: gtk4::Label,
     slip_lbl: gtk4::Label,
     susp_bar: gtk4::ProgressBar,
-    last_tier: Rc<std::cell::Cell<u8>>,
+    last_tier: Rc<Cell<u8>>,
 }
 
 #[derive(Clone)]
@@ -263,6 +358,8 @@ pub struct ForzaGtkDashboard {
     idle_hint: gtk4::Label,
     active_box: gtk4::Box,
     shift_area: gtk4::DrawingArea,
+    session_lbl: gtk4::Label,
+    alerts_lbl: gtk4::Label,
     pk_bar: gtk4::Box,
     pk_a_lbl: gtk4::Label,
     pk_gap_lbl: gtk4::Label,
@@ -277,8 +374,12 @@ pub struct ForzaGtkDashboard {
     dyn_card: gtk4::Box,
     g_hdr_lbl: gtk4::Label,
     g_area: gtk4::DrawingArea,
+    steer_bar: gtk4::ProgressBar,
+    pedal_lbls: [gtk4::Label; 4],
     pedal_bars: [gtk4::ProgressBar; 4],
+    dynamics_lbl: gtk4::Label,
     plots_area: gtk4::DrawingArea,
+    pro_metrics_lbl: gtk4::Label,
     info_spd: gtk4::Label,
     info_gear: gtk4::Label,
     info_rpm: gtk4::Label,
@@ -286,6 +387,8 @@ pub struct ForzaGtkDashboard {
     info_boost: gtk4::Label,
     info_pedals: gtk4::Label,
     info_peak: gtk4::Label,
+    last_locale: Rc<Cell<Option<Locale>>>,
+    fmt_buf: Rc<RefCell<String>>,
 }
 
 fn mono_label(initial: &str, width_chars: i32, xalign: f32) -> gtk4::Label {
@@ -297,9 +400,9 @@ fn mono_label(initial: &str, width_chars: i32, xalign: f32) -> gtk4::Label {
 }
 
 impl ForzaGtkDashboard {
-    /// Builds a hybrid GPU-composited GTK4 Forza dashboard:
-    /// - All numeric cards, gauges, tires, pedals, and info cells are native GSK GPU widgets (zero CPU text rasterization!).
-    /// - Only the compact Shift LED strip, G-radar, and Track/Trace vector plots use Cairo DrawingArea (<25% pixel area, zero stride jitter).
+    /// Builds a hybrid GPU-composited GTK4 Homealo-grade FH6 dashboard:
+    /// - Numeric cards, gauges, tires, dynamics, pedals & alerts are native GSK GPU widgets.
+    /// - Shift LED strip, G-radar, and configurable Split/Map/Chart/Pro plots use Cairo DrawingArea.
     pub fn new(state: Rc<RefCell<ForzaGtkState>>, s0: &Strings) -> Self {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         root.set_hexpand(true);
@@ -330,7 +433,7 @@ impl ForzaGtkDashboard {
         active_box.set_vexpand(true);
         active_box.set_visible(false);
 
-        // 1. Shift LED strip (14px tall -> negligible pixels)
+        // 1. Shift LED strip (14px tall)
         let shift_area = gtk4::DrawingArea::new();
         shift_area.set_hexpand(true);
         shift_area.set_content_height(14);
@@ -369,14 +472,26 @@ impl ForzaGtkDashboard {
         }
         active_box.append(&shift_area);
 
-        // 2. Dual-PK header strip (hidden in single-car mode)
+        // 1b. FH6 Session & Alert Strip
+        let session_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let session_lbl = mono_label("", 36, 0.0);
+        session_lbl.add_css_class("wl-fz-dim");
+        session_lbl.set_hexpand(true);
+        session_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let alerts_lbl = mono_label("", 22, 1.0);
+        alerts_lbl.add_css_class("wl-fz-amber");
+        session_row.append(&session_lbl);
+        session_row.append(&alerts_lbl);
+        active_box.append(&session_row);
+
+        // 2. Dual-PK header strip
         let pk_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         pk_bar.add_css_class("wl-fz-card");
         pk_bar.set_visible(false);
         let pk_a_lbl = mono_label("A: —", 18, 0.0);
         pk_a_lbl.add_css_class("wl-fz-blue");
         pk_a_lbl.set_hexpand(true);
-        let pk_gap_lbl = mono_label("Gap 0.0m | Δ+0.0", 20, 0.5);
+        let pk_gap_lbl = mono_label("—", 20, 0.5);
         pk_gap_lbl.add_css_class("wl-fz-amber");
         let pk_b_lbl = mono_label("B: —", 18, 1.0);
         pk_b_lbl.add_css_class("wl-fz-red");
@@ -412,8 +527,8 @@ impl ForzaGtkDashboard {
             let b = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             b.add_css_class("wl-fz-tire");
             b.add_css_class("wl-fz-tire-opt");
-            let t_lbl = mono_label(&format!("{tag}   0°C"), 9, 0.0);
-            let s_lbl = mono_label("Slip 0.00", 9, 0.0);
+            let t_lbl = mono_label(&format!("{tag}   0°C"), 10, 0.0);
+            let s_lbl = mono_label("0.00", 12, 0.0);
             s_lbl.add_css_class("wl-fz-dim");
             let sb = gtk4::ProgressBar::new();
             sb.add_css_class("wl-fz-mini-bar");
@@ -425,13 +540,13 @@ impl ForzaGtkDashboard {
                 temp_lbl: t_lbl,
                 slip_lbl: s_lbl,
                 susp_bar: sb,
-                last_tier: Rc::new(std::cell::Cell::new(1)),
+                last_tier: Rc::new(Cell::new(1)),
             }
         };
-        let t_fl = make_tire("FL");
-        let t_fr = make_tire("FR");
-        let t_rl = make_tire("RL");
-        let t_rr = make_tire("RR");
+        let t_fl = make_tire(s0.forza_fl);
+        let t_fr = make_tire(s0.forza_fr);
+        let t_rl = make_tire(s0.forza_rl);
+        let t_rr = make_tire(s0.forza_rr);
         tire_grid.attach(&t_fl.box_el, 0, 0, 1, 1);
         tire_grid.attach(&t_fr.box_el, 1, 0, 1, 1);
         tire_grid.attach(&t_rl.box_el, 0, 1, 1, 1);
@@ -440,22 +555,22 @@ impl ForzaGtkDashboard {
 
         let power_lbl = mono_label("   0 HP |    0 Nm | +0.00 bar", 28, 0.0);
         power_lbl.add_css_class("wl-fz-cyan");
-        let lap_lbl = mono_label("Fuel 100% | Best --:--.---", 26, 0.0);
+        let lap_lbl = mono_label("", 28, 0.0);
         lap_lbl.add_css_class("wl-fz-amber");
         tires_card.append(&power_lbl);
         tires_card.append(&lap_lbl);
 
-        // Dynamics card: small G-radar + 4 native pedal progress bars
+        // Dynamics card: G-radar + Steering bar + 4 localized pedal progress bars + Timing/Drift/Air
         let dyn_card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         dyn_card.add_css_class("wl-fz-card");
         dyn_card.set_hexpand(true);
-        let g_hdr_lbl = mono_label("G-Force (+0.00/+0.00G)", 22, 0.0);
+        let g_hdr_lbl = mono_label("G (+0.00/+0.00G)", 22, 0.0);
         g_hdr_lbl.add_css_class("wl-fz-amber");
         dyn_card.append(&g_hdr_lbl);
 
         let g_area = gtk4::DrawingArea::new();
         g_area.set_content_width(110);
-        g_area.set_content_height(88);
+        g_area.set_content_height(78);
         g_area.set_hexpand(true);
         {
             let st = state.clone();
@@ -479,7 +594,6 @@ impl ForzaGtkDashboard {
                 cr.line_to(cx, cy + r);
                 let _ = cr.stroke();
 
-                // Single batched polyline for G-trail (zero per-dot arc+fill CPU storm!)
                 let trail = &s.g_trail[..s.g_trail_len];
                 if trail.len() >= 2 {
                     cr.set_source_rgba(0.0, 0.85, 0.96, 0.55);
@@ -505,9 +619,14 @@ impl ForzaGtkDashboard {
         }
         dyn_card.append(&g_area);
 
+        let steer_bar = gtk4::ProgressBar::new();
+        steer_bar.add_css_class("wl-fz-mini-bar");
+        steer_bar.set_fraction(0.5);
+        dyn_card.append(&steer_bar);
+
         let make_pedal = |tag: &str, css: &str| {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            let lbl = mono_label(tag, 2, 0.0);
+            let lbl = mono_label(tag, 4, 0.0);
             lbl.add_css_class("wl-fz-dim");
             let pb = gtk4::ProgressBar::new();
             pb.set_hexpand(true);
@@ -517,12 +636,17 @@ impl ForzaGtkDashboard {
             row.append(&lbl);
             row.append(&pb);
             dyn_card.append(&row);
-            pb
+            (lbl, pb)
         };
-        let p_t = make_pedal("T", "wl-fz-pedal-t");
-        let p_b = make_pedal("B", "wl-fz-pedal-b");
-        let p_c = make_pedal("C", "wl-fz-pedal-c");
-        let p_h = make_pedal("H", "wl-fz-pedal-h");
+        let (lt, pt) = make_pedal(s0.forza_throttle, "wl-fz-pedal-t");
+        let (lb, pb) = make_pedal(s0.forza_brake, "wl-fz-pedal-b");
+        let (lc, pc) = make_pedal(s0.forza_clutch, "wl-fz-pedal-c");
+        let (lh, ph) = make_pedal(s0.forza_handbrake, "wl-fz-pedal-h");
+
+        let dynamics_lbl = mono_label("", 28, 0.0);
+        dynamics_lbl.add_css_class("wl-fz-dim");
+        dynamics_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        dyn_card.append(&dynamics_lbl);
 
         cards_row.append(&card_a.root);
         cards_row.append(&card_b.root);
@@ -530,12 +654,11 @@ impl ForzaGtkDashboard {
         cards_row.append(&dyn_card);
         active_box.append(&cards_row);
 
-        // 4. Compact bottom vector plots (Track Map + Speed/RPM Trace + Attitude)
-        // Full-resolution points (NO `step_by` stride-skipping -> zero curve jitter!)
+        // 4. Configurable bottom vector plots (Split / Map / Chart / Pro)
         let plots_area = gtk4::DrawingArea::new();
         plots_area.set_hexpand(true);
         plots_area.set_vexpand(true);
-        plots_area.set_content_height(150);
+        plots_area.set_content_height(145);
         {
             let st = state.clone();
             plots_area.set_draw_func(move |_w, cr, width, height| {
@@ -548,145 +671,43 @@ impl ForzaGtkDashboard {
                 cr.set_antialias(cairo::Antialias::Fast);
                 let gap = 8.0;
                 let dual = s.dual_pk_mode && s.has_secondary;
-                let (mw, tw, aw) = if dual {
-                    let m = (w - gap) * 0.48;
-                    (m, w - m - gap, 0.0)
-                } else {
-                    let m = w * 0.36;
-                    let t = w * 0.46;
-                    (m, t, (w - m - t - gap * 2.0).max(0.0))
-                };
-
-                // Track Map
-                draw_plot_box(cr, 0.0, 0.0, mw, h);
-                let b = if dual {
-                    s.bounds_a.merge(&s.bounds_b)
-                } else {
-                    s.bounds_a
-                };
-                if b.valid && s.track_a_len >= 2 {
-                    let sx = (b.max_x - b.min_x).max(10.0) as f64;
-                    let sz = (b.max_z - b.min_z).max(10.0) as f64;
-                    let scale = ((mw - 24.0) / sx).min((h - 20.0) / sz);
-                    let midx = (b.min_x + b.max_x) * 0.5;
-                    let midz = (b.min_z + b.max_z) * 0.5;
-                    let mx = |px: f32| mw * 0.5 + (px - midx) as f64 * scale;
-                    let mz = |pz: f32| h * 0.5 + (pz - midz) as f64 * scale;
-
-                    cr.set_line_width(2.0);
-                    if dual {
-                        cr.set_source_rgb(0.22, 0.62, 1.0);
-                    } else {
-                        cr.set_source_rgb(0.0, 0.85, 0.96);
+                match s.panel_mode {
+                    ForzaPanelMode::Map => {
+                        draw_track_map(cr, &s, dual, 0.0, 0.0, w, h);
                     }
-                    for (i, p) in s.track_a[..s.track_a_len].iter().enumerate() {
-                        if i == 0 {
-                            cr.move_to(mx(p.x), mz(p.z));
+                    ForzaPanelMode::Chart => {
+                        draw_trace_chart(cr, &s, 0.0, 0.0, w, h);
+                    }
+                    ForzaPanelMode::Pro => {
+                        draw_attitude_lab(cr, &s, 0.0, 0.0, w, h);
+                    }
+                    ForzaPanelMode::Split => {
+                        let (mw, tw, aw) = if dual {
+                            let m = (w - gap) * 0.48;
+                            (m, w - m - gap, 0.0)
                         } else {
-                            cr.line_to(mx(p.x), mz(p.z));
-                        }
-                    }
-                    let _ = cr.stroke();
-                    cr.set_source_rgb(0.14, 0.90, 0.52);
-                    cr.arc(
-                        mx(s.primary.curr.pos_x),
-                        mz(s.primary.curr.pos_z),
-                        4.2,
-                        0.0,
-                        PI * 2.0,
-                    );
-                    let _ = cr.fill();
-
-                    if dual && s.track_b_len >= 2 {
-                        cr.set_source_rgb(1.0, 0.30, 0.36);
-                        for (i, p) in s.track_b[..s.track_b_len].iter().enumerate() {
-                            if i == 0 {
-                                cr.move_to(mx(p.x), mz(p.z));
-                            } else {
-                                cr.line_to(mx(p.x), mz(p.z));
-                            }
-                        }
-                        let _ = cr.stroke();
-                        cr.arc(
-                            mx(s.secondary.curr.pos_x),
-                            mz(s.secondary.curr.pos_z),
-                            4.2,
-                            0.0,
-                            PI * 2.0,
-                        );
-                        let _ = cr.fill();
-                    }
-                }
-
-                // Speed/RPM Trace (all samples rendered directly — zero stride jitter)
-                let tx = mw + gap;
-                draw_plot_box(cr, tx, 0.0, tw, h);
-                let trace = &s.trace[..s.trace_len];
-                if trace.len() >= 2 {
-                    let gx = tx + 8.0;
-                    let gy = 8.0;
-                    let gw = (tw - 16.0).max(10.0);
-                    let gh = (h - 16.0).max(10.0);
-                    let denom = (trace.len() - 1) as f64;
-                    let max_spd = if s.use_imperial { 240.0 } else { 380.0 };
-
-                    cr.set_line_width(1.5);
-                    cr.set_source_rgba(1.0, 0.72, 0.14, 0.72);
-                    for (i, p) in trace.iter().enumerate() {
-                        let px = gx + gw * (i as f64 / denom);
-                        let py = gy + gh * (1.0 - p.rpm_norm.clamp(0.0, 1.0) as f64);
-                        if i == 0 {
-                            cr.move_to(px, py);
-                        } else {
-                            cr.line_to(px, py);
-                        }
-                    }
-                    let _ = cr.stroke();
-
-                    cr.set_line_width(2.0);
-                    cr.set_source_rgb(0.0, 0.85, 0.96);
-                    for (i, p) in trace.iter().enumerate() {
-                        let px = gx + gw * (i as f64 / denom);
-                        let sv = if s.use_imperial {
-                            p.speed_kph * 0.621_371
-                        } else {
-                            p.speed_kph
+                            let m = w * 0.36;
+                            let t = w * 0.46;
+                            (m, t, (w - m - t - gap * 2.0).max(0.0))
                         };
-                        let py = gy + gh * (1.0 - (sv / max_spd).clamp(0.0, 1.0) as f64);
-                        if i == 0 {
-                            cr.move_to(px, py);
-                        } else {
-                            cr.line_to(px, py);
+                        draw_track_map(cr, &s, dual, 0.0, 0.0, mw, h);
+                        draw_trace_chart(cr, &s, mw + gap, 0.0, tw, h);
+                        if aw > 60.0 {
+                            draw_attitude_lab(cr, &s, mw + gap + tw + gap, 0.0, aw, h);
                         }
                     }
-                    let _ = cr.stroke();
-                }
-
-                // Attitude Horizon (single mode)
-                if aw > 60.0 {
-                    let ax = tx + tw + gap;
-                    draw_plot_box(cr, ax, 0.0, aw, h);
-                    let cx = ax + aw * 0.5;
-                    let cy = h * 0.5;
-                    let r = (aw.min(h) * 0.36).max(16.0);
-                    cr.set_line_width(1.1);
-                    cr.set_source_rgb(0.18, 0.25, 0.36);
-                    cr.arc(cx, cy, r, 0.0, PI * 2.0);
-                    let _ = cr.stroke();
-                    let f = &s.primary.curr;
-                    let roll = f.roll_deg as f64 * PI / 180.0;
-                    let po = (f.pitch_deg / 30.0).clamp(-1.0, 1.0) as f64 * r * 0.6;
-                    cr.set_line_width(2.2);
-                    cr.set_source_rgb(0.0, 0.85, 0.96);
-                    cr.move_to(cx - roll.cos() * r * 0.88, cy + po - roll.sin() * r * 0.88);
-                    cr.line_to(cx + roll.cos() * r * 0.88, cy + po + roll.sin() * r * 0.88);
-                    let _ = cr.stroke();
                 }
             });
         }
         active_box.append(&plots_area);
 
-        // 5. Fixed-width monospace bottom telemetry bar (zero text jitter)
+        let pro_metrics_lbl = mono_label("", 48, 0.0);
+        pro_metrics_lbl.add_css_class("wl-fz-cyan");
+        pro_metrics_lbl.set_visible(false);
+        pro_metrics_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        active_box.append(&pro_metrics_lbl);
+
+        // 5. Fixed-width monospace bottom telemetry bar
         let info_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         info_bar.add_css_class("wl-fz-card");
         let info_spd = mono_label("  0 km/h", 9, 0.0);
@@ -696,8 +717,8 @@ impl ForzaGtkDashboard {
         let info_rpm = mono_label("RPM     0/    0", 16, 0.0);
         let info_hp = mono_label("   0 HP", 8, 0.0);
         let info_boost = mono_label("+0.00 bar", 10, 0.0);
-        let info_pedals = mono_label("T  0% B  0%", 12, 0.0);
-        let info_peak = mono_label("Peak 0.00G", 11, 0.0);
+        let info_pedals = mono_label("0% / 0%", 14, 0.0);
+        let info_peak = mono_label("0.00G", 13, 0.0);
         info_peak.add_css_class("wl-fz-amber");
         info_bar.append(&info_spd);
         info_bar.append(&info_gear);
@@ -717,6 +738,8 @@ impl ForzaGtkDashboard {
             idle_hint,
             active_box,
             shift_area,
+            session_lbl,
+            alerts_lbl,
             pk_bar,
             pk_a_lbl,
             pk_gap_lbl,
@@ -731,8 +754,12 @@ impl ForzaGtkDashboard {
             dyn_card,
             g_hdr_lbl,
             g_area,
-            pedal_bars: [p_t, p_b, p_c, p_h],
+            steer_bar,
+            pedal_lbls: [lt, lb, lc, lh],
+            pedal_bars: [pt, pb, pc, ph],
+            dynamics_lbl,
             plots_area,
+            pro_metrics_lbl,
             info_spd,
             info_gear,
             info_rpm,
@@ -740,13 +767,22 @@ impl ForzaGtkDashboard {
             info_boost,
             info_pedals,
             info_peak,
+            last_locale: Rc::new(Cell::new(None)),
+            fmt_buf: Rc::new(RefCell::new(String::with_capacity(128))),
         }
     }
 
     pub fn refresh(&self, st: &ForzaGtkState, s: &Strings) {
-        self.idle_title.set_text(s.forza_waiting_signal);
-        self.idle_hint.set_text(s.forza_waiting_hint);
-        self.tires_hdr.set_text(s.forza_tires);
+        if self.last_locale.get() != Some(s.locale) {
+            self.last_locale.set(Some(s.locale));
+            self.idle_title.set_text(s.forza_waiting_signal);
+            self.idle_hint.set_text(s.forza_waiting_hint);
+            self.tires_hdr.set_text(s.forza_tires);
+            self.pedal_lbls[0].set_text(s.forza_throttle);
+            self.pedal_lbls[1].set_text(s.forza_brake);
+            self.pedal_lbls[2].set_text(s.forza_clutch);
+            self.pedal_lbls[3].set_text(s.forza_handbrake);
+        }
 
         if !st.has_primary {
             self.idle_box.set_visible(true);
@@ -761,9 +797,16 @@ impl ForzaGtkDashboard {
         self.card_b.root.set_visible(dual);
         self.tires_card.set_visible(!dual);
         self.dyn_card.set_visible(!dual);
+        self.pro_metrics_lbl
+            .set_visible(st.panel_mode == ForzaPanelMode::Pro);
 
-        self.card_a.update(&st.primary, st.use_imperial);
-        let unit = if st.use_imperial { "mph" } else { "km/h" };
+        let mut buf = self.fmt_buf.borrow_mut();
+        self.card_a.update(&st.primary, st.use_imperial, s, &mut buf);
+        let unit = if st.use_imperial {
+            s.forza_units_imperial
+        } else {
+            s.forza_units_metric
+        };
         let f = &st.primary.curr;
         let spd_a = if st.use_imperial {
             f.speed_mph
@@ -771,29 +814,85 @@ impl ForzaGtkDashboard {
             f.speed_kph
         };
 
+        // Session bar
+        buf.clear();
+        let _ = write!(
+            buf,
+            "{}: #{} | {}: {} | {}: {:.0}% | {}: {:.2} km | {}: {}",
+            s.forza_pos,
+            f.race_position,
+            s.forza_lap,
+            f.lap_number,
+            s.forza_fuel,
+            f.fuel * 100.0,
+            s.forza_dist,
+            f.distance_m / 1000.0,
+            s.forza_cur_lap,
+            format_lap_time(f.current_lap_s),
+        );
+        self.session_lbl.set_text(&buf);
+
+        // Alerts
+        buf.clear();
+        if f.abs_lock() {
+            buf.push_str("[ABS] ");
+        }
+        if f.wheel_spin() {
+            buf.push_str("[SPIN] ");
+        }
+        if f.is_airborne() {
+            buf.push_str("[AIR] ");
+        }
+        if st.primary.impact_active != 0 {
+            buf.push_str("[HIT] ");
+        }
+        if f.on_rumble() {
+            buf.push_str("[RUMBLE]");
+        }
+        self.alerts_lbl.set_text(buf.trim());
+
         if dual {
-            self.card_b.update(&st.secondary, st.use_imperial);
+            self.card_b.update(&st.secondary, st.use_imperial, s, &mut buf);
             let spd_b = if st.use_imperial {
                 st.secondary.curr.speed_mph
             } else {
                 st.secondary.curr.speed_kph
             };
             let dx = f.pos_x - st.secondary.curr.pos_x;
+            let dy = f.pos_y - st.secondary.curr.pos_y;
             let dz = f.pos_z - st.secondary.curr.pos_z;
-            let dist = (dx * dx + dz * dz).sqrt();
-            self.pk_a_lbl
-                .set_text(&format!("A: {} ({spd_a:3.0} {unit})", st.primary.name_str()));
-            self.pk_gap_lbl
-                .set_text(&format!("{}: {dist:5.1}m | Δ{:+.1}", s.forza_gap, spd_a - spd_b));
-            self.pk_b_lbl
-                .set_text(&format!("B: {} ({spd_b:3.0} {unit})", st.secondary.name_str()));
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            buf.clear();
+            let _ = write!(buf, "A: {} ({spd_a:3.0} {unit})", st.primary.name_str());
+            self.pk_a_lbl.set_text(&buf);
+            buf.clear();
+            let _ = write!(buf, "{}: {dist:5.1}m | Δ{:+.1} {unit}", s.forza_gap, spd_a - spd_b);
+            self.pk_gap_lbl.set_text(&buf);
+            buf.clear();
+            let _ = write!(buf, "B: {} ({spd_b:3.0} {unit})", st.secondary.name_str());
+            self.pk_b_lbl.set_text(&buf);
         } else {
-            const TAGS: [&str; 4] = ["FL", "FR", "RL", "RR"];
+            let tags = [s.forza_fl, s.forza_fr, s.forza_rl, s.forza_rr];
+            let has_wear = f.has_wear();
             for i in 0..4 {
                 let tc = &self.tire_cells[i];
                 let temp = f.tire_temp_c[i];
-                tc.temp_lbl.set_text(&format!("{} {:3.0}°C", TAGS[i], temp));
-                tc.slip_lbl.set_text(&format!("Slip {:4.2}", f.tire_slip[i]));
+                buf.clear();
+                let _ = write!(buf, "{} {:3.0}°C", tags[i], temp);
+                tc.temp_lbl.set_text(&buf);
+                buf.clear();
+                if has_wear {
+                    let _ = write!(
+                        buf,
+                        "{} {:4.2} · {:.0}%",
+                        s.forza_slip,
+                        f.tire_slip[i],
+                        f.tire_wear[i] * 100.0
+                    );
+                } else {
+                    let _ = write!(buf, "{} {:4.2}", s.forza_slip, f.tire_slip[i]);
+                }
+                tc.slip_lbl.set_text(&buf);
                 tc.susp_bar.set_fraction(f.tire_susp[i].clamp(0.0, 1.0) as f64);
                 let tier: u8 = if temp < 60.0 {
                     0
@@ -818,43 +917,123 @@ impl ForzaGtkDashboard {
                     });
                 }
             }
-            self.power_lbl.set_text(&format!(
+            buf.clear();
+            let _ = write!(
+                buf,
                 "{:4.0} HP | {:4.0} Nm | {:+.2} bar",
                 f.power_hp, f.torque_nm, f.boost_bar
-            ));
-            self.lap_lbl.set_text(&format!(
-                "Fuel {:3.0}% | Best {}",
+            );
+            self.power_lbl.set_text(&buf);
+            buf.clear();
+            let _ = write!(
+                buf,
+                "{}: {:3.0}% | {}: {}",
+                s.forza_fuel,
                 f.fuel * 100.0,
+                s.forza_best_lap,
                 format_lap_time(f.best_lap_s)
-            ));
-            self.g_hdr_lbl
-                .set_text(&format!("G ({:+.2} / {:+.2}G)", f.g_lat, f.g_long));
+            );
+            self.lap_lbl.set_text(&buf);
+            buf.clear();
+            let _ = write!(buf, "G ({:+.2} / {:+.2}G)", f.g_lat, f.g_long);
+            self.g_hdr_lbl.set_text(&buf);
+            self.steer_bar
+                .set_fraction(((f.steer + 1.0) * 0.5).clamp(0.0, 1.0) as f64);
             let pedals = [f.throttle, f.brake, f.clutch, f.handbrake];
             for i in 0..4 {
                 self.pedal_bars[i].set_fraction(pedals[i].clamp(0.0, 1.0) as f64);
             }
+            let accel_lbl = if st.use_imperial {
+                s.forza_accel_0_60
+            } else {
+                s.forza_accel_0_100
+            };
+            buf.clear();
+            if st.primary.accel_result_s > 0.05 {
+                let _ = write!(
+                    buf,
+                    "{accel_lbl}: {:.2}s | {}: {:.0}°/{:.0}° | {}: {:.1}s",
+                    st.primary.accel_result_s,
+                    s.forza_drift_peak,
+                    f.drift_deg.abs(),
+                    st.primary.peak_drift_deg,
+                    s.forza_air_time,
+                    st.primary.air_best_s,
+                );
+            } else {
+                let phase = if st.primary.accel_phase == 1 {
+                    s.forza_running
+                } else {
+                    s.forza_ready
+                };
+                let _ = write!(
+                    buf,
+                    "{accel_lbl}: {phase} | {}: {:.0}°/{:.0}° | {}: {:.1}s",
+                    s.forza_drift_peak,
+                    f.drift_deg.abs(),
+                    st.primary.peak_drift_deg,
+                    s.forza_air_time,
+                    st.primary.air_best_s,
+                );
+            }
+            self.dynamics_lbl.set_text(&buf);
             self.g_area.queue_draw();
         }
 
-        self.info_spd.set_text(&format!("{spd_a:3.0} {unit}"));
-        self.info_gear.set_text(&format!("G {:>2}", f.gear_str()));
-        self.info_rpm
-            .set_text(&format!("RPM {:5.0}/{:5.0}", f.rpm, f.max_rpm));
-        self.info_hp.set_text(&format!("{:4.0} HP", f.power_hp));
-        self.info_boost.set_text(&format!("{:+.2} bar", f.boost_bar));
-        self.info_pedals.set_text(&format!(
-            "T {:3.0}% B {:3.0}%",
+        if st.panel_mode == ForzaPanelMode::Pro {
+            buf.clear();
+            let _ = write!(
+                buf,
+                "{}: {:+.1}°/{:+.1}° | {}: {:.0}° | {}: {:+.2} | {}: {:+.2}G | {}: {:.1}m",
+                s.forza_pitch_roll,
+                f.pitch_deg,
+                f.roll_deg,
+                s.forza_yaw,
+                f.yaw_deg,
+                s.forza_oversteer,
+                f.balance,
+                s.forza_vert_g,
+                f.g_vert,
+                s.forza_altitude,
+                f.pos_y,
+            );
+            self.pro_metrics_lbl.set_text(&buf);
+        }
+
+        buf.clear();
+        let _ = write!(buf, "{spd_a:3.0} {unit}");
+        self.info_spd.set_text(&buf);
+        buf.clear();
+        let _ = write!(buf, "G {:>2}", f.gear_str());
+        self.info_gear.set_text(&buf);
+        buf.clear();
+        let _ = write!(buf, "RPM {:5.0}/{:5.0}", f.rpm, f.max_rpm);
+        self.info_rpm.set_text(&buf);
+        buf.clear();
+        let _ = write!(buf, "{:4.0} HP", f.power_hp);
+        self.info_hp.set_text(&buf);
+        buf.clear();
+        let _ = write!(buf, "{:+.2} bar", f.boost_bar);
+        self.info_boost.set_text(&buf);
+        buf.clear();
+        let _ = write!(
+            buf,
+            "{} {:3.0}% {} {:3.0}%",
+            s.forza_throttle,
             f.throttle * 100.0,
+            s.forza_brake,
             f.brake * 100.0
-        ));
-        self.info_peak
-            .set_text(&format!("Peak {:.2}G", st.primary.peak_g));
+        );
+        self.info_pedals.set_text(&buf);
+        buf.clear();
+        let _ = write!(buf, "{} {:.2}G", s.forza_peak_g, st.primary.peak_g);
+        self.info_peak.set_text(&buf);
 
         self.shift_area.queue_draw();
         self.plots_area.queue_draw();
     }
 
-    /// Starts the native Wayland `GdkFrameClock` tick callback (follows 60..360Hz/VRR automatically, NO 60fps cap!).
+    /// Native Wayland `GdkFrameClock` tick callback (follows 60..360Hz/VRR automatically).
     /// Stops cleanly (`ControlFlow::Break`) the instant streaming stops or widget is hidden -> 0.0% idle CPU.
     pub fn ensure_tick_running(
         &self,
@@ -923,4 +1102,158 @@ fn draw_plot_box(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64) {
     cr.set_source_rgb(0.14, 0.20, 0.29);
     cr.set_line_width(1.0);
     let _ = cr.stroke();
+}
+
+fn draw_track_map(cr: &cairo::Context, s: &ForzaGtkState, dual: bool, x: f64, y: f64, w: f64, h: f64) {
+    draw_plot_box(cr, x, y, w, h);
+    let b = if dual {
+        s.bounds_a.merge(&s.bounds_b)
+    } else {
+        s.bounds_a
+    };
+    if b.valid && s.track_a_len >= 2 {
+        let sx = (b.max_x - b.min_x).max(10.0) as f64;
+        let sz = (b.max_z - b.min_z).max(10.0) as f64;
+        let scale = ((w - 24.0) / sx).min((h - 20.0) / sz);
+        let midx = (b.min_x + b.max_x) * 0.5;
+        let midz = (b.min_z + b.max_z) * 0.5;
+        let mx = |px: f32| x + w * 0.5 + (px - midx) as f64 * scale;
+        let mz = |pz: f32| y + h * 0.5 + (pz - midz) as f64 * scale;
+
+        cr.set_line_width(2.0);
+        if dual {
+            cr.set_source_rgb(0.22, 0.62, 1.0);
+        } else {
+            cr.set_source_rgb(0.0, 0.85, 0.96);
+        }
+        for (i, p) in s.track_a[..s.track_a_len].iter().enumerate() {
+            if i == 0 {
+                cr.move_to(mx(p.x), mz(p.z));
+            } else {
+                cr.line_to(mx(p.x), mz(p.z));
+            }
+        }
+        let _ = cr.stroke();
+        cr.set_source_rgb(0.14, 0.90, 0.52);
+        cr.arc(
+            mx(s.primary.curr.pos_x),
+            mz(s.primary.curr.pos_z),
+            4.2,
+            0.0,
+            PI * 2.0,
+        );
+        let _ = cr.fill();
+
+        if dual && s.track_b_len >= 2 {
+            cr.set_source_rgb(1.0, 0.30, 0.36);
+            for (i, p) in s.track_b[..s.track_b_len].iter().enumerate() {
+                if i == 0 {
+                    cr.move_to(mx(p.x), mz(p.z));
+                } else {
+                    cr.line_to(mx(p.x), mz(p.z));
+                }
+            }
+            let _ = cr.stroke();
+            cr.arc(
+                mx(s.secondary.curr.pos_x),
+                mz(s.secondary.curr.pos_z),
+                4.2,
+                0.0,
+                PI * 2.0,
+            );
+            let _ = cr.fill();
+        }
+    }
+}
+
+fn draw_trace_chart(cr: &cairo::Context, s: &ForzaGtkState, x: f64, y: f64, w: f64, h: f64) {
+    draw_plot_box(cr, x, y, w, h);
+    let trace = &s.trace[..s.trace_len];
+    if trace.len() >= 2 {
+        let gx = x + 8.0;
+        let gy = y + 8.0;
+        let gw = (w - 16.0).max(10.0);
+        let gh = (h - 16.0).max(10.0);
+        let denom = (trace.len() - 1) as f64;
+        let peak_spd = trace
+            .iter()
+            .map(|p| if s.use_imperial { p.speed_kph * 0.621_371 } else { p.speed_kph })
+            .fold(if s.use_imperial { 200.0_f32 } else { 320.0_f32 }, f32::max);
+
+        // Throttle trace (green)
+        cr.set_line_width(1.2);
+        cr.set_source_rgba(0.14, 0.90, 0.52, 0.50);
+        for (i, p) in trace.iter().enumerate() {
+            let px = gx + gw * (i as f64 / denom);
+            let py = gy + gh * (1.0 - p.throttle.clamp(0.0, 1.0) as f64);
+            if i == 0 {
+                cr.move_to(px, py);
+            } else {
+                cr.line_to(px, py);
+            }
+        }
+        let _ = cr.stroke();
+
+        // RPM trace (amber)
+        cr.set_line_width(1.5);
+        cr.set_source_rgba(1.0, 0.72, 0.14, 0.75);
+        for (i, p) in trace.iter().enumerate() {
+            let px = gx + gw * (i as f64 / denom);
+            let py = gy + gh * (1.0 - p.rpm_norm.clamp(0.0, 1.0) as f64);
+            if i == 0 {
+                cr.move_to(px, py);
+            } else {
+                cr.line_to(px, py);
+            }
+        }
+        let _ = cr.stroke();
+
+        // Speed trace (cyan)
+        cr.set_line_width(2.0);
+        cr.set_source_rgb(0.0, 0.85, 0.96);
+        for (i, p) in trace.iter().enumerate() {
+            let px = gx + gw * (i as f64 / denom);
+            let sv = if s.use_imperial {
+                p.speed_kph * 0.621_371
+            } else {
+                p.speed_kph
+            };
+            let py = gy + gh * (1.0 - (sv / peak_spd.max(60.0)).clamp(0.0, 1.0) as f64);
+            if i == 0 {
+                cr.move_to(px, py);
+            } else {
+                cr.line_to(px, py);
+            }
+        }
+        let _ = cr.stroke();
+    }
+}
+
+fn draw_attitude_lab(cr: &cairo::Context, s: &ForzaGtkState, x: f64, y: f64, w: f64, h: f64) {
+    draw_plot_box(cr, x, y, w, h);
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let r = (w.min(h) * 0.38).max(16.0);
+    cr.set_line_width(1.1);
+    cr.set_source_rgb(0.18, 0.25, 0.36);
+    cr.arc(cx, cy, r, 0.0, PI * 2.0);
+    let _ = cr.stroke();
+    cr.move_to(cx - r, cy);
+    cr.line_to(cx + r, cy);
+    let _ = cr.stroke();
+
+    let f = &s.primary.curr;
+    let roll = f.roll_deg as f64 * PI / 180.0;
+    let po = (f.pitch_deg / 30.0).clamp(-1.0, 1.0) as f64 * r * 0.6;
+    cr.set_line_width(2.4);
+    cr.set_source_rgb(0.0, 0.85, 0.96);
+    cr.move_to(cx - roll.cos() * r * 0.88, cy + po - roll.sin() * r * 0.88);
+    cr.line_to(cx + roll.cos() * r * 0.88, cy + po + roll.sin() * r * 0.88);
+    let _ = cr.stroke();
+
+    // Yaw heading indicator
+    let yaw = f.yaw_deg as f64 * PI / 180.0;
+    cr.set_source_rgb(1.0, 0.72, 0.14);
+    cr.arc(cx + yaw.sin() * r * 0.85, cy - yaw.cos() * r * 0.85, 3.5, 0.0, PI * 2.0);
+    let _ = cr.fill();
 }

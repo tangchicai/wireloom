@@ -5,7 +5,7 @@ using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
-using Avalonia.VisualTree;
+using Wireloom.Ipc.V1;
 using WireLoom.Avalonia.Ui;
 using WireLoom.Avalonia.ViewModels;
 
@@ -14,77 +14,262 @@ namespace WireLoom.Avalonia.Views;
 public partial class MainWindow : Window
 {
     private MainWindowViewModel? _boundVm;
-    private bool _programmaticScroll;
+    private readonly ChatWorkspaceView _chatView = new();
 
     public MainWindow()
     {
         InitializeComponent();
 
-        Opened += (_, _) => UpdateDiagnostics();
+        Opened += (_, _) =>
+        {
+            UpdateDiagnostics();
+            ApplyLayoutFromVm();
+            ReparentChatWorkspace();
+        };
         ScalingChanged += (_, _) => UpdateDiagnostics();
         SizeChanged += (_, _) =>
         {
             UpdateDiagnostics();
-            if (_boundVm is { IsAtBottom: true })
-            {
-                OnScrollToBottomRequested();
-            }
+            _chatView.ScrollToBottomIfPinned();
         };
         Activated += (_, _) => _boundVm?.SetWindowActive(true);
         Deactivated += (_, _) => _boundVm?.SetWindowActive(false);
-        Closing += (_, _) => _boundVm?.PersistCurrentScrollState();
+        Closing += (_, _) =>
+        {
+            _boundVm?.PersistCurrentScrollState();
+            PersistSplitSizes();
+        };
         DataContextChanged += OnWindowDataContextChanged;
 
-        // Tunnel KeyDown on both chat composers: Enter sends ONLY when Shift is not pressed.
-        ComposerBox.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
-        ForzaComposerBox.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
+        AddHandler(KeyDownEvent, OnGlobalKeyDown, RoutingStrategies.Tunnel);
 
-        ChatScrollViewer.ScrollChanged += OnChatScrollChanged;
         ForzaDashControl.TelemetryHeaderUpdated += u => Dispatcher.UIThread.Post(() =>
         {
             _boundVm?.ApplyForzaHeaderTelemetry(u);
         });
+
         PttHoldButton.AddHandler(PointerPressedEvent, (_, _) => _ = _boundVm?.SetPttPressedAsync(true), RoutingStrategies.Tunnel);
         PttHoldButton.AddHandler(PointerReleasedEvent, (_, _) => _ = _boundVm?.SetPttPressedAsync(false), RoutingStrategies.Tunnel);
         PttHoldButton.PointerCaptureLost += (_, _) => _ = _boundVm?.SetPttPressedAsync(false);
 
-        AttachTextBoxContextMenu(ComposerBox, readOnly: false);
-        AttachTextBoxContextMenu(ForzaComposerBox, readOnly: false);
-        AttachTextBoxContextMenu(SearchBox, readOnly: false);
-        AttachTextBoxContextMenu(NewChannelBox, readOnly: false);
-        AttachTextBoxContextMenu(InviteInputBox, readOnly: false);
-        AttachTextBoxContextMenu(InviteOutputBox, readOnly: true);
-        AttachTextBoxContextMenu(UploadPathBox, readOnly: false);
+        // Attach localized right-click ContextMenu to EVERY TextBox in MainWindow
+        AttachTextBoxContextMenu(NewChannelBox);
+        AttachTextBoxContextMenu(UploadPathBox);
+        AttachTextBoxContextMenu(DisplayNameBox);
+        AttachTextBoxContextMenu(PromptInputBox);
+        AttachTextBoxContextMenu(ForzaCarOrdinalBox);
+        AttachTextBoxContextMenu(ForzaCarNameBox);
+        AttachTextBoxContextMenu(ForzaDriverIdBox);
+        AttachTextBoxContextMenu(ForzaDriverAliasBox);
+
+        PromptInputBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && _boundVm is not null)
+            {
+                e.Handled = true;
+                _ = _boundVm.SubmitPromptCommand.ExecuteAsync(null);
+            }
+        };
+        NewChannelBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && _boundVm is not null)
+            {
+                e.Handled = true;
+                _ = _boundVm.CreateChannelCommand.ExecuteAsync(null);
+            }
+        };
+        UploadPathBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && _boundVm is not null)
+            {
+                e.Handled = true;
+                _ = _boundVm.PutFileCommand.ExecuteAsync(null);
+            }
+        };
+        DisplayNameBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter && _boundVm is not null)
+            {
+                e.Handled = true;
+                _ = _boundVm.SaveDisplayNameCommand.ExecuteAsync(null);
+            }
+        };
     }
 
     private void OnWindowDataContextChanged(object? sender, EventArgs e)
     {
         if (_boundVm is not null)
         {
-            _boundVm.RestoreChannelScrollRequested -= OnRestoreChannelScroll;
-            _boundVm.ScrollToBottomRequested -= OnScrollToBottomRequested;
-            _boundVm.ScrollToMessageRequested -= OnScrollToMessageRequested;
-            _boundVm.LanguageChanged -= OnLanguageChanged;
             _boundVm.ForzaShmUpdated -= OnForzaShmUpdated;
             _boundVm.ForzaDualPkChanged -= OnForzaDualPkChanged;
             _boundVm.ForzaRightModeChanged -= OnForzaRightModeChanged;
             _boundVm.ForzaChartWindowChanged -= OnForzaChartWindowChanged;
-            _boundVm.CaptureCurrentScrollState = null;
+            _boundVm.WorkspaceChanged -= OnWorkspaceChanged;
+            _boundVm.LayoutStateChanged -= ApplyLayoutFromVm;
+            _boundVm.LanguageChanged -= OnLanguageChanged;
         }
 
         _boundVm = DataContext as MainWindowViewModel;
+        _chatView.DataContext = _boundVm;
+
         if (_boundVm is not null)
         {
-            _boundVm.RestoreChannelScrollRequested += OnRestoreChannelScroll;
-            _boundVm.ScrollToBottomRequested += OnScrollToBottomRequested;
-            _boundVm.ScrollToMessageRequested += OnScrollToMessageRequested;
-            _boundVm.LanguageChanged += OnLanguageChanged;
             _boundVm.ForzaShmUpdated += OnForzaShmUpdated;
             _boundVm.ForzaDualPkChanged += OnForzaDualPkChanged;
             _boundVm.ForzaRightModeChanged += OnForzaRightModeChanged;
             _boundVm.ForzaChartWindowChanged += OnForzaChartWindowChanged;
-            _boundVm.CaptureCurrentScrollState = CaptureScrollState;
+            _boundVm.WorkspaceChanged += OnWorkspaceChanged;
+            _boundVm.LayoutStateChanged += ApplyLayoutFromVm;
+            _boundVm.LanguageChanged += OnLanguageChanged;
             _boundVm.SetWindowActive(IsActive);
+            ForzaDashControl.SetStrings(_boundVm.Str);
+            ApplyLayoutFromVm();
+            ReparentChatWorkspace();
+        }
+    }
+
+    private void OnLanguageChanged()
+    {
+        if (_boundVm is not null)
+            ForzaDashControl.SetStrings(_boundVm.Str);
+    }
+
+    private void OnWorkspaceChanged(string _) => ReparentChatWorkspace();
+
+    private void ReparentChatWorkspace()
+    {
+        if (_boundVm is { IsForzaWorkspace: true })
+        {
+            DailyChatHost.Content = null;
+            ForzaChatHost.Content = _chatView;
+        }
+        else
+        {
+            ForzaChatHost.Content = null;
+            DailyChatHost.Content = _chatView;
+        }
+    }
+
+    private void ApplyLayoutFromVm()
+    {
+        if (_boundVm is null) return;
+
+        var leftCol = DailyGrid.ColumnDefinitions[0];
+        var leftSplitCol = DailyGrid.ColumnDefinitions[1];
+        var rightSplitCol = DailyGrid.ColumnDefinitions[3];
+        var rightCol = DailyGrid.ColumnDefinitions[4];
+        var chRow = LeftVerticalGrid.RowDefinitions[0];
+        var fCol0 = ForzaGrid.ColumnDefinitions[0];
+        var fCol2 = ForzaGrid.ColumnDefinitions[2];
+
+        bool hideLeft = _boundVm.LeftPaneCollapsed;
+        LeftSidebarPane.IsVisible = !hideLeft;
+        DailyLeftSplitter.IsVisible = !hideLeft;
+        leftCol.MinWidth = hideLeft ? 0 : 200;
+        leftCol.MaxWidth = hideLeft ? 0 : 380;
+        leftCol.Width = hideLeft ? new GridLength(0) : new GridLength(_boundVm.LeftPaneWidth);
+        leftSplitCol.Width = hideLeft ? new GridLength(0) : new GridLength(6);
+
+        chRow.Height = new GridLength(_boundVm.LeftChannelsHeight);
+
+        bool hideRight = _boundVm.RightPaneCollapsed;
+        RightInspectorPane.IsVisible = !hideRight;
+        DailyRightSplitter.IsVisible = !hideRight;
+        rightCol.MinWidth = hideRight ? 0 : 280;
+        rightCol.MaxWidth = hideRight ? 0 : 480;
+        rightCol.Width = hideRight ? new GridLength(0) : new GridLength(_boundVm.RightPaneWidth);
+        rightSplitCol.Width = hideRight ? new GridLength(0) : new GridLength(6);
+
+        double ratio = Math.Clamp(_boundVm.ForzaSplitRatio, 0.45, 0.80);
+        if (_boundVm.ForzaChatMirrored)
+        {
+            Grid.SetColumn(ForzaChatHostBorder, 0);
+            Grid.SetColumn(ForzaStageHost, 2);
+            fCol0.Width = new GridLength(1.0 - ratio, GridUnitType.Star);
+            fCol2.Width = new GridLength(ratio, GridUnitType.Star);
+        }
+        else
+        {
+            Grid.SetColumn(ForzaStageHost, 0);
+            Grid.SetColumn(ForzaChatHostBorder, 2);
+            fCol0.Width = new GridLength(ratio, GridUnitType.Star);
+            fCol2.Width = new GridLength(1.0 - ratio, GridUnitType.Star);
+        }
+    }
+
+    private void PersistSplitSizes()
+    {
+        if (_boundVm is null) return;
+        double lw = !_boundVm.LeftPaneCollapsed && LeftSidebarPane.Bounds.Width >= 200
+            ? LeftSidebarPane.Bounds.Width : _boundVm.LeftPaneWidth;
+        double lh = LeftVerticalGrid.RowDefinitions[0].ActualHeight >= 90
+            ? LeftVerticalGrid.RowDefinitions[0].ActualHeight : _boundVm.LeftChannelsHeight;
+        double rw = !_boundVm.RightPaneCollapsed && RightInspectorPane.Bounds.Width >= 280
+            ? RightInspectorPane.Bounds.Width : _boundVm.RightPaneWidth;
+        double fr = _boundVm.ForzaSplitRatio;
+        if (ForzaGrid.Bounds.Width > 600 && ForzaStageHost.Bounds.Width > 200)
+        {
+            fr = ForzaStageHost.Bounds.Width / ForzaGrid.Bounds.Width;
+        }
+        _boundVm.SaveLayoutFromView(lw, lh, rw, fr);
+    }
+
+    private void OnSplitterDragCompleted(object? sender, VectorEventArgs e) => PersistSplitSizes();
+
+    private void OnDailyLeftSplitterDoubleTapped(object? sender, TappedEventArgs e)
+    {
+        if (_boundVm is null) return;
+        _boundVm.SaveLayoutFromView(250.0, _boundVm.LeftChannelsHeight, _boundVm.RightPaneWidth, _boundVm.ForzaSplitRatio);
+        ApplyLayoutFromVm();
+    }
+
+    private void OnDailyRightSplitterDoubleTapped(object? sender, TappedEventArgs e)
+    {
+        if (_boundVm is null) return;
+        _boundVm.SaveLayoutFromView(_boundVm.LeftPaneWidth, _boundVm.LeftChannelsHeight, 330.0, _boundVm.ForzaSplitRatio);
+        ApplyLayoutFromVm();
+    }
+
+    private void OnLeftChannelsSplitterDoubleTapped(object? sender, TappedEventArgs e)
+    {
+        if (_boundVm is null) return;
+        _boundVm.SaveLayoutFromView(_boundVm.LeftPaneWidth, 150.0, _boundVm.RightPaneWidth, _boundVm.ForzaSplitRatio);
+        ApplyLayoutFromVm();
+    }
+
+    private void OnForzaSplitterDoubleTapped(object? sender, TappedEventArgs e)
+    {
+        if (_boundVm is null) return;
+        _boundVm.SaveLayoutFromView(_boundVm.LeftPaneWidth, _boundVm.LeftChannelsHeight, _boundVm.RightPaneWidth, 0.66);
+        ApplyLayoutFromVm();
+    }
+
+    private void OnGlobalKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (_boundVm is null) return;
+        if (e.Key == Key.Escape)
+        {
+            if (_boundVm.IsPromptOpen) { _boundVm.CancelPromptCommand.Execute(null); e.Handled = true; }
+            else if (_boundVm.IsDangerOpen) { _boundVm.CancelDangerCommand.Execute(null); e.Handled = true; }
+            return;
+        }
+        if (e.Key == Key.F5)
+        {
+            _ = _boundVm.RefreshAllCommand.ExecuteAsync(null);
+            e.Handled = true;
+            return;
+        }
+        bool ctrl = e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta);
+        if (!ctrl) return;
+        if (e.Key == Key.D1) { _ = _boundVm.SwitchWorkspaceCommand.ExecuteAsync("chat"); e.Handled = true; }
+        else if (e.Key == Key.D2) { _ = _boundVm.SwitchWorkspaceCommand.ExecuteAsync("forza"); e.Handled = true; }
+        else if (e.Key == Key.D3) { _ = _boundVm.SwitchWorkspaceCommand.ExecuteAsync("files"); e.Handled = true; }
+        else if (e.Key == Key.OemComma) { _ = _boundVm.SwitchWorkspaceCommand.ExecuteAsync("settings"); e.Handled = true; }
+        else if (e.Key == Key.B)
+        {
+            if (e.KeyModifiers.HasFlag(KeyModifiers.Shift)) _boundVm.ToggleRightPaneCommand.Execute(null);
+            else _boundVm.ToggleLeftPaneCommand.Execute(null);
+            e.Handled = true;
         }
     }
 
@@ -93,25 +278,17 @@ public partial class MainWindow : Window
         ForzaDashControl.UpdateState(path, streaming);
         if (streaming && !ForzaDashControl.IsEffectivelyVisible)
         {
-            // If ForzaMode just toggled on, re-arm once parent Grid.IsVisible binding propagates.
             Dispatcher.UIThread.Post(() =>
             {
-                if (_boundVm is { ForzaMode: true, ForzaStreaming: true })
-                {
+                if (_boundVm is { IsForzaWorkspace: true, ForzaStreaming: true })
                     ForzaDashControl.UpdateState(_boundVm.ForzaShmPath, true);
-                }
             }, DispatcherPriority.Loaded);
         }
     }
 
-    private void OnForzaDualPkChanged(bool dualPk) =>
-        ForzaDashControl.SetDualPkMode(dualPk);
-
-    private void OnForzaRightModeChanged(string mode) =>
-        ForzaDashControl.SetRightPanelMode(mode);
-
-    private void OnForzaChartWindowChanged(int minutes) =>
-        ForzaDashControl.SetChartWindowMinutes(minutes);
+    private void OnForzaDualPkChanged(bool dualPk) => ForzaDashControl.SetDualPkMode(dualPk);
+    private void OnForzaRightModeChanged(string mode) => ForzaDashControl.SetRightPanelMode(mode);
+    private void OnForzaChartWindowChanged(int minutes) => ForzaDashControl.SetChartWindowMinutes(minutes);
 
     private void OnCopyVersionClicked(object? sender, RoutedEventArgs e)
     {
@@ -119,10 +296,44 @@ public partial class MainWindow : Window
         CopyToClipboard(_boundVm.FullVersionCopyText, _boundVm.Str.TextCopied);
     }
 
+    private void OnCopyLatestInviteClicked(object? sender, RoutedEventArgs e)
+    {
+        if (_boundVm is null || string.IsNullOrEmpty(_boundVm.LastInviteOutput)) return;
+        CopyToClipboard(_boundVm.LastInviteOutput, _boundVm.Str.TextCopied);
+    }
+
+    private void OnCopyRouteSnippetClicked(object? sender, RoutedEventArgs e)
+    {
+        if (_boundVm is null || string.IsNullOrEmpty(_boundVm.RouteDiagJson)) return;
+        CopyToClipboard(_boundVm.RouteDiagJson, _boundVm.Str.CodeCopied);
+    }
+
+    private void OnQuickDiagnoseRoutesClicked(object? sender, RoutedEventArgs e)
+    {
+        if (_boundVm is null) return;
+        _ = _boundVm.SwitchWorkspaceCommand.ExecuteAsync("settings");
+        _ = _boundVm.DiagnoseRoutesCommand.ExecuteAsync(null);
+    }
+
+    private async void OnPickAnyFileClicked(object? sender, RoutedEventArgs e)
+    {
+        if (_boundVm is null || StorageProvider is null) return;
+        try
+        {
+            IReadOnlyList<IStorageFile> files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = _boundVm.Str.PickFile,
+                AllowMultiple = false
+            });
+            if (files.Count > 0 && files[0].TryGetLocalPath() is { Length: > 0 } localPath)
+                _boundVm.UploadPathInput = localPath;
+        }
+        catch { }
+    }
+
     private void UpdateDiagnostics()
     {
         if (_boundVm is null) return;
-
         string platform = OperatingSystem.IsLinux()
             ? (Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") is { Length: > 0 } ? "Linux Wayland" : "Linux")
             : OperatingSystem.IsWindows() ? "Windows Win32"
@@ -130,172 +341,36 @@ public partial class MainWindow : Window
         _boundVm.UpdateScalingDiagnostics(RenderScaling, Bounds.Width, Bounds.Height, platform);
     }
 
-    private void OnComposerKeyDown(object? sender, KeyEventArgs e)
+    private void CopyToClipboard(string text, string bannerText)
     {
-        if (_boundVm is null) return;
-        TextBox targetBox = sender as TextBox ?? ComposerBox;
-
-        if (e.Key == Key.Enter && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
-        {
-            string currentText = targetBox.Text ?? string.Empty;
-            if (currentText.Length > 0 || _boundVm.HasPendingImage)
-            {
-                e.Handled = true;
-                if (!string.Equals(_boundVm.ComposerText, currentText, StringComparison.Ordinal))
-                {
-                    _boundVm.ComposerText = currentText;
-                }
-                _ = _boundVm.SendMessageCommand.ExecuteAsync(null);
-            }
-            return;
-        }
-
-        if (e.Key == Key.V && (e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta)))
-        {
-            _ = TryPasteImageFromClipboardAsync(targetBox, fallbackToTextBox: false);
-        }
+        if (Clipboard is null) return;
+        _ = Clipboard.SetTextAsync(text);
+        if (_boundVm is not null) _boundVm.ActionBanner = bannerText;
     }
 
-    private async Task TryPasteImageFromClipboardAsync(TextBox targetBox, bool fallbackToTextBox)
-    {
-        if (_boundVm is null) return;
-        try
-        {
-            if (Clipboard is not null)
-            {
-                string? saved = await ReadClipboardImageFileAsync(Clipboard);
-                if (!string.IsNullOrEmpty(saved))
-                {
-                    _boundVm.PendingImagePath = saved;
-                    return;
-                }
-            }
-        }
-        catch { }
-
-        if (fallbackToTextBox)
-        {
-            targetBox.Paste();
-        }
-    }
-
-    private static async Task<string?> ReadClipboardImageFileAsync(IClipboard clipboard)
-    {
-        if (await clipboard.TryGetBitmapAsync() is { } bmp)
-        {
-            using (bmp)
-            {
-                string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "wireloom",
-                    "clipboard-images");
-                Directory.CreateDirectory(dir);
-                string path = Path.Combine(dir, $"clip-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}.png");
-                using (FileStream fs = File.Create(path))
-                {
-                    bmp.Save(fs, new global::Avalonia.Media.Imaging.PngBitmapEncoderOptions());
-                }
-                return path;
-            }
-        }
-
-        if (await clipboard.TryGetFilesAsync() is { } items)
-        {
-            foreach (IStorageItem item in items)
-            {
-                string? lp = item.TryGetLocalPath();
-                if (!string.IsNullOrEmpty(lp) && IsImagePath(lp))
-                {
-                    return lp;
-                }
-            }
-        }
-
-        return null;
-    }
-
-    private static bool IsImagePath(string path)
-    {
-        if (!File.Exists(path)) return false;
-        string ext = Path.GetExtension(path).ToLowerInvariant();
-        return ext is ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".bmp";
-    }
-
-    private async void OnPickImageClicked(object? sender, RoutedEventArgs e)
-    {
-        if (_boundVm is null || StorageProvider is null) return;
-        try
-        {
-            IReadOnlyList<IStorageFile> files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = _boundVm.Str.SendImage,
-                AllowMultiple = false,
-                FileTypeFilter =
-                [
-                    new FilePickerFileType("Images")
-                    {
-                        Patterns = ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif", "*.bmp"]
-                    }
-                ]
-            });
-            if (files.Count > 0)
-            {
-                string? localPath = files[0].TryGetLocalPath();
-                if (!string.IsNullOrEmpty(localPath))
-                {
-                    _boundVm.PendingImagePath = localPath;
-                }
-            }
-        }
-        catch { }
-    }
-
-    private void AttachTextBoxContextMenu(TextBox box, bool readOnly)
+    private void AttachTextBoxContextMenu(TextBox box)
     {
         var menu = new ContextMenu();
         menu.Opening += (_, _) =>
         {
             UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
             menu.Items.Clear();
-
-            if (!readOnly)
-            {
-                var undo = new MenuItem { Header = s.MenuUndo, IsEnabled = box.CanUndo };
-                undo.Click += (_, _) => box.Undo();
-                menu.Items.Add(undo);
-
-                var redo = new MenuItem { Header = s.MenuRedo, IsEnabled = box.CanRedo };
-                redo.Click += (_, _) => box.Redo();
-                menu.Items.Add(redo);
-
-                menu.Items.Add(new Separator());
-
-                var cut = new MenuItem { Header = s.MenuCut };
-                cut.Click += (_, _) => box.Cut();
-                menu.Items.Add(cut);
-            }
-
+            var undo = new MenuItem { Header = s.MenuUndo, IsEnabled = box.CanUndo };
+            undo.Click += (_, _) => box.Undo();
+            menu.Items.Add(undo);
+            var redo = new MenuItem { Header = s.MenuRedo, IsEnabled = box.CanRedo };
+            redo.Click += (_, _) => box.Redo();
+            menu.Items.Add(redo);
+            menu.Items.Add(new Separator());
+            var cut = new MenuItem { Header = s.MenuCut };
+            cut.Click += (_, _) => box.Cut();
+            menu.Items.Add(cut);
             var copy = new MenuItem { Header = s.MenuCopy };
             copy.Click += (_, _) => box.Copy();
             menu.Items.Add(copy);
-
-            if (!readOnly)
-            {
-                var paste = new MenuItem { Header = s.MenuPaste };
-                paste.Click += (_, _) =>
-                {
-                    if (ReferenceEquals(box, ComposerBox) || ReferenceEquals(box, ForzaComposerBox))
-                    {
-                        _ = TryPasteImageFromClipboardAsync(box, fallbackToTextBox: true);
-                    }
-                    else
-                    {
-                        box.Paste();
-                    }
-                };
-                menu.Items.Add(paste);
-            }
-
+            var paste = new MenuItem { Header = s.MenuPaste };
+            paste.Click += (_, _) => box.Paste();
+            menu.Items.Add(paste);
             menu.Items.Add(new Separator());
             var selectAll = new MenuItem { Header = s.MenuSelectAll };
             selectAll.Click += (_, _) => box.SelectAll();
@@ -304,295 +379,110 @@ public partial class MainWindow : Window
         box.ContextMenu = menu;
     }
 
-    private ContextMenu BuildMessageContextMenu(MessageRow row, Control host)
+    // Peer Context Menu
+    private void OnPeerCardLoaded(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Border b && b.DataContext is PeerRow row) b.ContextMenu = BuildPeerMenu(row);
+    }
+    private void OnPeerCardDataContextChanged(object? sender, EventArgs e)
+    {
+        if (sender is Border b && b.DataContext is PeerRow row) b.ContextMenu = BuildPeerMenu(row);
+    }
+    private ContextMenu BuildPeerMenu(PeerRow peer)
     {
         var menu = new ContextMenu();
         menu.Opening += (_, _) =>
         {
             UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
             menu.Items.Clear();
-
-            string selected = GetSelectedTextUnder(host);
-            if (!string.IsNullOrEmpty(selected))
+            var cp = new MenuItem { Header = s.CopyPeerInfo };
+            cp.Click += (_, _) => CopyToClipboard($"{peer.Name} ({peer.Fingerprint}) {peer.EndpointsText}", s.TextCopied);
+            menu.Items.Add(cp);
+            if (peer.CanRemove)
             {
-                var copySel = new MenuItem { Header = s.MenuCopy };
-                copySel.Click += (_, _) => CopyToClipboard(selected, s.TextCopied);
-                menu.Items.Add(copySel);
-            }
-
-            var copyMsg = new MenuItem { Header = s.MenuCopyMessage };
-            copyMsg.Click += (_, _) => CopyToClipboard(row.Body, s.TextCopied);
-            menu.Items.Add(copyMsg);
-
-            if (row.HasCodeBlock)
-            {
-                var copyCode = new MenuItem { Header = s.MenuCopyCode };
-                copyCode.Click += (_, _) => CopyToClipboard(row.FirstCode, s.CodeCopied);
-                menu.Items.Add(copyCode);
-            }
-
-            var toggleTs = new MenuItem { Header = s.MenuToggleTimestamp };
-            toggleTs.Click += (_, _) => _boundVm?.ToggleTimestampCommand.Execute(row);
-            menu.Items.Add(toggleTs);
-
-            if (row.CanReply)
-            {
-                var replyItem = new MenuItem { Header = s.Reply };
-                replyItem.Click += (_, _) => _boundVm?.StartReplyCommand.Execute(row);
-                menu.Items.Add(replyItem);
-            }
-
-            if (row.CanMutate)
-            {
+                var watch = new MenuItem { Header = s.WatchPeerScreen };
+                watch.Click += (_, _) => _ = _boundVm?.WatchPeerScreenAsync(peer);
+                menu.Items.Add(watch);
+                var mix = new MenuItem { Header = s.PeerVoiceMix };
+                mix.Click += (_, _) => { if (_boundVm is { RightPaneCollapsed: true }) _boundVm.ToggleRightPaneCommand.Execute(null); };
+                menu.Items.Add(mix);
                 menu.Items.Add(new Separator());
-                var edit = new MenuItem { Header = s.Edit };
-                edit.Click += (_, _) => _boundVm?.StartEditMessageCommand.Execute(row);
-                menu.Items.Add(edit);
-
-                var del = new MenuItem { Header = s.Delete };
-                del.Click += (_, _) => _ = _boundVm?.DeleteMessageCommand.ExecuteAsync(row);
-                menu.Items.Add(del);
+                var rm = new MenuItem { Header = s.RemovePeer };
+                rm.Click += (_, _) => _boundVm?.RequestRemovePeerCommand.Execute(peer);
+                menu.Items.Add(rm);
             }
         };
         return menu;
     }
 
-    private static string GetSelectedTextUnder(Control root)
+    // File Context Menu
+    private void OnFileCardLoaded(object? sender, RoutedEventArgs e)
     {
-        foreach (Visual v in root.GetVisualDescendants())
+        if (sender is Border b && b.DataContext is FileRow row) b.ContextMenu = BuildFileMenu(row);
+    }
+    private void OnFileCardDataContextChanged(object? sender, EventArgs e)
+    {
+        if (sender is Border b && b.DataContext is FileRow row) b.ContextMenu = BuildFileMenu(row);
+    }
+    private ContextMenu BuildFileMenu(FileRow file)
+    {
+        var menu = new ContextMenu();
+        menu.Opening += (_, _) =>
         {
-            if (v is SelectableTextBlock stb && !string.IsNullOrEmpty(stb.SelectedText))
-            {
-                return stb.SelectedText;
-            }
-        }
-        return string.Empty;
-    }
-
-    private void OnMessageCardLoaded(object? sender, RoutedEventArgs e)
-    {
-        if (sender is Border card && card.DataContext is MessageRow row)
-        {
-            card.ContextMenu = BuildMessageContextMenu(row, card);
-        }
-    }
-
-    private void OnMessageCardDataContextChanged(object? sender, EventArgs e)
-    {
-        if (sender is Border card && card.DataContext is MessageRow row)
-        {
-            card.ContextMenu = BuildMessageContextMenu(row, card);
-        }
-    }
-
-    private void OnMarkdownBodyLoaded(object? sender, RoutedEventArgs e)
-    {
-        if (sender is StackPanel panel)
-        {
-            RenderMarkdownForPanel(panel);
-        }
-    }
-
-    private void OnMarkdownBodyDataContextChanged(object? sender, EventArgs e)
-    {
-        if (sender is StackPanel panel)
-        {
-            RenderMarkdownForPanel(panel);
-        }
-    }
-
-    private void RenderMarkdownForPanel(StackPanel panel)
-    {
-        if (panel.DataContext is not MessageRow row) return;
-        UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
-        ContextMenu ctx = BuildMessageContextMenu(row, panel);
-        MarkdownRenderer.PopulatePanel(
-            panel,
-            row.Body,
-            s.MenuCopyCode,
-            code => CopyToClipboard(code, s.CodeCopied),
-            ctx);
-    }
-
-    private void OnLanguageChanged()
-    {
-        foreach (Visual v in MessagesItemsControl.GetVisualDescendants())
-        {
-            if (v is StackPanel sp && sp.Name == "MarkdownBodyHost")
-            {
-                RenderMarkdownForPanel(sp);
-            }
-        }
-        UpdateScrollTelemetryNow();
-    }
-
-    private void CopyToClipboard(string text, string bannerText)
-    {
-        if (Clipboard is null) return;
-        _ = Clipboard.SetTextAsync(text);
-        if (_boundVm is not null)
-        {
-            _boundVm.ActionBanner = bannerText;
-        }
-    }
-
-    private void OnChatScrollChanged(object? sender, ScrollChangedEventArgs e)
-    {
-        if (_programmaticScroll) return;
-        // Preserve bottom scroll pinning when window is maximized/resized or extent grows while at bottom!
-        if (_boundVm is { IsAtBottom: true }
-            && (Math.Abs(e.ViewportDelta.Y) > 0.5 || Math.Abs(e.ExtentDelta.Y) > 0.5))
-        {
-            double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
-            if (Math.Abs(ChatScrollViewer.Offset.Y - maxY) > 1.5)
-            {
-                _programmaticScroll = true;
-                try
-                {
-                    ChatScrollViewer.Offset = new Vector(ChatScrollViewer.Offset.X, maxY);
-                }
-                finally
-                {
-                    _programmaticScroll = false;
-                }
-                return;
-            }
-        }
-        UpdateScrollTelemetryNow();
-    }
-
-    private void UpdateScrollTelemetryNow()
-    {
-        if (_boundVm is null) return;
-        double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
-        bool atBottom = maxY <= 2.0 || ChatScrollViewer.Offset.Y >= maxY - 24.0;
-        MessageRow? topRow = FindTopVisibleMessage();
-        _boundVm.UpdateScrollTelemetry(atBottom, topRow?.DateLabel ?? string.Empty);
-    }
-
-    private MessageRow? FindTopVisibleMessage()
-    {
-        if (_boundVm is null || _boundVm.Messages.Count == 0) return null;
-
-        MessageRow? best = null;
-        double bestTop = double.MaxValue;
-
-        foreach (Visual v in MessagesItemsControl.GetVisualDescendants())
-        {
-            if (v is Border b && b.DataContext is MessageRow row)
-            {
-                Point? pos = b.TranslatePoint(new Point(0, 0), ChatScrollViewer);
-                if (pos is not { } p) continue;
-                double bottom = p.Y + b.Bounds.Height;
-                if (bottom >= 4.0 && p.Y < bestTop)
-                {
-                    bestTop = p.Y;
-                    best = row;
-                }
-            }
-        }
-
-        if (best is not null) return best;
-
-        // Fallback proportional estimate before visual realization finishes.
-        double maxY = Math.Max(1.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
-        double frac = Math.Clamp(ChatScrollViewer.Offset.Y / maxY, 0.0, 1.0);
-        int idx = Math.Clamp((int)Math.Floor(frac * (_boundVm.Messages.Count - 1)), 0, _boundVm.Messages.Count - 1);
-        return _boundVm.Messages[idx];
-    }
-
-    private ChannelScrollState CaptureScrollState()
-    {
-        double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
-        bool atBottom = maxY <= 2.0 || ChatScrollViewer.Offset.Y >= maxY - 24.0;
-        double frac = maxY > 1.0 ? Math.Clamp(ChatScrollViewer.Offset.Y / maxY, 0.0, 1.0) : 1.0;
-        string anchor = atBottom ? string.Empty : (FindTopVisibleMessage()?.EventIdHex ?? string.Empty);
-        return new ChannelScrollState
-        {
-            AtBottom = atBottom,
-            Fraction = frac,
-            AnchorEventId = anchor
+            UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
+            menu.Items.Clear();
+            var fetch = new MenuItem { Header = s.Fetch };
+            fetch.Click += (_, _) => _ = _boundVm?.FetchFileCommand.ExecuteAsync(file);
+            menu.Items.Add(fetch);
+            var st = new MenuItem { Header = s.InspectFileStatus };
+            st.Click += (_, _) => _ = _boundVm?.InspectFileStatusCommand.ExecuteAsync(file);
+            menu.Items.Add(st);
+            menu.Items.Add(new Separator());
+            var del = new MenuItem { Header = s.DeleteFile };
+            del.Click += (_, _) => _boundVm?.RequestDeleteFileCommand.Execute(file);
+            menu.Items.Add(del);
         };
+        return menu;
     }
 
-    private void OnRestoreChannelScroll(string channelId, ChannelScrollState? saved)
+    // Adapter Context Menu
+    private void OnAdapterCardLoaded(object? sender, RoutedEventArgs e)
     {
-        Dispatcher.UIThread.Post(() =>
-        {
-            _programmaticScroll = true;
-            try
-            {
-                ChatScrollViewer.UpdateLayout();
-                double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
-                if (saved is null || saved.AtBottom)
-                {
-                    ChatScrollViewer.Offset = new Vector(0, maxY);
-                }
-                else
-                {
-                    double targetY = Math.Clamp(saved.Fraction, 0.0, 1.0) * maxY;
-                    ChatScrollViewer.Offset = new Vector(0, targetY);
-                }
-            }
-            finally
-            {
-                _programmaticScroll = false;
-                UpdateScrollTelemetryNow();
-            }
-        }, DispatcherPriority.Loaded);
+        if (sender is Border b && b.DataContext is AdapterRow row) b.ContextMenu = BuildAdapterMenu(row);
     }
-
-    private void OnScrollToBottomRequested()
+    private void OnAdapterCardDataContextChanged(object? sender, EventArgs e)
     {
-        Dispatcher.UIThread.Post(() =>
-        {
-            _programmaticScroll = true;
-            try
-            {
-                ChatScrollViewer.UpdateLayout();
-                double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
-                ChatScrollViewer.Offset = new Vector(0, maxY);
-                if (_boundVm is { ForzaMode: true, Messages.Count: > 0 })
-                {
-                    ForzaChatList.ScrollIntoView(_boundVm.Messages[^1]);
-                }
-            }
-            finally
-            {
-                _programmaticScroll = false;
-                UpdateScrollTelemetryNow();
-            }
-        }, DispatcherPriority.Loaded);
+        if (sender is Border b && b.DataContext is AdapterRow row) b.ContextMenu = BuildAdapterMenu(row);
     }
-
-    private void OnScrollToMessageRequested(string targetEventIdHex)
+    private ContextMenu BuildAdapterMenu(AdapterRow adapter)
     {
-        Dispatcher.UIThread.Post(() =>
+        var menu = new ContextMenu();
+        menu.Opening += (_, _) =>
         {
-            _programmaticScroll = true;
-            try
+            UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
+            menu.Items.Clear();
+            if (!adapter.IsProxy)
             {
-                ChatScrollViewer.UpdateLayout();
-                foreach (Visual v in MessagesItemsControl.GetVisualDescendants())
-                {
-                    if (v is Border b && b.DataContext is MessageRow row && row.EventIdHex == targetEventIdHex)
-                    {
-                        Point? pos = b.TranslatePoint(new Point(0, 0), ChatScrollViewer);
-                        if (pos is { } p)
-                        {
-                            double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
-                            double targetY = Math.Clamp(ChatScrollViewer.Offset.Y + p.Y - ChatScrollViewer.Viewport.Height * 0.35, 0.0, maxY);
-                            ChatScrollViewer.Offset = new Vector(0, targetY);
-                        }
-                        break;
-                    }
-                }
+                var bind = new MenuItem { Header = s.Bind };
+                bind.Click += (_, _) => _ = _boundVm?.SelectBindAdapterCommand.ExecuteAsync(adapter.Ipv4);
+                menu.Items.Add(bind);
             }
-            finally
-            {
-                _programmaticScroll = false;
-                UpdateScrollTelemetryNow();
-            }
-        }, DispatcherPriority.Loaded);
+            var ovWg = new MenuItem { Header = $"{s.OverrideAdapter} {s.AdapterKindWireguard}" };
+            ovWg.Click += (_, _) => _ = _boundVm?.SetAdapterOverrideAsync(adapter.RawName, AdapterKind.WireguardTun);
+            menu.Items.Add(ovWg);
+            var ovLan = new MenuItem { Header = $"{s.OverrideAdapter} {s.AdapterKindLan}" };
+            ovLan.Click += (_, _) => _ = _boundVm?.SetAdapterOverrideAsync(adapter.RawName, AdapterKind.PhysicalLan);
+            menu.Items.Add(ovLan);
+            var ovProxy = new MenuItem { Header = $"{s.OverrideAdapter} {s.AdapterKindProxy}" };
+            ovProxy.Click += (_, _) => _ = _boundVm?.SetAdapterOverrideAsync(adapter.RawName, AdapterKind.ProxyTun);
+            menu.Items.Add(ovProxy);
+            var ovBridge = new MenuItem { Header = $"{s.OverrideAdapter} {s.AdapterKindBridge}" };
+            ovBridge.Click += (_, _) => _ = _boundVm?.SetAdapterOverrideAsync(adapter.RawName, AdapterKind.VirtualBridge);
+            menu.Items.Add(ovBridge);
+            var clr = new MenuItem { Header = s.ClearOverride };
+            clr.Click += (_, _) => _ = _boundVm?.SetAdapterOverrideAsync(adapter.RawName, AdapterKind.Unspecified);
+            menu.Items.Add(clr);
+        };
+        return menu;
     }
 }

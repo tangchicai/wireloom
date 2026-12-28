@@ -9,11 +9,15 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 wireloom-proto = { path = "../../core/crates/core-proto" }
 wireloom-daemon = { path = "../../core/crates/core-daemon", default-features = false }
-wireloom-ui-common = { path = "../common", features = ["dbus-notify"] }
+wireloom-ui-common = { path = "../common" }
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["wayland"] }
+gpui_platform = "0.3.0"
 async-channel = "2.5"
 unicode-segmentation = "1.12"
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wireloom-ui-common = { path = "../common", features = ["dbus-notify"] }
+gpui_platform = { version = "0.3.0", features = ["wayland"] }

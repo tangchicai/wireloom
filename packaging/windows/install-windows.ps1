@@ -60,7 +60,7 @@ try {
     Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
 
     # Stop running WireLoom binaries cleanly before replacing program files (user DB & identity in %LOCALAPPDATA%\wireloom untouched)
-    Get-Process -Name "WireLoom.Avalonia", "wireloomd", "wireloom-viewer" -ErrorAction SilentlyContinue |
+    Get-Process -Name "WireLoom.Avalonia", "wireloom-ui-iced", "wireloom-ui-gpui", "wireloom-ui-qt6", "wireloomd", "wireloom-viewer" -ErrorAction SilentlyContinue |
         Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
 
@@ -106,6 +106,22 @@ $AppShortcut.TargetPath = Join-Path $InstallRoot "WireLoom.Avalonia.exe"
 $AppShortcut.WorkingDirectory = $InstallRoot
 $AppShortcut.Description = "WireLoom Avalonia 12 (.NET 11 Framework-Dependent)"
 $AppShortcut.Save()
+
+$ExtraGuis = @(
+    @{ Exe = "wireloom-ui-iced.exe"; Name = "WireLoom (Iced).lnk"; Desc = "WireLoom Iced 0.14 GUI" },
+    @{ Exe = "wireloom-ui-gpui.exe"; Name = "WireLoom (GPUI).lnk"; Desc = "WireLoom GPUI 0.3 GUI" },
+    @{ Exe = "wireloom-ui-qt6.exe";  Name = "WireLoom (Qt6).lnk";  Desc = "WireLoom Qt 6 QML GUI" }
+)
+foreach ($g in $ExtraGuis) {
+    $exePath = Join-Path $InstallRoot $g.Exe
+    if (Test-Path $exePath) {
+        $sc = $WshShell.CreateShortcut((Join-Path $StartMenuDir $g.Name))
+        $sc.TargetPath = $exePath
+        $sc.WorkingDirectory = $InstallRoot
+        $sc.Description = $g.Desc
+        $sc.Save()
+    }
+}
 
 $UpdShortcut = $WshShell.CreateShortcut((Join-Path $StartMenuDir "Update WireLoom.lnk"))
 $UpdShortcut.TargetPath = "pwsh.exe"

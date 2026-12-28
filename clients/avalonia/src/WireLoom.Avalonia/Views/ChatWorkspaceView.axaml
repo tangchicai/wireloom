@@ -1,0 +1,153 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:WireLoom.Avalonia.ViewModels"
+             x:Class="WireLoom.Avalonia.Views.ChatWorkspaceView"
+             x:DataType="vm:MainWindowViewModel">
+  <DockPanel Margin="8">
+    <!-- Chat Header + FTS5 Search -->
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+        <TextBox x:Name="SearchBox" Width="185" FontSize="12"
+                 Text="{Binding SearchQuery}" PlaceholderText="{Binding Str.SearchPlaceholder}" />
+        <Button Content="{Binding Str.Search}" FontSize="11.5" Padding="8,4"
+                Command="{Binding RefreshMessagesCommand}" />
+      </StackPanel>
+      <TextBlock Text="{Binding ActiveChannelTitle}" FontSize="14.5" FontWeight="Bold"
+                 Foreground="#F1F5F9" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+    </DockPanel>
+
+    <!-- Bottom Composer Stack -->
+    <StackPanel DockPanel.Dock="Bottom" Spacing="5" Margin="0,6,0,0">
+      <Border IsVisible="{Binding IsEditing}" Background="#1E293B" CornerRadius="6" Padding="8,4">
+        <DockPanel>
+          <Button DockPanel.Dock="Right" Content="{Binding Str.CancelEdit}" FontSize="11" Padding="6,2"
+                  Command="{Binding CancelEditCommand}" />
+          <TextBlock Text="{Binding EditingBanner}" Foreground="#FBBF24" FontSize="11.5" VerticalAlignment="Center" />
+        </DockPanel>
+      </Border>
+
+      <Border IsVisible="{Binding IsReplying}" Background="#132238" CornerRadius="6" Padding="8,4">
+        <DockPanel>
+          <Button DockPanel.Dock="Right" Content="{Binding Str.CancelReply}" FontSize="11" Padding="6,2"
+                  Command="{Binding CancelReplyCommand}" />
+          <TextBlock Text="{Binding ReplyBanner}" Foreground="#38BDF8" FontSize="11.5"
+                     TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+        </DockPanel>
+      </Border>
+
+      <Border IsVisible="{Binding HasPendingImage}" Background="#10291D" CornerRadius="6" Padding="8,4">
+        <DockPanel>
+          <Button DockPanel.Dock="Right" Content="✕" FontSize="11" Padding="6,2"
+                  Command="{Binding ClearPendingImageCommand}" />
+          <TextBlock Text="{Binding PendingImageBanner}" Foreground="#86EFAC" FontSize="11.5"
+                     TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+        </DockPanel>
+      </Border>
+
+      <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
+        <Button Grid.Column="0" Content="+" FontSize="16" FontWeight="Bold" Width="38" Height="64"
+                ToolTip.Tip="{Binding Str.PasteImageHint}" Click="OnPickImageClicked" />
+        <TextBox Grid.Column="1" x:Name="ComposerBox" AcceptsReturn="True" TextWrapping="Wrap"
+                 MinHeight="64" MaxHeight="110" FontSize="13"
+                 Text="{Binding ComposerText}" PlaceholderText="{Binding Str.ComposerPlaceholder}" />
+        <Button Grid.Column="2" Content="{Binding SubmitButtonLabel}" Width="74" Height="64"
+                Command="{Binding SendMessageCommand}" />
+      </Grid>
+    </StackPanel>
+
+    <!-- Message Viewport + Top-Center Sticky Date Pill + Bottom-Right Unread Jump FAB -->
+    <Grid>
+      <ScrollViewer x:Name="ChatScrollViewer" VerticalScrollBarVisibility="Auto">
+        <StackPanel Spacing="6" Margin="0,0,8,0">
+          <Button Content="{Binding LoadOlderLabel}" IsVisible="{Binding HasMoreMessages}"
+                  HorizontalAlignment="Center" FontSize="11" Padding="10,4"
+                  Command="{Binding LoadOlderMessagesCommand}" />
+
+          <ItemsControl x:Name="MessagesItemsControl" ItemsSource="{Binding Messages}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="vm:MessageRow">
+                <Border Background="{Binding CardBackground}" BorderBrush="{Binding CardBorder}"
+                        BorderThickness="1" CornerRadius="9" Padding="10,7" Margin="0,3"
+                        Loaded="OnMessageCardLoaded" DataContextChanged="OnMessageCardDataContextChanged">
+                  <StackPanel Spacing="4">
+                    <DockPanel>
+                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
+                        <Button Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.Reply}"
+                                IsVisible="{Binding CanReply}" FontSize="10.5" Padding="5,1" Background="Transparent"
+                                Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).StartReplyCommand}"
+                                CommandParameter="{Binding}" />
+                        <Button Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.Edit}"
+                                IsVisible="{Binding CanMutate}" FontSize="10.5" Padding="5,1" Background="Transparent"
+                                Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).StartEditMessageCommand}"
+                                CommandParameter="{Binding}" />
+                        <Button Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.Delete}"
+                                IsVisible="{Binding CanMutate}" FontSize="10.5" Padding="5,1" Background="Transparent"
+                                Foreground="#FCA5A5"
+                                Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).RequestDeleteMessageCommand}"
+                                CommandParameter="{Binding}" />
+                      </StackPanel>
+
+                      <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <Border Width="20" Height="20" CornerRadius="10" Background="{Binding AvatarBackground}">
+                          <TextBlock Text="{Binding SenderInitial}" FontSize="10" FontWeight="Bold"
+                                     Foreground="#F0F9FF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <TextBlock Text="{Binding Sender}" FontWeight="Bold" FontSize="12.5"
+                                   Foreground="{Binding SenderBrush}" VerticalAlignment="Center" />
+                        <Button Content="{Binding DisplayTimestamp}" FontSize="10.5" Padding="3,0"
+                                Background="Transparent" Foreground="#94A3B8"
+                                Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).ToggleTimestampCommand}"
+                                CommandParameter="{Binding}" />
+                        <TextBlock Text="{Binding TagText}" FontSize="10.5" Foreground="#FBBF24"
+                                   VerticalAlignment="Center" />
+                      </StackPanel>
+                    </DockPanel>
+
+                    <Button IsVisible="{Binding HasReplyQuote}" HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Left" Padding="6,3"
+                            Background="#132035" BorderBrush="#38BDF8" BorderThickness="1"
+                            Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).JumpToReplyCommand}"
+                            CommandParameter="{Binding ReplyToEventIdHex}">
+                      <TextBlock Text="{Binding ReplyQuoteText}" FontSize="11" Foreground="#93C5FD"
+                                 TextTrimming="CharacterEllipsis" />
+                    </Button>
+
+                    <Button IsVisible="{Binding ShowInlineImage}" Padding="0" Background="Transparent"
+                            Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).OpenImageCommand}"
+                            CommandParameter="{Binding AttachmentLocalPath}">
+                      <Image Source="{Binding AttachmentBitmap}" MaxWidth="300" MaxHeight="200" Stretch="Uniform" />
+                    </Button>
+
+                    <StackPanel IsVisible="{Binding ShowImageLoading}" Orientation="Horizontal" Spacing="6">
+                      <TextBlock Text="{Binding AttachmentFilename}" Foreground="#94A3B8" FontSize="11" VerticalAlignment="Center" />
+                      <Button Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.Fetch}"
+                              FontSize="10" Padding="6,2"
+                              Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).FetchMessageAttachmentCommand}"
+                              CommandParameter="{Binding}" />
+                    </StackPanel>
+
+                    <StackPanel x:Name="MarkdownBodyHost" Spacing="4"
+                                Loaded="OnMarkdownBodyLoaded" DataContextChanged="OnMarkdownBodyDataContextChanged" />
+                  </StackPanel>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- Top-Center Sticky Date Pill -->
+      <Border IsVisible="{Binding ShowStickyDatePill}" HorizontalAlignment="Center" VerticalAlignment="Top"
+              Margin="0,8,0,0" CornerRadius="12" Background="#E6131D2F" BorderBrush="#38BDF8" BorderThickness="1"
+              Padding="12,3" IsHitTestVisible="False">
+        <TextBlock Text="{Binding StickyDateText}" FontSize="11.5" FontWeight="Bold" Foreground="#E2E8F0" />
+      </Border>
+
+      <!-- Bottom-Right Unread Jump-to-Bottom Button -->
+      <Button IsVisible="{Binding ShowJumpToBottom}" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+              Margin="0,0,14,14" Padding="10,6" CornerRadius="16"
+              Background="#2563EB" Foreground="White" FontWeight="Bold"
+              Content="{Binding JumpToBottomLabel}" Command="{Binding JumpToBottomCommand}" />
+    </Grid>
+  </DockPanel>
+</UserControl>

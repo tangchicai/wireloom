@@ -73,15 +73,20 @@ STAGE_BUNDLE="${TMP_DIR}/WireLoom.app"
 mkdir -p "${STAGE_BUNDLE}/Contents/MacOS" "${STAGE_BUNDLE}/Contents/Resources"
 tar -xzf "${ARCHIVE_PATH}" -C "${STAGE_BUNDLE}/Contents/MacOS"
 
-# Preserve locally-built arm64 wireloomd / wireloom-cli if the archive does not include them
-for bin in wireloomd wireloom-cli; do
+# Preserve locally-built arm64 binaries if the archive does not include them
+for bin in wireloomd wireloom-cli wireloom-viewer wireloom-ui-iced wireloom-ui-gpui wireloom-ui-qt6; do
   if [[ ! -f "${STAGE_BUNDLE}/Contents/MacOS/${bin}" && -x "${MACOS_DIR}/${bin}" ]]; then
     cp -p "${MACOS_DIR}/${bin}" "${STAGE_BUNDLE}/Contents/MacOS/${bin}"
   fi
 done
 
 chmod +x "${STAGE_BUNDLE}/Contents/MacOS/WireLoom.Avalonia"
-chmod +x "${STAGE_BUNDLE}/Contents/MacOS/wireloomd" "${STAGE_BUNDLE}/Contents/MacOS/wireloom-cli" 2>/dev/null || true
+chmod +x "${STAGE_BUNDLE}/Contents/MacOS/wireloomd" \
+  "${STAGE_BUNDLE}/Contents/MacOS/wireloom-cli" \
+  "${STAGE_BUNDLE}/Contents/MacOS/wireloom-viewer" \
+  "${STAGE_BUNDLE}/Contents/MacOS/wireloom-ui-iced" \
+  "${STAGE_BUNDLE}/Contents/MacOS/wireloom-ui-gpui" \
+  "${STAGE_BUNDLE}/Contents/MacOS/wireloom-ui-qt6" 2>/dev/null || true
 printf '%s' "${TARGET_VERSION}" > "${STAGE_BUNDLE}/Contents/Resources/version.txt"
 
 cat > "${STAGE_BUNDLE}/Contents/Info.plist" <<EOF

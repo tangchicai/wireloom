@@ -22,23 +22,45 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "${REPO_ROOT}"
-echo "==> Building wireloomd & wireloom-cli for macOS arm64 (release)..."
+echo "==> Building wireloomd, wireloom-cli, wireloom-viewer, iced & gpui for macOS arm64 (release)..."
 cargo build --release -p wireloom-daemon -p wireloom-cli
+cargo build --release --manifest-path clients/viewer/Cargo.toml
+cargo build --release --manifest-path clients/iced/Cargo.toml
+cargo build --release --manifest-path clients/gpui/Cargo.toml
+
+BUILT_BINS=(
+  target/release/wireloomd
+  target/release/wireloom-cli
+  clients/viewer/target/release/wireloom-viewer
+  clients/iced/target/release/wireloom-ui-iced
+  clients/gpui/target/release/wireloom-ui-gpui
+)
+
+if command -v cmake >/dev/null 2>&1 && (brew --prefix qt >/dev/null 2>&1 || [[ -n "${Qt6_DIR:-}" ]]); then
+  QT_PREFIX="${Qt6_DIR:-$(brew --prefix qt 2>/dev/null || true)}"
+  echo "==> Building wireloom-ui-qt6 for macOS arm64 (release)..."
+  cmake -S clients/qt6 -B clients/qt6/build-macos -DCMAKE_BUILD_TYPE=Release ${QT_PREFIX:+-DCMAKE_PREFIX_PATH="${QT_PREFIX}"}
+  cmake --build clients/qt6/build-macos -j
+  if [[ -x clients/qt6/build-macos/wireloom-ui-qt6 ]]; then
+    BUILT_BINS+=(clients/qt6/build-macos/wireloom-ui-qt6)
+  fi
+fi
 
 ./target/release/wireloom-cli self-test --json
 
 MACOS_DIR="${HOME}/Applications/WireLoom.app/Contents/MacOS"
 mkdir -p "${MACOS_DIR}"
 pkill -x wireloomd 2>/dev/null || true
-cp -f target/release/wireloomd "${MACOS_DIR}/wireloomd"
-cp -f target/release/wireloom-cli "${MACOS_DIR}/wireloom-cli"
-chmod +x "${MACOS_DIR}/wireloomd" "${MACOS_DIR}/wireloom-cli"
-echo "==> Installed native macOS core binaries into ${MACOS_DIR}"
+for b in "${BUILT_BINS[@]}"; do
+  name="$(basename "${b}")"
+  cp -f "${b}" "${MACOS_DIR}/${name}"
+  chmod +x "${MACOS_DIR}/${name}"
+done
+echo "==> Installed native macOS binaries into ${MACOS_DIR}"
 
 if [[ -n "${UPLOAD_TARGET}" ]]; then
-  echo "==> Uploading macOS arm64 core binaries to ${UPLOAD_TARGET}:/srv/wireloom-repo/releases/osx-arm64/core/ ..."
+  echo "==> Uploading macOS arm64 binaries to ${UPLOAD_TARGET}:/srv/wireloom-repo/releases/osx-arm64/core/ ..."
   ssh "${UPLOAD_TARGET}" 'mkdir -p /srv/wireloom-repo/releases/osx-arm64/core'
-  scp target/release/wireloomd target/release/wireloom-cli \
-    "${UPLOAD_TARGET}:/srv/wireloom-repo/releases/osx-arm64/core/"
+  scp "${BUILT_BINS[@]}" "${UPLOAD_TARGET}:/srv/wireloom-repo/releases/osx-arm64/core/"
   echo "==> Uploaded! Re-run publish-cross-releases.sh on the repo host to bundle into osx-arm64 releases."
 fi

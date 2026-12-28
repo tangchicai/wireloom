@@ -45,7 +45,7 @@ pub enum ImeInputEvent {
     BlockedSubmitDuringPreedit,
     Preedit(String),
     Commit(String),
-    ContextMenu,
+    ContextMenu(Point<Pixels>),
     PastedImage(String),
 }
 
@@ -588,12 +588,13 @@ impl ImeInput {
 
     fn on_right_mouse_down(
         &mut self,
-        _event: &MouseDownEvent,
+        event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.stop_propagation();
         window.focus(&self.focus_handle, cx);
-        cx.emit(ImeInputEvent::ContextMenu);
+        cx.emit(ImeInputEvent::ContextMenu(event.position));
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {

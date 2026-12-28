@@ -4,36 +4,41 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::Parser;
 use iced::advanced::text::highlighter::{Format, Highlighter};
-use iced::keyboard::{Key, key::Named};
+use iced::keyboard::{self, Key, key::Named};
+use iced::mouse;
 use iced::widget::{
     button, canvas, column, container, image as iced_image, mouse_area, operation, row, rule,
     scrollable, stack, text, text_editor, text_input,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Event as IcedEvent, Fill, Font, Length, Size,
-    Subscription, Task, Theme, font, window,
+    Alignment, Background, Border, Color, Element, Event as IcedEvent, Fill, Font, Length, Point,
+    Size, Subscription, Task, Theme, font, window,
 };
 use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
 use wireloom_proto::ipc::v1::{
-    self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
+    self as ipc, AddPeerRequest, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
     DeleteFileRequest, DeleteMessageRequest, EditMessageRequest, FetchFileRequest,
-    GetStatusRequest, InitClusterRequest, JoinClusterRequest, ListAdaptersRequest,
-    ListChannelsRequest, ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole,
-    PutFileRequest, ReconnectPeersRequest, RemovePeerRequest, Request, ScreenShareActionRequest,
-    SelectBindAdapterRequest, SendMessageRequest, VoiceActionRequest, event as ipc_event, request,
-    response,
+    GetFileStatusRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
+    ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
+    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, RemovePeerRequest, Request,
+    ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest,
+    SetAdapterOverrideRequest, UpdateLocalEndpointsRequest, VoiceActionRequest, event as ipc_event,
+    request, response,
 };
 use wireloom_ui_common::{
-    ChannelScrollState, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings, UI_BUILD_VERSION,
-    UI_GIT_SHA, UiState, extract_image_path_from_text, format_date_pill, format_full_time,
-    format_short_time, open_file_native, open_url_native, parse_markdown, pick_image_file,
-    read_clipboard_image_to_file, spawn_forza_hud_process, spans_to_plain,
+    ChannelScrollState, ForzaHudLaunchOptions, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings,
+    UI_BUILD_VERSION, UI_GIT_SHA, UiState, extract_image_path_from_text, format_date_pill,
+    format_full_time, format_short_time, open_file_native, open_url_native, parse_markdown,
+    pick_any_file, pick_image_file, read_clipboard_image_to_file,
+    spawn_forza_hud_process_with_options, spawn_screen_viewer_process, spans_to_plain,
 };
+
+use crate::forza_view::ForzaPanelMode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -52,7 +57,8 @@ fn main() -> iced::Result {
 
     #[allow(unused_mut)]
     let mut win_settings = window::Settings {
-        size: Size::new(1340.0, 860.0),
+        size: Size::new(1360.0, 880.0),
+        min_size: Some(Size::new(980.0, 640.0)),
         ..window::Settings::default()
     };
     #[cfg(target_os = "linux")]
@@ -72,7 +78,7 @@ fn main() -> iced::Result {
     .run()
 }
 
-// --- Lightweight Markdown Inline Highlighter for Read-Only Selectable `text_editor` ---
+// --- Lightweight Markdown Inline Highlighter ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MdToken {
@@ -201,20 +207,66 @@ fn format_md_token(tok: &MdToken, _theme: &Theme) -> Format<Font> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RightTab {
+enum ActiveWorkspace {
+    Chat,
+    Forza,
     Files,
-    Media,
-    Network,
     Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitterKind {
+    DailyLeft,
+    DailyRight,
+    LeftChannels,
+    ForzaSplit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenMenu {
+    Channel,
+    Cluster,
+    Voice,
+    Screen,
+    Forza,
+    More,
 }
 
 #[derive(Clone, Debug)]
 enum ContextMenuTarget {
     Composer,
     Search,
-    Invite,
     Upload,
-    Message { msg_idx: usize },
+    NewChannel,
+    DisplayName,
+    Message { event_id: Vec<u8> },
+    Peer { node_id: Vec<u8> },
+    File { file_id: Vec<u8>, filename: String },
+    Adapter { name: String, ipv4: String, is_proxy: bool },
+}
+
+#[derive(Clone, Debug)]
+enum DangerAction {
+    DeleteChannel { channel_id: String },
+    DeleteMessage { event_id: Vec<u8> },
+    DeleteFile { file_id: Vec<u8>, filename: String },
+    RemovePeer { node_id: Vec<u8>, display_name: String },
+    InitCluster,
+    ResetForza,
+}
+
+#[derive(Clone, Debug)]
+enum PromptKind {
+    CreateChannel,
+    JoinCluster,
+    AddPeer,
+    UpdateEndpoints,
+    ForzaCarName { car_ordinal: i32 },
+    ForzaDriverAlias { driver_id: String },
+    ForzaUdpPorts,
+    ForzaSelectDrivers,
+    ForzaHudOptions,
+    AdapterOverride { name: String, ipv4: String },
 }
 
 #[derive(Clone, Debug)]
@@ -226,11 +278,13 @@ struct ChannelView {
 #[derive(Clone, Debug)]
 struct PeerView {
     node_id: Vec<u8>,
+    fingerprint: String,
     is_self: bool,
     display_name: String,
     is_light: bool,
+    state_enum: i32,
     online: bool,
-    link: String,
+    link_kind: i32,
     rtt_ms: u32,
     effective_mtu: u32,
     endpoints: String,
@@ -240,7 +294,6 @@ enum RenderedBlock {
     Text {
         content: text_editor::Content,
         is_quote: bool,
-        bullet: Option<String>,
         has_inline_md: bool,
     },
     Code {
@@ -387,9 +440,6 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
             }
         }
     };
-    // Merge consecutive Paragraph + ListItem blocks into ONE selectable text_editor block:
-    // 1) allows drag-selecting across entire formatted lists cleanly,
-    // 2) drastically cuts cosmic-text text_editor count (fixes Surface Go CPU freeze!).
     let mut merged_lines: Vec<String> = Vec::new();
     let flush_merged = |lines: &mut Vec<String>, out: &mut Vec<RenderedBlock>| {
         if lines.is_empty() {
@@ -401,7 +451,6 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
         out.push(RenderedBlock::Text {
             content: text_editor::Content::with_text(&combined),
             is_quote: false,
-            bullet: None,
             has_inline_md,
         });
     };
@@ -424,7 +473,6 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
                 out.push(RenderedBlock::Text {
                     content: text_editor::Content::with_text(&plain),
                     is_quote: true,
-                    bullet: None,
                     has_inline_md,
                 });
             }
@@ -445,7 +493,6 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
         out.push(RenderedBlock::Text {
             content: text_editor::Content::with_text(body),
             is_quote: false,
-            bullet: None,
             has_inline_md: text_has_inline_md(body),
         });
     }
@@ -466,7 +513,8 @@ struct FileView {
 #[derive(Clone, Debug)]
 struct AdapterView {
     ipv4: String,
-    name: String,
+    raw_name: String,
+    display_name: String,
     kind_enum: i32,
     prefix_len: u32,
     mtu: u32,
@@ -505,7 +553,6 @@ enum DaemonUpdate {
         deafened: bool,
         ptt_mode: bool,
         master_volume: f32,
-        #[allow(dead_code)]
         vad_threshold_db: f32,
         quality_preset: String,
     },
@@ -587,11 +634,23 @@ enum DaemonCmd {
         file_id: Vec<u8>,
         filename: String,
     },
+    GetFileStatus {
+        file_id: Vec<u8>,
+        filename: String,
+    },
     DeleteFile {
         file_id: Vec<u8>,
     },
+    AddPeer {
+        node_id: Vec<u8>,
+        display_name: String,
+        endpoints: Vec<String>,
+    },
     RemovePeer {
         node_id: Vec<u8>,
+    },
+    UpdateLocalEndpoints {
+        endpoints: Vec<String>,
     },
     InitCluster,
     CreateInvite,
@@ -600,6 +659,11 @@ enum DaemonCmd {
     },
     ReconnectPeers,
     SelectBindAdapter(String),
+    SetAdapterOverride {
+        adapter_name_or_ip: String,
+        forced_kind: i32,
+        clear_override: bool,
+    },
     VoiceAction {
         action: String,
         room_id: String,
@@ -616,6 +680,11 @@ enum DaemonCmd {
         use_imperial: Option<bool>,
         recording: Option<bool>,
         channel_id: String,
+        primary_driver_id: String,
+        secondary_driver_id: String,
+        car_ordinal: i32,
+        custom_name: String,
+        udp_ports: Vec<u32>,
     },
     DiagnoseRoutes,
     ScreenShareAction {
@@ -631,21 +700,31 @@ enum Message {
     Daemon(DaemonUpdate),
     ReconnectIpc,
     Refresh,
+    SwitchWorkspace(ActiveWorkspace),
+    ToggleLeftPane,
+    ToggleRightPane,
+    ResetLayout,
+    StartSplitterDrag(SplitterKind),
+    DragMoved(Point),
+    EndSplitterDrag,
+    ToggleMenu(OpenMenu),
+    CloseOverlays,
     SelectChannel(String),
     NewChannelChanged(String),
     CreateChannel,
-    PromptDeleteChannel,
-    CancelDeleteChannel,
-    ConfirmDeleteChannel {
-        move_messages_to_general: bool,
-    },
+    OpenPrompt(PromptKind),
+    PromptInputChanged(String),
+    PromptSubmit,
+    RequestDanger(DangerAction),
+    ConfirmDanger { move_messages_to_general: bool },
+    CancelDanger,
     SearchChanged(String),
     SearchSubmit,
     ComposerAction(text_editor::Action),
     ComposerUndo,
     ComposerRedo,
     MessageBlockAction {
-        msg_idx: usize,
+        event_id: Vec<u8>,
         block_idx: usize,
         action: text_editor::Action,
     },
@@ -666,17 +745,18 @@ enum Message {
     ImagePicked(Option<String>),
     ClearPendingImage,
     OpenImage(String),
+    PickAnyFile,
+    AnyFilePicked(Option<String>),
     LoadOlderMessages,
     DisplayNameInputChanged(String),
     SaveDisplayName,
-    DeleteChat(Vec<u8>),
     ToggleTimestamp(Vec<u8>),
     ChatScrolled(scrollable::Viewport),
     JumpToBottom,
     JumpToMessage(Vec<u8>),
     OpenContextMenu(ContextMenuTarget),
-    CloseContextMenu,
     CopyText(String, bool),
+    CopyVersionInfo,
     ContextComposerCut,
     ContextComposerCopy,
     ContextComposerPaste,
@@ -687,13 +767,14 @@ enum Message {
         text: Option<String>,
     },
     ContextInputClear(ContextMenuTarget),
-    InitCluster,
     CreateInvite,
-    InviteInputChanged(String),
-    JoinCluster,
     ReconnectPeers,
     SelectBindAdapter(String),
-    SelectTab(RightTab),
+    SetAdapterOverride {
+        target: String,
+        kind: i32,
+        clear: bool,
+    },
     SetLanguage(LanguagePref),
     UploadPathChanged(String),
     UploadFile,
@@ -701,34 +782,44 @@ enum Message {
         file_id: Vec<u8>,
         filename: String,
     },
-    DeleteFile(Vec<u8>),
-    RemovePeer(Vec<u8>),
+    InspectFileStatus {
+        file_id: Vec<u8>,
+        filename: String,
+    },
     OpenUrl(String),
     ClipboardImageChecked(Option<String>),
     SetBitrate(u32),
     SetFps(u32),
     CycleMediaTarget,
+    WatchPeerScreen(Vec<u8>, String),
+    OpenPeerVoiceMix(Vec<u8>),
     VoiceAction(String),
     SetVoiceQuality(String),
     SetVoiceMasterVol(f32),
     SetVoiceVad(f32),
-    ToggleVoicePttPressed,
+    SetVoicePttPressed(bool),
     SetPeerMix {
         node_id: Vec<u8>,
         volume: f32,
         muted: bool,
     },
     ForzaCycleProfile,
-    ToggleForzaMode,
+    ForzaSetPanelMode(ForzaPanelMode),
+    ForzaToggleAutoFollow,
+    ForzaSwapDrivers,
+    ForzaSetDemoHz(u32),
+    ForzaSelectDriverPair(String, String),
     ToggleForzaMirror,
     ToggleForzaDualPk,
-    ToggleForzaControls,
     ForzaVsync,
     ForzaCmd(String, u32),
     ForzaToggleUnit,
     ForzaToggleRecord,
     ForzaSendReport,
     ForzaLaunchHud,
+    ForzaSetHudLayout(String),
+    ForzaSetHudOpacity(f32),
+    ForzaToggleHudLocked,
     DiagnoseRoutes,
     ScreenShareAction(String),
     RefreshAdapters,
@@ -746,6 +837,15 @@ struct App {
     node_summary: String,
     scale_factor: f32,
     logical_size: Size,
+    workspace: ActiveWorkspace,
+    open_menu: Option<OpenMenu>,
+    context_menu: Option<ContextMenuTarget>,
+    danger_dialog: Option<DangerAction>,
+    prompt_dialog: Option<PromptKind>,
+    prompt_input: String,
+    dragging_splitter: Option<SplitterKind>,
+    drag_origin: Option<(Point, f32)>,
+    last_splitter_press: Option<(SplitterKind, Instant)>,
     active_channel: String,
     channels: Vec<ChannelView>,
     new_channel_input: String,
@@ -763,15 +863,13 @@ struct App {
     pending_jump_event_id: Option<Vec<u8>>,
     unread_below: u32,
     sticky_date_label: String,
-    context_menu: Option<ContextMenuTarget>,
     files: Vec<FileView>,
     adapters: Vec<AdapterView>,
-    right_tab: RightTab,
     search_query: String,
     composer_content: text_editor::Content,
     composer_undo_stack: Vec<String>,
     composer_redo_stack: Vec<String>,
-    composer_last_edit_at: Option<std::time::Instant>,
+    composer_last_edit_at: Option<Instant>,
     composer_last_was_delete: bool,
     editing_target: Option<(Vec<u8>, String)>,
     reply_target: Option<(Vec<u8>, String, String)>,
@@ -780,10 +878,9 @@ struct App {
     local_display_name: String,
     forza_udp_ports: Vec<u32>,
     forza_packets_total: u64,
-    confirm_delete_channel: bool,
+    forza_drivers: Vec<(String, String)>,
     upload_path_input: String,
     chunk_progress: String,
-    invite_input: String,
     last_invite: String,
     voice_active: bool,
     voice_muted: bool,
@@ -794,7 +891,6 @@ struct App {
     voice_vad_db: f32,
     voice_quality: String,
     peer_mix: HashMap<Vec<u8>, (f32, bool)>,
-    forza_mode: bool,
     forza: forza_view::ForzaDashboardState,
     route_diag_lines: Vec<String>,
     route_diag_json: String,
@@ -819,21 +915,19 @@ fn iced_ghost_btn(danger: bool) -> impl Fn(&Theme, button::Status) -> button::St
         button::Style {
             background: if hovered {
                 Some(Background::Color(if danger {
-                    Color::from_rgb(0.24, 0.08, 0.12)
+                    Color::from_rgb(0.28, 0.08, 0.12)
                 } else {
                     Color::from_rgb(0.12, 0.18, 0.27)
                 }))
             } else {
                 None
             },
-            text_color: if hovered {
-                if danger {
-                    Color::from_rgb(0.99, 0.65, 0.65)
-                } else {
-                    Color::from_rgb(0.95, 0.97, 1.0)
-                }
+            text_color: if danger {
+                Color::from_rgb(0.99, 0.56, 0.58)
+            } else if hovered {
+                Color::from_rgb(0.95, 0.97, 1.0)
             } else {
-                Color::from_rgb(0.55, 0.62, 0.72)
+                Color::from_rgb(0.72, 0.78, 0.88)
             },
             border: Border {
                 radius: 5.0.into(),
@@ -844,13 +938,55 @@ fn iced_ghost_btn(danger: bool) -> impl Fn(&Theme, button::Status) -> button::St
     }
 }
 
+fn pill_btn(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if active {
+                Color::from_rgba(accent.r, accent.g, accent.b, 0.24)
+            } else if hovered {
+                Color::from_rgb(0.14, 0.20, 0.30)
+            } else {
+                Color::from_rgb(0.09, 0.13, 0.20)
+            })),
+            text_color: if active {
+                Color::from_rgb(0.96, 0.99, 1.0)
+            } else {
+                Color::from_rgb(0.80, 0.86, 0.94)
+            },
+            border: Border {
+                color: if active {
+                    accent
+                } else {
+                    Color::from_rgb(0.18, 0.24, 0.34)
+                },
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 impl App {
     fn strings(&self) -> &'static Strings {
         Strings::for_pref(self.ui_state.language)
     }
 
     fn record_composer_undo(&mut self, prev: String, is_delete: bool, force_boundary: bool) {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let coalesce = !force_boundary
             && is_delete == self.composer_last_was_delete
             && self
@@ -869,8 +1005,10 @@ impl App {
     }
 
     fn boot(socket_path: PathBuf) -> (Self, Task<Message>) {
-        let ui_state = UiState::load();
+        let mut ui_state = UiState::load();
+        ui_state.clamp_layout();
         let ui_state_vol_init = ui_state.voice_master_volume;
+        let ui_state_vad_init = ui_state.voice_vad_threshold_db;
         let ui_state_preset_init = ui_state.voice_quality_preset.clone();
         let app = Self {
             socket_path,
@@ -882,7 +1020,16 @@ impl App {
             offline_reason: None,
             node_summary: String::new(),
             scale_factor: 1.0,
-            logical_size: Size::new(1340.0, 860.0),
+            logical_size: Size::new(1360.0, 880.0),
+            workspace: ActiveWorkspace::Chat,
+            open_menu: None,
+            context_menu: None,
+            danger_dialog: None,
+            prompt_dialog: None,
+            prompt_input: String::new(),
+            dragging_splitter: None,
+            drag_origin: None,
+            last_splitter_press: None,
             active_channel: "general".into(),
             channels: vec![ChannelView {
                 id: "general".into(),
@@ -903,10 +1050,8 @@ impl App {
             pending_jump_event_id: None,
             unread_below: 0,
             sticky_date_label: String::new(),
-            context_menu: None,
             files: Vec::new(),
             adapters: Vec::new(),
-            right_tab: RightTab::Files,
             search_query: String::new(),
             composer_content: text_editor::Content::new(),
             composer_undo_stack: Vec::new(),
@@ -920,10 +1065,9 @@ impl App {
             local_display_name: String::new(),
             forza_udp_ports: vec![5300, 5555],
             forza_packets_total: 0,
-            confirm_delete_channel: false,
+            forza_drivers: Vec::new(),
             upload_path_input: String::new(),
             chunk_progress: String::new(),
-            invite_input: String::new(),
             last_invite: String::new(),
             voice_active: false,
             voice_muted: false,
@@ -931,10 +1075,9 @@ impl App {
             voice_ptt_mode: false,
             voice_ptt_pressed: false,
             voice_master_vol: ui_state_vol_init,
-            voice_vad_db: -45.0,
+            voice_vad_db: ui_state_vad_init,
             voice_quality: ui_state_preset_init,
             peer_mix: HashMap::new(),
-            forza_mode: false,
             forza: forza_view::ForzaDashboardState::default(),
             route_diag_lines: Vec::new(),
             route_diag_json: String::new(),
@@ -959,6 +1102,22 @@ impl App {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(cmd);
         }
+    }
+
+    fn send_forza_simple(&self, action: &str, demo_hz: u32) {
+        self.send_cmd(DaemonCmd::ForzaAction {
+            action: action.into(),
+            demo_hz,
+            game_profile: self.forza.game_profile.clone(),
+            use_imperial: None,
+            recording: None,
+            channel_id: self.active_channel.clone(),
+            primary_driver_id: String::new(),
+            secondary_driver_id: String::new(),
+            car_ordinal: 0,
+            custom_name: String::new(),
+            udp_ports: Vec::new(),
+        });
     }
 
     fn refresh_now(&self, refresh_adapters: bool) {
@@ -1048,6 +1207,24 @@ impl App {
         self.sticky_date_label = format_date_pill(ms, self.ui_state.language.resolve());
     }
 
+    fn switch_workspace(&mut self, next: ActiveWorkspace) {
+        self.open_menu = None;
+        self.context_menu = None;
+        if self.workspace == ActiveWorkspace::Forza && next != ActiveWorkspace::Forza {
+            self.forza.rate.reset();
+        }
+        self.workspace = next;
+        match next {
+            ActiveWorkspace::Forza => {
+                self.send_forza_simple("get_state", self.forza.demo_hz);
+                self.forza.force_refresh();
+                self.forza_drivers = self.forza.active_drivers();
+            }
+            ActiveWorkspace::Settings => self.refresh_now(true),
+            ActiveWorkspace::Files | ActiveWorkspace::Chat => self.refresh_now(false),
+        }
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Daemon(upd) => match upd {
@@ -1076,7 +1253,9 @@ impl App {
                     adapters,
                 } => {
                     self.node_summary = node_summary;
-                    if !local_display_name.is_empty() && self.local_display_name != local_display_name {
+                    if !local_display_name.is_empty()
+                        && self.local_display_name != local_display_name
+                    {
                         self.local_display_name = local_display_name.clone();
                         if self.display_name_input.trim().is_empty() {
                             self.display_name_input = local_display_name;
@@ -1086,8 +1265,6 @@ impl App {
                         self.channels = channels;
                     }
                     self.peers = peers;
-                    // Reuse unchanged MessageViews so peer/presence refreshes never destroy & rebuild
-                    // 200+ cosmic-text text_editor widgets (fixes Surface Go CPU freeze!).
                     let mut existing_map: HashMap<Vec<u8>, MessageView> = self
                         .messages
                         .drain(..)
@@ -1143,13 +1320,17 @@ impl App {
                     }
                 }
                 DaemonUpdate::ChatReceived(raw_msg) => {
-                    let is_remote_new = !raw_msg.is_self && !raw_msg.is_deleted && !raw_msg.is_edited;
+                    let is_remote_new =
+                        !raw_msg.is_self && !raw_msg.is_deleted && !raw_msg.is_edited;
                     let already_seen = self.messages.iter().any(|x| x.event_id == raw_msg.event_id);
                     let actively_reading = self.window_focused
                         && self.chat_at_bottom
-                        && raw_msg.channel_id == self.active_channel;
+                        && raw_msg.channel_id == self.active_channel
+                        && matches!(self.workspace, ActiveWorkspace::Chat | ActiveWorkspace::Forza);
                     if is_remote_new && !already_seen && !actively_reading {
-                        let notify_body = if raw_msg.body_text.trim().is_empty() && !raw_msg.attachment_filename.is_empty() {
+                        let notify_body = if raw_msg.body_text.trim().is_empty()
+                            && !raw_msg.attachment_filename.is_empty()
+                        {
                             format!("[Image] {}", raw_msg.attachment_filename)
                         } else {
                             raw_msg.body_text.clone()
@@ -1236,6 +1417,7 @@ impl App {
                         self.forza.shm_path = Some(shm_path);
                     }
                     self.forza.force_refresh();
+                    self.forza_drivers = self.forza.active_drivers();
                     if !active {
                         self.forza.rate.reset();
                     }
@@ -1256,11 +1438,20 @@ impl App {
                     mtu,
                     zero_copy,
                 } => {
+                    let was_watching = self.screen_watching;
                     self.screen_sharing = sharing;
                     self.screen_watching = watching;
                     self.screen_codec = codec;
                     self.screen_mtu = mtu;
                     self.screen_zero_copy = zero_copy;
+                    if !was_watching && watching {
+                        let target_hex = if self.media_target_node_id.is_empty() {
+                            None
+                        } else {
+                            Some(encode_hex(&self.media_target_node_id))
+                        };
+                        spawn_screen_viewer_process(&self.socket_path, target_hex.as_deref());
+                    }
                 }
                 DaemonUpdate::Telemetry {
                     text,
@@ -1280,20 +1471,123 @@ impl App {
                 }
             },
             Message::ReconnectIpc => {
+                self.open_menu = None;
                 self.conn_epoch = self.conn_epoch.wrapping_add(1);
                 self.connected_version = None;
                 self.offline_reason = None;
                 self.cmd_tx = None;
             }
-            Message::Refresh | Message::SearchSubmit => self.refresh_now(false),
+            Message::Refresh | Message::SearchSubmit => {
+                self.open_menu = None;
+                self.refresh_now(false);
+            }
             Message::RefreshAdapters => self.refresh_now(true),
+            Message::SwitchWorkspace(ws) => self.switch_workspace(ws),
+            Message::ToggleLeftPane => {
+                self.open_menu = None;
+                self.ui_state.left_pane_collapsed = !self.ui_state.left_pane_collapsed;
+                self.ui_state.save();
+            }
+            Message::ToggleRightPane => {
+                self.open_menu = None;
+                self.ui_state.right_pane_collapsed = !self.ui_state.right_pane_collapsed;
+                self.ui_state.save();
+            }
+            Message::ResetLayout => {
+                self.open_menu = None;
+                self.ui_state.reset_layout();
+                self.ui_state.save();
+            }
+            Message::StartSplitterDrag(kind) => {
+                let now = Instant::now();
+                let is_dbl = self
+                    .last_splitter_press
+                    .is_some_and(|(k, t)| k == kind && now.saturating_duration_since(t).as_millis() <= 320);
+                if is_dbl {
+                    self.last_splitter_press = None;
+                    self.dragging_splitter = None;
+                    self.drag_origin = None;
+                    match kind {
+                        SplitterKind::DailyLeft => self.ui_state.left_pane_width = 250.0,
+                        SplitterKind::DailyRight => self.ui_state.right_pane_width = 330.0,
+                        SplitterKind::LeftChannels => self.ui_state.left_channels_height = 150.0,
+                        SplitterKind::ForzaSplit => self.ui_state.forza_split_ratio = 0.66,
+                    }
+                    self.ui_state.clamp_layout();
+                    self.ui_state.save();
+                } else {
+                    self.last_splitter_press = Some((kind, now));
+                    self.dragging_splitter = Some(kind);
+                    self.drag_origin = None;
+                }
+            }
+            Message::DragMoved(pos) => {
+                if let Some(kind) = self.dragging_splitter {
+                    let (start_pos, start_val) = match self.drag_origin {
+                        Some(o) => o,
+                        None => {
+                            let init = match kind {
+                                SplitterKind::DailyLeft => self.ui_state.left_pane_width,
+                                SplitterKind::DailyRight => self.ui_state.right_pane_width,
+                                SplitterKind::LeftChannels => self.ui_state.left_channels_height,
+                                SplitterKind::ForzaSplit => self.ui_state.forza_split_ratio,
+                            };
+                            self.drag_origin = Some((pos, init));
+                            (pos, init)
+                        }
+                    };
+                    let dx = pos.x - start_pos.x;
+                    let dy = pos.y - start_pos.y;
+                    match kind {
+                        SplitterKind::DailyLeft => {
+                            let max_left = (self.logical_size.width - 52.0 - 380.0
+                                - if self.ui_state.right_pane_collapsed { 0.0 } else { self.ui_state.right_pane_width })
+                                .clamp(200.0, 380.0);
+                            self.ui_state.left_pane_width = (start_val + dx).clamp(200.0, max_left);
+                        }
+                        SplitterKind::DailyRight => {
+                            let max_right = (self.logical_size.width - 52.0 - 380.0
+                                - if self.ui_state.left_pane_collapsed { 0.0 } else { self.ui_state.left_pane_width })
+                                .clamp(280.0, 480.0);
+                            self.ui_state.right_pane_width = (start_val - dx).clamp(280.0, max_right);
+                        }
+                        SplitterKind::LeftChannels => {
+                            self.ui_state.left_channels_height = (start_val + dy).clamp(90.0, 360.0);
+                        }
+                        SplitterKind::ForzaSplit => {
+                            let avail = (self.logical_size.width - 68.0).max(600.0);
+                            let signed_dx = if self.ui_state.forza_chat_mirrored { -dx } else { dx };
+                            self.ui_state.forza_split_ratio =
+                                (start_val + signed_dx / avail).clamp(0.45, 0.80);
+                        }
+                    }
+                }
+            }
+            Message::EndSplitterDrag => {
+                if self.dragging_splitter.is_some() {
+                    self.dragging_splitter = None;
+                    self.drag_origin = None;
+                    self.ui_state.clamp_layout();
+                    self.ui_state.save();
+                }
+            }
+            Message::ToggleMenu(m) => {
+                self.context_menu = None;
+                self.open_menu = if self.open_menu == Some(m) { None } else { Some(m) };
+            }
+            Message::CloseOverlays => {
+                self.open_menu = None;
+                self.context_menu = None;
+                self.prompt_dialog = None;
+                self.danger_dialog = None;
+            }
             Message::SelectChannel(ch) => {
+                self.open_menu = None;
                 if ch != self.active_channel {
                     self.save_current_channel_scroll();
                     self.active_channel = ch;
                     self.editing_target = None;
                     self.reply_target = None;
-                    self.confirm_delete_channel = false;
                     self.context_menu = None;
                     self.unread_below = 0;
                     self.chat_needs_initial_scroll = true;
@@ -1312,31 +1606,196 @@ impl App {
                 if !id.is_empty() {
                     self.save_current_channel_scroll();
                     self.active_channel = id.clone();
-                    self.confirm_delete_channel = false;
                     self.new_channel_input.clear();
                     self.chat_needs_initial_scroll = true;
                     self.send_cmd(DaemonCmd::CreateChannel { channel_id: id });
                 }
             }
-            Message::PromptDeleteChannel => {
-                if self.active_channel != "general" {
-                    self.confirm_delete_channel = true;
+            Message::OpenPrompt(kind) => {
+                self.open_menu = None;
+                self.context_menu = None;
+                self.prompt_input = match &kind {
+                    PromptKind::ForzaUdpPorts => self
+                        .forza_udp_ports
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    PromptKind::ForzaCarName { .. } => self.forza.primary.car_name_str().to_string(),
+                    PromptKind::ForzaDriverAlias { .. } => self.forza.primary.name_str().to_string(),
+                    _ => String::new(),
+                };
+                if matches!(kind, PromptKind::ForzaSelectDrivers) {
+                    self.forza_drivers = self.forza.active_drivers();
+                }
+                self.prompt_dialog = Some(kind);
+            }
+            Message::PromptInputChanged(v) => self.prompt_input = v,
+            Message::PromptSubmit => {
+                let Some(kind) = self.prompt_dialog.take() else {
+                    return Task::none();
+                };
+                let raw = self.prompt_input.trim().to_string();
+                self.prompt_input.clear();
+                match kind {
+                    PromptKind::CreateChannel => {
+                        let id = raw
+                            .trim_start_matches('#')
+                            .to_ascii_lowercase()
+                            .replace(' ', "-");
+                        if !id.is_empty() {
+                            self.save_current_channel_scroll();
+                            self.active_channel = id.clone();
+                            self.chat_needs_initial_scroll = true;
+                            self.send_cmd(DaemonCmd::CreateChannel { channel_id: id });
+                        }
+                    }
+                    PromptKind::JoinCluster => {
+                        if !raw.is_empty() {
+                            self.send_cmd(DaemonCmd::JoinCluster { invite: raw });
+                        }
+                    }
+                    PromptKind::AddPeer => {
+                        let parts: Vec<&str> = raw.split('|').map(str::trim).collect();
+                        if !parts.is_empty()
+                            && let Some(node_id) = decode_hex(parts[0])
+                        {
+                            let display_name = parts
+                                .get(1)
+                                .copied()
+                                .filter(|x| !x.is_empty())
+                                .unwrap_or("Peer")
+                                .to_string();
+                            let endpoints: Vec<String> = parts
+                                .get(2)
+                                .map(|ep| {
+                                    ep.split(',')
+                                        .map(str::trim)
+                                        .filter(|x| !x.is_empty())
+                                        .map(str::to_string)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            self.send_cmd(DaemonCmd::AddPeer {
+                                node_id,
+                                display_name,
+                                endpoints,
+                            });
+                        } else {
+                            self.action_banner = self.strings().add_peer_hint.to_string();
+                        }
+                    }
+                    PromptKind::UpdateEndpoints => {
+                        let endpoints: Vec<String> = raw
+                            .split([',', ';', '\n'])
+                            .map(str::trim)
+                            .filter(|x| !x.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        self.send_cmd(DaemonCmd::UpdateLocalEndpoints { endpoints });
+                    }
+                    PromptKind::ForzaCarName { car_ordinal } => {
+                        if !raw.is_empty() {
+                            self.send_cmd(DaemonCmd::ForzaAction {
+                                action: "set_car_name".into(),
+                                demo_hz: self.forza.demo_hz,
+                                game_profile: self.forza.game_profile.clone(),
+                                use_imperial: None,
+                                recording: None,
+                                channel_id: self.active_channel.clone(),
+                                primary_driver_id: String::new(),
+                                secondary_driver_id: String::new(),
+                                car_ordinal,
+                                custom_name: raw,
+                                udp_ports: Vec::new(),
+                            });
+                        }
+                    }
+                    PromptKind::ForzaDriverAlias { driver_id } => {
+                        if !raw.is_empty() {
+                            self.send_cmd(DaemonCmd::ForzaAction {
+                                action: "set_driver_alias".into(),
+                                demo_hz: self.forza.demo_hz,
+                                game_profile: self.forza.game_profile.clone(),
+                                use_imperial: None,
+                                recording: None,
+                                channel_id: self.active_channel.clone(),
+                                primary_driver_id: driver_id,
+                                secondary_driver_id: String::new(),
+                                car_ordinal: 0,
+                                custom_name: raw,
+                                udp_ports: Vec::new(),
+                            });
+                        }
+                    }
+                    PromptKind::ForzaUdpPorts => {
+                        let ports: Vec<u32> = raw
+                            .split([',', ' ', ';'])
+                            .filter_map(|p| p.trim().parse::<u32>().ok())
+                            .filter(|&p| (1..=65535).contains(&p))
+                            .collect();
+                        if !ports.is_empty() {
+                            self.send_cmd(DaemonCmd::ForzaAction {
+                                action: "set_udp_ports".into(),
+                                demo_hz: self.forza.demo_hz,
+                                game_profile: self.forza.game_profile.clone(),
+                                use_imperial: None,
+                                recording: None,
+                                channel_id: self.active_channel.clone(),
+                                primary_driver_id: String::new(),
+                                secondary_driver_id: String::new(),
+                                car_ordinal: 0,
+                                custom_name: String::new(),
+                                udp_ports: ports,
+                            });
+                        }
+                    }
+                    PromptKind::ForzaSelectDrivers
+                    | PromptKind::ForzaHudOptions
+                    | PromptKind::AdapterOverride { .. } => {}
                 }
             }
-            Message::CancelDeleteChannel => self.confirm_delete_channel = false,
-            Message::ConfirmDeleteChannel {
+            Message::RequestDanger(action) => {
+                self.open_menu = None;
+                self.context_menu = None;
+                self.danger_dialog = Some(action);
+            }
+            Message::CancelDanger => self.danger_dialog = None,
+            Message::ConfirmDanger {
                 move_messages_to_general,
             } => {
-                let ch = self.active_channel.clone();
-                self.confirm_delete_channel = false;
-                if ch != "general" {
-                    self.active_channel = "general".into();
-                    self.editing_target = None;
-                    self.chat_needs_initial_scroll = true;
-                    self.send_cmd(DaemonCmd::DeleteChannel {
-                        channel_id: ch,
-                        move_messages_to_general,
-                    });
+                let Some(act) = self.danger_dialog.take() else {
+                    return Task::none();
+                };
+                match act {
+                    DangerAction::DeleteChannel { channel_id } => {
+                        if channel_id != "general" {
+                            self.save_current_channel_scroll();
+                            self.active_channel = "general".into();
+                            self.editing_target = None;
+                            self.reply_target = None;
+                            self.chat_needs_initial_scroll = true;
+                            self.send_cmd(DaemonCmd::DeleteChannel {
+                                channel_id,
+                                move_messages_to_general,
+                            });
+                        }
+                    }
+                    DangerAction::DeleteMessage { event_id } => {
+                        self.send_cmd(DaemonCmd::DeleteMessage { event_id });
+                    }
+                    DangerAction::DeleteFile { file_id, .. } => {
+                        self.send_cmd(DaemonCmd::DeleteFile { file_id });
+                    }
+                    DangerAction::RemovePeer { node_id, .. } => {
+                        self.send_cmd(DaemonCmd::RemovePeer { node_id });
+                    }
+                    DangerAction::InitCluster => {
+                        self.send_cmd(DaemonCmd::InitCluster);
+                    }
+                    DangerAction::ResetForza => {
+                        self.send_forza_simple("reset_stats", self.forza.demo_hz);
+                    }
                 }
             }
             Message::SearchChanged(q) => self.search_query = q,
@@ -1353,20 +1812,22 @@ impl App {
                     let force = matches!(
                         action,
                         text_editor::Action::Edit(
-                            text_editor::Edit::Enter | text_editor::Edit::Paste(_)
+                            text_editor::Edit::Paste(_) | text_editor::Edit::Enter
                         )
-                    ) || matches!(
-                        action,
-                        text_editor::Action::Edit(text_editor::Edit::Insert(c))
-                            if c.is_whitespace()
-                    ) || self.composer_content.selection().is_some_and(|s| !s.is_empty());
+                    );
                     (Some(self.composer_content.text()), is_d, force)
                 } else {
                     (None, false, false)
                 };
+                if let text_editor::Action::Edit(text_editor::Edit::Paste(ref clip)) = action
+                    && let Some(img_path) = extract_image_path_from_text(clip)
+                {
+                    self.pending_image_path = Some(img_path);
+                    return Task::none();
+                }
                 self.composer_content.perform(action);
                 if let Some(prev) = prev_text
-                    && self.composer_content.text() != prev
+                    && prev != self.composer_content.text()
                 {
                     self.record_composer_undo(prev, is_del, force_boundary);
                 }
@@ -1375,12 +1836,7 @@ impl App {
                 self.context_menu = None;
                 if let Some(prev) = self.composer_undo_stack.pop() {
                     let cur = self.composer_content.text();
-                    if self.composer_redo_stack.last().map(String::as_str) != Some(cur.as_str()) {
-                        self.composer_redo_stack.push(cur);
-                        if self.composer_redo_stack.len() > 128 {
-                            self.composer_redo_stack.remove(0);
-                        }
-                    }
+                    self.composer_redo_stack.push(cur);
                     self.composer_content = text_editor::Content::with_text(&prev);
                     self.composer_content
                         .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -1391,12 +1847,7 @@ impl App {
                 self.context_menu = None;
                 if let Some(next) = self.composer_redo_stack.pop() {
                     let cur = self.composer_content.text();
-                    if self.composer_undo_stack.last().map(String::as_str) != Some(cur.as_str()) {
-                        self.composer_undo_stack.push(cur);
-                        if self.composer_undo_stack.len() > 128 {
-                            self.composer_undo_stack.remove(0);
-                        }
-                    }
+                    self.composer_undo_stack.push(cur);
                     self.composer_content = text_editor::Content::with_text(&next);
                     self.composer_content
                         .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
@@ -1404,15 +1855,13 @@ impl App {
                 }
             }
             Message::MessageBlockAction {
-                msg_idx,
+                event_id,
                 block_idx,
                 action,
             } => {
                 self.context_menu = None;
-                // Strictly read-only: allow cursor movement, selection, click, drag, copy;
-                // block edits so message history cannot be mutated locally.
                 if !action.is_edit()
-                    && let Some(msg) = self.messages.get_mut(msg_idx)
+                    && let Some(msg) = self.messages.iter_mut().find(|m| m.event_id == event_id)
                     && let Some(blk) = msg.blocks.get_mut(block_idx)
                 {
                     match blk {
@@ -1484,15 +1933,12 @@ impl App {
                 self.editing_target = None;
                 self.reply_target = Some((event_id, sender, preview));
             }
-            Message::CancelReply => {
-                self.reply_target = None;
-            }
+            Message::CancelReply => self.reply_target = None,
             Message::PickImage => {
                 self.context_menu = None;
-                return Task::perform(
-                    tokio::task::spawn_blocking(pick_image_file),
-                    |res| Message::ImagePicked(res.ok().flatten()),
-                );
+                return Task::perform(tokio::task::spawn_blocking(pick_image_file), |res| {
+                    Message::ImagePicked(res.ok().flatten())
+                });
             }
             Message::ImagePicked(path_opt) => {
                 if let Some(p) = path_opt
@@ -1501,11 +1947,20 @@ impl App {
                     self.pending_image_path = Some(p);
                 }
             }
-            Message::ClearPendingImage => {
-                self.pending_image_path = None;
+            Message::ClearPendingImage => self.pending_image_path = None,
+            Message::OpenImage(path) => open_file_native(&path),
+            Message::PickAnyFile => {
+                self.context_menu = None;
+                return Task::perform(tokio::task::spawn_blocking(pick_any_file), |res| {
+                    Message::AnyFilePicked(res.ok().flatten())
+                });
             }
-            Message::OpenImage(path) => {
-                open_file_native(&path);
+            Message::AnyFilePicked(path_opt) => {
+                if let Some(p) = path_opt
+                    && !p.trim().is_empty()
+                {
+                    self.upload_path_input = p;
+                }
             }
             Message::LoadOlderMessages => {
                 if let Some(oldest) = self.messages.first() {
@@ -1517,18 +1972,12 @@ impl App {
                     });
                 }
             }
-            Message::DisplayNameInputChanged(s) => {
-                self.display_name_input = s;
-            }
+            Message::DisplayNameInputChanged(s) => self.display_name_input = s,
             Message::SaveDisplayName => {
                 let name = self.display_name_input.trim().to_string();
                 if !name.is_empty() {
                     self.send_cmd(DaemonCmd::SetDisplayName { display_name: name });
                 }
-            }
-            Message::DeleteChat(event_id) => {
-                self.context_menu = None;
-                self.send_cmd(DaemonCmd::DeleteMessage { event_id });
             }
             Message::ToggleTimestamp(event_id) => {
                 self.context_menu = None;
@@ -1569,17 +2018,14 @@ impl App {
                 self.notifier.dismiss_channel(&self.active_channel);
                 return operation::snap_to_end(self.chat_scroll_id.clone());
             }
-            Message::JumpToMessage(target_eid) => {
-                return self.jump_to_message_task(&target_eid);
-            }
+            Message::JumpToMessage(target_eid) => return self.jump_to_message_task(&target_eid),
             Message::OpenContextMenu(target) => {
+                self.open_menu = None;
                 self.context_menu = Some(target);
-            }
-            Message::CloseContextMenu => {
-                self.context_menu = None;
             }
             Message::CopyText(text_val, is_code) => {
                 self.context_menu = None;
+                self.open_menu = None;
                 let s = self.strings();
                 self.action_banner = if is_code {
                     s.code_copied.to_string()
@@ -1587,6 +2033,15 @@ impl App {
                     s.text_copied.to_string()
                 };
                 return iced::clipboard::write(text_val);
+            }
+            Message::CopyVersionInfo => {
+                self.open_menu = None;
+                let core_ver = self.connected_version.as_deref().unwrap_or("offline");
+                let info = format!(
+                    "WireLoom Iced GUI v{UI_BUILD_VERSION} ({UI_GIT_SHA}) | Core v{core_ver}"
+                );
+                self.action_banner = self.strings().version_copied.to_string();
+                return iced::clipboard::write(info);
             }
             Message::ContextComposerCopy => {
                 self.context_menu = None;
@@ -1618,9 +2073,7 @@ impl App {
                     |res| Message::ClipboardImageChecked(res.ok().flatten()),
                 );
             }
-            Message::ClipboardImageChecked(Some(path)) => {
-                self.pending_image_path = Some(path);
-            }
+            Message::ClipboardImageChecked(Some(path)) => self.pending_image_path = Some(path),
             Message::ClipboardImageChecked(None) => {
                 return iced::clipboard::read().map(|text| Message::ClipboardPasted {
                     target: ContextMenuTarget::Composer,
@@ -1634,8 +2087,10 @@ impl App {
             }
             Message::ContextInputPaste(target) => {
                 self.context_menu = None;
-                return iced::clipboard::read()
-                    .map(move |text| Message::ClipboardPasted { target: target.clone(), text });
+                return iced::clipboard::read().map(move |text| Message::ClipboardPasted {
+                    target: target.clone(),
+                    text,
+                });
             }
             Message::ClipboardPasted { target, text } => {
                 if let Some(clip) = text
@@ -1654,43 +2109,35 @@ impl App {
                             }
                         }
                         ContextMenuTarget::Search => self.search_query.push_str(clip.trim()),
-                        ContextMenuTarget::Invite => self.invite_input.push_str(clip.trim()),
                         ContextMenuTarget::Upload => self.upload_path_input.push_str(clip.trim()),
-                        ContextMenuTarget::Message { .. } => {}
+                        ContextMenuTarget::NewChannel => {
+                            self.new_channel_input.push_str(clip.trim());
+                        }
+                        ContextMenuTarget::DisplayName => {
+                            self.display_name_input.push_str(clip.trim());
+                        }
+                        _ => {}
                     }
                 }
             }
-            Message::OpenUrl(url) => {
-                open_url_native(&url);
-            }
+            Message::OpenUrl(url) => open_url_native(&url),
             Message::ContextInputClear(target) => {
                 self.context_menu = None;
                 match target {
                     ContextMenuTarget::Search => self.search_query.clear(),
-                    ContextMenuTarget::Invite => self.invite_input.clear(),
                     ContextMenuTarget::Upload => self.upload_path_input.clear(),
+                    ContextMenuTarget::NewChannel => self.new_channel_input.clear(),
+                    ContextMenuTarget::DisplayName => self.display_name_input.clear(),
                     _ => {}
                 }
             }
-            Message::InitCluster => self.send_cmd(DaemonCmd::InitCluster),
-            Message::CreateInvite => self.send_cmd(DaemonCmd::CreateInvite),
-            Message::InviteInputChanged(v) => self.invite_input = v,
-            Message::JoinCluster => {
-                let code = self.invite_input.trim().to_string();
-                if !code.is_empty() {
-                    self.send_cmd(DaemonCmd::JoinCluster { invite: code });
-                    self.invite_input.clear();
-                }
+            Message::CreateInvite => {
+                self.open_menu = None;
+                self.send_cmd(DaemonCmd::CreateInvite);
             }
-            Message::ReconnectPeers => self.send_cmd(DaemonCmd::ReconnectPeers),
-            Message::SelectTab(tab) => {
-                self.right_tab = tab;
-                self.context_menu = None;
-                if tab == RightTab::Network {
-                    self.refresh_now(true);
-                } else if tab != RightTab::Settings {
-                    self.refresh_now(false);
-                }
+            Message::ReconnectPeers => {
+                self.open_menu = None;
+                self.send_cmd(DaemonCmd::ReconnectPeers);
             }
             Message::SetLanguage(pref) => {
                 self.ui_state.language = pref;
@@ -1710,13 +2157,12 @@ impl App {
                 }
             }
             Message::FetchFile { file_id, filename } => {
+                self.context_menu = None;
                 self.send_cmd(DaemonCmd::FetchFile { file_id, filename });
             }
-            Message::DeleteFile(file_id) => {
-                self.send_cmd(DaemonCmd::DeleteFile { file_id });
-            }
-            Message::RemovePeer(node_id) => {
-                self.send_cmd(DaemonCmd::RemovePeer { node_id });
+            Message::InspectFileStatus { file_id, filename } => {
+                self.context_menu = None;
+                self.send_cmd(DaemonCmd::GetFileStatus { file_id, filename });
             }
             Message::SetBitrate(mbps) => self.share_bitrate_mbps = mbps,
             Message::SetFps(fps) => self.share_fps = fps,
@@ -1747,22 +2193,46 @@ impl App {
                     self.media_target_label = None;
                 }
             }
-            Message::VoiceAction(action) => self.send_cmd(DaemonCmd::VoiceAction {
-                action,
-                room_id: "general".into(),
-                flag: self.voice_ptt_mode,
-                volume: self.voice_master_vol,
-                vad_threshold_db: self.voice_vad_db,
-                quality_preset: self.voice_quality.clone(),
-                target_node_id: Vec::new(),
-            }),
+            Message::WatchPeerScreen(node_id, label) => {
+                self.context_menu = None;
+                self.media_target_node_id = node_id.clone();
+                self.media_target_label = Some(label);
+                self.send_cmd(DaemonCmd::ScreenShareAction {
+                    action: "watch".into(),
+                    target_node_id: node_id,
+                    bitrate_mbps: self.share_bitrate_mbps,
+                    fps: self.share_fps,
+                });
+            }
+            Message::OpenPeerVoiceMix(_node_id) => {
+                self.context_menu = None;
+                if self.ui_state.right_pane_collapsed {
+                    self.ui_state.right_pane_collapsed = false;
+                    self.ui_state.save();
+                }
+                if self.workspace == ActiveWorkspace::Forza {
+                    self.workspace = ActiveWorkspace::Chat;
+                }
+            }
+            Message::VoiceAction(action) => {
+                self.open_menu = None;
+                self.send_cmd(DaemonCmd::VoiceAction {
+                    action,
+                    room_id: self.active_channel.clone(),
+                    flag: self.voice_ptt_mode,
+                    volume: self.voice_master_vol,
+                    vad_threshold_db: self.voice_vad_db,
+                    quality_preset: self.voice_quality.clone(),
+                    target_node_id: Vec::new(),
+                });
+            }
             Message::SetVoiceQuality(preset) => {
                 self.voice_quality = preset.clone();
                 self.ui_state.voice_quality_preset = preset.clone();
                 self.ui_state.save();
                 self.send_cmd(DaemonCmd::VoiceAction {
                     action: "set_quality".into(),
-                    room_id: "general".into(),
+                    room_id: self.active_channel.clone(),
                     flag: false,
                     volume: self.voice_master_vol,
                     vad_threshold_db: self.voice_vad_db,
@@ -1777,7 +2247,7 @@ impl App {
                 self.ui_state.save();
                 self.send_cmd(DaemonCmd::VoiceAction {
                     action: "set_master_volume".into(),
-                    room_id: "general".into(),
+                    room_id: self.active_channel.clone(),
                     flag: false,
                     volume: v,
                     vad_threshold_db: self.voice_vad_db,
@@ -1788,9 +2258,11 @@ impl App {
             Message::SetVoiceVad(db) => {
                 let next = db.clamp(-80.0, -10.0);
                 self.voice_vad_db = next;
+                self.ui_state.voice_vad_threshold_db = next;
+                self.ui_state.save();
                 self.send_cmd(DaemonCmd::VoiceAction {
                     action: "set_vad_threshold".into(),
-                    room_id: "general".into(),
+                    room_id: self.active_channel.clone(),
                     flag: false,
                     volume: self.voice_master_vol,
                     vad_threshold_db: next,
@@ -1798,24 +2270,30 @@ impl App {
                     target_node_id: Vec::new(),
                 });
             }
-            Message::ToggleVoicePttPressed => {
-                self.voice_ptt_pressed = !self.voice_ptt_pressed;
-                self.send_cmd(DaemonCmd::VoiceAction {
-                    action: "set_ptt_pressed".into(),
-                    room_id: "general".into(),
-                    flag: self.voice_ptt_pressed,
-                    volume: self.voice_master_vol,
-                    vad_threshold_db: self.voice_vad_db,
-                    quality_preset: self.voice_quality.clone(),
-                    target_node_id: Vec::new(),
-                });
+            Message::SetVoicePttPressed(pressed) => {
+                if self.voice_ptt_pressed != pressed {
+                    self.voice_ptt_pressed = pressed;
+                    self.send_cmd(DaemonCmd::VoiceAction {
+                        action: "set_ptt_pressed".into(),
+                        room_id: self.active_channel.clone(),
+                        flag: pressed,
+                        volume: self.voice_master_vol,
+                        vad_threshold_db: self.voice_vad_db,
+                        quality_preset: self.voice_quality.clone(),
+                        target_node_id: Vec::new(),
+                    });
+                }
             }
-            Message::SetPeerMix { node_id, volume, muted } => {
+            Message::SetPeerMix {
+                node_id,
+                volume,
+                muted,
+            } => {
                 let v = (volume.clamp(0.0, 2.0) * 20.0).round() / 20.0;
                 self.peer_mix.insert(node_id.clone(), (v, muted));
                 self.send_cmd(DaemonCmd::VoiceAction {
                     action: "set_peer_mix".into(),
-                    room_id: "general".into(),
+                    room_id: self.active_channel.clone(),
                     flag: muted,
                     volume: v,
                     vad_threshold_db: self.voice_vad_db,
@@ -1838,25 +2316,65 @@ impl App {
                     use_imperial: None,
                     recording: None,
                     channel_id: self.active_channel.clone(),
+                    primary_driver_id: String::new(),
+                    secondary_driver_id: String::new(),
+                    car_ordinal: 0,
+                    custom_name: String::new(),
+                    udp_ports: Vec::new(),
                 });
             }
-            Message::ToggleForzaMode => {
-                self.forza_mode = !self.forza_mode;
-                if self.forza_mode {
+            Message::ForzaSetPanelMode(mode) => {
+                self.forza.panel_mode = mode;
+                self.forza.cache.clear();
+            }
+            Message::ForzaToggleAutoFollow => {
+                self.forza.auto_follow = !self.forza.auto_follow;
+            }
+            Message::ForzaSwapDrivers => {
+                let a = self.forza.primary_driver_id();
+                let b = self.forza.secondary_driver_id();
+                if !a.is_empty() && !b.is_empty() {
                     self.send_cmd(DaemonCmd::ForzaAction {
-                        action: "get_state".into(),
+                        action: "select_drivers".into(),
                         demo_hz: self.forza.demo_hz,
                         game_profile: self.forza.game_profile.clone(),
                         use_imperial: None,
                         recording: None,
                         channel_id: self.active_channel.clone(),
+                        primary_driver_id: b,
+                        secondary_driver_id: a,
+                        car_ordinal: 0,
+                        custom_name: String::new(),
+                        udp_ports: Vec::new(),
                     });
-                    self.forza.force_refresh();
-                } else {
-                    self.forza.rate.reset();
                 }
             }
+            Message::ForzaSetDemoHz(hz) => {
+                let action = if self.forza.demo_dual {
+                    "start_demo_dual"
+                } else {
+                    "start_demo"
+                };
+                self.send_forza_simple(action, hz);
+            }
+            Message::ForzaSelectDriverPair(a, b) => {
+                self.prompt_dialog = None;
+                self.send_cmd(DaemonCmd::ForzaAction {
+                    action: "select_drivers".into(),
+                    demo_hz: self.forza.demo_hz,
+                    game_profile: self.forza.game_profile.clone(),
+                    use_imperial: None,
+                    recording: None,
+                    channel_id: self.active_channel.clone(),
+                    primary_driver_id: a,
+                    secondary_driver_id: b,
+                    car_ordinal: 0,
+                    custom_name: String::new(),
+                    udp_ports: Vec::new(),
+                });
+            }
             Message::ToggleForzaMirror => {
+                self.open_menu = None;
                 self.ui_state.forza_chat_mirrored = !self.ui_state.forza_chat_mirrored;
                 self.ui_state.save();
             }
@@ -1864,21 +2382,12 @@ impl App {
                 self.forza.dual_pk_mode = !self.forza.dual_pk_mode;
                 self.forza.cache.clear();
             }
-            Message::ToggleForzaControls => {
-                self.forza.show_controls_drawer = !self.forza.show_controls_drawer;
-            }
             Message::ForzaVsync => {
                 let _ = self.forza.on_vsync_frame();
             }
             Message::ForzaCmd(action, hz) => {
-                self.send_cmd(DaemonCmd::ForzaAction {
-                    action,
-                    demo_hz: hz,
-                    game_profile: self.forza.game_profile.clone(),
-                    use_imperial: None,
-                    recording: None,
-                    channel_id: self.active_channel.clone(),
-                });
+                self.open_menu = None;
+                self.send_forza_simple(&action, hz);
             }
             Message::ForzaToggleUnit => {
                 let next = !self.forza.use_imperial;
@@ -1891,6 +2400,11 @@ impl App {
                     use_imperial: Some(next),
                     recording: None,
                     channel_id: self.active_channel.clone(),
+                    primary_driver_id: String::new(),
+                    secondary_driver_id: String::new(),
+                    car_ordinal: 0,
+                    custom_name: String::new(),
+                    udp_ports: Vec::new(),
                 });
             }
             Message::ForzaToggleRecord => {
@@ -1902,33 +2416,69 @@ impl App {
                     use_imperial: None,
                     recording: Some(next),
                     channel_id: self.active_channel.clone(),
+                    primary_driver_id: String::new(),
+                    secondary_driver_id: String::new(),
+                    car_ordinal: 0,
+                    custom_name: String::new(),
+                    udp_ports: Vec::new(),
                 });
             }
             Message::ForzaSendReport => {
-                self.send_cmd(DaemonCmd::ForzaAction {
-                    action: "send_report".into(),
-                    demo_hz: self.forza.demo_hz,
-                    game_profile: self.forza.game_profile.clone(),
-                    use_imperial: None,
-                    recording: None,
-                    channel_id: self.active_channel.clone(),
-                });
+                self.open_menu = None;
+                self.send_forza_simple("send_report", self.forza.demo_hz);
                 self.action_banner = self.strings().forza_send_report.to_string();
             }
             Message::ForzaLaunchHud => {
-                spawn_forza_hud_process(self.forza.shm_path.as_deref());
+                self.open_menu = None;
+                let opts = ForzaHudLaunchOptions {
+                    shm_path: self.forza.shm_path.as_deref(),
+                    layout: &self.ui_state.forza_hud_layout,
+                    opacity: self.ui_state.forza_hud_opacity,
+                    locked: self.ui_state.forza_hud_locked,
+                };
+                spawn_forza_hud_process_with_options(&opts);
+            }
+            Message::ForzaSetHudLayout(layout) => {
+                self.ui_state.forza_hud_layout = layout;
+                self.ui_state.save();
+            }
+            Message::ForzaSetHudOpacity(op) => {
+                self.ui_state.forza_hud_opacity = op.clamp(0.25, 1.0);
+                self.ui_state.save();
+            }
+            Message::ForzaToggleHudLocked => {
+                self.ui_state.forza_hud_locked = !self.ui_state.forza_hud_locked;
+                self.ui_state.save();
             }
             Message::DiagnoseRoutes => {
+                self.open_menu = None;
                 self.send_cmd(DaemonCmd::DiagnoseRoutes);
             }
-            Message::ScreenShareAction(action) => self.send_cmd(DaemonCmd::ScreenShareAction {
-                action,
-                target_node_id: self.media_target_node_id.clone(),
-                bitrate_mbps: self.share_bitrate_mbps,
-                fps: self.share_fps,
-            }),
+            Message::ScreenShareAction(action) => {
+                self.open_menu = None;
+                self.send_cmd(DaemonCmd::ScreenShareAction {
+                    action,
+                    target_node_id: self.media_target_node_id.clone(),
+                    bitrate_mbps: self.share_bitrate_mbps,
+                    fps: self.share_fps,
+                });
+            }
             Message::SelectBindAdapter(target) => {
+                self.context_menu = None;
                 self.send_cmd(DaemonCmd::SelectBindAdapter(target));
+            }
+            Message::SetAdapterOverride {
+                target,
+                kind,
+                clear,
+            } => {
+                self.prompt_dialog = None;
+                self.context_menu = None;
+                self.send_cmd(DaemonCmd::SetAdapterOverride {
+                    adapter_name_or_ip: target,
+                    forced_kind: kind,
+                    clear_override: clear,
+                });
             }
             Message::RuntimeEvent(ev) => match ev {
                 IcedEvent::Window(window::Event::Resized(sz)) => {
@@ -1949,6 +2499,7 @@ impl App {
                 }
                 IcedEvent::Window(window::Event::CloseRequested) => {
                     self.save_current_channel_scroll();
+                    self.ui_state.save();
                 }
                 IcedEvent::InputMethod(ime) => {
                     let dbg = format!("{ime:?}");
@@ -1958,6 +2509,34 @@ impl App {
                         self.ime_preedit_active = false;
                     }
                 }
+                IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    if key == Key::Named(Named::Escape) {
+                        self.open_menu = None;
+                        self.context_menu = None;
+                        self.prompt_dialog = None;
+                        self.danger_dialog = None;
+                    } else if key == Key::Named(Named::F5) {
+                        self.refresh_now(false);
+                    } else if modifiers.command() {
+                        match key.as_ref() {
+                            Key::Character("1") => self.switch_workspace(ActiveWorkspace::Chat),
+                            Key::Character("2") => self.switch_workspace(ActiveWorkspace::Forza),
+                            Key::Character("3") => self.switch_workspace(ActiveWorkspace::Files),
+                            Key::Character(",") => self.switch_workspace(ActiveWorkspace::Settings),
+                            Key::Character("b") | Key::Character("B") => {
+                                if modifiers.shift() {
+                                    self.ui_state.right_pane_collapsed =
+                                        !self.ui_state.right_pane_collapsed;
+                                } else {
+                                    self.ui_state.left_pane_collapsed =
+                                        !self.ui_state.left_pane_collapsed;
+                                }
+                                self.ui_state.save();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 _ => {}
             },
         }
@@ -1965,14 +2544,17 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let daemon_sub = Subscription::run_with(
-            (self.socket_path.clone(), self.conn_epoch),
-            daemon_worker_stream,
-        )
-        .map(Message::Daemon);
-        // Strictly filter to Window lifecycle & IME events so mouse moves/hovers/redraws NEVER
-        // trigger full view() rebuilds of 200+ text_editor widgets (eliminates Surface Go CPU freeze!).
-        let runtime_sub = iced::event::listen_with(|ev, _status, _id| match ev {
+        let mut subs = Vec::with_capacity(4);
+        subs.push(
+            Subscription::run_with(
+                (self.socket_path.clone(), self.conn_epoch),
+                daemon_worker_stream,
+            )
+            .map(Message::Daemon),
+        );
+        // Zero-idle: only listen for window lifecycle, IME, and global shortcut key-presses.
+        // Mouse moves are NEVER subscribed while idle!
+        subs.push(iced::event::listen_with(|ev, _status, _id| match ev {
             IcedEvent::Window(
                 window::Event::Resized(_)
                 | window::Event::Rescaled(_)
@@ -1981,114 +2563,386 @@ impl App {
                 | window::Event::CloseRequested,
             )
             | IcedEvent::InputMethod(_) => Some(Message::RuntimeEvent(ev)),
+            IcedEvent::Keyboard(keyboard::Event::KeyPressed {
+                ref key,
+                modifiers,
+                ..
+            }) if *key == Key::Named(Named::Escape)
+                || *key == Key::Named(Named::F5)
+                || modifiers.command() =>
+            {
+                Some(Message::RuntimeEvent(ev))
+            }
             _ => None,
-        });
-        // Zero-idle VSync: subscribe to native Wayland/DWM display frames ONLY while Forza is actively streaming.
-        if self.forza_mode && self.forza.streaming {
-            Subscription::batch([
-                daemon_sub,
-                runtime_sub,
-                window::frames().map(|_| Message::ForzaVsync),
-            ])
-        } else {
-            Subscription::batch([daemon_sub, runtime_sub])
+        }));
+        // Conditional drag subscription: mounted ONLY while actively dragging a splitter.
+        if self.dragging_splitter.is_some() {
+            subs.push(iced::event::listen_with(|ev, _status, _id| match ev {
+                IcedEvent::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::DragMoved(position))
+                }
+                IcedEvent::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::EndSplitterDrag)
+                }
+                _ => None,
+            }));
         }
+        // Native VSync ONLY while in Forza workspace and actively streaming.
+        if self.workspace == ActiveWorkspace::Forza && self.forza.streaming {
+            subs.push(window::frames().map(|_| Message::ForzaVsync));
+        }
+        Subscription::batch(subs)
     }
 
     fn view(&self) -> Element<'_, Message> {
         let s = self.strings();
-        let phys_w = (self.logical_size.width * self.scale_factor).round() as u32;
-        let phys_h = (self.logical_size.height * self.scale_factor).round() as u32;
 
-        let conn_status_text = if let Some(ver) = &self.connected_version {
-            format!("{} (v{ver})", s.connected)
-        } else if let Some(reason) = &self.offline_reason {
-            format!("{}: {reason}", s.offline)
+        // Zone 1: Fixed 52px Left Navigation Rail (always visible in Daily & Forza)
+        let nav_rail = self.view_nav_rail(s);
+
+        // Zone 2: Single-row 44px Top Header Bar
+        let top_bar = self.view_top_bar(s);
+
+        // Main Workspace Body
+        let main_area: Element<'_, Message> = if self.workspace == ActiveWorkspace::Forza {
+            self.view_forza_workspace(s)
+        } else {
+            self.view_daily_workspace(s)
+        };
+
+        // Zone 2b: Single-row 42px Bottom Media Bar (unique P0 toggles)
+        let bottom_bar = self.view_bottom_bar(s);
+
+        let right_shell = column![top_bar, rule::horizontal(1), main_area, rule::horizontal(1), bottom_bar]
+            .spacing(0)
+            .width(Fill)
+            .height(Fill);
+
+        let base: Element<'_, Message> = row![nav_rail, rule::vertical(1), right_shell]
+            .spacing(0)
+            .width(Fill)
+            .height(Fill)
+            .into();
+
+        // Top-level overlays (secondary menus, context menus, prompt modal, danger confirm modal)
+        let mut layers: Vec<Element<'_, Message>> = vec![base];
+        if let Some(menu) = self.open_menu {
+            layers.push(self.view_menu_overlay(menu, s));
+        }
+        if let Some(ctx) = &self.context_menu {
+            layers.push(self.view_context_menu_overlay(ctx, s));
+        }
+        if let Some(prompt) = &self.prompt_dialog {
+            layers.push(self.view_prompt_overlay(prompt, s));
+        }
+        if let Some(danger) = &self.danger_dialog {
+            layers.push(self.view_danger_overlay(danger, s));
+        }
+
+        stack(layers).width(Fill).height(Fill).into()
+    }
+
+    fn view_nav_rail<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let nav_btn = |icon: &'static str, lbl: &'static str, ws: ActiveWorkspace| {
+            let active = self.workspace == ws;
+            button(
+                column![
+                    text(icon).size(16),
+                    text(truncate_chars(lbl, 5)).size(9),
+                ]
+                .align_x(Alignment::Center)
+                .spacing(2),
+            )
+            .width(Length::Fixed(44.0))
+            .padding([6, 2])
+            .style(pill_btn(active, Color::from_rgb(0.22, 0.74, 0.97)))
+            .on_press(Message::SwitchWorkspace(ws))
+        };
+
+        container(
+            column![
+                nav_btn("💬", s.nav_chat, ActiveWorkspace::Chat),
+                nav_btn("🏎", s.nav_forza, ActiveWorkspace::Forza),
+                nav_btn("📁", s.nav_files, ActiveWorkspace::Files),
+                iced::widget::space::vertical(),
+                nav_btn("⚙", s.nav_settings, ActiveWorkspace::Settings),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center)
+            .height(Fill),
+        )
+        .width(Length::Fixed(52.0))
+        .height(Fill)
+        .padding([10, 4])
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.05, 0.07, 0.11))),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn view_top_bar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let conn_col = if self.connected_version.is_some() {
+            Color::from_rgb(0.14, 0.90, 0.52)
+        } else {
+            Color::from_rgb(1.0, 0.45, 0.35)
+        };
+        let conn_txt = if let Some(ver) = &self.connected_version {
+            format!("● {} v{ver}", s.connected)
+        } else if self.offline_reason.is_some() {
+            format!("○ {}", s.offline)
         } else {
             s.connecting_daemon.to_string()
         };
-        let node_text = if self.node_summary.is_empty() {
+        let node_txt = if self.node_summary.is_empty() {
             s.not_connected.to_string()
         } else {
-            self.node_summary.clone()
+            truncate_chars(&self.node_summary, 58)
         };
 
-        let top_bar = container(
-            column![
-                row![
-                    text(conn_status_text)
-                        .size(14)
-                        .color(Color::from_rgb(0.22, 0.74, 0.97)),
-                    text(node_text).size(13),
-                    iced::widget::space::horizontal(),
-                    text(format!(
-                        "iced 0.14 | {:.2}x ({}x{})",
-                        self.scale_factor, phys_w, phys_h
-                    ))
-                    .size(11)
-                    .color(Color::from_rgb(0.60, 0.72, 0.85)),
-                    button(text(if self.forza_mode {
-                        format!("● {}", s.nav_forza)
-                    } else {
-                        format!("🏎 {}", s.nav_forza)
-                    }).size(12))
-                    .on_press(Message::ToggleForzaMode),
-                    button(text(s.reconnect).size(12)).on_press(Message::ReconnectIpc),
-                    button(text(s.refresh).size(12)).on_press(Message::Refresh),
-                ]
-                .spacing(10),
-                rule::horizontal(1),
-            ]
-            .spacing(4),
-        )
-        .padding(8);
+        let left_toggle_active = !self.ui_state.left_pane_collapsed;
+        let right_toggle_active = !self.ui_state.right_pane_collapsed;
 
-        // Left Pane: Channels + Online Peers + Cluster Invites
-        let mut ch_list = column![].spacing(4);
+        container(
+            row![
+                text(conn_txt).size(12).color(conn_col),
+                text(node_txt)
+                    .size(11)
+                    .color(Color::from_rgb(0.72, 0.80, 0.90)),
+                iced::widget::space::horizontal(),
+                button(text(format!("{} ▾", s.menu_channel)).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(
+                        self.open_menu == Some(OpenMenu::Channel),
+                        Color::from_rgb(0.22, 0.74, 0.97),
+                    ))
+                    .on_press(Message::ToggleMenu(OpenMenu::Channel)),
+                button(text(format!("{} ▾", s.menu_cluster)).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(
+                        self.open_menu == Some(OpenMenu::Cluster),
+                        Color::from_rgb(0.22, 0.74, 0.97),
+                    ))
+                    .on_press(Message::ToggleMenu(OpenMenu::Cluster)),
+                button(text("◧").size(12))
+                    .padding([4, 7])
+                    .style(pill_btn(left_toggle_active, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .on_press(Message::ToggleLeftPane),
+                button(text("◨").size(12))
+                    .padding([4, 7])
+                    .style(pill_btn(right_toggle_active, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .on_press(Message::ToggleRightPane),
+                button(text(format!("{} ⋯", s.menu_more)).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(
+                        self.open_menu == Some(OpenMenu::More),
+                        Color::from_rgb(0.22, 0.74, 0.97),
+                    ))
+                    .on_press(Message::ToggleMenu(OpenMenu::More)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(44.0))
+        .width(Fill)
+        .padding([6, 10])
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.06, 0.085, 0.13))),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn view_bottom_bar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let info = if !self.action_banner.is_empty() {
+            truncate_chars(&self.action_banner, 52)
+        } else if let Some(t) = &self.telemetry_summary {
+            truncate_chars(t, 58)
+        } else {
+            s.telemetry_idle.to_string()
+        };
+
+        container(
+            row![
+                button(text(if self.voice_active { s.leave_voice } else { s.join_voice }).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(self.voice_active, Color::from_rgb(0.14, 0.90, 0.52)))
+                    .on_press(Message::VoiceAction("toggle_join".into())),
+                button(text(if self.voice_muted { s.unmute } else { s.mute }).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(self.voice_muted, Color::from_rgb(1.0, 0.40, 0.36)))
+                    .on_press(Message::VoiceAction("toggle_mute".into())),
+                button(text(if self.voice_deafened { s.undeafen } else { s.deafen }).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(self.voice_deafened, Color::from_rgb(1.0, 0.72, 0.14)))
+                    .on_press(Message::VoiceAction("toggle_deafen".into())),
+                button(text(format!("{} ▾", s.menu_voice)).size(11))
+                    .padding([4, 7])
+                    .style(pill_btn(
+                        self.open_menu == Some(OpenMenu::Voice),
+                        Color::from_rgb(0.22, 0.74, 0.97),
+                    ))
+                    .on_press(Message::ToggleMenu(OpenMenu::Voice)),
+                button(
+                    text(if self.screen_sharing {
+                        s.stop_share_short
+                    } else {
+                        s.start_share_short
+                    })
+                    .size(11),
+                )
+                .padding([4, 8])
+                .style(pill_btn(self.screen_sharing, Color::from_rgb(0.22, 0.74, 0.97)))
+                .on_press(Message::ScreenShareAction("toggle_share".into())),
+                button(
+                    text(if self.screen_watching {
+                        s.stop_watching
+                    } else {
+                        s.watch_viewer
+                    })
+                    .size(11),
+                )
+                .padding([4, 8])
+                .style(pill_btn(self.screen_watching, Color::from_rgb(0.56, 0.45, 0.98)))
+                .on_press(Message::ScreenShareAction("toggle_watch".into())),
+                button(text(format!("{} ▾", s.menu_screen)).size(11))
+                    .padding([4, 7])
+                    .style(pill_btn(
+                        self.open_menu == Some(OpenMenu::Screen),
+                        Color::from_rgb(0.22, 0.74, 0.97),
+                    ))
+                    .on_press(Message::ToggleMenu(OpenMenu::Screen)),
+                iced::widget::space::horizontal(),
+                text(info)
+                    .size(11)
+                    .color(Color::from_rgb(0.68, 0.78, 0.88)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .height(Length::Fixed(42.0))
+        .width(Fill)
+        .padding([5, 10])
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.055, 0.08, 0.125))),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn view_v_splitter<'a>(&'a self, kind: SplitterKind) -> Element<'a, Message> {
+        let active = self.dragging_splitter == Some(kind);
+        mouse_area(
+            container(iced::widget::space::vertical())
+                .width(Length::Fixed(6.0))
+                .height(Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if active {
+                        Color::from_rgb(0.22, 0.74, 0.97)
+                    } else {
+                        Color::from_rgb(0.11, 0.16, 0.24)
+                    })),
+                    ..Default::default()
+                }),
+        )
+        .interaction(mouse::Interaction::ResizingHorizontally)
+        .on_press(Message::StartSplitterDrag(kind))
+        .into()
+    }
+
+    fn view_h_splitter<'a>(&'a self, kind: SplitterKind) -> Element<'a, Message> {
+        let active = self.dragging_splitter == Some(kind);
+        mouse_area(
+            container(iced::widget::space::horizontal())
+                .width(Fill)
+                .height(Length::Fixed(6.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(if active {
+                        Color::from_rgb(0.22, 0.74, 0.97)
+                    } else {
+                        Color::from_rgb(0.11, 0.16, 0.24)
+                    })),
+                    ..Default::default()
+                }),
+        )
+        .interaction(mouse::Interaction::ResizingVertically)
+        .on_press(Message::StartSplitterDrag(kind))
+        .into()
+    }
+
+    fn view_daily_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let mut r = row![].spacing(0).width(Fill).height(Fill);
+        if !self.ui_state.left_pane_collapsed {
+            r = r.push(self.view_left_sidebar(s));
+            r = r.push(self.view_v_splitter(SplitterKind::DailyLeft));
+        }
+        let center: Element<'a, Message> = match self.workspace {
+            ActiveWorkspace::Chat => self.view_chat_pane(s),
+            ActiveWorkspace::Files => self.view_files_workspace(s),
+            ActiveWorkspace::Settings => self.view_settings_workspace(s),
+            ActiveWorkspace::Forza => self.view_chat_pane(s),
+        };
+        r = r.push(container(center).width(Fill).height(Fill));
+        if !self.ui_state.right_pane_collapsed {
+            r = r.push(self.view_v_splitter(SplitterKind::DailyRight));
+            r = r.push(self.view_right_inspector(s));
+        }
+        r.into()
+    }
+
+    fn view_left_sidebar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let mut ch_list = column![].spacing(3);
         for ch in &self.channels {
             let active = ch.id == self.active_channel;
             ch_list = ch_list.push(
-                button(text(format!("# {}", ch.name)).size(13))
+                button(text(format!("# {}", ch.name)).size(12))
                     .width(Fill)
-                    .padding([6, 10])
-                    .style(move |_, status| {
-                        let hovered = matches!(status, button::Status::Hovered);
-                        button::Style {
-                            background: Some(Background::Color(if active {
-                                Color::from_rgb(0.08, 0.16, 0.27)
-                            } else if hovered {
-                                Color::from_rgb(0.10, 0.14, 0.21)
-                            } else {
-                                Color::from_rgb(0.07, 0.09, 0.14)
-                            })),
-                            text_color: if active {
-                                Color::from_rgb(0.88, 0.95, 1.0)
-                            } else {
-                                Color::from_rgb(0.75, 0.80, 0.88)
-                            },
-                            border: Border {
-                                color: if active {
-                                    Color::from_rgb(0.22, 0.74, 0.97)
-                                } else {
-                                    Color::from_rgb(0.11, 0.15, 0.22)
-                                },
-                                width: 1.0,
-                                radius: 7.0.into(),
-                            },
-                            ..Default::default()
-                        }
-                    })
+                    .padding([5, 8])
+                    .style(pill_btn(active, Color::from_rgb(0.22, 0.74, 0.97)))
                     .on_press(Message::SelectChannel(ch.id.clone())),
             );
         }
 
-        let mut peer_list = column![].spacing(6);
+        let new_ch_input = mouse_area(
+            text_input(s.new_channel_placeholder, &self.new_channel_input)
+                .on_input(Message::NewChannelChanged)
+                .on_submit(Message::CreateChannel)
+                .size(12),
+        )
+        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::NewChannel));
+
+        let channels_section = container(
+            column![
+                row![
+                    text(s.channels).size(12).color(Color::from_rgb(0.75, 0.85, 0.96)),
+                    iced::widget::space::horizontal(),
+                    button(text("+").size(12))
+                        .padding([1, 6])
+                        .style(iced_ghost_btn(false))
+                        .on_press(Message::OpenPrompt(PromptKind::CreateChannel)),
+                ]
+                .align_y(Alignment::Center),
+                scrollable(ch_list).height(Fill),
+                row![
+                    new_ch_input,
+                    button(text("+").size(12))
+                        .padding([4, 8])
+                        .on_press(Message::CreateChannel),
+                ]
+                .spacing(4),
+            ]
+            .spacing(6),
+        )
+        .height(Length::Fixed(self.ui_state.left_channels_height))
+        .width(Fill);
+
+        let mut peer_list = column![].spacing(5);
         for p in &self.peers {
             let dot = if p.online { "●" } else { "○" };
             let dot_col = if p.online {
-                Color::from_rgb(0.13, 0.77, 0.37)
+                Color::from_rgb(0.14, 0.90, 0.52)
             } else {
-                Color::from_rgb(0.45, 0.51, 0.60)
+                Color::from_rgb(0.45, 0.52, 0.62)
             };
             let display = if p.is_self {
                 format!("{} {}", p.display_name, s.self_suffix)
@@ -2096,1467 +2950,2093 @@ impl App {
                 p.display_name.clone()
             };
             let role_txt = if p.is_light { s.role_light } else { s.role_full };
-            let mut peer_hdr = row![
-                text(dot).color(dot_col),
-                text(display).size(12.5),
-                container(
-                    text(role_txt)
-                        .size(10)
-                        .color(Color::from_rgb(0.58, 0.77, 0.99)),
-                )
-                .padding([1, 5])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.09, 0.15, 0.23))),
-                    border: Border {
-                        radius: 4.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-                iced::widget::space::horizontal(),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
-            if !p.is_self {
-                peer_hdr = peer_hdr.push(
-                    button(text("✕").size(10))
-                        .padding([1, 5])
-                        .style(iced_ghost_btn(true))
-                        .on_press(Message::RemovePeer(p.node_id.clone())),
-                );
-            }
-            let online_border = p.online;
-            peer_list = peer_list.push(
-                container(
-                    column![
-                        peer_hdr,
-                        text(format!("{} | {}ms | MTU {}", p.link, p.rtt_ms, p.effective_mtu))
-                            .size(11)
-                            .color(Color::from_rgb(0.62, 0.68, 0.77)),
-                        text(&p.endpoints)
-                            .size(10)
-                            .color(Color::from_rgb(0.45, 0.51, 0.60)),
+            let link_lbl = s.adapter_kind_label(p.link_kind);
+            let state_lbl = s.peer_state_label(p.state_enum);
+            let card = container(
+                column![
+                    row![
+                        text(dot).size(11).color(dot_col),
+                        text(truncate_chars(&display, 22)).size(12),
+                        iced::widget::space::horizontal(),
+                        text(role_txt)
+                            .size(9.5)
+                            .color(Color::from_rgb(0.55, 0.66, 0.80)),
                     ]
-                    .spacing(2),
-                )
-                .width(Fill)
-                .padding([6, 8])
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.07, 0.10, 0.16))),
-                    border: Border {
-                        color: if online_border {
-                            Color::from_rgb(0.12, 0.21, 0.29)
-                        } else {
-                            Color::from_rgb(0.11, 0.15, 0.21)
-                        },
-                        width: 1.0,
-                        radius: 7.0.into(),
-                    },
-                    ..Default::default()
-                }),
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                    text(format!(
+                        "{state_lbl} · {link_lbl} · {}ms · MTU {}",
+                        p.rtt_ms, p.effective_mtu
+                    ))
+                    .size(10)
+                    .color(Color::from_rgb(0.58, 0.68, 0.80)),
+                ]
+                .spacing(2),
+            )
+            .width(Fill)
+            .padding([5, 7])
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.08, 0.11, 0.17))),
+                border: Border {
+                    color: Color::from_rgb(0.14, 0.19, 0.28),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            });
+
+            peer_list = peer_list.push(
+                mouse_area(card).on_right_press(Message::OpenContextMenu(ContextMenuTarget::Peer {
+                    node_id: p.node_id.clone(),
+                })),
             );
         }
 
-        let invite_input_widget = mouse_area(
-            text_input(s.invite_paste_placeholder, &self.invite_input)
-                .on_input(Message::InviteInputChanged)
-                .on_submit(Message::JoinCluster)
-                .size(11),
-        )
-        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Invite));
+        let peers_section = column![
+            row![
+                text(s.peers_header).size(12).color(Color::from_rgb(0.75, 0.85, 0.96)),
+                iced::widget::space::horizontal(),
+                text(format!("{}", self.peers.len()))
+                    .size(11)
+                    .color(Color::from_rgb(0.55, 0.66, 0.80)),
+            ],
+            scrollable(peer_list).height(Fill),
+        ]
+        .spacing(6)
+        .height(Fill);
 
-        let left_pane = container(
+        container(
             column![
-                text(s.channels).size(14),
-                scrollable(ch_list).height(Length::Fixed(130.0)),
-                row![
-                    text_input(s.new_channel_placeholder, &self.new_channel_input)
-                        .on_input(Message::NewChannelChanged)
-                        .on_submit(Message::CreateChannel)
-                        .size(12),
-                    button("+").on_press(Message::CreateChannel),
-                ]
-                .spacing(4),
-                rule::horizontal(1),
-                row![
-                    text(s.peers_header).size(14),
-                    iced::widget::space::horizontal(),
-                    button(text(s.dial).size(11)).on_press(Message::ReconnectPeers),
-                ]
-                .spacing(4),
-                scrollable(peer_list).height(Fill),
-                rule::horizontal(1),
-                row![
-                    button(text(s.init_cluster).size(12))
-                        .width(Fill)
-                        .on_press(Message::InitCluster),
-                    button(text(s.new_invite).size(12))
-                        .width(Fill)
-                        .on_press(Message::CreateInvite),
-                ]
-                .spacing(6),
-                text_input(s.invite_output_placeholder, &self.last_invite).size(11),
-                row![invite_input_widget, button(text(s.join).size(12)).on_press(Message::JoinCluster)]
-                    .spacing(6),
+                channels_section,
+                self.view_h_splitter(SplitterKind::LeftChannels),
+                peers_section,
             ]
-            .spacing(6),
+            .spacing(6)
+            .height(Fill),
         )
-        .width(Length::Fixed(280.0))
-        .padding(8);
+        .width(Length::Fixed(self.ui_state.left_pane_width))
+        .height(Fill)
+        .padding(8)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.06, 0.08, 0.125))),
+            ..Default::default()
+        })
+        .into()
+    }
 
-        // Center Pane: OpLog Chat + Timestamps + Sticky Date + Markdown + Selectable Text + Scroll FAB
-        let mut msg_list = column![].spacing(10).padding([8, 10]);
+    fn view_chat_pane<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let locale = self.ui_state.language.resolve();
+        let search_input = mouse_area(
+            text_input(s.search_placeholder, &self.search_query)
+                .on_input(Message::SearchChanged)
+                .on_submit(Message::SearchSubmit)
+                .size(12),
+        )
+        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Search));
+
+        let header = row![
+            text(format!("# {}", self.active_channel))
+                .size(15)
+                .color(Color::from_rgb(0.92, 0.97, 1.0)),
+            iced::widget::space::horizontal(),
+            container(search_input).width(Length::Fixed(210.0)),
+            button(text(s.search).size(11))
+                .padding([4, 8])
+                .on_press(Message::SearchSubmit),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let mut msg_col = column![].spacing(8).padding([4, 8]);
         if self.has_older_messages {
-            msg_list = msg_list.push(
+            msg_col = msg_col.push(
                 container(
-                    button(text(format!("↑ {}", s.load_older_messages)).size(11))
-                        .padding([4, 14])
+                    button(text(s.load_older_messages).size(11))
+                        .padding([4, 12])
                         .on_press(Message::LoadOlderMessages),
                 )
                 .width(Fill)
-                .align_x(Alignment::Center),
+                .center_x(Fill),
             );
         }
-        for (msg_idx, m) in self.messages.iter().enumerate() {
-            let expanded = self.expanded_timestamps.contains(&m.event_id);
-            let ts_str = if expanded {
-                format_full_time(m.hlc_physical_ms)
+
+        let highlight_id = self.highlighted_event_id.as_ref().and_then(|(id, t)| {
+            if t.elapsed().as_secs() < 3 {
+                Some(id.as_slice())
             } else {
-                format_short_time(m.hlc_physical_ms)
+                None
+            }
+        });
+
+        for msg in &self.messages {
+            let expanded = self.expanded_timestamps.contains(&msg.event_id);
+            let ts = if expanded {
+                format_full_time(msg.hlc_physical_ms)
+            } else {
+                format_short_time(msg.hlc_physical_ms)
             };
-            let mut tag_parts = Vec::new();
-            if m.is_deleted {
-                tag_parts.push(s.tag_deleted.to_string());
-            } else if m.is_edited {
-                tag_parts.push(s.tag_edited.to_string());
-            }
-            if !m.attachment_short.is_empty() {
-                tag_parts.push(format!("[file:{}]", m.attachment_short));
-            }
-            let tag_str = tag_parts.join(" ");
+            let is_hl = highlight_id == Some(msg.event_id.as_slice());
 
-            let ts_btn = button(
-                text(ts_str)
-                    .size(11)
-                    .color(Color::from_rgb(0.52, 0.60, 0.72)),
-            )
-            .padding([1, 4])
-            .style(|_, _| button::Style {
-                background: None,
-                text_color: Color::from_rgb(0.52, 0.60, 0.72),
-                border: Border::default(),
-                ..Default::default()
-            })
-            .on_press(Message::ToggleTimestamp(m.event_id.clone()));
+            let mut card_col = column![].spacing(4);
 
-            let sender_init: String = m
-                .sender
-                .trim()
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".to_string());
-            let is_self_msg = m.is_self;
-            let avatar = container(text(sender_init).size(11).color(Color::from_rgb(0.94, 0.98, 1.0)))
-                .width(Length::Fixed(22.0))
-                .height(Length::Fixed(22.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(if is_self_msg {
-                        Color::from_rgb(0.01, 0.41, 0.63)
+            let mut hdr_row = row![
+                text(&msg.sender)
+                    .size(12.5)
+                    .color(if msg.is_self {
+                        Color::from_rgb(0.35, 0.85, 1.0)
                     } else {
-                        Color::from_rgb(0.14, 0.20, 0.28)
-                    })),
-                    border: Border {
-                        radius: 11.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                });
-
-            let mut header = row![
-                avatar,
-                text(&m.sender).size(13).color(if m.is_self {
-                    Color::from_rgb(0.49, 0.83, 0.99)
-                } else {
-                    Color::from_rgb(0.38, 0.65, 0.98)
-                }),
-                ts_btn,
-                text(tag_str)
-                    .size(10.5)
-                    .color(Color::from_rgb(0.98, 0.75, 0.14)),
-                iced::widget::space::horizontal(),
+                        Color::from_rgb(0.85, 0.92, 1.0)
+                    }),
+                button(
+                    text(ts)
+                        .size(10.5)
+                        .color(Color::from_rgb(0.55, 0.64, 0.76)),
+                )
+                .padding([0, 4])
+                .style(iced_ghost_btn(false))
+                .on_press(Message::ToggleTimestamp(msg.event_id.clone())),
             ]
-            .align_y(Alignment::Center)
-            .spacing(6);
+            .spacing(6)
+            .align_y(Alignment::Center);
 
-            if !m.is_deleted {
-                let preview: String = if !m.body.trim().is_empty() {
-                    m.body.replace('\n', " ").chars().take(60).collect()
-                } else if !m.attachment_filename.is_empty() {
-                    format!("[Image] {}", m.attachment_filename)
-                } else {
-                    String::new()
-                };
-                header = header.push(
-                    button(text(s.reply).size(10.5))
-                        .padding([2, 6])
+            if msg.is_edited {
+                hdr_row = hdr_row.push(
+                    text(s.tag_edited)
+                        .size(10)
+                        .color(Color::from_rgb(0.55, 0.64, 0.76)),
+                );
+            }
+            if msg.is_deleted {
+                hdr_row = hdr_row.push(
+                    text(s.tag_deleted)
+                        .size(10)
+                        .color(Color::from_rgb(0.95, 0.45, 0.45)),
+                );
+            }
+            hdr_row = hdr_row.push(iced::widget::space::horizontal());
+            if !msg.is_deleted {
+                let preview = truncate_chars(&msg.body, 48);
+                hdr_row = hdr_row.push(
+                    button(text(s.reply).size(10))
+                        .padding([1, 5])
                         .style(iced_ghost_btn(false))
                         .on_press(Message::StartReply {
-                            event_id: m.event_id.clone(),
-                            sender: m.sender.clone(),
+                            event_id: msg.event_id.clone(),
+                            sender: msg.sender.clone(),
                             preview,
                         }),
                 );
-            }
-            if m.is_self && !m.is_deleted {
-                header = header
-                    .push(
-                        button(text(s.edit).size(10.5))
-                            .padding([2, 6])
+                if msg.is_self {
+                    hdr_row = hdr_row.push(
+                        button(text(s.edit).size(10))
+                            .padding([1, 5])
                             .style(iced_ghost_btn(false))
                             .on_press(Message::StartEdit {
-                                event_id: m.event_id.clone(),
-                                short_id: m.short_id.clone(),
-                                body: m.body.clone(),
+                                event_id: msg.event_id.clone(),
+                                short_id: msg.short_id.clone(),
+                                body: msg.body.clone(),
                             }),
-                    )
-                    .push(
-                        button(text(s.delete).size(10.5))
-                            .padding([2, 6])
-                            .style(iced_ghost_btn(true))
-                            .on_press(Message::DeleteChat(m.event_id.clone())),
                     );
+                    hdr_row = hdr_row.push(
+                        button(text(s.delete).size(10))
+                            .padding([1, 5])
+                            .style(iced_ghost_btn(true))
+                            .on_press(Message::RequestDanger(DangerAction::DeleteMessage {
+                                event_id: msg.event_id.clone(),
+                            })),
+                    );
+                }
+            }
+            card_col = card_col.push(hdr_row);
+
+            if !msg.reply_to_event_id.is_empty() {
+                let quote_txt = format!(
+                    "↪ {}: {}",
+                    msg.reply_to_sender,
+                    truncate_chars(&msg.reply_to_preview, 64)
+                );
+                card_col = card_col.push(
+                    button(
+                        text(quote_txt)
+                            .size(11)
+                            .color(Color::from_rgb(0.60, 0.78, 0.96)),
+                    )
+                    .padding([3, 7])
+                    .style(iced_ghost_btn(false))
+                    .on_press(Message::JumpToMessage(msg.reply_to_event_id.clone())),
+                );
             }
 
-            let mut msg_col = column![header].spacing(4);
-            if !m.is_deleted && !m.reply_to_preview.is_empty() {
-                let target_eid = m.reply_to_event_id.clone();
-                let reply_text = text(format!("↩ {}: {}", m.reply_to_sender, m.reply_to_preview))
-                    .size(11)
-                    .color(Color::from_rgb(0.66, 0.78, 0.92));
-                if !target_eid.is_empty() {
-                    let reply_btn = button(reply_text)
-                        .width(Fill)
-                        .padding([3, 8])
-                        .style(|_, status| {
-                            let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
-                            button::Style {
-                                background: Some(Background::Color(if hov {
-                                    Color::from_rgb(0.11, 0.19, 0.31)
-                                } else {
-                                    Color::from_rgb(0.08, 0.12, 0.18)
-                                })),
-                                text_color: Color::from_rgb(0.66, 0.78, 0.92),
-                                border: Border {
-                                    color: Color::from_rgb(0.22, 0.54, 0.88),
-                                    width: 1.0,
-                                    radius: 4.0.into(),
-                                },
-                                ..Default::default()
-                            }
-                        })
-                        .on_press(Message::JumpToMessage(target_eid));
-                    msg_col = msg_col.push(reply_btn);
-                } else {
-                    let reply_banner = container(reply_text)
-                        .padding([3, 8])
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgb(0.08, 0.12, 0.18))),
-                            border: Border {
-                                color: Color::from_rgb(0.22, 0.54, 0.88),
-                                width: 1.0,
-                                radius: 4.0.into(),
-                            },
-                            ..Default::default()
-                        });
-                    msg_col = msg_col.push(reply_banner);
-                }
-            }
-            if !m.is_deleted && m.is_image() {
-                if m.attachment_ready && !m.attachment_local_path.is_empty() {
-                    let img_handle = iced_image::Handle::from_path(&m.attachment_local_path);
-                    let open_path = m.attachment_local_path.clone();
-                    let thumb = mouse_area(
-                        container(
-                            iced_image(img_handle)
-                                .width(Length::Fixed(320.0))
-                                .content_fit(iced::ContentFit::Contain),
-                        )
-                        .max_height(240.0)
-                        .padding(3)
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgb(0.05, 0.07, 0.11))),
-                            border: Border {
-                                color: Color::from_rgb(0.20, 0.28, 0.40),
-                                width: 1.0,
-                                radius: 6.0.into(),
-                            },
-                            ..Default::default()
-                        }),
-                    )
-                    .on_press(Message::OpenImage(open_path));
-                    msg_col = msg_col.push(thumb);
-                } else if !m.attachment_file_id.is_empty() {
-                    msg_col = msg_col.push(
-                        row![
-                            text(format!("🖼 {} ({})", m.attachment_filename, s.image_loading))
-                                .size(11)
-                                .color(Color::from_rgb(0.65, 0.78, 0.92)),
-                            button(text(s.fetch).size(10))
-                                .padding([2, 8])
-                                .on_press(Message::FetchFile {
-                                    file_id: m.attachment_file_id.clone(),
-                                    filename: m.attachment_filename.clone(),
-                                }),
-                        ]
-                        .spacing(6),
-                    );
-                }
-            }
-            if m.is_deleted {
-                msg_col = msg_col.push(
+            if msg.is_deleted {
+                card_col = card_col.push(
                     text(s.msg_deleted)
-                        .size(13)
-                        .color(Color::from_rgb(0.52, 0.56, 0.64)),
+                        .size(12)
+                        .color(Color::from_rgb(0.55, 0.60, 0.68)),
                 );
             } else {
-                for (block_idx, blk) in m.blocks.iter().enumerate() {
+                for (b_idx, blk) in msg.blocks.iter().enumerate() {
+                    let eid = msg.event_id.clone();
                     match blk {
+                        RenderedBlock::Text {
+                            content,
+                            is_quote,
+                            has_inline_md,
+                        } => {
+                            let ed: Element<'_, Message> = if *has_inline_md {
+                                text_editor(content)
+                                    .size(13)
+                                    .padding(2)
+                                    .highlight_with::<InlineMdHighlighter>((), format_md_token)
+                                    .on_action(move |act| Message::MessageBlockAction {
+                                        event_id: eid.clone(),
+                                        block_idx: b_idx,
+                                        action: act,
+                                    })
+                                    .into()
+                            } else {
+                                text_editor(content)
+                                    .size(13)
+                                    .padding(2)
+                                    .on_action(move |act| Message::MessageBlockAction {
+                                        event_id: eid.clone(),
+                                        block_idx: b_idx,
+                                        action: act,
+                                    })
+                                    .into()
+                            };
+                            let wrapped: Element<'_, Message> = if *is_quote {
+                                container(ed)
+                                    .padding([4, 8])
+                                    .style(|_| container::Style {
+                                        background: Some(Background::Color(Color::from_rgb(
+                                            0.08, 0.12, 0.18,
+                                        ))),
+                                        border: Border {
+                                            color: Color::from_rgb(0.22, 0.74, 0.97),
+                                            width: 1.5,
+                                            radius: 4.0.into(),
+                                        },
+                                        ..Default::default()
+                                    })
+                                    .into()
+                            } else {
+                                ed
+                            };
+                            card_col = card_col.push(wrapped);
+                        }
                         RenderedBlock::Code {
                             lang,
                             raw_code,
                             content,
                         } => {
-                            let code_hdr = row![
-                                text(if lang.is_empty() { "code" } else { lang.as_str() })
-                                    .size(11)
-                                    .color(Color::from_rgb(0.58, 0.70, 0.85)),
-                                iced::widget::space::horizontal(),
-                                button(text(s.menu_copy_code).size(10))
-                                    .padding([2, 8])
-                                    .on_press(Message::CopyText(raw_code.clone(), true)),
-                            ]
-                            .align_y(Alignment::Center);
-
-                            let code_editor = text_editor(content)
+                            let code_ed = text_editor(content)
                                 .font(Font::MONOSPACE)
-                                .size(13)
-                                .height(Length::Shrink)
+                                .size(12)
                                 .padding(6)
-                                .on_action(move |action| Message::MessageBlockAction {
-                                    msg_idx,
-                                    block_idx,
-                                    action,
-                                })
-                                .style(|theme, status| {
-                                    let mut st = text_editor::default(theme, status);
-                                    st.background =
-                                        Background::Color(Color::from_rgb(0.05, 0.07, 0.11));
-                                    st.border = Border {
-                                        color: Color::from_rgb(0.18, 0.24, 0.34),
-                                        width: 1.0,
-                                        radius: 4.0.into(),
-                                    };
-                                    st.value = Color::from_rgb(0.86, 0.93, 0.99);
-                                    st
+                                .on_action(move |act| Message::MessageBlockAction {
+                                    event_id: eid.clone(),
+                                    block_idx: b_idx,
+                                    action: act,
                                 });
-
-                            let code_card = container(column![code_hdr, code_editor].spacing(4))
-                                .padding(6)
-                                .style(|_| container::Style {
-                                    background: Some(Background::Color(Color::from_rgb(
-                                        0.07, 0.10, 0.15,
-                                    ))),
-                                    border: Border {
-                                        color: Color::from_rgb(0.20, 0.28, 0.40),
-                                        width: 1.0,
-                                        radius: 6.0.into(),
-                                    },
-                                    ..Default::default()
-                                });
-                            msg_col = msg_col.push(code_card);
-                        }
-                        RenderedBlock::Text {
-                            content,
-                            is_quote,
-                            bullet,
-                            has_inline_md,
-                        } => {
-                            let ed_base = text_editor(content)
-                                .size(14)
-                                .height(Length::Shrink)
-                                .padding(0)
-                                .on_action(move |action| Message::MessageBlockAction {
-                                    msg_idx,
-                                    block_idx,
-                                    action,
-                                })
-                                .style(|theme, status| {
-                                    let mut st = text_editor::default(theme, status);
-                                    st.background = Background::Color(Color::TRANSPARENT);
-                                    st.border = Border::default();
-                                    st.value = Color::from_rgb(0.90, 0.93, 0.97);
-                                    st
-                                });
-                            let ed: Element<'_, Message> = if *has_inline_md {
-                                ed_base
-                                    .highlight_with::<InlineMdHighlighter>((), format_md_token)
-                                    .into()
-                            } else {
-                                ed_base.into()
-                            };
-
-                            if *is_quote {
-                                let qbox = container(
+                            let code_box = container(
+                                column![
                                     row![
-                                        container(text(""))
-                                            .width(Length::Fixed(3.0))
-                                            .height(Fill)
-                                            .style(|_| container::Style {
-                                                background: Some(Background::Color(
-                                                    Color::from_rgb(0.22, 0.74, 0.97),
-                                                )),
-                                                ..Default::default()
-                                            }),
-                                        ed,
+                                        text(if lang.is_empty() { "code" } else { lang.as_str() })
+                                            .size(10)
+                                            .color(Color::from_rgb(0.55, 0.70, 0.85)),
+                                        iced::widget::space::horizontal(),
+                                        button(text(s.menu_copy_code).size(10))
+                                            .padding([1, 6])
+                                            .style(iced_ghost_btn(false))
+                                            .on_press(Message::CopyText(raw_code.clone(), true)),
                                     ]
-                                    .spacing(8),
-                                )
-                                .padding([3, 6])
-                                .style(|_| container::Style {
-                                    background: Some(Background::Color(Color::from_rgb(
-                                        0.09, 0.13, 0.19,
-                                    ))),
-                                    border: Border {
-                                        radius: 4.0.into(),
-                                        ..Default::default()
-                                    },
-                                    ..Default::default()
-                                });
-                                msg_col = msg_col.push(qbox);
-                            } else if let Some(b) = bullet {
-                                msg_col = msg_col.push(
-                                    row![
-                                        text(b)
-                                            .size(14)
-                                            .color(Color::from_rgb(0.38, 0.65, 0.98)),
-                                        ed,
-                                    ]
-                                    .spacing(6),
-                                );
-                            } else {
-                                msg_col = msg_col.push(ed);
-                            }
+                                    .align_y(Alignment::Center),
+                                    code_ed,
+                                ]
+                                .spacing(4),
+                            )
+                            .width(Fill)
+                            .padding(6)
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(Color::from_rgb(
+                                    0.04, 0.06, 0.10,
+                                ))),
+                                border: Border {
+                                    color: Color::from_rgb(0.16, 0.24, 0.35),
+                                    width: 1.0,
+                                    radius: 6.0.into(),
+                                },
+                                ..Default::default()
+                            });
+                            card_col = card_col.push(code_box);
                         }
                     }
                 }
-                if !m.links.is_empty() {
-                    let mut links_row = row![].spacing(6);
-                    for (lbl, url) in &m.links {
-                        links_row = links_row.push(
+
+                if !msg.links.is_empty() {
+                    let mut lr = row![].spacing(6);
+                    for (lbl, url) in &msg.links {
+                        lr = lr.push(
                             button(
-                                text(format!("↗ {lbl}"))
-                                    .size(11)
-                                    .color(Color::from_rgb(0.22, 0.74, 0.97)),
+                                text(format!("↗ {}", truncate_chars(lbl, 28)))
+                                    .size(10.5)
+                                    .color(Color::from_rgb(0.38, 0.65, 0.98)),
                             )
-                            .padding([2, 8])
+                            .padding([2, 6])
+                            .style(iced_ghost_btn(false))
                             .on_press(Message::OpenUrl(url.clone())),
                         );
                     }
-                    msg_col = msg_col.push(links_row);
+                    card_col = card_col.push(lr);
+                }
+
+                if !msg.attachment_file_id.is_empty() {
+                    if msg.is_image()
+                        && msg.attachment_ready
+                        && !msg.attachment_local_path.is_empty()
+                    {
+                        let p = msg.attachment_local_path.clone();
+                        card_col = card_col.push(
+                            column![
+                                iced_image(iced_image::Handle::from_path(&p))
+                                    .width(Length::Shrink)
+                                    .height(Length::Fixed(180.0)),
+                                button(text(format!("🖼 {} ({})", s.open_image, msg.attachment_filename)).size(10.5))
+                                    .padding([2, 6])
+                                    .style(iced_ghost_btn(false))
+                                    .on_press(Message::OpenImage(p)),
+                            ]
+                            .spacing(4),
+                        );
+                    } else {
+                        let lbl = if msg.is_image() && !msg.attachment_ready {
+                            format!("🖼 {} ({})", s.image_loading, msg.attachment_filename)
+                        } else {
+                            format!("📎 {} [{}]", msg.attachment_filename, msg.attachment_short)
+                        };
+                        card_col = card_col.push(
+                            button(text(lbl).size(11))
+                                .padding([3, 7])
+                                .style(iced_ghost_btn(false))
+                                .on_press(Message::FetchFile {
+                                    file_id: msg.attachment_file_id.clone(),
+                                    filename: msg.attachment_filename.clone(),
+                                }),
+                        );
+                    }
                 }
             }
 
-            let is_highlighted = self
-                .highlighted_event_id
-                .as_ref()
-                .is_some_and(|(eid, ts)| *eid == m.event_id && ts.elapsed() < Duration::from_secs(3));
-            let msg_card = container(msg_col)
+            let is_self = msg.is_self;
+            let card = container(card_col)
                 .width(Fill)
-                .padding([9, 12])
+                .padding([7, 10])
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(if is_highlighted {
-                        Color::from_rgb(0.09, 0.20, 0.35)
-                    } else if is_self_msg {
-                        Color::from_rgb(0.06, 0.13, 0.23)
+                    background: Some(Background::Color(if is_hl {
+                        Color::from_rgb(0.14, 0.24, 0.36)
+                    } else if is_self {
+                        Color::from_rgb(0.08, 0.13, 0.20)
                     } else {
-                        Color::from_rgb(0.07, 0.10, 0.16)
+                        Color::from_rgb(0.075, 0.10, 0.155)
                     })),
                     border: Border {
-                        color: if is_highlighted {
+                        color: if is_hl {
                             Color::from_rgb(0.22, 0.74, 0.97)
-                        } else if is_self_msg {
-                            Color::from_rgb(0.12, 0.24, 0.40)
                         } else {
-                            Color::from_rgb(0.12, 0.17, 0.25)
+                            Color::from_rgb(0.13, 0.18, 0.27)
                         },
-                        width: if is_highlighted { 2.0 } else { 1.0 },
-                        radius: 10.0.into(),
+                        width: 1.0,
+                        radius: 8.0.into(),
                     },
                     ..Default::default()
                 });
-            let wrapped_msg = mouse_area(msg_card)
-                .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Message {
-                    msg_idx,
-                }));
-            msg_list = msg_list.push(wrapped_msg);
-        }
 
-        let search_input = mouse_area(
-            text_input(s.search_placeholder, &self.search_query)
-                .on_input(Message::SearchChanged)
-                .on_submit(Message::SearchSubmit)
-                .width(Length::Fixed(200.0)),
-        )
-        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Search));
-
-        let mut ch_hdr = row![
-            text(format!("#{} — {}", self.active_channel, s.chat_header_suffix)).size(14),
-            iced::widget::space::horizontal(),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(6);
-        if self.active_channel != "general" {
-            ch_hdr = ch_hdr.push(
-                button(text(s.delete_channel_btn).size(11)).on_press(Message::PromptDeleteChannel),
-            );
-        }
-        ch_hdr = ch_hdr
-            .push(search_input)
-            .push(button(text(s.search).size(12)).on_press(Message::SearchSubmit));
-
-        let mut center_col = column![ch_hdr].spacing(8);
-        if self.confirm_delete_channel && self.active_channel != "general" {
-            center_col = center_col.push(
-                row![
-                    text(format!(
-                        "{} #{}?",
-                        s.delete_channel_prompt_prefix, self.active_channel
-                    ))
-                    .size(12)
-                    .color(Color::from_rgb(0.98, 0.75, 0.14)),
-                    iced::widget::space::horizontal(),
-                    button(text(s.keep_messages_general).size(11)).on_press(
-                        Message::ConfirmDeleteChannel {
-                            move_messages_to_general: true,
-                        },
-                    ),
-                    button(text(s.delete_messages).size(11)).on_press(
-                        Message::ConfirmDeleteChannel {
-                            move_messages_to_general: false,
-                        },
-                    ),
-                    button(text(s.cancel).size(11)).on_press(Message::CancelDeleteChannel),
-                ]
-                .spacing(6),
+            msg_col = msg_col.push(
+                mouse_area(card).on_right_press(Message::OpenContextMenu(
+                    ContextMenuTarget::Message {
+                        event_id: msg.event_id.clone(),
+                    },
+                )),
             );
         }
 
-        let chat_scroll = scrollable(msg_list)
+        let scroll_list = scrollable(msg_col)
             .id(self.chat_scroll_id.clone())
             .height(Fill)
             .width(Fill)
             .on_scroll(Message::ChatScrolled);
 
-        // Chat viewport stack: base scrollable + top-center sticky date pill + bottom-right jump FAB
-        let mut chat_layers = stack![chat_scroll];
+        let mut list_layers: Vec<Element<'_, Message>> = vec![scroll_list.into()];
         if !self.sticky_date_label.is_empty() {
             let pill = container(
-                text(&self.sticky_date_label)
-                    .size(12)
-                    .color(Color::from_rgb(0.92, 0.96, 1.0)),
+                container(text(&self.sticky_date_label).size(11).color(Color::WHITE))
+                    .padding([3, 10])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(
+                            0.08, 0.13, 0.22, 0.92,
+                        ))),
+                        border: Border {
+                            color: Color::from_rgb(0.22, 0.74, 0.97),
+                            width: 1.0,
+                            radius: 12.0.into(),
+                        },
+                        ..Default::default()
+                    }),
             )
-            .padding([4, 12])
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.08, 0.12, 0.19, 0.92))),
-                border: Border {
-                    color: Color::from_rgb(0.24, 0.34, 0.48),
-                    width: 1.0,
-                    radius: 14.0.into(),
-                },
-                ..Default::default()
-            });
-            chat_layers = chat_layers.push(
-                container(pill)
-                    .width(Fill)
-                    .align_x(Alignment::Center)
-                    .padding([8, 0]),
-            );
+            .width(Fill)
+            .padding([6, 0])
+            .center_x(Fill);
+            list_layers.push(pill.into());
         }
-
         if !self.chat_at_bottom {
-            let fab_label = if self.unread_below > 0 {
+            let lbl = if self.unread_below > 0 {
                 format!("↓ {}", self.unread_below)
             } else {
-                "↓".to_string()
+                format!("↓ {}", s.jump_to_bottom)
             };
-            let has_unread = self.unread_below > 0;
-            let fab = button(text(fab_label).size(13).color(Color::WHITE))
-                .padding([6, 12])
-                .style(move |_, _| button::Style {
-                    background: Some(Background::Color(if has_unread {
-                        Color::from_rgb(0.14, 0.56, 0.92)
-                    } else {
-                        Color::from_rgb(0.18, 0.24, 0.34)
-                    })),
-                    text_color: Color::WHITE,
-                    border: Border {
-                        color: Color::from_rgb(0.35, 0.52, 0.72),
-                        width: 1.0,
-                        radius: 18.0.into(),
-                    },
-                    ..Default::default()
-                })
-                .on_press(Message::JumpToBottom);
-            chat_layers = chat_layers.push(
-                container(fab)
-                    .width(Fill)
-                    .height(Fill)
-                    .align_x(Alignment::End)
-                    .align_y(Alignment::End)
-                    .padding(14),
-            );
+            let jump = container(
+                button(text(lbl).size(11.5))
+                    .padding([5, 11])
+                    .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .on_press(Message::JumpToBottom),
+            )
+            .width(Fill)
+            .height(Fill)
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Bottom)
+            .padding(12);
+            list_layers.push(jump.into());
         }
 
-        center_col = center_col.push(container(chat_layers).height(Fill).width(Fill));
-
+        let mut composer_col = column![].spacing(4);
         if let Some((_, short_id)) = &self.editing_target {
-            center_col = center_col.push(
+            composer_col = composer_col.push(
                 row![
-                    text(format!("{} {short_id}", s.editing_prefix))
-                        .size(12)
-                        .color(Color::from_rgb(0.98, 0.75, 0.14)),
-                    iced::widget::space::horizontal(),
-                    button(text(s.cancel_edit).size(11)).on_press(Message::CancelEdit),
-                ]
-                .spacing(6),
-            );
-        }
-        if let Some((_, ref sender, ref preview)) = self.reply_target {
-            center_col = center_col.push(
-                row![
-                    text(format!("↩ {} {sender}: {preview}", s.replying_to))
-                        .size(12)
-                        .color(Color::from_rgb(0.38, 0.74, 0.98)),
-                    iced::widget::space::horizontal(),
-                    button(text(s.cancel_reply).size(11)).on_press(Message::CancelReply),
-                ]
-                .spacing(6),
-            );
-        }
-        if let Some(ref img_path) = self.pending_image_path {
-            let fname = std::path::Path::new(img_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(img_path);
-            center_col = center_col.push(
-                row![
-                    text(format!("🖼 {}: {fname}", s.image_attached_prefix))
-                        .size(12)
-                        .color(Color::from_rgb(0.53, 0.94, 0.67)),
-                    iced::widget::space::horizontal(),
-                    button(text("✕").size(11)).on_press(Message::ClearPendingImage),
-                ]
-                .spacing(6),
-            );
-        }
-
-        // Context Menu Bar (shown cleanly right above composer when right-clicking chat/inputs)
-        if let Some(target) = &self.context_menu {
-            let mut menu_row = row![].spacing(6).align_y(Alignment::Center);
-            match target {
-                ContextMenuTarget::Composer => {
-                    menu_row = menu_row
-                        .push(button(text(s.menu_undo).size(11)).on_press(Message::ComposerUndo))
-                        .push(button(text(s.menu_redo).size(11)).on_press(Message::ComposerRedo))
-                        .push(button(text(s.menu_cut).size(11)).on_press(Message::ContextComposerCut))
-                        .push(button(text(s.menu_copy).size(11)).on_press(Message::ContextComposerCopy))
-                        .push(button(text(s.menu_paste).size(11)).on_press(Message::ContextComposerPaste))
-                        .push(
-                            button(text(s.menu_select_all).size(11))
-                                .on_press(Message::ContextComposerSelectAll),
-                        );
-                }
-                ContextMenuTarget::Search | ContextMenuTarget::Invite | ContextMenuTarget::Upload => {
-                    let current_txt = match target {
-                        ContextMenuTarget::Search => self.search_query.clone(),
-                        ContextMenuTarget::Invite => self.invite_input.clone(),
-                        ContextMenuTarget::Upload => self.upload_path_input.clone(),
-                        _ => String::new(),
-                    };
-                    if !current_txt.is_empty() {
-                        menu_row = menu_row.push(
-                            button(text(s.menu_copy).size(11))
-                                .on_press(Message::CopyText(current_txt, false)),
-                        );
-                    }
-                    menu_row = menu_row
-                        .push(
-                            button(text(s.menu_paste).size(11))
-                                .on_press(Message::ContextInputPaste(target.clone())),
-                        )
-                        .push(
-                            button(text(s.delete).size(11))
-                                .on_press(Message::ContextInputClear(target.clone())),
-                        );
-                }
-                ContextMenuTarget::Message { msg_idx } => {
-                    if let Some(m) = self.messages.get(*msg_idx) {
-                        if let Some(sel) = m.selected_text() {
-                            menu_row = menu_row.push(
-                                button(text(s.menu_copy).size(11))
-                                    .on_press(Message::CopyText(sel, false)),
-                            );
-                        }
-                        if !m.body.is_empty() {
-                            menu_row = menu_row.push(
-                                button(text(s.menu_copy_message).size(11))
-                                    .on_press(Message::CopyText(m.body.clone(), false)),
-                            );
-                        }
-                        if let Some(code) = m.first_code_block() {
-                            menu_row = menu_row.push(
-                                button(text(s.menu_copy_code).size(11))
-                                    .on_press(Message::CopyText(code.to_string(), true)),
-                            );
-                        }
-                        menu_row = menu_row.push(
-                            button(text(s.menu_toggle_timestamp).size(11))
-                                .on_press(Message::ToggleTimestamp(m.event_id.clone())),
-                        );
-                        if !m.is_deleted {
-                            let preview: String = if !m.body.trim().is_empty() {
-                                m.body.replace('\n', " ").chars().take(60).collect()
-                            } else if !m.attachment_filename.is_empty() {
-                                format!("[Image] {}", m.attachment_filename)
-                            } else {
-                                String::new()
-                            };
-                            menu_row = menu_row.push(
-                                button(text(s.reply).size(11)).on_press(Message::StartReply {
-                                    event_id: m.event_id.clone(),
-                                    sender: m.sender.clone(),
-                                    preview,
-                                }),
-                            );
-                        }
-                        if m.is_self && !m.is_deleted {
-                            menu_row = menu_row
-                                .push(button(text(s.edit).size(11)).on_press(Message::StartEdit {
-                                    event_id: m.event_id.clone(),
-                                    short_id: m.short_id.clone(),
-                                    body: m.body.clone(),
-                                }))
-                                .push(
-                                    button(text(s.delete).size(11))
-                                        .on_press(Message::DeleteChat(m.event_id.clone())),
-                                );
-                        }
-                    }
-                }
-            }
-            menu_row = menu_row
-                .push(iced::widget::space::horizontal())
-                .push(button(text("✕").size(11)).on_press(Message::CloseContextMenu));
-            center_col = center_col.push(
-                container(menu_row)
-                    .padding([4, 8])
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb(0.11, 0.15, 0.22))),
-                        border: Border {
-                            color: Color::from_rgb(0.24, 0.36, 0.52),
-                            width: 1.0,
-                            radius: 6.0.into(),
-                        },
-                        ..Default::default()
-                    }),
-            );
-        }
-
-        // Multiline Composer (`text_editor`: Enter sends when !Shift & !IME preedit, Shift+Enter newline, Ctrl+Z undo)
-        let ime_active = self.ime_preedit_active;
-        let composer = mouse_area(
-            text_editor(&self.composer_content)
-                .placeholder(s.composer_placeholder)
-                .size(13)
-                .min_height(48.0)
-                .max_height(130.0)
-                .on_action(Message::ComposerAction)
-                .key_binding(move |key_press| {
-                    if matches!(key_press.key.as_ref(), Key::Named(Named::Enter))
-                        && !key_press.modifiers.shift()
-                        && !key_press.modifiers.command()
-                        && !ime_active
-                    {
-                        return Some(text_editor::Binding::Custom(Message::SubmitChat));
-                    }
-                    if key_press.modifiers.command()
-                        && matches!(key_press.key.as_ref(), Key::Character("v" | "V"))
-                    {
-                        return Some(text_editor::Binding::Custom(Message::ContextComposerPaste));
-                    }
-                    if key_press.modifiers.command()
-                        && !key_press.modifiers.shift()
-                        && matches!(key_press.key.as_ref(), Key::Character("z" | "Z"))
-                    {
-                        return Some(text_editor::Binding::Custom(Message::ComposerUndo));
-                    }
-                    if (key_press.modifiers.command()
-                        && key_press.modifiers.shift()
-                        && matches!(key_press.key.as_ref(), Key::Character("z" | "Z")))
-                        || (key_press.modifiers.command()
-                            && matches!(key_press.key.as_ref(), Key::Character("y" | "Y")))
-                    {
-                        return Some(text_editor::Binding::Custom(Message::ComposerRedo));
-                    }
-                    text_editor::Binding::from_key_press(key_press)
-                }),
-        )
-        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Composer));
-
-        let submit_label = if self.editing_target.is_some() {
-            s.save
-        } else {
-            s.send
-        };
-        let composer_dock = container(
-            row![
-                button(text(format!("+ {}", s.send_image)).size(12))
-                    .height(Length::Fixed(48.0))
-                    .padding([0, 12])
-                    .style(|_, status| {
-                        let hovered = matches!(status, button::Status::Hovered);
-                        button::Style {
-                            background: Some(Background::Color(if hovered {
-                                Color::from_rgb(0.12, 0.23, 0.37)
-                            } else {
-                                Color::from_rgb(0.09, 0.14, 0.22)
-                            })),
-                            text_color: Color::from_rgb(0.22, 0.74, 0.97),
-                            border: Border {
-                                color: if hovered {
-                                    Color::from_rgb(0.22, 0.74, 0.97)
-                                } else {
-                                    Color::from_rgb(0.16, 0.25, 0.36)
-                                },
-                                width: 1.0,
-                                radius: 8.0.into(),
-                            },
-                            ..Default::default()
-                        }
-                    })
-                    .on_press(Message::PickImage),
-                composer,
-                button(text(submit_label).size(13))
-                    .height(Length::Fixed(48.0))
-                    .padding([0, 16])
-                    .style(|_, status| {
-                        let hovered = matches!(status, button::Status::Hovered);
-                        button::Style {
-                            background: Some(Background::Color(if hovered {
-                                Color::from_rgb(0.11, 0.31, 0.85)
-                            } else {
-                                Color::from_rgb(0.15, 0.39, 0.92)
-                            })),
-                            text_color: Color::WHITE,
-                            border: Border {
-                                color: Color::from_rgb(0.23, 0.51, 0.96),
-                                width: 1.0,
-                                radius: 8.0.into(),
-                            },
-                            ..Default::default()
-                        }
-                    })
-                    .on_press(Message::SubmitChat),
-            ]
-            .spacing(8),
-        )
-        .padding(6)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.05, 0.08, 0.13))),
-            border: Border {
-                color: Color::from_rgb(0.14, 0.20, 0.29),
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        });
-        center_col = center_col.push(composer_dock);
-
-        let center_pane = container(center_col).width(Fill).padding(8);
-
-        // Right Pane: 4-Tab Utility Panel (Files / Media / Network / Settings)
-        let tab_btn = |active: bool, label: &'static str, tab: RightTab| {
-            button(text(label).size(11.5))
-                .width(Fill)
-                .padding([5, 6])
-                .style(move |_, status| {
-                    let hovered = matches!(status, button::Status::Hovered);
-                    button::Style {
-                        background: Some(Background::Color(if active {
-                            Color::from_rgb(0.09, 0.18, 0.30)
-                        } else if hovered {
-                            Color::from_rgb(0.10, 0.14, 0.21)
-                        } else {
-                            Color::from_rgb(0.07, 0.09, 0.15)
-                        })),
-                        text_color: if active {
-                            Color::from_rgb(0.88, 0.95, 1.0)
-                        } else {
-                            Color::from_rgb(0.58, 0.64, 0.72)
-                        },
-                        border: Border {
-                            color: if active {
-                                Color::from_rgb(0.22, 0.74, 0.97)
-                            } else {
-                                Color::from_rgb(0.12, 0.17, 0.24)
-                            },
-                            width: 1.0,
-                            radius: 6.0.into(),
-                        },
-                        ..Default::default()
-                    }
-                })
-                .on_press(Message::SelectTab(tab))
-        };
-        let tab_bar = row![
-            tab_btn(self.right_tab == RightTab::Files, s.tab_files, RightTab::Files),
-            tab_btn(self.right_tab == RightTab::Media, s.tab_media, RightTab::Media),
-            tab_btn(self.right_tab == RightTab::Network, s.tab_network, RightTab::Network),
-            tab_btn(self.right_tab == RightTab::Settings, s.tab_settings, RightTab::Settings),
-        ]
-        .spacing(4);
-
-        let telemetry_text = self
-            .telemetry_summary
-            .as_deref()
-            .unwrap_or(s.telemetry_idle);
-
-        let right_body: Element<'_, Message> = match self.right_tab {
-            RightTab::Files => {
-                let mut file_col = column![].spacing(6);
-                for f in &self.files {
-                    file_col = file_col.push(
-                        column![
-                            row![
-                                text(&f.filename).size(13),
-                                iced::widget::space::horizontal(),
-                                button(text(s.fetch).size(11)).on_press(Message::FetchFile {
-                                    file_id: f.file_id.clone(),
-                                    filename: f.filename.clone(),
-                                }),
-                                button(text(s.delete_file).size(11))
-                                    .on_press(Message::DeleteFile(f.file_id.clone())),
-                            ]
-                            .spacing(4),
-                            text(format!(
-                                "{} | {} | {}/{} | RF={}",
-                                f.short_id, f.size_label, f.chunks_present, f.total_chunks, f.replicas
-                            ))
-                            .size(11)
-                            .color(Color::from_rgb(0.65, 0.72, 0.80)),
-                        ]
-                        .spacing(2),
-                    );
-                }
-                if self.files.is_empty() {
-                    file_col = file_col.push(
-                        text(s.files_empty)
-                            .size(12)
-                            .color(Color::from_rgb(0.55, 0.62, 0.72)),
-                    );
-                }
-                let upload_input = mouse_area(
-                    text_input(s.upload_placeholder, &self.upload_path_input)
-                        .on_input(Message::UploadPathChanged)
-                        .on_submit(Message::UploadFile)
-                        .size(12),
-                )
-                .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Upload));
-                    column![
-                        text(s.share_center_header).size(13).color(Color::from_rgb(0.38, 0.65, 0.98)),
-                        text(format!("• {} — {}", s.share_clipboard_reserved, s.reserved_phase2)).size(11).color(Color::from_rgb(0.55, 0.62, 0.72)),
-                        text(format!("• {} — {}", s.share_video_lib_reserved, s.reserved_phase2)).size(11).color(Color::from_rgb(0.55, 0.62, 0.72)),
-                        text(format!("• {} — {}", s.share_xiangqi_reserved, s.reserved_phase2)).size(11).color(Color::from_rgb(0.55, 0.62, 0.72)),
-                        rule::horizontal(1),
-                        text(s.files_header).size(14),
-                        row![upload_input, button(text(s.upload).size(12)).on_press(Message::UploadFile)]
-                            .spacing(4),
-                        text(&self.chunk_progress)
-                            .size(11)
-                            .color(Color::from_rgb(0.53, 0.94, 0.67)),
-                        scrollable(file_col).height(Fill),
-                    ]
-                .spacing(6)
-                .into()
-            }
-            RightTab::Media => {
-                let br_row = row![
-                    text(s.bitrate_label).size(12),
-                    button(text(if self.share_bitrate_mbps == 10 { "[10M]" } else { "10M" }).size(11))
-                        .on_press(Message::SetBitrate(10)),
-                    button(text(if self.share_bitrate_mbps == 25 { "[25M]" } else { "25M" }).size(11))
-                        .on_press(Message::SetBitrate(25)),
-                    button(text(if self.share_bitrate_mbps == 50 { "[50M]" } else { "50M" }).size(11))
-                        .on_press(Message::SetBitrate(50)),
-                    button(text(if self.share_bitrate_mbps == 80 { "[80M]" } else { "80M" }).size(11))
-                        .on_press(Message::SetBitrate(80)),
-                ]
-                .spacing(4);
-
-                let fps_row = row![
-                    text(s.fps_label).size(12),
-                    button(text(if self.share_fps == 60 { "[60fps]" } else { "60fps" }).size(11))
-                        .on_press(Message::SetFps(60)),
-                    button(text(if self.share_fps == 120 { "[120fps]" } else { "120fps" }).size(11))
-                        .on_press(Message::SetFps(120)),
-                ]
-                .spacing(6);
-
-                let screen_mode = if self.screen_sharing {
-                    s.screen_sharing
-                } else if self.screen_watching {
-                    s.screen_watching
-                } else {
-                    s.screen_idle
-                };
-                let screen_info = if self.screen_codec.is_empty() {
-                    screen_mode.to_string()
-                } else {
-                    format!(
-                        "{screen_mode} | {} | MTU {} | ZC:{}",
-                        self.screen_codec,
-                        self.screen_mtu,
-                        if self.screen_zero_copy { "ON" } else { "OFF" }
-                    )
-                };
-                let target_lbl = self
-                    .media_target_label
-                    .as_deref()
-                    .unwrap_or(s.target_all_peers);
-
-                column![
-                    text(s.voice_header).size(14),
-                    text(format!(
-                        "{}: {} | {}: {}",
-                        s.voice_state_prefix,
-                        if self.voice_active { s.voice_in_room } else { s.voice_off },
-                        s.mic_prefix,
-                        if self.voice_muted { s.mic_muted } else { s.mic_live }
-                    ))
-                    .size(12)
-                    .color(Color::from_rgb(0.53, 0.94, 0.67)),
-                    row![
-                        button(text(if self.voice_active { s.leave_voice } else { s.join_voice }).size(12))
-                            .width(Fill)
-                            .on_press(Message::VoiceAction("toggle_join".into())),
-                        button(text(if self.voice_muted { s.unmute } else { s.mute }).size(12))
-                            .width(Fill)
-                            .on_press(Message::VoiceAction("toggle_mute".into())),
-                        button(text(if self.voice_deafened { s.undeafen } else { s.deafen }).size(12))
-                            .width(Fill)
-                            .on_press(Message::VoiceAction("toggle_deafen".into())),
-                    ]
-                    .spacing(4),
-                    row![
-                        text(format!("{}: {:.0}%", s.master_volume, self.voice_master_vol * 100.0)).size(11),
-                        button(text("-").size(10)).padding([1, 6]).on_press(Message::SetVoiceMasterVol(self.voice_master_vol - 0.1)),
-                        button(text("+").size(10)).padding([1, 6]).on_press(Message::SetVoiceMasterVol(self.voice_master_vol + 0.1)),
-                        button(text(if self.voice_ptt_mode { format!("● {}", s.ptt_mode) } else { s.ptt_mode.to_string() }).size(10))
-                            .padding([1, 6])
-                            .on_press(Message::VoiceAction("set_ptt_mode".into())),
-                    ]
-                    .spacing(4),
-                    row![
-                        text(format!("{}: {:.0} dB", s.vad_threshold, self.voice_vad_db)).size(11),
-                        button(text("-").size(10)).padding([1, 6]).on_press(Message::SetVoiceVad(self.voice_vad_db - 5.0)),
-                        button(text("+").size(10)).padding([1, 6]).on_press(Message::SetVoiceVad(self.voice_vad_db + 5.0)),
-                        button(text(if self.voice_ptt_pressed { format!("● {}", s.ptt_hold) } else { s.ptt_hold.to_string() }).size(10))
-                            .padding([1, 6])
-                            .on_press(Message::ToggleVoicePttPressed),
-                    ]
-                    .spacing(4),
-                    row![
-                        text(format!("{}:", s.voice_quality)).size(11),
-                        button(text(if self.voice_quality == "voip_32k" { "[32k]" } else { "32k" }).size(10)).padding([2, 4]).on_press(Message::SetVoiceQuality("voip_32k".into())),
-                        button(text(if self.voice_quality == "voip_64k" { "[64k]" } else { "64k" }).size(10)).padding([2, 4]).on_press(Message::SetVoiceQuality("voip_64k".into())),
-                        button(text(if self.voice_quality == "music_128k" { "[128k]" } else { "128k" }).size(10)).padding([2, 4]).on_press(Message::SetVoiceQuality("music_128k".into())),
-                        button(text(if self.voice_quality == "music_256k" { "[256k]" } else { "256k" }).size(10)).padding([2, 4]).on_press(Message::SetVoiceQuality("music_256k".into())),
-                    ]
-                    .spacing(3),
-                    row![
-                        button(text(if self.voice_quality == "studio_510k" { "[510k]" } else { "510k" }).size(10)).padding([2, 5]).on_press(Message::SetVoiceQuality("studio_510k".into())),
-                        button(text(if self.voice_quality == "pcm_16" { "[PCM16]" } else { "PCM16" }).size(10)).padding([2, 5]).on_press(Message::SetVoiceQuality("pcm_16".into())),
-                        button(text(if self.voice_quality == "pcm_24" { "[PCM24]" } else { "PCM24" }).size(10)).padding([2, 5]).on_press(Message::SetVoiceQuality("pcm_24".into())),
-                    ]
-                    .spacing(3),
-                    text(s.peer_mix_header).size(11).color(Color::from_rgb(0.65, 0.72, 0.80)),
-                    {
-                        let mut mix_col = column![].spacing(3);
-                        let remote_peers: Vec<_> = self.peers.iter().filter(|p| !p.is_self).collect();
-                        if remote_peers.is_empty() {
-                            mix_col = mix_col.push(text(s.peer_mix_empty).size(10.5).color(Color::from_rgb(0.45, 0.52, 0.62)));
-                        } else {
-                            for p in remote_peers {
-                                let (vol, muted) = self.peer_mix.get(&p.node_id).copied().unwrap_or((1.0, false));
-                                let nid1 = p.node_id.clone();
-                                let nid2 = p.node_id.clone();
-                                let nid3 = p.node_id.clone();
-                                mix_col = mix_col.push(
-                                    row![
-                                        text(&p.display_name).size(11),
-                                        iced::widget::space::horizontal(),
-                                        button(text("-").size(10)).padding([1, 5]).on_press(Message::SetPeerMix { node_id: nid1, volume: vol - 0.1, muted }),
-                                        text(format!("{:.0}%", vol * 100.0)).size(10.5),
-                                        button(text("+").size(10)).padding([1, 5]).on_press(Message::SetPeerMix { node_id: nid2, volume: vol + 0.1, muted }),
-                                        button(text(if muted { "🔇" } else { "🔊" }).size(10)).padding([1, 5]).on_press(Message::SetPeerMix { node_id: nid3, volume: vol, muted: !muted }),
-                                    ]
-                                    .spacing(3)
-                                    .align_y(Alignment::Center),
-                                );
-                            }
-                        }
-                        scrollable(mix_col).height(Length::Fixed(92.0))
-                    },
-                    rule::horizontal(1),
-                    text(s.screen_header).size(14),
-                    text(screen_info)
-                        .size(12)
-                        .color(Color::from_rgb(0.65, 0.95, 0.99)),
-                    row![
-                        text(format!("{}: {target_lbl}", s.target_prefix))
-                            .size(11)
-                            .color(Color::from_rgb(0.99, 0.88, 0.28)),
-                        iced::widget::space::horizontal(),
-                        button(text(s.switch_target).size(11))
-                            .padding([2, 8])
-                            .on_press(Message::CycleMediaTarget),
-                    ]
-                    .spacing(6),
-                    br_row,
-                    fps_row,
-                    button(text(if self.screen_sharing {
-                        s.stop_screen_share
-                    } else {
-                        s.start_screen_share
-                    }).size(12))
-                    .width(Fill)
-                    .on_press(Message::ScreenShareAction("toggle_share".into())),
-                    row![
-                        button(text(s.watch_viewer).size(12))
-                            .width(Fill)
-                            .on_press(Message::ScreenShareAction("watch".into())),
-                        button(text(s.request_pli).size(12))
-                            .width(Fill)
-                            .on_press(Message::ScreenShareAction("pli".into())),
-                    ]
-                    .spacing(6),
-                    rule::horizontal(1),
-                    text(telemetry_text)
-                        .size(12)
-                        .color(Color::from_rgb(0.53, 0.94, 0.67)),
-                ]
-                .spacing(8)
-                .into()
-            }
-            RightTab::Network => {
-                let mut ad_col = column![].spacing(6);
-                for a in &self.adapters {
-                    let badge_col = if a.is_selected {
-                        Color::from_rgb(0.13, 0.77, 0.37)
-                    } else if a.is_proxy {
-                        Color::from_rgb(0.97, 0.44, 0.44)
-                    } else {
-                        Color::from_rgb(0.65, 0.72, 0.80)
-                    };
-                    let kind_txt = match ipc::AdapterKind::try_from(a.kind_enum)
-                        .unwrap_or(ipc::AdapterKind::Other)
-                    {
-                        ipc::AdapterKind::WireguardTun => "WireGuardTun",
-                        ipc::AdapterKind::PhysicalLan => "PhysicalLan",
-                        ipc::AdapterKind::ProxyTun => s.adapter_proxy_excluded,
-                        ipc::AdapterKind::VirtualBridge => "VirtualBridge",
-                        ipc::AdapterKind::Loopback => "Loopback",
-                        _ => "Other",
-                    };
-                    let ip_mtu = format!(
-                        "{}/{} | MTU {} | {}",
-                        a.ipv4,
-                        a.prefix_len,
-                        a.mtu,
-                        if a.is_up { s.adapter_up } else { s.adapter_down }
-                    );
-                    let mut bottom_row = row![
-                        text(ip_mtu)
-                            .size(11)
-                            .color(Color::from_rgb(0.58, 0.66, 0.76)),
-                        iced::widget::space::horizontal(),
-                    ]
-                    .spacing(4);
-                    if a.is_up && !a.is_proxy && !a.is_selected {
-                        bottom_row = bottom_row.push(
-                            button(text(s.bind).size(11))
-                                .padding([2, 8])
-                                .on_press(Message::SelectBindAdapter(a.ipv4.clone())),
-                        );
-                    }
-                    ad_col = ad_col.push(
-                        column![
-                            row![
-                                text(&a.name).size(13),
-                                iced::widget::space::horizontal(),
-                                text(kind_txt).size(11).color(badge_col),
-                            ]
-                            .spacing(4),
-                            bottom_row,
-                        ]
-                        .spacing(2),
-                    );
-                }
-                column![
-                    text(s.network_header).size(14),
-                    row![
-                        button(text(s.refresh).size(12))
-                            .width(Fill)
-                            .on_press(Message::RefreshAdapters),
-                        button(text(s.auto_bind).size(12))
-                            .width(Fill)
-                            .on_press(Message::SelectBindAdapter(String::new())),
-                        button(text(s.dial).size(12))
-                            .width(Fill)
-                            .on_press(Message::ReconnectPeers),
-                    ]
-                    .spacing(6),
-                    scrollable(ad_col).height(Fill),
-                ]
-                .spacing(6)
-                .into()
-            }
-            RightTab::Settings => {
-                let lang = self.ui_state.language;
-                let lbtn = |pref: LanguagePref, label: &str| {
-                    let txt = if lang == pref {
-                        format!("● {label}")
-                    } else {
-                        format!("  {label}")
-                    };
-                    button(text(txt).size(12))
-                        .width(Fill)
-                        .on_press(Message::SetLanguage(pref))
-                };
-                column![
-                    text(s.settings_header).size(14),
-                    rule::horizontal(1),
-                    text(s.display_name_label).size(13),
-                    row![
-                        text_input(s.display_name_placeholder, &self.display_name_input)
-                            .on_input(Message::DisplayNameInputChanged)
-                            .on_submit(Message::SaveDisplayName)
-                            .size(12),
-                        button(text(s.save_display_name).size(12))
-                            .on_press(Message::SaveDisplayName),
-                    ]
-                    .spacing(6),
-                    rule::horizontal(1),
-                    text(s.language_label).size(13),
-                    lbtn(LanguagePref::Auto, s.lang_auto),
-                    lbtn(LanguagePref::EnUs, s.lang_en_us),
-                    lbtn(LanguagePref::ZhHans, s.lang_zh_hans),
-                    rule::horizontal(1),
-                    text(s.version_header).size(13).color(Color::from_rgb(0.22, 0.74, 0.97)),
-                    text(format!("{}: Iced · v{} ({})", s.gui_version_label, UI_BUILD_VERSION, UI_GIT_SHA))
+                    text(format!("{} #{short_id}", s.editing_prefix))
                         .size(11)
-                        .color(Color::from_rgb(0.88, 0.91, 0.94)),
+                        .color(Color::from_rgb(1.0, 0.75, 0.20)),
+                    iced::widget::space::horizontal(),
+                    button(text(s.cancel_edit).size(10.5))
+                        .padding([2, 6])
+                        .style(iced_ghost_btn(false))
+                        .on_press(Message::CancelEdit),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        if let Some((_, sender, preview)) = &self.reply_target {
+            composer_col = composer_col.push(
+                row![
+                    text(format!("{}: {sender} — {}", s.replying_to, truncate_chars(preview, 40)))
+                        .size(11)
+                        .color(Color::from_rgb(0.35, 0.80, 1.0)),
+                    iced::widget::space::horizontal(),
+                    button(text(s.cancel_reply).size(10.5))
+                        .padding([2, 6])
+                        .style(iced_ghost_btn(false))
+                        .on_press(Message::CancelReply),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        if let Some(img_path) = &self.pending_image_path {
+            composer_col = composer_col.push(
+                row![
                     text(format!(
-                        "{}: {}",
-                        s.core_version_label,
-                        self.connected_version
-                            .as_deref()
-                            .map(|v| format!("wireloomd v{v}"))
-                            .unwrap_or_else(|| s.not_connected.to_string())
+                        "🖼 {}: {}",
+                        s.image_attached_prefix,
+                        truncate_chars(img_path, 48)
                     ))
                     .size(11)
-                    .color(Color::from_rgb(0.53, 0.94, 0.67)),
-                    rule::horizontal(1),
-                    text(s.route_diag_header).size(13).color(if self.route_has_hijack {
-                        Color::from_rgb(0.97, 0.44, 0.44)
-                    } else {
-                        Color::from_rgb(0.53, 0.94, 0.67)
-                    }),
-                    button(text(s.diagnose_routes).size(12))
-                        .width(Fill)
-                        .on_press(Message::DiagnoseRoutes),
-                    column(
-                        self.route_diag_lines
-                            .iter()
-                            .map(|l| text(l).size(11).color(Color::from_rgb(0.75, 0.82, 0.90)).into())
-                            .collect::<Vec<_>>(),
-                    )
-                    .spacing(2),
-                    if !self.route_diag_json.is_empty() {
-                        button(text(s.copy_snippet).size(11))
-                            .on_press(Message::CopyText(self.route_diag_json.clone(), false))
-                    } else {
-                        button(text(s.network_header).size(11))
-                            .on_press(Message::SelectTab(RightTab::Network))
-                    },
-                    rule::horizontal(1),
-                    text(s.settings_notifications_note)
-                        .size(11)
-                        .color(Color::from_rgb(0.65, 0.72, 0.80)),
-                    text(s.settings_shortcuts_note)
-                        .size(11)
-                        .color(Color::from_rgb(0.65, 0.72, 0.80)),
+                    .color(Color::from_rgb(0.14, 0.90, 0.52)),
+                    iced::widget::space::horizontal(),
+                    button(text(s.cancel).size(10.5))
+                        .padding([2, 6])
+                        .style(iced_ghost_btn(true))
+                        .on_press(Message::ClearPendingImage),
                 ]
-                .spacing(8)
-                .into()
-            }
-        };
+                .align_y(Alignment::Center),
+            );
+        }
 
-        let right_pane = container(column![tab_bar, rule::horizontal(1), right_body].spacing(8))
-            .width(Length::Fixed(355.0))
-            .padding(8);
+        let ime_active = self.ime_preedit_active;
+        let editor = text_editor(&self.composer_content)
+            .placeholder(s.composer_placeholder)
+            .height(Length::Fixed(72.0))
+            .size(13)
+            .on_action(Message::ComposerAction)
+            .key_binding(move |kp| {
+                if kp.key == Key::Named(Named::Enter) {
+                    if ime_active {
+                        return None;
+                    }
+                    if kp.modifiers.shift() {
+                        return Some(text_editor::Binding::Enter);
+                    }
+                    return Some(text_editor::Binding::Custom(Message::SubmitChat));
+                }
+                if kp.modifiers.command() {
+                    match kp.key.as_ref() {
+                        Key::Character("z") | Key::Character("Z") => {
+                            if kp.modifiers.shift() {
+                                return Some(text_editor::Binding::Custom(Message::ComposerRedo));
+                            }
+                            return Some(text_editor::Binding::Custom(Message::ComposerUndo));
+                        }
+                        Key::Character("y") | Key::Character("Y") => {
+                            return Some(text_editor::Binding::Custom(Message::ComposerRedo));
+                        }
+                        Key::Character("v") | Key::Character("V") => {
+                            return Some(text_editor::Binding::Custom(
+                                Message::ContextComposerPaste,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                text_editor::Binding::from_key_press(kp)
+            });
 
-        // Bottom Stateful Media & Telemetry Bar
-        let bottom_bar = container(
-            row![
-                button(text(if self.voice_active {
-                    format!("● {}", s.leave_voice)
-                } else {
-                    s.join_voice.to_string()
-                }).size(12))
-                .on_press(Message::VoiceAction("toggle_join".into())),
-                button(text(if self.voice_muted {
-                    format!("🔇 {}", s.unmute)
-                } else {
-                    s.mute.to_string()
-                }).size(12))
-                .on_press(Message::VoiceAction("toggle_mute".into())),
-                button(text(if self.screen_sharing {
-                    format!("■ {}", s.stop_share_short)
-                } else {
-                    s.start_share_short.to_string()
-                }).size(12))
-                .on_press(Message::ScreenShareAction("toggle_share".into())),
-                button(text(s.watch_viewer).size(12))
-                    .on_press(Message::ScreenShareAction("watch".into())),
-                iced::widget::space::horizontal(),
-                text(telemetry_text)
-                    .size(12)
-                    .color(Color::from_rgb(0.53, 0.94, 0.67)),
-                text(&self.action_banner)
-                    .size(12)
-                    .color(Color::from_rgb(0.99, 0.88, 0.28)),
+        let composer_row = row![
+            mouse_area(editor).on_right_press(Message::OpenContextMenu(ContextMenuTarget::Composer)),
+            column![
+                button(text(if self.editing_target.is_some() { s.save } else { s.send }).size(12))
+                    .width(Length::Fixed(72.0))
+                    .padding([8, 6])
+                    .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .on_press(Message::SubmitChat),
+                button(text(format!("🖼 {}", s.send_image)).size(11))
+                    .width(Length::Fixed(72.0))
+                    .padding([5, 4])
+                    .style(pill_btn(false, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .on_press(Message::PickImage),
             ]
-            .align_y(Alignment::Center)
-            .spacing(8),
-        )
-        .padding(8);
+            .spacing(4),
+        ]
+        .spacing(6)
+        .align_y(Alignment::End);
 
-        // Dual-mode adaptive layout: Mode A (Daily Chat) vs Mode B (Forza Collaboration).
-        let main_area: Element<'_, Message> = if self.forza_mode {
-            let narrow_rail = container(
-                column![
-                    button(text("💬").size(16)).padding([8, 6]).width(Fill).on_press(Message::ToggleForzaMode),
-                    button(text("🏎").size(16)).padding([8, 6]).width(Fill).on_press(Message::ToggleForzaMode),
-                    button(text("🧰").size(16)).padding([8, 6]).width(Fill).on_press(Message::SelectTab(RightTab::Files)),
-                    button(text("⚙").size(16)).padding([8, 6]).width(Fill).on_press(Message::SelectTab(RightTab::Settings)),
-                    iced::widget::space::vertical(),
+        composer_col = composer_col.push(composer_row);
+        let _ = locale;
+
+        container(
+            column![
+                header,
+                rule::horizontal(1),
+                stack(list_layers).height(Fill).width(Fill),
+                rule::horizontal(1),
+                composer_col,
+            ]
+            .spacing(6)
+            .height(Fill),
+        )
+        .padding(8)
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    fn view_files_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let upload_input = mouse_area(
+            text_input(s.upload_placeholder, &self.upload_path_input)
+                .on_input(Message::UploadPathChanged)
+                .on_submit(Message::UploadFile)
+                .size(12),
+        )
+        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Upload));
+
+        let mut list = column![].spacing(6);
+        if self.files.is_empty() {
+            list = list.push(
+                text(s.files_empty)
+                    .size(12)
+                    .color(Color::from_rgb(0.55, 0.65, 0.76)),
+            );
+        } else {
+            for f in &self.files {
+                let card = container(
+                    row![
+                        column![
+                            text(format!("{} ({})", f.filename, f.size_label)).size(12.5),
+                            text(format!(
+                                "[{}] chunks {}/{} · RF={}",
+                                f.short_id, f.chunks_present, f.total_chunks, f.replicas
+                            ))
+                            .size(10.5)
+                            .color(Color::from_rgb(0.58, 0.68, 0.80)),
+                        ]
+                        .spacing(2),
+                        iced::widget::space::horizontal(),
+                        button(text(s.fetch).size(11))
+                            .padding([4, 8])
+                            .on_press(Message::FetchFile {
+                                file_id: f.file_id.clone(),
+                                filename: f.filename.clone(),
+                            }),
+                        button(text(s.delete_file).size(11))
+                            .padding([4, 8])
+                            .style(iced_ghost_btn(true))
+                            .on_press(Message::RequestDanger(DangerAction::DeleteFile {
+                                file_id: f.file_id.clone(),
+                                filename: f.filename.clone(),
+                            })),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .width(Fill)
+                .padding([8, 10])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb(0.075, 0.105, 0.16))),
+                    border: Border {
+                        color: Color::from_rgb(0.14, 0.20, 0.30),
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                });
+                list = list.push(mouse_area(card).on_right_press(Message::OpenContextMenu(
+                    ContextMenuTarget::File {
+                        file_id: f.file_id.clone(),
+                        filename: f.filename.clone(),
+                    },
+                )));
+            }
+        }
+
+        container(
+            column![
+                text(s.files_header).size(15).color(Color::from_rgb(0.90, 0.96, 1.0)),
+                row![
+                    upload_input,
+                    button(text(s.pick_file).size(11.5))
+                        .padding([5, 10])
+                        .on_press(Message::PickAnyFile),
+                    button(text(s.upload).size(11.5))
+                        .padding([5, 12])
+                        .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
+                        .on_press(Message::UploadFile),
                 ]
                 .spacing(6),
-            )
-            .width(Length::Fixed(52.0))
-            .padding(4);
-
-            let ports_str = self
-                .forza_udp_ports
-                .iter()
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let live_badge = if self.forza.streaming {
-                format!(
-                    "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz ({})",
-                    s.forza_live,
-                    self.forza.rate.vsync_hz,
-                    self.forza.rate.draw_hz,
-                    self.forza.hdr.udp_hz(),
-                    self.forza.hdr.udp_packets_total.max(self.forza_packets_total)
-                )
-            } else if self.forza.udp_listening {
-                format!("○ {} | UDP {}", s.forza_idle, ports_str)
-            } else {
-                format!("○ {}", s.forza_idle)
-            };
-            let forza_topbar = row![
-                text(self.forza.current_car_badge()).size(12).color(Color::from_rgb(0.95, 0.98, 1.0)),
-                button(text(if self.forza.dual_pk_mode { s.forza_single_view } else { s.forza_dual_pk_view }).size(11))
-                    .padding([3, 8])
-                    .on_press(Message::ToggleForzaDualPk),
-                iced::widget::space::horizontal(),
-                text(live_badge).size(11).color(if self.forza.streaming {
-                    Color::from_rgb(0.14, 0.90, 0.52)
+                if !self.chunk_progress.is_empty() {
+                    text(&self.chunk_progress)
+                        .size(11)
+                        .color(Color::from_rgb(0.22, 0.74, 0.97))
                 } else {
-                    Color::from_rgb(0.60, 0.68, 0.78)
-                }),
-                button(text(format!("📸 {}", s.forza_send_report)).size(11)).padding([3, 8]).on_press(Message::ForzaSendReport),
-                button(text(s.forza_hud).size(11)).padding([3, 8]).on_press(Message::ForzaLaunchHud),
-                button(text(format!("⇄ {}", s.forza_mirror_chat)).size(11)).padding([3, 8]).on_press(Message::ToggleForzaMirror),
-                button(text(format!("⚙ {}", s.forza_controls)).size(11)).padding([3, 8]).on_press(Message::ToggleForzaControls),
+                    text("").size(1)
+                },
+                rule::horizontal(1),
+                scrollable(list).height(Fill),
+            ]
+            .spacing(8)
+            .height(Fill),
+        )
+        .padding(12)
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    fn view_settings_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let name_input = mouse_area(
+            text_input(s.display_name_placeholder, &self.display_name_input)
+                .on_input(Message::DisplayNameInputChanged)
+                .on_submit(Message::SaveDisplayName)
+                .size(12),
+        )
+        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::DisplayName));
+
+        let lang_row = row![
+            button(text(s.lang_auto).size(11))
+                .padding([5, 10])
+                .style(pill_btn(
+                    self.ui_state.language == LanguagePref::Auto,
+                    Color::from_rgb(0.22, 0.74, 0.97),
+                ))
+                .on_press(Message::SetLanguage(LanguagePref::Auto)),
+            button(text(s.lang_en_us).size(11))
+                .padding([5, 10])
+                .style(pill_btn(
+                    self.ui_state.language == LanguagePref::EnUs,
+                    Color::from_rgb(0.22, 0.74, 0.97),
+                ))
+                .on_press(Message::SetLanguage(LanguagePref::EnUs)),
+            button(text(s.lang_zh_hans).size(11))
+                .padding([5, 10])
+                .style(pill_btn(
+                    self.ui_state.language == LanguagePref::ZhHans,
+                    Color::from_rgb(0.22, 0.74, 0.97),
+                ))
+                .on_press(Message::SetLanguage(LanguagePref::ZhHans)),
+        ]
+        .spacing(6);
+
+        let mut adapter_list = column![].spacing(6);
+        for a in &self.adapters {
+            let kind_txt = if a.is_proxy {
+                s.adapter_proxy_excluded
+            } else {
+                s.adapter_kind_label(a.kind_enum)
+            };
+            let up_txt = if a.is_up { s.adapter_up } else { s.adapter_down };
+            let mut r = row![
+                column![
+                    text(&a.display_name).size(12),
+                    text(format!(
+                        "{}/{} · MTU {} · {} · {}",
+                        a.ipv4, a.prefix_len, a.mtu, kind_txt, up_txt
+                    ))
+                    .size(10.5)
+                    .color(if a.is_proxy {
+                        Color::from_rgb(1.0, 0.45, 0.40)
+                    } else {
+                        Color::from_rgb(0.58, 0.68, 0.80)
+                    }),
+                ]
+                .spacing(2),
+                iced::widget::space::horizontal(),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
 
-            let mut forza_stage = column![forza_topbar].spacing(6);
-            if self.forza.show_controls_drawer {
-                let ctrl_row = row![
-                    button(text(if self.forza.udp_listening { s.forza_udp_stop } else { s.forza_udp_start }).size(11))
-                        .on_press(Message::ForzaCmd(if self.forza.udp_listening { "stop_udp".into() } else { "start_udp".into() }, self.forza.demo_hz)),
-                    button(text(if self.forza.demo_active && !self.forza.demo_dual { s.forza_demo_stop } else { s.forza_demo_single }).size(11))
-                        .on_press(Message::ForzaCmd(if self.forza.demo_active && !self.forza.demo_dual { "stop_demo".into() } else { "start_demo".into() }, self.forza.demo_hz)),
-                    button(text(if self.forza.demo_active && self.forza.demo_dual { s.forza_demo_stop } else { s.forza_demo_dual }).size(11))
-                        .on_press(Message::ForzaCmd(if self.forza.demo_active && self.forza.demo_dual { "stop_demo".into() } else { "start_demo_dual".into() }, self.forza.demo_hz)),
-                    button(text("60Hz").size(10)).on_press(Message::ForzaCmd("start_demo".into(), 60)),
-                    button(text("120Hz").size(10)).on_press(Message::ForzaCmd("start_demo".into(), 120)),
-                    button(text("144Hz").size(10)).on_press(Message::ForzaCmd("start_demo".into(), 144)),
-                    button(text("240Hz").size(10)).on_press(Message::ForzaCmd("start_demo".into(), 240)),
-                    button(text(if self.forza.use_imperial { s.forza_units_imperial } else { s.forza_units_metric }).size(10))
-                        .on_press(Message::ForzaToggleUnit),
-                    button(text(format!("{}:{}", s.forza_profile_label, self.forza.game_profile.to_ascii_uppercase())).size(10))
-                        .on_press(Message::ForzaCycleProfile),
-                    button(text(if self.forza.recording { s.forza_csv_stop } else { s.forza_csv_record }).size(10))
-                        .on_press(Message::ForzaToggleRecord),
-                    button(text(s.forza_reset_stats).size(10))
-                        .on_press(Message::ForzaCmd("reset_stats".into(), self.forza.demo_hz)),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center);
-                forza_stage = forza_stage.push(ctrl_row);
+            if !a.is_proxy {
+                r = r.push(
+                    button(text(s.bind).size(11))
+                        .padding([4, 8])
+                        .style(pill_btn(a.is_selected, Color::from_rgb(0.14, 0.90, 0.52)))
+                        .on_press(Message::SelectBindAdapter(a.ipv4.clone())),
+                );
             }
-            forza_stage = forza_stage.push(
-                canvas(self.forza.view_program(s))
-                    .width(Fill)
-                    .height(Fill),
+            let card = container(r).width(Fill).padding([6, 8]).style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.075, 0.10, 0.155))),
+                border: Border {
+                    color: Color::from_rgb(0.14, 0.20, 0.30),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            });
+            adapter_list = adapter_list.push(mouse_area(card).on_right_press(
+                Message::OpenContextMenu(ContextMenuTarget::Adapter {
+                    name: a.raw_name.clone(),
+                    ipv4: a.ipv4.clone(),
+                    is_proxy: a.is_proxy,
+                }),
+            ));
+        }
+
+        let mut diag_col = column![].spacing(4);
+        for line in &self.route_diag_lines {
+            diag_col = diag_col.push(
+                text(line)
+                    .size(11)
+                    .color(if self.route_has_hijack {
+                        Color::from_rgb(1.0, 0.55, 0.40)
+                    } else {
+                        Color::from_rgb(0.72, 0.84, 0.94)
+                    }),
             );
-            let forza_col = container(forza_stage).width(Length::FillPortion(7)).height(Fill);
-            let chat_col = container(center_pane).width(Length::FillPortion(3)).height(Fill);
-            if self.ui_state.forza_chat_mirrored {
-                row![narrow_rail, chat_col, forza_col].spacing(8).height(Fill).into()
-            } else {
-                row![narrow_rail, forza_col, chat_col].spacing(8).height(Fill).into()
-            }
+        }
+
+        let core_ver = self.connected_version.as_deref().unwrap_or(s.offline);
+        let content = column![
+            text(s.settings_header).size(16).color(Color::from_rgb(0.92, 0.97, 1.0)),
+            rule::horizontal(1),
+            text(s.display_name_label).size(12.5),
+            row![
+                name_input,
+                button(text(s.save_display_name).size(11.5))
+                    .padding([5, 10])
+                    .on_press(Message::SaveDisplayName),
+            ]
+            .spacing(6),
+            rule::horizontal(1),
+            text(s.language_label).size(12.5),
+            lang_row,
+            text(s.settings_notifications_note)
+                .size(11)
+                .color(Color::from_rgb(0.58, 0.68, 0.80)),
+            text(s.settings_shortcuts_note)
+                .size(11)
+                .color(Color::from_rgb(0.58, 0.68, 0.80)),
+            rule::horizontal(1),
+            row![
+                text(s.network_header).size(13),
+                iced::widget::space::horizontal(),
+                button(text(s.auto_bind).size(11))
+                    .padding([4, 8])
+                    .on_press(Message::SelectBindAdapter(String::new())),
+                button(text(s.update_endpoints).size(11))
+                    .padding([4, 8])
+                    .on_press(Message::OpenPrompt(PromptKind::UpdateEndpoints)),
+                button(text(s.refresh).size(11))
+                    .padding([4, 8])
+                    .on_press(Message::RefreshAdapters),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            adapter_list,
+            rule::horizontal(1),
+            row![
+                text(s.route_diag_header).size(13),
+                iced::widget::space::horizontal(),
+                button(text(s.diagnose_routes).size(11))
+                    .padding([4, 10])
+                    .on_press(Message::DiagnoseRoutes),
+                if !self.route_diag_json.is_empty() {
+                    button(text(s.copy_snippet).size(11))
+                        .padding([4, 8])
+                        .on_press(Message::CopyText(self.route_diag_json.clone(), true))
+                } else {
+                    button(text("").size(1)).padding(0).style(iced_ghost_btn(false))
+                },
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            diag_col,
+            rule::horizontal(1),
+            row![
+                text(s.version_header).size(13),
+                iced::widget::space::horizontal(),
+                button(text(s.about_copy_version).size(11))
+                    .padding([4, 8])
+                    .on_press(Message::CopyVersionInfo),
+                button(text(s.reset_layout).size(11))
+                    .padding([4, 8])
+                    .on_press(Message::ResetLayout),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text(format!(
+                "{}: v{UI_BUILD_VERSION} ({UI_GIT_SHA})  |  {}: v{core_ver}",
+                s.gui_version_label, s.core_version_label
+            ))
+            .size(11.5)
+            .color(Color::from_rgb(0.68, 0.78, 0.90)),
+        ]
+        .spacing(8)
+        .padding(12);
+
+        scrollable(content).width(Fill).height(Fill).into()
+    }
+
+    fn view_right_inspector<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        // Right Inspector Drawer: Voice fine-tuning, Per-Peer Mix, Screen params.
+        // ZERO duplicate P0 buttons (those live exclusively in bottom_bar)!
+        let ptt_hold = mouse_area(
+            container(
+                text(format!("🎙 {}", s.ptt_hold))
+                    .size(11.5)
+                    .color(Color::WHITE),
+            )
+            .width(Fill)
+            .center_x(Fill)
+            .padding([6, 10])
+            .style(|_| container::Style {
+                background: Some(Background::Color(if self.voice_ptt_pressed {
+                    Color::from_rgb(0.14, 0.70, 0.42)
+                } else {
+                    Color::from_rgb(0.12, 0.18, 0.28)
+                })),
+                border: Border {
+                    color: Color::from_rgb(0.22, 0.74, 0.97),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..Default::default()
+            }),
+        )
+        .on_press(Message::SetVoicePttPressed(true))
+        .on_release(Message::SetVoicePttPressed(false))
+        .on_exit(Message::SetVoicePttPressed(false));
+
+        let q_row1 = row![
+            self.quality_btn("voip_32k", "32k"),
+            self.quality_btn("voip_64k", "64k"),
+            self.quality_btn("music_128k", "128k"),
+            self.quality_btn("music_256k", "256k"),
+        ]
+        .spacing(4);
+        let q_row2 = row![
+            self.quality_btn("studio_510k", "510k"),
+            self.quality_btn("pcm_16", "PCM16"),
+            self.quality_btn("pcm_24", "PCM24"),
+        ]
+        .spacing(4);
+
+        let mut mix_col = column![].spacing(5);
+        let remote_peers: Vec<&PeerView> = self.peers.iter().filter(|p| !p.is_self).collect();
+        if remote_peers.is_empty() {
+            mix_col = mix_col.push(
+                text(s.peer_mix_empty)
+                    .size(11)
+                    .color(Color::from_rgb(0.55, 0.65, 0.75)),
+            );
         } else {
-            row![left_pane, center_pane, right_pane]
-                .spacing(8)
-                .height(Fill)
-                .into()
+            for p in remote_peers {
+                let (vol, muted) = self.peer_mix.get(&p.node_id).copied().unwrap_or((1.0, false));
+                let nid = p.node_id.clone();
+                mix_col = mix_col.push(
+                    row![
+                        text(truncate_chars(&p.display_name, 14)).size(11),
+                        iced::widget::space::horizontal(),
+                        button(text("-").size(10))
+                            .padding([2, 6])
+                            .on_press(Message::SetPeerMix {
+                                node_id: nid.clone(),
+                                volume: (vol - 0.1).max(0.0),
+                                muted,
+                            }),
+                        text(format!("{:.0}%", vol * 100.0)).size(10.5),
+                        button(text("+").size(10))
+                            .padding([2, 6])
+                            .on_press(Message::SetPeerMix {
+                                node_id: nid.clone(),
+                                volume: (vol + 0.1).min(2.0),
+                                muted,
+                            }),
+                        button(text(if muted { s.unmute } else { s.mute }).size(10))
+                            .padding([2, 6])
+                            .style(pill_btn(muted, Color::from_rgb(1.0, 0.40, 0.36)))
+                            .on_press(Message::SetPeerMix {
+                                node_id: nid,
+                                volume: vol,
+                                muted: !muted,
+                            }),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        let target_label = self
+            .media_target_label
+            .as_deref()
+            .unwrap_or(s.target_all_peers);
+        let screen_status = if self.screen_sharing {
+            s.screen_sharing
+        } else if self.screen_watching {
+            s.screen_watching
+        } else {
+            s.screen_idle
         };
 
-        column![top_bar, main_area, bottom_bar]
-            .spacing(6)
-            .padding(8)
+        let body = column![
+            text(s.voice_header).size(12.5).color(Color::from_rgb(0.35, 0.85, 1.0)),
+            text(format!(
+                "{}: {}  |  {}: {}",
+                s.voice_state_prefix,
+                if self.voice_active { s.voice_in_room } else { s.voice_off },
+                s.mic_prefix,
+                if self.voice_muted { s.mic_muted } else { s.mic_live }
+            ))
+            .size(11)
+            .color(Color::from_rgb(0.68, 0.78, 0.88)),
+            row![
+                button(text(format!("{}: {}", s.ptt_mode, if self.voice_ptt_mode { "ON" } else { "OFF" })).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(self.voice_ptt_mode, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .on_press(Message::VoiceAction("set_ptt_mode".into())),
+            ]
+            .spacing(6),
+            ptt_hold,
+            row![
+                text(format!("{}: {:.0}%", s.master_volume, self.voice_master_vol * 100.0)).size(11),
+                iced::widget::space::horizontal(),
+                button(text("-10%").size(10))
+                    .padding([2, 6])
+                    .on_press(Message::SetVoiceMasterVol(self.voice_master_vol - 0.1)),
+                button(text("+10%").size(10))
+                    .padding([2, 6])
+                    .on_press(Message::SetVoiceMasterVol(self.voice_master_vol + 0.1)),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+            row![
+                text(format!("{}: {:.0} dB", s.vad_threshold, self.voice_vad_db)).size(11),
+                iced::widget::space::horizontal(),
+                button(text("-5").size(10))
+                    .padding([2, 6])
+                    .on_press(Message::SetVoiceVad(self.voice_vad_db - 5.0)),
+                button(text("+5").size(10))
+                    .padding([2, 6])
+                    .on_press(Message::SetVoiceVad(self.voice_vad_db + 5.0)),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+            text(s.voice_quality).size(11).color(Color::from_rgb(0.68, 0.78, 0.88)),
+            q_row1,
+            q_row2,
+            rule::horizontal(1),
+            text(s.peer_mix_header).size(12).color(Color::from_rgb(0.78, 0.88, 0.98)),
+            mix_col,
+            rule::horizontal(1),
+            text(s.screen_header).size(12.5).color(Color::from_rgb(0.35, 0.85, 1.0)),
+            text(format!(
+                "{screen_status} · {} · MTU {} · ZC {}",
+                if self.screen_codec.is_empty() { "-" } else { self.screen_codec.as_str() },
+                self.screen_mtu,
+                if self.screen_zero_copy { "ON" } else { "OFF" }
+            ))
+            .size(10.5)
+            .color(Color::from_rgb(0.66, 0.76, 0.86)),
+            row![
+                text(format!("{}: {}", s.target_prefix, truncate_chars(target_label, 18))).size(11),
+                iced::widget::space::horizontal(),
+                button(text(s.switch_target).size(10.5))
+                    .padding([3, 7])
+                    .on_press(Message::CycleMediaTarget),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                text(s.bitrate_label).size(11),
+                self.bitrate_btn(20),
+                self.bitrate_btn(35),
+                self.bitrate_btn(50),
+                self.bitrate_btn(80),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+            row![
+                text(s.fps_label).size(11),
+                self.fps_btn(30),
+                self.fps_btn(60),
+                self.fps_btn(120),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+            button(text(s.request_pli).size(11))
+                .width(Fill)
+                .padding([5, 8])
+                .on_press(Message::ScreenShareAction("pli".into())),
+        ]
+        .spacing(7)
+        .padding(10);
+
+        container(scrollable(body).height(Fill))
+            .width(Length::Fixed(self.ui_state.right_pane_width))
+            .height(Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.06, 0.08, 0.125))),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn quality_btn<'a>(&'a self, id: &'static str, lbl: &'static str) -> Element<'a, Message> {
+        button(text(lbl).size(10))
+            .padding([3, 6])
+            .style(pill_btn(
+                self.voice_quality == id,
+                Color::from_rgb(0.22, 0.74, 0.97),
+            ))
+            .on_press(Message::SetVoiceQuality(id.into()))
+            .into()
+    }
+
+    fn bitrate_btn<'a>(&'a self, mbps: u32) -> Element<'a, Message> {
+        button(text(format!("{mbps}M")).size(10))
+            .padding([3, 6])
+            .style(pill_btn(
+                self.share_bitrate_mbps == mbps,
+                Color::from_rgb(0.22, 0.74, 0.97),
+            ))
+            .on_press(Message::SetBitrate(mbps))
+            .into()
+    }
+
+    fn fps_btn<'a>(&'a self, fps: u32) -> Element<'a, Message> {
+        button(text(format!("{fps}")).size(10))
+            .padding([3, 6])
+            .style(pill_btn(
+                self.share_fps == fps,
+                Color::from_rgb(0.22, 0.74, 0.97),
+            ))
+            .on_press(Message::SetFps(fps))
+            .into()
+    }
+
+    fn view_forza_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let panel_btn = |lbl: &'static str, mode: ForzaPanelMode| {
+            button(text(lbl).size(10.5))
+                .padding([3, 7])
+                .style(pill_btn(
+                    self.forza.panel_mode == mode,
+                    Color::from_rgb(0.0, 0.85, 0.96),
+                ))
+                .on_press(Message::ForzaSetPanelMode(mode))
+        };
+
+        let toolbar = container(
+            row![
+                button(
+                    text(if self.forza.udp_listening {
+                        s.forza_udp_stop
+                    } else {
+                        s.forza_udp_start
+                    })
+                    .size(11),
+                )
+                .padding([4, 8])
+                .style(pill_btn(self.forza.udp_listening, Color::from_rgb(0.14, 0.90, 0.52)))
+                .on_press(Message::ForzaCmd(
+                    if self.forza.udp_listening {
+                        "stop_udp".into()
+                    } else {
+                        "start_udp".into()
+                    },
+                    self.forza.demo_hz,
+                )),
+                button(
+                    text(if self.forza.demo_active && !self.forza.demo_dual {
+                        s.forza_demo_stop
+                    } else {
+                        s.forza_demo_single
+                    })
+                    .size(11),
+                )
+                .padding([4, 8])
+                .style(pill_btn(
+                    self.forza.demo_active && !self.forza.demo_dual,
+                    Color::from_rgb(0.22, 0.74, 0.97),
+                ))
+                .on_press(Message::ForzaCmd(
+                    if self.forza.demo_active && !self.forza.demo_dual {
+                        "stop_demo".into()
+                    } else {
+                        "start_demo".into()
+                    },
+                    self.forza.demo_hz,
+                )),
+                button(
+                    text(if self.forza.demo_active && self.forza.demo_dual {
+                        s.forza_demo_stop
+                    } else {
+                        s.forza_demo_dual
+                    })
+                    .size(11),
+                )
+                .padding([4, 8])
+                .style(pill_btn(
+                    self.forza.demo_active && self.forza.demo_dual,
+                    Color::from_rgb(1.0, 0.72, 0.14),
+                ))
+                .on_press(Message::ForzaCmd(
+                    if self.forza.demo_active && self.forza.demo_dual {
+                        "stop_demo".into()
+                    } else {
+                        "start_demo_dual".into()
+                    },
+                    self.forza.demo_hz,
+                )),
+                button(
+                    text(if self.forza.dual_pk_mode {
+                        s.forza_dual_pk_view
+                    } else {
+                        s.forza_single_view
+                    })
+                    .size(11),
+                )
+                .padding([4, 8])
+                .style(pill_btn(self.forza.dual_pk_mode, Color::from_rgb(1.0, 0.30, 0.36)))
+                .on_press(Message::ToggleForzaDualPk),
+                panel_btn(s.forza_panel_split, ForzaPanelMode::Split),
+                panel_btn(s.forza_panel_map, ForzaPanelMode::Map),
+                panel_btn(s.forza_panel_chart, ForzaPanelMode::Chart),
+                panel_btn(s.forza_panel_pro, ForzaPanelMode::Pro),
+                iced::widget::space::horizontal(),
+                text(format!(
+                    "{} | {:.0}/{:.0}Hz | {} pkt",
+                    self.forza.current_car_badge(),
+                    self.forza.rate.draw_hz,
+                    self.forza.rate.vsync_hz,
+                    self.forza_packets_total
+                ))
+                .size(10.5)
+                .color(Color::from_rgb(0.66, 0.78, 0.90)),
+                button(text(format!("{} ▾", s.menu_forza)).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(
+                        self.open_menu == Some(OpenMenu::Forza),
+                        Color::from_rgb(0.0, 0.85, 0.96),
+                    ))
+                    .on_press(Message::ToggleMenu(OpenMenu::Forza)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 8])
+        .width(Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.055, 0.075, 0.115))),
+            ..Default::default()
+        });
+
+        let stage = column![
+            toolbar,
+            canvas(self.forza.view_program(s)).width(Fill).height(Fill),
+        ]
+        .width(Fill)
+        .height(Fill);
+
+        let ratio = self.ui_state.forza_split_ratio.clamp(0.45, 0.80);
+        let f_part = (ratio * 1000.0).round() as u16;
+        let c_part = (1000u16).saturating_sub(f_part).max(100);
+        let stage_box = container(stage).width(Length::FillPortion(f_part)).height(Fill);
+        let chat_box = container(self.view_chat_pane(s))
+            .width(Length::FillPortion(c_part))
+            .height(Fill);
+        let splitter = self.view_v_splitter(SplitterKind::ForzaSplit);
+
+        if self.ui_state.forza_chat_mirrored {
+            row![chat_box, splitter, stage_box]
+                .spacing(0)
+                .width(Fill)
+                .height(Fill)
+                .into()
+        } else {
+            row![stage_box, splitter, chat_box]
+                .spacing(0)
+                .width(Fill)
+                .height(Fill)
+                .into()
+        }
+    }
+
+    fn menu_item_btn<'a>(&'a self, label: String, msg: Message, danger: bool) -> Element<'a, Message> {
+        button(text(label).size(12))
+            .width(Fill)
+            .padding([6, 10])
+            .style(iced_ghost_btn(danger))
+            .on_press(msg)
+            .into()
+    }
+
+    fn view_menu_overlay<'a>(&'a self, menu: OpenMenu, s: &'static Strings) -> Element<'a, Message> {
+        let mut items = column![].spacing(3).width(Length::Fixed(248.0));
+        match menu {
+            OpenMenu::Channel => {
+                items = items.push(self.menu_item_btn(
+                    format!("+ {}", s.new_channel_placeholder),
+                    Message::OpenPrompt(PromptKind::CreateChannel),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.load_older_messages.to_string(),
+                    Message::LoadOlderMessages,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.refresh.to_string(),
+                    Message::Refresh,
+                    false,
+                ));
+                if self.active_channel != "general" {
+                    items = items.push(rule::horizontal(1));
+                    items = items.push(self.menu_item_btn(
+                        format!("{} #{}", s.delete_channel_btn, self.active_channel),
+                        Message::RequestDanger(DangerAction::DeleteChannel {
+                            channel_id: self.active_channel.clone(),
+                        }),
+                        true,
+                    ));
+                }
+            }
+            OpenMenu::Cluster => {
+                items = items.push(self.menu_item_btn(
+                    s.new_invite.to_string(),
+                    Message::CreateInvite,
+                    false,
+                ));
+                if !self.last_invite.is_empty() {
+                    items = items.push(self.menu_item_btn(
+                        s.copy_invite.to_string(),
+                        Message::CopyText(self.last_invite.clone(), false),
+                        false,
+                    ));
+                }
+                items = items.push(self.menu_item_btn(
+                    format!("{}…", s.join),
+                    Message::OpenPrompt(PromptKind::JoinCluster),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.add_peer.to_string(),
+                    Message::OpenPrompt(PromptKind::AddPeer),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.dial.to_string(),
+                    Message::ReconnectPeers,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.update_endpoints.to_string(),
+                    Message::OpenPrompt(PromptKind::UpdateEndpoints),
+                    false,
+                ));
+                items = items.push(rule::horizontal(1));
+                items = items.push(self.menu_item_btn(
+                    s.init_cluster.to_string(),
+                    Message::RequestDanger(DangerAction::InitCluster),
+                    true,
+                ));
+            }
+            OpenMenu::Voice => {
+                items = items.push(self.menu_item_btn(
+                    format!(
+                        "{}: {}",
+                        s.ptt_mode,
+                        if self.voice_ptt_mode { "ON" } else { "OFF" }
+                    ),
+                    Message::VoiceAction("set_ptt_mode".into()),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.sync_voice_state.to_string(),
+                    Message::VoiceAction("status".into()),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.toggle_right_pane.to_string(),
+                    Message::ToggleRightPane,
+                    false,
+                ));
+            }
+            OpenMenu::Screen => {
+                items = items.push(self.menu_item_btn(
+                    s.share_portal.to_string(),
+                    Message::ScreenShareAction("start_share_portal".into()),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.share_test.to_string(),
+                    Message::ScreenShareAction("start_share_test".into()),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.request_pli.to_string(),
+                    Message::ScreenShareAction("pli".into()),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.switch_target.to_string(),
+                    Message::CycleMediaTarget,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.sync_screen_state.to_string(),
+                    Message::ScreenShareAction("status".into()),
+                    false,
+                ));
+            }
+            OpenMenu::Forza => {
+                items = items.push(
+                    row![
+                        text("Hz:").size(11),
+                        button(text("60").size(10))
+                            .padding([2, 6])
+                            .style(pill_btn(self.forza.demo_hz == 60, Color::from_rgb(0.0, 0.85, 0.96)))
+                            .on_press(Message::ForzaSetDemoHz(60)),
+                        button(text("120").size(10))
+                            .padding([2, 6])
+                            .style(pill_btn(self.forza.demo_hz == 120, Color::from_rgb(0.0, 0.85, 0.96)))
+                            .on_press(Message::ForzaSetDemoHz(120)),
+                        button(text("144").size(10))
+                            .padding([2, 6])
+                            .style(pill_btn(self.forza.demo_hz == 144, Color::from_rgb(0.0, 0.85, 0.96)))
+                            .on_press(Message::ForzaSetDemoHz(144)),
+                        button(text("240").size(10))
+                            .padding([2, 6])
+                            .style(pill_btn(self.forza.demo_hz == 240, Color::from_rgb(0.0, 0.85, 0.96)))
+                            .on_press(Message::ForzaSetDemoHz(240)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                );
+                items = items.push(self.menu_item_btn(
+                    format!("{}: {}", s.forza_profile_label, self.forza.game_profile.to_uppercase()),
+                    Message::ForzaCycleProfile,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    if self.forza.use_imperial {
+                        s.forza_units_imperial.to_string()
+                    } else {
+                        s.forza_units_metric.to_string()
+                    },
+                    Message::ForzaToggleUnit,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    if self.forza.recording {
+                        s.forza_csv_stop.to_string()
+                    } else {
+                        s.forza_csv_record.to_string()
+                    },
+                    Message::ForzaToggleRecord,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    format!(
+                        "{}: {}",
+                        s.forza_auto_follow,
+                        if self.forza.auto_follow { "ON" } else { "OFF" }
+                    ),
+                    Message::ForzaToggleAutoFollow,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.forza_swap_pk.to_string(),
+                    Message::ForzaSwapDrivers,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.forza_drivers_select.to_string(),
+                    Message::OpenPrompt(PromptKind::ForzaSelectDrivers),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.forza_edit_car.to_string(),
+                    Message::OpenPrompt(PromptKind::ForzaCarName {
+                        car_ordinal: self.forza.primary_car_ordinal(),
+                    }),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.forza_edit_driver.to_string(),
+                    Message::OpenPrompt(PromptKind::ForzaDriverAlias {
+                        driver_id: self.forza.primary_driver_id(),
+                    }),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    format!("{}…", s.forza_udp_ports_label),
+                    Message::OpenPrompt(PromptKind::ForzaUdpPorts),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.forza_hud.to_string(),
+                    Message::ForzaLaunchHud,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.forza_hud_config.to_string(),
+                    Message::OpenPrompt(PromptKind::ForzaHudOptions),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.forza_send_report.to_string(),
+                    Message::ForzaSendReport,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.forza_mirror_chat.to_string(),
+                    Message::ToggleForzaMirror,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.forza_sync_state.to_string(),
+                    Message::ForzaCmd("get_state".into(), self.forza.demo_hz),
+                    false,
+                ));
+                items = items.push(rule::horizontal(1));
+                items = items.push(self.menu_item_btn(
+                    s.forza_reset_stats.to_string(),
+                    Message::RequestDanger(DangerAction::ResetForza),
+                    true,
+                ));
+            }
+            OpenMenu::More => {
+                items = items.push(self.menu_item_btn(
+                    s.reconnect.to_string(),
+                    Message::ReconnectIpc,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.refresh.to_string(),
+                    Message::Refresh,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.diagnose_routes.to_string(),
+                    Message::DiagnoseRoutes,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.reset_layout.to_string(),
+                    Message::ResetLayout,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.about_copy_version.to_string(),
+                    Message::CopyVersionInfo,
+                    false,
+                ));
+            }
+        }
+
+        let panel = container(scrollable(items).height(Length::Shrink))
+            .padding(6)
+            .max_height(520.0)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.08, 0.115, 0.18))),
+                border: Border {
+                    color: Color::from_rgb(0.22, 0.34, 0.50),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..Default::default()
+            });
+
+        let (align_x, align_y, pad_top, pad_bottom) = match menu {
+            OpenMenu::Voice | OpenMenu::Screen => (
+                iced::alignment::Horizontal::Left,
+                iced::alignment::Vertical::Bottom,
+                0.0,
+                48.0,
+            ),
+            _ => (
+                iced::alignment::Horizontal::Right,
+                iced::alignment::Vertical::Top,
+                48.0,
+                0.0,
+            ),
+        };
+
+        let backdrop = mouse_area(
+            container(panel)
+                .width(Fill)
+                .height(Fill)
+                .align_x(align_x)
+                .align_y(align_y)
+                .padding(iced::Padding {
+                    top: pad_top,
+                    right: 16.0,
+                    bottom: pad_bottom,
+                    left: 64.0,
+                }),
+        )
+        .on_press(Message::CloseOverlays);
+        backdrop.into()
+    }
+
+    fn view_context_menu_overlay<'a>(
+        &'a self,
+        ctx: &ContextMenuTarget,
+        s: &'static Strings,
+    ) -> Element<'a, Message> {
+        let mut items = column![].spacing(3).width(Length::Fixed(230.0));
+        match ctx {
+            ContextMenuTarget::Composer => {
+                items = items.push(self.menu_item_btn(
+                    s.menu_cut.to_string(),
+                    Message::ContextComposerCut,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.menu_copy.to_string(),
+                    Message::ContextComposerCopy,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.menu_paste.to_string(),
+                    Message::ContextComposerPaste,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.menu_select_all.to_string(),
+                    Message::ContextComposerSelectAll,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.menu_undo.to_string(),
+                    Message::ComposerUndo,
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.menu_redo.to_string(),
+                    Message::ComposerRedo,
+                    false,
+                ));
+            }
+            ContextMenuTarget::Search
+            | ContextMenuTarget::Upload
+            | ContextMenuTarget::NewChannel
+            | ContextMenuTarget::DisplayName => {
+                let current_val = match ctx {
+                    ContextMenuTarget::Search => self.search_query.clone(),
+                    ContextMenuTarget::Upload => self.upload_path_input.clone(),
+                    ContextMenuTarget::NewChannel => self.new_channel_input.clone(),
+                    ContextMenuTarget::DisplayName => self.display_name_input.clone(),
+                    _ => String::new(),
+                };
+                items = items.push(self.menu_item_btn(
+                    s.menu_copy.to_string(),
+                    Message::CopyText(current_val, false),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.menu_paste.to_string(),
+                    Message::ContextInputPaste(ctx.clone()),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.cancel.to_string(),
+                    Message::ContextInputClear(ctx.clone()),
+                    false,
+                ));
+            }
+            ContextMenuTarget::Message { event_id } => {
+                if let Some(msg) = self.messages.iter().find(|m| &m.event_id == event_id) {
+                    if let Some(sel) = msg.selected_text() {
+                        items = items.push(self.menu_item_btn(
+                            s.menu_copy.to_string(),
+                            Message::CopyText(sel, false),
+                            false,
+                        ));
+                    }
+                    items = items.push(self.menu_item_btn(
+                        s.menu_copy_message.to_string(),
+                        Message::CopyText(msg.body.clone(), false),
+                        false,
+                    ));
+                    if let Some(code) = msg.first_code_block() {
+                        items = items.push(self.menu_item_btn(
+                            s.menu_copy_code.to_string(),
+                            Message::CopyText(code.to_string(), true),
+                            false,
+                        ));
+                    }
+                    items = items.push(self.menu_item_btn(
+                        s.menu_toggle_timestamp.to_string(),
+                        Message::ToggleTimestamp(msg.event_id.clone()),
+                        false,
+                    ));
+                    if !msg.is_deleted {
+                        items = items.push(self.menu_item_btn(
+                            s.reply.to_string(),
+                            Message::StartReply {
+                                event_id: msg.event_id.clone(),
+                                sender: msg.sender.clone(),
+                                preview: truncate_chars(&msg.body, 48),
+                            },
+                            false,
+                        ));
+                        if msg.is_self {
+                            items = items.push(self.menu_item_btn(
+                                s.edit.to_string(),
+                                Message::StartEdit {
+                                    event_id: msg.event_id.clone(),
+                                    short_id: msg.short_id.clone(),
+                                    body: msg.body.clone(),
+                                },
+                                false,
+                            ));
+                            items = items.push(rule::horizontal(1));
+                            items = items.push(self.menu_item_btn(
+                                s.delete.to_string(),
+                                Message::RequestDanger(DangerAction::DeleteMessage {
+                                    event_id: msg.event_id.clone(),
+                                }),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+            ContextMenuTarget::Peer { node_id } => {
+                if let Some(p) = self.peers.iter().find(|x| &x.node_id == node_id) {
+                    let info = format!(
+                        "{} ({}) {}",
+                        p.display_name, p.fingerprint, p.endpoints
+                    );
+                    items = items.push(self.menu_item_btn(
+                        s.copy_peer_info.to_string(),
+                        Message::CopyText(info, false),
+                        false,
+                    ));
+                    if !p.is_self {
+                        items = items.push(self.menu_item_btn(
+                            s.watch_peer_screen.to_string(),
+                            Message::WatchPeerScreen(p.node_id.clone(), p.display_name.clone()),
+                            false,
+                        ));
+                        items = items.push(self.menu_item_btn(
+                            s.peer_voice_mix.to_string(),
+                            Message::OpenPeerVoiceMix(p.node_id.clone()),
+                            false,
+                        ));
+                        items = items.push(rule::horizontal(1));
+                        items = items.push(self.menu_item_btn(
+                            s.remove_peer.to_string(),
+                            Message::RequestDanger(DangerAction::RemovePeer {
+                                node_id: p.node_id.clone(),
+                                display_name: p.display_name.clone(),
+                            }),
+                            true,
+                        ));
+                    }
+                }
+            }
+            ContextMenuTarget::File { file_id, filename } => {
+                items = items.push(self.menu_item_btn(
+                    s.fetch.to_string(),
+                    Message::FetchFile {
+                        file_id: file_id.clone(),
+                        filename: filename.clone(),
+                    },
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.inspect_file_status.to_string(),
+                    Message::InspectFileStatus {
+                        file_id: file_id.clone(),
+                        filename: filename.clone(),
+                    },
+                    false,
+                ));
+                items = items.push(rule::horizontal(1));
+                items = items.push(self.menu_item_btn(
+                    s.delete_file.to_string(),
+                    Message::RequestDanger(DangerAction::DeleteFile {
+                        file_id: file_id.clone(),
+                        filename: filename.clone(),
+                    }),
+                    true,
+                ));
+            }
+            ContextMenuTarget::Adapter {
+                name,
+                ipv4,
+                is_proxy,
+            } => {
+                if !*is_proxy {
+                    items = items.push(self.menu_item_btn(
+                        s.bind.to_string(),
+                        Message::SelectBindAdapter(ipv4.clone()),
+                        false,
+                    ));
+                }
+                items = items.push(self.menu_item_btn(
+                    s.override_adapter.to_string(),
+                    Message::OpenPrompt(PromptKind::AdapterOverride {
+                        name: name.clone(),
+                        ipv4: ipv4.clone(),
+                    }),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.clear_override.to_string(),
+                    Message::SetAdapterOverride {
+                        target: if ipv4.is_empty() { name.clone() } else { ipv4.clone() },
+                        kind: 0,
+                        clear: true,
+                    },
+                    false,
+                ));
+            }
+        }
+
+        let panel = container(items).padding(6).style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.08, 0.115, 0.18))),
+            border: Border {
+                color: Color::from_rgb(0.24, 0.36, 0.52),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        });
+
+        mouse_area(
+            container(panel)
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.32))),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::CloseOverlays)
+        .into()
+    }
+
+    fn view_prompt_overlay<'a>(&'a self, kind: &PromptKind, s: &'static Strings) -> Element<'a, Message> {
+        let content: Element<'a, Message> = match kind {
+            PromptKind::ForzaSelectDrivers => {
+                let mut col = column![
+                    text(s.forza_drivers_select).size(14),
+                    rule::horizontal(1),
+                ]
+                .spacing(6);
+                let cur_b = self.forza.secondary_driver_id();
+                for (id, name) in &self.forza_drivers {
+                    col = col.push(
+                        row![
+                            text(format!("{name} ({id})")).size(12),
+                            iced::widget::space::horizontal(),
+                            button(text("A").size(11))
+                                .padding([3, 8])
+                                .on_press(Message::ForzaSelectDriverPair(id.clone(), cur_b.clone())),
+                            button(text("B").size(11))
+                                .padding([3, 8])
+                                .on_press(Message::ForzaSelectDriverPair(
+                                    self.forza.primary_driver_id(),
+                                    id.clone(),
+                                )),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                }
+                col = col.push(
+                    button(text(s.cancel).size(11.5))
+                        .padding([5, 12])
+                        .on_press(Message::CloseOverlays),
+                );
+                col.into()
+            }
+            PromptKind::ForzaHudOptions => {
+                let lay = &self.ui_state.forza_hud_layout;
+                column![
+                    text(s.forza_hud_config).size(14),
+                    rule::horizontal(1),
+                    row![
+                        text(s.forza_hud_layout).size(12),
+                        iced::widget::space::horizontal(),
+                        button(text("Standard").size(11))
+                            .padding([4, 8])
+                            .style(pill_btn(lay == "standard", Color::from_rgb(0.0, 0.85, 0.96)))
+                            .on_press(Message::ForzaSetHudLayout("standard".into())),
+                        button(text("Compact").size(11))
+                            .padding([4, 8])
+                            .style(pill_btn(lay == "compact", Color::from_rgb(0.0, 0.85, 0.96)))
+                            .on_press(Message::ForzaSetHudLayout("compact".into())),
+                        button(text("Dual").size(11))
+                            .padding([4, 8])
+                            .style(pill_btn(lay == "dual", Color::from_rgb(0.0, 0.85, 0.96)))
+                            .on_press(Message::ForzaSetHudLayout("dual".into())),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    row![
+                        text(format!("{}: {:.0}%", s.forza_hud_opacity, self.ui_state.forza_hud_opacity * 100.0)).size(12),
+                        iced::widget::space::horizontal(),
+                        button(text("-10%").size(11))
+                            .padding([3, 8])
+                            .on_press(Message::ForzaSetHudOpacity(self.ui_state.forza_hud_opacity - 0.1)),
+                        button(text("+10%").size(11))
+                            .padding([3, 8])
+                            .on_press(Message::ForzaSetHudOpacity(self.ui_state.forza_hud_opacity + 0.1)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    row![
+                        button(
+                            text(format!(
+                                "{}: {}",
+                                s.forza_hud_lock,
+                                if self.ui_state.forza_hud_locked { "ON" } else { "OFF" }
+                            ))
+                            .size(11.5),
+                        )
+                        .padding([5, 10])
+                        .style(pill_btn(
+                            self.ui_state.forza_hud_locked,
+                            Color::from_rgb(1.0, 0.72, 0.14),
+                        ))
+                        .on_press(Message::ForzaToggleHudLocked),
+                        iced::widget::space::horizontal(),
+                        button(text(s.forza_hud).size(11.5))
+                            .padding([5, 12])
+                            .style(pill_btn(true, Color::from_rgb(0.0, 0.85, 0.96)))
+                            .on_press(Message::ForzaLaunchHud),
+                        button(text(s.cancel).size(11.5))
+                            .padding([5, 10])
+                            .on_press(Message::CloseOverlays),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(10)
+                .into()
+            }
+            PromptKind::AdapterOverride { name, ipv4 } => {
+                let target = if ipv4.is_empty() { name.clone() } else { ipv4.clone() };
+                let mk = |lbl: &'static str, k: ipc::AdapterKind| {
+                    button(text(lbl).size(11.5))
+                        .width(Fill)
+                        .padding([5, 10])
+                        .on_press(Message::SetAdapterOverride {
+                            target: target.clone(),
+                            kind: k as i32,
+                            clear: false,
+                        })
+                };
+                column![
+                    text(format!("{} ({target})", s.override_adapter)).size(13.5),
+                    rule::horizontal(1),
+                    mk(s.adapter_kind_wireguard, ipc::AdapterKind::WireguardTun),
+                    mk(s.adapter_kind_lan, ipc::AdapterKind::PhysicalLan),
+                    mk(s.adapter_kind_proxy, ipc::AdapterKind::ProxyTun),
+                    mk(s.adapter_kind_bridge, ipc::AdapterKind::VirtualBridge),
+                    button(text(s.clear_override).size(11.5))
+                        .width(Fill)
+                        .padding([5, 10])
+                        .on_press(Message::SetAdapterOverride {
+                            target,
+                            kind: 0,
+                            clear: true,
+                        }),
+                    button(text(s.cancel).size(11.5))
+                        .padding([5, 10])
+                        .on_press(Message::CloseOverlays),
+                ]
+                .spacing(6)
+                .into()
+            }
+            _ => {
+                let (title, hint) = match kind {
+                    PromptKind::CreateChannel => (s.channels, s.new_channel_placeholder),
+                    PromptKind::JoinCluster => (s.join, s.invite_paste_placeholder),
+                    PromptKind::AddPeer => (s.add_peer, s.add_peer_hint),
+                    PromptKind::UpdateEndpoints => (s.update_endpoints, s.update_endpoints_hint),
+                    PromptKind::ForzaCarName { .. } => (s.forza_edit_car, s.forza_edit_car),
+                    PromptKind::ForzaDriverAlias { .. } => (s.forza_edit_driver, s.forza_edit_driver),
+                    PromptKind::ForzaUdpPorts => (s.forza_udp_ports_label, "5300, 5555"),
+                    _ => ("", ""),
+                };
+                column![
+                    text(title).size(14),
+                    text_input(hint, &self.prompt_input)
+                        .on_input(Message::PromptInputChanged)
+                        .on_submit(Message::PromptSubmit)
+                        .size(12.5),
+                    row![
+                        iced::widget::space::horizontal(),
+                        button(text(s.cancel).size(11.5))
+                            .padding([5, 12])
+                            .on_press(Message::CloseOverlays),
+                        button(text(s.confirm_action).size(11.5))
+                            .padding([5, 14])
+                            .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
+                            .on_press(Message::PromptSubmit),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(10)
+                .into()
+            }
+        };
+
+        let box_el = container(content)
+            .width(Length::Fixed(420.0))
+            .padding(16)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb(0.08, 0.115, 0.18))),
+                border: Border {
+                    color: Color::from_rgb(0.24, 0.40, 0.60),
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                ..Default::default()
+            });
+
+        container(box_el)
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_danger_overlay<'a>(&'a self, act: &DangerAction, s: &'static Strings) -> Element<'a, Message> {
+        let body_txt = match act {
+            DangerAction::DeleteChannel { channel_id } => {
+                format!("{} #{channel_id}?", s.delete_channel_prompt_prefix)
+            }
+            DangerAction::DeleteMessage { .. } => s.confirm_delete_message.to_string(),
+            DangerAction::DeleteFile { filename, .. } => {
+                format!("{} ({filename})", s.confirm_delete_file)
+            }
+            DangerAction::RemovePeer { display_name, .. } => {
+                format!("{} ({display_name})", s.confirm_remove_peer)
+            }
+            DangerAction::InitCluster => s.confirm_init_cluster.to_string(),
+            DangerAction::ResetForza => s.confirm_reset_forza.to_string(),
+        };
+
+        let buttons_row = match act {
+            DangerAction::DeleteChannel { .. } => row![
+                button(text(s.cancel).size(11.5))
+                    .padding([5, 10])
+                    .on_press(Message::CancelDanger),
+                iced::widget::space::horizontal(),
+                button(text(s.keep_messages_general).size(11.5))
+                    .padding([5, 10])
+                    .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .on_press(Message::ConfirmDanger {
+                        move_messages_to_general: true,
+                    }),
+                button(text(s.delete_messages).size(11.5))
+                    .padding([5, 10])
+                    .style(pill_btn(true, Color::from_rgb(0.95, 0.30, 0.36)))
+                    .on_press(Message::ConfirmDanger {
+                        move_messages_to_general: false,
+                    }),
+            ]
+            .spacing(6),
+            _ => row![
+                iced::widget::space::horizontal(),
+                button(text(s.cancel).size(11.5))
+                    .padding([5, 12])
+                    .on_press(Message::CancelDanger),
+                button(text(s.confirm_action).size(11.5))
+                    .padding([5, 14])
+                    .style(pill_btn(true, Color::from_rgb(0.95, 0.30, 0.36)))
+                    .on_press(Message::ConfirmDanger {
+                        move_messages_to_general: false,
+                    }),
+            ]
+            .spacing(8),
+        };
+
+        let card = container(
+            column![
+                text(body_txt)
+                    .size(13.5)
+                    .color(Color::from_rgb(0.98, 0.90, 0.90)),
+                buttons_row,
+            ]
+            .spacing(14),
+        )
+        .width(Length::Fixed(430.0))
+        .padding(16)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.11, 0.08, 0.11))),
+            border: Border {
+                color: Color::from_rgb(0.92, 0.30, 0.36),
+                width: 1.2,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        });
+
+        container(card)
+            .width(Fill)
+            .height(Fill)
+            .center_x(Fill)
+            .center_y(Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.58))),
+                ..Default::default()
+            })
             .into()
     }
 }
@@ -3573,7 +5053,7 @@ fn daemon_worker_stream(
             let mut client = match IpcClient::connect(
                 &sock,
                 "iced",
-                env!("CARGO_PKG_VERSION"),
+                UI_BUILD_VERSION,
                 vec!["all".into()],
             )
             .await
@@ -3598,6 +5078,81 @@ fn daemon_worker_stream(
                     cmd_tx,
                 })
                 .await;
+
+            // Startup status sync for Voice, ScreenShare, and Forza
+            if let Ok(r) = client
+                .request(Request {
+                    payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
+                        action: "status".into(),
+                        ..Default::default()
+                    })),
+                })
+                .await
+                && r.ok
+                && let Some(response::Payload::VoiceAction(v)) = r.payload
+            {
+                let _ = output
+                    .send(DaemonUpdate::VoiceState {
+                        active: v.active,
+                        muted: v.muted,
+                        deafened: v.deafened,
+                        ptt_mode: v.ptt_mode,
+                        master_volume: v.master_volume,
+                        vad_threshold_db: v.vad_threshold_db,
+                        quality_preset: v.quality_preset,
+                    })
+                    .await;
+            }
+            if let Ok(r) = client
+                .request(Request {
+                    payload: Some(request::Payload::ScreenShareAction(
+                        ScreenShareActionRequest {
+                            action: "status".into(),
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .await
+                && r.ok
+                && let Some(response::Payload::ScreenShareAction(s)) = r.payload
+            {
+                let _ = output
+                    .send(DaemonUpdate::ScreenState {
+                        sharing: s.sharing,
+                        watching: s.watching,
+                        codec: s.codec,
+                        mtu: s.negotiated_mtu,
+                        zero_copy: s.zero_copy_active,
+                    })
+                    .await;
+            }
+            if let Ok(r) = client
+                .request(Request {
+                    payload: Some(request::Payload::ForzaAction(ipc::ForzaActionRequest {
+                        action: "get_state".into(),
+                        ..Default::default()
+                    })),
+                })
+                .await
+                && r.ok
+                && let Some(response::Payload::ForzaAction(fz)) = r.payload
+            {
+                let _ = output
+                    .send(DaemonUpdate::ForzaState {
+                        active: fz.active,
+                        udp_listening: fz.udp_listening,
+                        demo_active: fz.demo_active,
+                        demo_dual: fz.demo_dual,
+                        demo_hz: fz.demo_hz,
+                        use_imperial: fz.use_imperial,
+                        recording: fz.recording,
+                        game_profile: fz.game_profile,
+                        shm_path: fz.shm_path,
+                        udp_ports: fz.udp_ports,
+                        udp_packets_total: fz.udp_packets_total,
+                    })
+                    .await;
+            }
 
             loop {
                 tokio::select! {
@@ -3648,12 +5203,7 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
-                            DaemonCmd::SendMessage {
-                                channel_id,
-                                body,
-                                reply_to_event_id,
-                                local_image_path,
-                            } => {
+                            DaemonCmd::SendMessage { channel_id, body, reply_to_event_id, local_image_path } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::SendMessage(SendMessageRequest {
                                         channel_id,
@@ -3667,12 +5217,7 @@ fn daemon_worker_stream(
                                     let _ = output.send(DaemonUpdate::Banner(msg)).await;
                                 }
                             }
-                            DaemonCmd::LoadOlderMessages {
-                                channel_id,
-                                before_hlc_physical_ms,
-                                before_hlc_logical,
-                                before_event_id,
-                            } => {
+                            DaemonCmd::LoadOlderMessages { channel_id, before_hlc_physical_ms, before_hlc_logical, before_event_id } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::ListMessages(ListMessagesRequest {
                                         channel_id: channel_id.clone(),
@@ -3781,11 +5326,50 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
+                            DaemonCmd::GetFileStatus { file_id, filename } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::GetFileStatus(GetFileStatusRequest {
+                                        file_id,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::GetFileStatus(fs)) = r.payload {
+                                        let (present, total, rf, sz) = fs
+                                            .manifest
+                                            .map(|m| (m.chunks_present_locally, m.total_chunks, m.complete_cluster_replicas, m.total_bytes))
+                                            .unwrap_or((0, 0, 0, 0));
+                                        let _ = output.send(DaemonUpdate::Banner(format!(
+                                            "{filename} ({}): {present}/{total} chunks · RF={rf}",
+                                            format_bytes(sz)
+                                        ))).await;
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                }
+                            }
                             DaemonCmd::DeleteFile { file_id } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::DeleteFile(DeleteFileRequest { file_id })),
                                 }).await {
                                     if !r.ok && let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
+                            DaemonCmd::AddPeer { node_id, display_name, endpoints } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::AddPeer(AddPeerRequest {
+                                        node_id,
+                                        display_name,
+                                        endpoints,
+                                        role: NodeRole::Full as i32,
+                                    })),
+                                }).await {
+                                    if r.ok {
+                                        let _ = output.send(DaemonUpdate::Banner("+ Peer".into())).await;
+                                    } else if let Some(err) = r.error {
                                         let _ = output.send(DaemonUpdate::Banner(err.message)).await;
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
@@ -3802,6 +5386,19 @@ fn daemon_worker_stream(
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                         let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
+                            DaemonCmd::UpdateLocalEndpoints { endpoints } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::UpdateLocalEndpoints(UpdateLocalEndpointsRequest {
+                                        endpoints,
+                                    })),
+                                }).await {
+                                    if r.ok && let Some(response::Payload::UpdateLocalEndpoints(u)) = r.payload {
+                                        let _ = output.send(DaemonUpdate::Banner(format!("Endpoints #{}: {}", u.new_endpoint_seq, u.endpoints.join(", ")))).await;
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
                                     }
                                 }
                             }
@@ -3833,6 +5430,7 @@ fn daemon_worker_stream(
                                 }).await {
                                     if r.ok && let Some(response::Payload::CreateInvite(ci)) = r.payload {
                                         let _ = output.send(DaemonUpdate::InviteGenerated(ci.invite_code)).await;
+                                        let _ = output.send(DaemonUpdate::Banner("Invite ready".into())).await;
                                     } else if let Some(err) = r.error {
                                         let _ = output.send(DaemonUpdate::Banner(err.message)).await;
                                     }
@@ -3889,6 +5487,22 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
+                            DaemonCmd::SetAdapterOverride { adapter_name_or_ip, forced_kind, clear_override } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::SetAdapterOverride(SetAdapterOverrideRequest {
+                                        adapter_id_or_name: adapter_name_or_ip,
+                                        kind: if clear_override { 0 } else { forced_kind },
+                                    })),
+                                }).await {
+                                    if r.ok {
+                                        if let Some(snap) = fetch_snapshot(&client, &current_channel, "", true).await {
+                                            let _ = output.send(snap).await;
+                                        }
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                }
+                            }
                             DaemonCmd::VoiceAction { action, room_id, flag, volume, vad_threshold_db, quality_preset, target_node_id } => {
                                 let eff_flag = if action == "set_ptt_mode" { !flag } else { flag };
                                 if let Ok(r) = client.request(Request {
@@ -3917,7 +5531,19 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
-                            DaemonCmd::ForzaAction { action, demo_hz, game_profile, use_imperial, recording, channel_id } => {
+                            DaemonCmd::ForzaAction {
+                                action,
+                                demo_hz,
+                                game_profile,
+                                use_imperial,
+                                recording,
+                                channel_id,
+                                primary_driver_id,
+                                secondary_driver_id,
+                                car_ordinal,
+                                custom_name,
+                                udp_ports,
+                            } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::ForzaAction(ipc::ForzaActionRequest {
                                         action,
@@ -3926,7 +5552,11 @@ fn daemon_worker_stream(
                                         use_imperial,
                                         recording,
                                         channel_id,
-                                        ..Default::default()
+                                        primary_driver_id,
+                                        secondary_driver_id,
+                                        car_ordinal,
+                                        custom_name,
+                                        udp_ports,
                                     })),
                                 }).await {
                                     if r.ok && let Some(response::Payload::ForzaAction(fz)) = r.payload {
@@ -3951,25 +5581,26 @@ fn daemon_worker_stream(
                             DaemonCmd::DiagnoseRoutes => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::DiagnoseRoutes(ipc::DiagnoseRoutesRequest::default())),
-                                }).await {
-                                    if r.ok && let Some(response::Payload::DiagnoseRoutes(dr)) = r.payload {
-                                        let mut lines = Vec::new();
-                                        for e in dr.results {
-                                            lines.push(format!("[{}] {} ({}) -> {} : {}", e.status, e.target_label, e.target_ip, e.actual_interface_name, e.message));
-                                        }
-                                        lines.extend(dr.warnings);
-                                        let _ = output.send(DaemonUpdate::RouteDiag {
-                                            lines,
-                                            sing_box_json: dr.sing_box_exclude_json,
-                                            has_hijack: dr.has_hijack,
-                                        }).await;
+                                }).await
+                                    && r.ok
+                                    && let Some(response::Payload::DiagnoseRoutes(dr)) = r.payload
+                                {
+                                    let mut lines = Vec::new();
+                                    for e in dr.results {
+                                        lines.push(format!("[{}] {} ({}) -> {} : {}", e.status, e.target_label, e.target_ip, e.actual_interface_name, e.message));
                                     }
+                                    lines.extend(dr.warnings);
+                                    let _ = output.send(DaemonUpdate::RouteDiag {
+                                        lines,
+                                        sing_box_json: dr.sing_box_exclude_json,
+                                        has_hijack: dr.has_hijack,
+                                    }).await;
                                 }
                             }
                             DaemonCmd::ScreenShareAction { action, target_node_id, bitrate_mbps, fps } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::ScreenShareAction(ScreenShareActionRequest {
-                                        action: action.clone(),
+                                        action,
                                         target_node_id,
                                         target_bitrate_mbps: bitrate_mbps,
                                         target_fps: fps,
@@ -3977,9 +5608,6 @@ fn daemon_worker_stream(
                                     })),
                                 }).await {
                                     if r.ok && let Some(response::Payload::ScreenShareAction(s)) = r.payload {
-                                        if action == "watch" {
-                                            let _ = try_spawn_viewer(&sock);
-                                        }
                                         let _ = output.send(DaemonUpdate::ScreenState {
                                             sharing: s.sharing,
                                             watching: s.watching,
@@ -4138,24 +5766,18 @@ async fn fetch_snapshot(
         })
         .unwrap_or_default()
         .into_iter()
-        .map(|p| {
-            let link = match ipc::AdapterKind::try_from(p.link_kind) {
-                Ok(ipc::AdapterKind::WireguardTun) => "WG",
-                Ok(ipc::AdapterKind::PhysicalLan) => "LAN",
-                Ok(ipc::AdapterKind::Loopback) => "LOCAL",
-                _ => "OTHER",
-            };
-            PeerView {
-                node_id: p.node_id,
-                is_self: p.is_self,
-                display_name: p.display_name,
-                is_light: p.role == NodeRole::Light as i32,
-                online: p.state == ipc::PeerConnectionState::Online as i32,
-                link: link.into(),
-                rtt_ms: p.rtt_ms,
-                effective_mtu: p.effective_mtu,
-                endpoints: p.endpoints.join(", "),
-            }
+        .map(|p| PeerView {
+            node_id: p.node_id,
+            fingerprint: p.fingerprint,
+            is_self: p.is_self,
+            display_name: p.display_name,
+            is_light: p.role == NodeRole::Light as i32,
+            state_enum: p.state,
+            online: p.state == ipc::PeerConnectionState::Online as i32,
+            link_kind: p.link_kind,
+            rtt_ms: p.rtt_ms,
+            effective_mtu: p.effective_mtu,
+            endpoints: p.endpoints.join(", "),
         })
         .collect();
 
@@ -4220,13 +5842,15 @@ async fn fetch_snapshot(
         .into_iter()
         .map(|a| {
             let kind_enum = ipc::AdapterKind::try_from(a.kind).unwrap_or(ipc::AdapterKind::Other);
+            let display_name = if a.is_selected_bind {
+                format!("★ {} [BIND]", a.name)
+            } else {
+                a.name.clone()
+            };
             AdapterView {
                 ipv4: a.ipv4_address,
-                name: if a.is_selected_bind {
-                    format!("★ {} [BIND]", a.name)
-                } else {
-                    a.name
-                },
+                raw_name: a.name,
+                display_name,
                 kind_enum: a.kind,
                 prefix_len: a.prefix_len,
                 mtu: a.mtu,
@@ -4259,6 +5883,20 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let clean = s.trim().trim_start_matches("0x");
+    if clean.len() < 2 || clean.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for chunk in clean.as_bytes().chunks(2) {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
 fn format_bytes(b: u64) -> String {
     if b >= 1024 * 1024 {
         format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0))
@@ -4275,38 +5913,4 @@ fn default_export_dir() -> PathBuf {
     } else {
         std::env::temp_dir().join("wireloom-exports")
     }
-}
-
-fn try_spawn_viewer(socket_path: &std::path::Path) -> bool {
-    let exe_name = if cfg!(windows) {
-        "wireloom-viewer.exe"
-    } else {
-        "wireloom-viewer"
-    };
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
-        candidates.push(dir.join(exe_name));
-    }
-    candidates.push(PathBuf::from("clients/viewer/target/release").join(exe_name));
-    candidates.push(PathBuf::from("clients/viewer/target/debug").join(exe_name));
-    candidates.push(PathBuf::from("../viewer/target/release").join(exe_name));
-    candidates.push(PathBuf::from("../viewer/target/debug").join(exe_name));
-    candidates.push(PathBuf::from(exe_name));
-
-    for cand in candidates {
-        if cand.components().count() > 1 && !cand.exists() {
-            continue;
-        }
-        if std::process::Command::new(&cand)
-            .arg("--socket")
-            .arg(socket_path)
-            .spawn()
-            .is_ok()
-        {
-            return true;
-        }
-    }
-    false
 }

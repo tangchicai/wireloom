@@ -1,7 +1,10 @@
+using System.Text.Json;
 using TUnit.Assertions;
 using TUnit.Assertions.Extensions;
 using TUnit.Core;
+using WireLoom.Avalonia.Forza;
 using WireLoom.Avalonia.Ui;
+using WireLoom.Avalonia.ViewModels;
 
 namespace WireLoom.Avalonia.Tests;
 
@@ -31,5 +34,89 @@ public sealed class UiLocalizationAndMarkdownTests
         await Assert.That(blocks[1].Text).IsEqualTo("fn main() {}");
         await Assert.That(blocks[2].Kind).IsEqualTo(MdBlockKind.Quote);
         await Assert.That(blocks[3].Kind).IsEqualTo(MdBlockKind.ListItem);
+    }
+
+    [Test]
+    public async Task UiStateStore_PreservesUnknownExtensionDataAndClampsLayout()
+    {
+        string raw = """
+        {
+          "language": "zh-Hans",
+          "left_pane_width": 999.0,
+          "right_pane_width": 100.0,
+          "forza_split_ratio": 0.99,
+          "future_rust_key": "keep_me_intact",
+          "channel_scroll": {
+            "general": {
+              "at_bottom": false,
+              "fraction": 0.42,
+              "custom_anchor_meta": 123
+            }
+          }
+        }
+        """;
+        UiStateModel loaded = UiStateStore.Deserialize(raw);
+        await Assert.That(loaded.LeftPaneWidth).IsEqualTo(380.0);
+        await Assert.That(loaded.RightPaneWidth).IsEqualTo(280.0);
+        await Assert.That(loaded.ForzaSplitRatio).IsEqualTo(0.80);
+
+        string roundtripped = UiStateStore.Serialize(loaded);
+        using JsonDocument doc = JsonDocument.Parse(roundtripped);
+        await Assert.That(doc.RootElement.GetProperty("future_rust_key").GetString()).IsEqualTo("keep_me_intact");
+        await Assert.That(doc.RootElement.GetProperty("channel_scroll").GetProperty("general").GetProperty("custom_anchor_meta").GetInt32()).IsEqualTo(123);
+    }
+
+    [Test]
+    public async Task ForzaDrivers_InPlaceDiffingPreservesExistingInstances()
+    {
+        await using var vm = new MainWindowViewModel("/tmp/nonexistent-test.sock");
+        var d1 = new ForzaDriverSummary(0, "drv-a", "Alice", "GT3 RS", "FH6", 120f, 75f, false, true, true);
+        var d2 = new ForzaDriverSummary(1, "drv-b", "Bob", "918 Spyder", "FH6", 110f, 68f, false, true, false);
+        vm.ApplyForzaHeaderTelemetry(new ForzaHeaderTelemetryUpdate(
+            "S2", "#1D4ED8", "998", "GT3 RS", "520 HP", 1001, "drv-a", "Alice",
+            "P1", "1", "80%", "1.2 km", "LIVE", "#15803D", "60Hz", [d1, d2]));
+
+        await Assert.That(vm.ForzaDrivers.Count).IsEqualTo(2);
+        ForzaDriverPillRow firstRef = vm.ForzaDrivers[0];
+
+        var d1Updated = new ForzaDriverSummary(0, "drv-a", "Alice", "GT3 RS", "FH6", 240f, 149f, false, true, true);
+        vm.ApplyForzaHeaderTelemetry(new ForzaHeaderTelemetryUpdate(
+            "S2", "#1D4ED8", "998", "GT3 RS", "520 HP", 1001, "drv-a", "Alice",
+            "P1", "1", "79%", "1.5 km", "LIVE", "#15803D", "60Hz", [d1Updated, d2]));
+
+        await Assert.That(vm.ForzaDrivers.Count).IsEqualTo(2);
+        await Assert.That(ReferenceEquals(vm.ForzaDrivers[0], firstRef)).IsTrue();
+        await Assert.That(vm.ForzaDrivers[0].SpeedText).Contains("240");
+    }
+
+    [Test]
+    public async Task MenuSchemaV110_InvariantsHold()
+    {
+        string? dir = AppContext.BaseDirectory;
+        string? schemaPath = null;
+        while (!string.IsNullOrEmpty(dir))
+        {
+            string cand = Path.Combine(dir, "ui-spec", "menu_schema.json");
+            if (File.Exists(cand)) { schemaPath = cand; break; }
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        await Assert.That(schemaPath).IsNotNull();
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(schemaPath!));
+        await Assert.That(doc.RootElement.GetProperty("$schema_version").GetString()).IsEqualTo("1.1.0");
+        JsonElement items = doc.RootElement.GetProperty("items");
+        await Assert.That(items.GetArrayLength()).IsEqualTo(109);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        int dangerCount = 0;
+        foreach (JsonElement item in items.EnumerateArray())
+        {
+            string id = item.GetProperty("action_id").GetString()!;
+            await Assert.That(ids.Add(id)).IsTrue();
+            if (item.TryGetProperty("danger", out JsonElement d) && d.GetBoolean())
+            {
+                dangerCount++;
+                await Assert.That(item.GetProperty("confirm_required").GetBoolean()).IsTrue();
+            }
+        }
+        await Assert.That(dangerCount).IsEqualTo(6);
     }
 }

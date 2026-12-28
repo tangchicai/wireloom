@@ -17,6 +17,7 @@
 #include <QMimeData>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 #include <QUrl>
 #include <QVariantMap>
@@ -24,7 +25,6 @@
 #if defined(Q_OS_LINUX)
 #include <QDBusConnection>
 #include <QDBusMessage>
-#include <QDBusInterface>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
@@ -40,6 +40,13 @@
 
 using namespace wireloom::ipc::v1;
 
+#ifndef WIRELOOM_BUILD_VERSION
+#define WIRELOOM_BUILD_VERSION "0.1.0"
+#endif
+#ifndef WIRELOOM_GIT_SHA
+#define WIRELOOM_GIT_SHA "dev"
+#endif
+
 namespace {
 QString toHexFull(const std::string& bytes) {
     QByteArray ba(bytes.data(), static_cast<qsizetype>(bytes.size()));
@@ -47,7 +54,11 @@ QString toHexFull(const std::string& bytes) {
 }
 
 std::string fromHex(const QString& hex) {
-    QByteArray ba = QByteArray::fromHex(hex.toLatin1());
+    QString clean = hex.trimmed();
+    if (clean.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive)) {
+        clean = clean.mid(2);
+    }
+    QByteArray ba = QByteArray::fromHex(clean.toLatin1());
     return std::string(ba.constData(), static_cast<size_t>(ba.size()));
 }
 
@@ -188,7 +199,7 @@ void markdownToRichHtml(const QString& body, QString& htmlOut, QString& firstCod
     }
 }
 
-bool trySpawnViewer(const QString& socketPath) {
+QString resolveViewerBinary() {
     const QString exeName =
 #ifdef Q_OS_WIN
         QStringLiteral("wireloom-viewer.exe");
@@ -198,21 +209,28 @@ bool trySpawnViewer(const QString& socketPath) {
     const QString appDir = QCoreApplication::applicationDirPath();
     const QStringList candidates = {
         QDir(appDir).filePath(exeName),
+        QDir(appDir).filePath(QStringLiteral("../") + exeName),
+        QDir(appDir).filePath(QStringLiteral("../../viewer/target/release/") + exeName),
+        QDir(appDir).filePath(QStringLiteral("../../viewer/target/debug/") + exeName),
         QStringLiteral("clients/viewer/target/release/") + exeName,
         QStringLiteral("clients/viewer/target/debug/") + exeName,
         QStringLiteral("../viewer/target/release/") + exeName,
         QStringLiteral("../viewer/target/debug/") + exeName,
-        exeName,
     };
     for (const QString& cand : candidates) {
-        if (cand.contains(QLatin1Char('/')) && !QFileInfo::exists(cand)) {
-            continue;
-        }
-        if (QProcess::startDetached(cand, {QStringLiteral("--socket"), socketPath})) {
-            return true;
+        if (QFileInfo::exists(cand)) {
+            return cand;
         }
     }
-    return false;
+    return exeName;
+}
+
+bool trySpawnViewer(const QString& socketPath, const QString& targetPeerHex) {
+    QStringList args{QStringLiteral("--socket"), socketPath, QStringLiteral("--passive")};
+    if (!targetPeerHex.isEmpty()) {
+        args << QStringLiteral("--peer") << targetPeerHex;
+    }
+    return QProcess::startDetached(resolveViewerBinary(), args);
 }
 } // namespace
 
@@ -224,12 +242,26 @@ WireLoomBridge::WireLoomBridge(const QString& socketPath, QObject* parent)
     reconnect();
 }
 
+void WireLoomBridge::clampLayout() {
+    m_leftPaneWidth = std::clamp(m_leftPaneWidth, 200.0, 380.0);
+    m_leftChannelsHeight = std::clamp(m_leftChannelsHeight, 90.0, 360.0);
+    m_rightPaneWidth = std::clamp(m_rightPaneWidth, 280.0, 480.0);
+    m_forzaSplitRatio = std::clamp(m_forzaSplitRatio, 0.45, 0.80);
+    m_forzaHudOpacity = std::clamp(m_forzaHudOpacity, 0.25, 1.0);
+    m_voiceMasterVolume = std::clamp(m_voiceMasterVolume, 0.0, 2.0);
+    m_voiceVadThresholdDb = std::clamp(m_voiceVadThresholdDb, -80.0, -10.0);
+    if (m_forzaHudLayout != QStringLiteral("compact") && m_forzaHudLayout != QStringLiteral("dual")) {
+        m_forzaHudLayout = QStringLiteral("standard");
+    }
+}
+
 void WireLoomBridge::loadUiState() {
     QFile f(uiStateFilePath());
     if (!f.open(QIODevice::ReadOnly)) return;
     const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
     if (!doc.isObject()) return;
-    const QJsonObject obj = doc.object();
+    m_rawUiStateJson = doc.object();
+    const QJsonObject& obj = m_rawUiStateJson;
     const QString lang = obj.value(QStringLiteral("language")).toString();
     if (lang == QStringLiteral("en-US") || lang == QStringLiteral("zh-Hans") || lang == QStringLiteral("auto")) {
         m_languagePref = lang;
@@ -237,12 +269,42 @@ void WireLoomBridge::loadUiState() {
     if (obj.value(QStringLiteral("channel_scroll")).isObject()) {
         m_channelScrollState = obj.value(QStringLiteral("channel_scroll")).toObject();
     }
+    m_leftPaneWidth = obj.value(QStringLiteral("left_pane_width")).toDouble(250.0);
+    m_leftChannelsHeight = obj.value(QStringLiteral("left_channels_height")).toDouble(150.0);
+    m_rightPaneWidth = obj.value(QStringLiteral("right_pane_width")).toDouble(330.0);
+    m_leftPaneCollapsed = obj.value(QStringLiteral("left_pane_collapsed")).toBool(false);
+    m_rightPaneCollapsed = obj.value(QStringLiteral("right_pane_collapsed")).toBool(false);
+    m_forzaSplitRatio = obj.value(QStringLiteral("forza_split_ratio")).toDouble(0.66);
+    m_forzaChatMirrored = obj.value(QStringLiteral("forza_chat_mirrored")).toBool(false);
+    m_forzaHudLayout = obj.value(QStringLiteral("forza_hud_layout")).toString(QStringLiteral("standard"));
+    m_forzaHudOpacity = obj.value(QStringLiteral("forza_hud_opacity")).toDouble(0.85);
+    m_forzaHudLocked = obj.value(QStringLiteral("forza_hud_locked")).toBool(false);
+    m_voiceMasterVolume = obj.value(QStringLiteral("voice_master_volume")).toDouble(1.0);
+    m_voiceVadThresholdDb = obj.value(QStringLiteral("voice_vad_threshold_db")).toDouble(-45.0);
+    const QString preset = obj.value(QStringLiteral("voice_quality_preset")).toString();
+    if (!preset.isEmpty()) m_voiceQualityPreset = preset;
+    clampLayout();
 }
 
 void WireLoomBridge::saveUiState() const {
-    QJsonObject obj;
+    QJsonObject obj = m_rawUiStateJson;
     obj.insert(QStringLiteral("language"), m_languagePref);
     obj.insert(QStringLiteral("channel_scroll"), m_channelScrollState);
+    obj.insert(QStringLiteral("left_pane_width"), m_leftPaneWidth);
+    obj.insert(QStringLiteral("left_channels_height"), m_leftChannelsHeight);
+    obj.insert(QStringLiteral("right_pane_width"), m_rightPaneWidth);
+    obj.insert(QStringLiteral("left_pane_collapsed"), m_leftPaneCollapsed);
+    obj.insert(QStringLiteral("right_pane_collapsed"), m_rightPaneCollapsed);
+    obj.insert(QStringLiteral("forza_split_ratio"), m_forzaSplitRatio);
+    obj.insert(QStringLiteral("forza_chat_mirrored"), m_forzaChatMirrored);
+    obj.insert(QStringLiteral("forza_hud_layout"), m_forzaHudLayout);
+    obj.insert(QStringLiteral("forza_hud_opacity"), m_forzaHudOpacity);
+    obj.insert(QStringLiteral("forza_hud_locked"), m_forzaHudLocked);
+    obj.insert(QStringLiteral("voice_master_volume"), m_voiceMasterVolume);
+    obj.insert(QStringLiteral("voice_vad_threshold_db"), m_voiceVadThresholdDb);
+    obj.insert(QStringLiteral("voice_quality_preset"), m_voiceQualityPreset);
+    m_rawUiStateJson = obj;
+
     const QString path = uiStateFilePath();
     const QString tmp = path + QStringLiteral(".tmp");
     QFile f(tmp);
@@ -252,6 +314,104 @@ void WireLoomBridge::saveUiState() const {
         QFile::remove(path);
         QFile::rename(tmp, path);
     }
+}
+
+void WireLoomBridge::setLeftPaneWidth(double w) {
+    const double clamped = std::clamp(w, 200.0, 380.0);
+    if (std::abs(m_leftPaneWidth - clamped) < 0.5) return;
+    m_leftPaneWidth = clamped;
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setLeftChannelsHeight(double h) {
+    const double clamped = std::clamp(h, 90.0, 360.0);
+    if (std::abs(m_leftChannelsHeight - clamped) < 0.5) return;
+    m_leftChannelsHeight = clamped;
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setRightPaneWidth(double w) {
+    const double clamped = std::clamp(w, 280.0, 480.0);
+    if (std::abs(m_rightPaneWidth - clamped) < 0.5) return;
+    m_rightPaneWidth = clamped;
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setLeftPaneCollapsed(bool c) {
+    if (m_leftPaneCollapsed == c) return;
+    m_leftPaneCollapsed = c;
+    saveUiState();
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setRightPaneCollapsed(bool c) {
+    if (m_rightPaneCollapsed == c) return;
+    m_rightPaneCollapsed = c;
+    saveUiState();
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setForzaSplitRatio(double r) {
+    const double clamped = std::clamp(r, 0.45, 0.80);
+    if (std::abs(m_forzaSplitRatio - clamped) < 0.002) return;
+    m_forzaSplitRatio = clamped;
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setForzaChatMirrored(bool m) {
+    if (m_forzaChatMirrored == m) return;
+    m_forzaChatMirrored = m;
+    saveUiState();
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setForzaHudLayout(const QString& l) {
+    QString norm = QStringLiteral("standard");
+    if (l == QStringLiteral("compact") || l == QStringLiteral("dual")) norm = l;
+    if (m_forzaHudLayout == norm) return;
+    m_forzaHudLayout = norm;
+    saveUiState();
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setForzaHudOpacity(double o) {
+    const double clamped = std::clamp(o, 0.25, 1.0);
+    if (std::abs(m_forzaHudOpacity - clamped) < 0.01) return;
+    m_forzaHudOpacity = clamped;
+    saveUiState();
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setForzaHudLocked(bool l) {
+    if (m_forzaHudLocked == l) return;
+    m_forzaHudLocked = l;
+    saveUiState();
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::saveLayoutState() const {
+    saveUiState();
+}
+
+void WireLoomBridge::resetLayout() {
+    m_leftPaneWidth = 250.0;
+    m_leftChannelsHeight = 150.0;
+    m_rightPaneWidth = 330.0;
+    m_leftPaneCollapsed = false;
+    m_rightPaneCollapsed = false;
+    m_forzaSplitRatio = 0.66;
+    m_forzaChatMirrored = false;
+    saveUiState();
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::copyVersionInfo() {
+    const QString txt = QStringLiteral("%1 | %2").arg(guiVersionText(), coreVersionText());
+    if (auto* cb = QGuiApplication::clipboard()) {
+        cb->setText(txt);
+    }
+    m_actionBanner = strings().value(QStringLiteral("versionCopied")).toString();
+    Q_EMIT stateChanged();
 }
 
 QString WireLoomBridge::effectiveLocale() const {
@@ -296,15 +456,16 @@ QVariantMap WireLoomBridge::strings() const {
     put("roleLight", "LIGHT", "轻节点");
     put("initCluster", "Init Cluster", "初始化集群");
     put("newInvite", "New Invite", "生成邀请码");
-    put("inviteOutputPlaceholder", "Generated wl1:... invite", "生成的 wl1:... 邀请码");
+    put("copyInvite", "Copy Latest Invite Code", "复制最新邀请码");
     put("invitePastePlaceholder", "Paste wl1:... invite", "粘贴 wl1:... 邀请码");
-    put("join", "Join", "加入");
+    put("join", "Join", "加入集群");
     put("chatHeaderSuffix", "Local-First OpLog Chat", "本地优先 OpLog 聊天");
-    put("deleteChannelBtn", "Delete #ch", "删除频道");
+    put("deleteChannelBtn", "Delete Channel", "删除频道");
     put("deleteChannelPrefix", "Delete", "确认删除频道");
     put("keepMessagesGeneral", "Keep -> #general", "保留消息到 #general");
     put("deleteMessages", "Delete Messages", "同时删除消息");
     put("cancel", "Cancel", "取消");
+    put("confirmAction", "Confirm", "确认");
     put("searchPlaceholder", "Search messages (FTS5)...", "全文检索消息 (FTS5)...");
     put("search", "Search", "搜索");
     put("composerPlaceholder", "Write a message (Enter to send, Shift+Enter for newline, Markdown supported)...", "输入消息（Enter 发送，Shift+Enter 换行，支持 Markdown 代码块）...");
@@ -328,17 +489,48 @@ QVariantMap WireLoomBridge::strings() const {
     put("menuToggleTimestamp", "Toggle Full Timestamp", "切换完整时间");
     put("codeCopied", "Code copied to clipboard", "代码已复制到剪贴板");
     put("textCopied", "Copied to clipboard", "已复制到剪贴板");
-    put("tabFiles", "Files", "文件");
-    put("deleteFile", "Delete", "删除");
-    put("removePeer", "Remove", "删除节点");
-    put("pasteImageHint", "Image / Ctrl+V", "图片 / Ctrl+V");
-    put("tabMedia", "Media", "音视频");
-    put("tabNetwork", "Network", "网络");
-    put("tabSettings", "Settings", "设置");
+    put("navChat", "Chat", "聊天");
+    put("navForza", "Forza", "Forza");
+    put("navFiles", "Files", "文件");
+    put("navSettings", "Settings", "设置");
+    put("menuChannel", "Channel", "频道");
+    put("menuCluster", "Cluster", "集群");
+    put("menuVoice", "Voice", "语音");
+    put("menuScreen", "Screen", "投屏");
+    put("menuForza", "Forza", "遥测");
+    put("menuMore", "More", "更多");
+    put("toggleLeftPane", "Toggle Left Sidebar", "显示/隐藏左侧栏");
+    put("toggleRightPane", "Toggle Inspector Drawer", "显示/隐藏右侧抽屉");
+    put("resetLayout", "Reset Layout Sizes", "重置布局尺寸");
+    put("aboutCopyVersion", "About & Copy Version", "关于与复制版本");
+    put("versionCopied", "Version info copied", "版本信息已复制");
     put("filesHeader", "Mini ChunkStore (BLAKE3 / RF=2)", "分布式分块存储 (BLAKE3 / RF=2)");
     put("uploadPlaceholder", "Local file path to upload...", "输入本地文件路径上传...");
+    put("pickFile", "Browse…", "选择文件…");
     put("upload", "Upload", "上传");
     put("fetch", "Fetch", "拉取");
+    put("inspectFileStatus", "Inspect Chunk Status", "查看分块与副本状态");
+    put("deleteFile", "Delete", "删除");
+    put("removePeer", "Remove Peer", "删除节点");
+    put("addPeer", "Add Peer Manually…", "手动添加节点…");
+    put("addPeerHint", "Node ID (64 hex) | Name | host:port", "节点ID(64位十六进制) | 名称 | host:port");
+    put("copyPeerInfo", "Copy Fingerprint & Endpoints", "复制指纹与端点");
+    put("watchPeerScreen", "Watch Peer Screen", "观看该节点屏幕");
+    put("peerVoiceMix", "Peer Voice Mix…", "调整节点音量/静音…");
+    put("updateEndpoints", "Update Endpoints…", "更新对外端点…");
+    put("updateEndpointsHint", "Comma-separated host:port endpoints", "逗号分隔的 host:port 端点");
+    put("overrideAdapter", "Override Classification…", "强制覆盖网卡类型…");
+    put("clearOverride", "Clear Override (Auto)", "清除覆盖（自动识别）");
+    put("adapterKindWireguard", "WireGuard", "WireGuard");
+    put("adapterKindLan", "Physical LAN", "物理局域网");
+    put("adapterKindProxy", "Proxy TUN", "代理 TUN");
+    put("adapterKindBridge", "Virtual Bridge", "虚拟网桥");
+    put("adapterKindLoopback", "Loopback", "本机回环");
+    put("adapterKindOther", "Other", "其他网卡");
+    put("peerStateOnline", "ONLINE", "在线");
+    put("peerStateConnecting", "CONNECTING", "连接中");
+    put("peerStateOffline", "OFFLINE", "离线");
+    put("pasteImageHint", "Image / Ctrl+V", "图片 / Ctrl+V");
     put("voiceHeader", "Opus Voice (P0 DSCP EF)", "Opus 语音 (P0 DSCP EF)");
     put("voiceStatePrefix", "State", "状态");
     put("voiceInRoom", "IN ROOM", "通话中");
@@ -350,18 +542,26 @@ QVariantMap WireLoomBridge::strings() const {
     put("leaveVoice", "Leave Voice", "退出语音");
     put("mute", "Mute", "静音");
     put("unmute", "Unmute", "取消静音");
+    put("deafen", "Deafen", "关闭听筒");
+    put("undeafen", "Undeafen", "开启听筒");
+    put("syncVoiceState", "Refresh Voice State", "刷新语音状态");
     put("screenHeader", "50 Mbps Screen Share (1408 MTU + RS-FEC)", "50 Mbps 屏幕共享 (1408 MTU + RS-FEC)");
     put("screenIdle", "IDLE", "空闲");
     put("screenSharing", "SHARING", "共享中");
     put("screenWatching", "WATCHING", "观看中");
+    put("targetPrefix", "Target", "目标");
+    put("targetAllPeers", "All Peers", "所有节点");
+    put("switchTarget", "Switch Target", "切换目标");
     put("bitrateLabel", "Bitrate:", "码率：");
     put("fpsLabel", "FPS:", "帧率：");
-    put("startScreenShare", "Start Screen Share", "开始屏幕共享");
-    put("stopScreenShare", "Stop Screen Share", "停止屏幕共享");
-    put("startShareShort", "Start Share", "开始共享");
+    put("startShareShort", "Share", "开始共享");
     put("stopShareShort", "Stop Share", "停止共享");
-    put("watchViewer", "Watch (Viewer)", "观看画面");
+    put("watchViewer", "Watch", "观看画面");
+    put("stopWatching", "Stop Watch", "停止观看");
+    put("sharePortal", "Share via Native Portal", "原生 Portal 共享");
+    put("shareTest", "Share Test Pattern", "发送诊断测试画面");
     put("requestPli", "Request PLI", "请求关键帧");
+    put("syncScreenState", "Refresh Screen State", "刷新投屏状态");
     put("networkHeader", "WireGuard & Adapter Classifier", "WireGuard 与网卡分类");
     put("autoBind", "Auto", "自动");
     put("bind", "Bind", "绑定");
@@ -387,8 +587,6 @@ QVariantMap WireLoomBridge::strings() const {
     put("displayNameLabel", "Display Name", "节点昵称");
     put("displayNamePlaceholder", "Enter new display name...", "输入新的显示名称...");
     put("saveDisplayName", "Save Name", "修改名字");
-    put("deafen", "Deafen", "关闭听筒");
-    put("undeafen", "Undeafen", "开启听筒");
     put("pttMode", "PTT Mode", "按键说话");
     put("pttHold", "Hold to Talk", "按住说话");
     put("masterVolume", "Master Volume", "总音量");
@@ -398,18 +596,48 @@ QVariantMap WireLoomBridge::strings() const {
     put("versionHeader", "About & Versions", "关于与版本");
     put("guiVersionLabel", "GUI", "客户端");
     put("coreVersionLabel", "Core", "核心服务");
+    put("routeDiagHeader", "Route Health & sing-box Bypass", "路由健康诊断与 sing-box 旁路规则");
+    put("diagnoseRoutes", "Diagnose Routes", "诊断路由");
+    put("copySnippet", "Copy sing-box Snippet", "复制 sing-box 片段");
+    // Forza
+    put("forzaUdpStart", "Listen UDP", "监听 UDP");
+    put("forzaUdpStop", "Stop UDP", "停止 UDP");
+    put("forzaDemoSingle", "Demo", "单人演示");
+    put("forzaDemoDual", "Demo PK", "双人 PK");
+    put("forzaDemoStop", "Stop Demo", "停止演示");
+    put("forzaSingleView", "Single", "单人视图");
+    put("forzaDualPkView", "Dual PK", "双人 PK");
+    put("forzaPanelSplit", "Split", "分屏");
+    put("forzaPanelMap", "Map", "赛道");
+    put("forzaPanelChart", "Chart", "曲线");
+    put("forzaPanelPro", "Pro", "专业");
+    put("forzaSendReport", "Send Report", "发战报");
+    put("forzaHud", "Launch HUD", "启动 HUD");
+    put("forzaHudConfig", "HUD Options…", "HUD 参数…");
+    put("forzaHudLayout", "Layout", "布局");
+    put("forzaHudOpacity", "Opacity", "透明度");
+    put("forzaHudLock", "Click-through Lock", "鼠标穿透锁定");
+    put("forzaMirrorChat", "Mirror Chat", "左右镜像");
+    put("forzaResetStats", "Reset Stats", "重置统计");
+    put("forzaProfileLabel", "Profile", "游戏配置");
     put("forzaCsvRec", "CSV Rec", "CSV 录制");
     put("forzaCsvStop", "Stop CSV", "停止录制");
+    put("forzaEditCar", "Edit Car Name…", "自定义车名…");
+    put("forzaEditDriver", "Edit Driver Alias…", "车手备注名…");
+    put("forzaUdpPortsLabel", "UDP Ports…", "UDP 端口…");
+    put("forzaDriversSelect", "Select Drivers…", "选择车手…");
+    put("forzaSwapPk", "Swap A/B", "互换 A/B");
+    put("forzaSyncState", "Sync Forza State", "同步遥测状态");
+    // 6 Danger confirmations
+    put("confirmDeleteMessage", "Delete this message permanently?", "确认永久删除该消息？");
+    put("confirmDeleteFile", "Delete this file from local ChunkStore?", "确认从本地 ChunkStore 删除该文件？");
+    put("confirmRemovePeer", "Remove this peer from local peer book?", "确认从本地节点簿移除该节点？");
+    put("confirmInitCluster", "Initialize a new cluster? Existing cluster state may be replaced.", "确认初始化新集群？现有集群状态可能被替换。");
+    put("confirmResetForza", "Reset Forza session stats and track trajectory?", "确认重置 Forza 统计数据与赛道轨迹？");
     return m;
 }
 
 QString WireLoomBridge::guiVersionText() const {
-#ifndef WIRELOOM_BUILD_VERSION
-#define WIRELOOM_BUILD_VERSION "0.1.0"
-#endif
-#ifndef WIRELOOM_GIT_SHA
-#define WIRELOOM_GIT_SHA "dev"
-#endif
     return QStringLiteral("Qt6 QML · v%1 (%2)").arg(QStringLiteral(WIRELOOM_BUILD_VERSION), QStringLiteral(WIRELOOM_GIT_SHA));
 }
 
@@ -443,6 +671,13 @@ QString WireLoomBridge::telemetrySummary() const {
         return strings().value(QStringLiteral("telemetryIdle")).toString();
     }
     return m_telemetrySummary;
+}
+
+QString WireLoomBridge::screenTargetLabel() const {
+    if (m_screenTargetLabel.isEmpty()) {
+        return strings().value(QStringLiteral("targetAllPeers")).toString();
+    }
+    return m_screenTargetLabel;
 }
 
 QString WireLoomBridge::screenInfo() const {
@@ -528,11 +763,6 @@ void WireLoomBridge::dismissChannelNotifications(const QString& channelId) {
             QDBusConnection::sessionBus().asyncCall(closeMsg);
         }
     }
-#elif defined(Q_OS_WIN)
-    Q_UNUSED(ch);
-    // Clear active balloon tip if present
-    static HWND s_dummy = nullptr;
-    Q_UNUSED(s_dummy);
 #else
     Q_UNUSED(ch);
 #endif
@@ -551,7 +781,6 @@ void WireLoomBridge::sendNativeNotification(const QString& sender, const QString
     if (preview.size() > 160) preview = preview.left(159) + QStringLiteral("…");
 
 #if defined(Q_OS_LINUX)
-    // Non-blocking direct FreeDesktop D-Bus call (exact signature `susssasa{sv}i`, NO blocking Introspect)
     if (QDBusConnection::sessionBus().isConnected()) {
         QDBusMessage msg = QDBusMessage::createMethodCall(
             QStringLiteral("org.freedesktop.Notifications"),
@@ -599,7 +828,6 @@ void WireLoomBridge::sendNativeNotification(const QString& sender, const QString
             preview,
         });
 #elif defined(Q_OS_WIN)
-    // Native Windows Shell notification with process-owned message-only HWND and valid icon
     static HWND s_notifyHwnd = nullptr;
     static bool s_iconAdded = false;
     if (!s_notifyHwnd) {
@@ -646,7 +874,7 @@ void WireLoomBridge::reconnect() {
     hello->set_protocol_major(1);
     hello->set_protocol_minor(0);
     hello->set_client_kind("qt6");
-    hello->set_client_version("0.1.0");
+    hello->set_client_version(WIRELOOM_BUILD_VERSION);
     hello->add_subscriptions("all");
 
     std::string out;
@@ -847,10 +1075,63 @@ void WireLoomBridge::removePeer(const QString& nodeIdHex) {
     sendRequest(req);
 }
 
+void WireLoomBridge::addPeer(const QString& rawSpec) {
+    const QStringList parts = rawSpec.split(QLatin1Char('|'));
+    if (parts.isEmpty()) return;
+    const std::string rawId = fromHex(parts[0].trimmed());
+    if (rawId.empty()) {
+        m_actionBanner = strings().value(QStringLiteral("addPeerHint")).toString();
+        Q_EMIT stateChanged();
+        return;
+    }
+    const QString name = (parts.size() >= 2 && !parts[1].trimmed().isEmpty())
+        ? parts[1].trimmed() : QStringLiteral("Peer");
+    Request req;
+    auto* ap = req.mutable_add_peer();
+    ap->set_node_id(rawId);
+    ap->set_display_name(name.toStdString());
+    ap->set_role(NODE_ROLE_FULL);
+    if (parts.size() >= 3) {
+        const QStringList eps = parts[2].split(QLatin1Char(','), Qt::SkipEmptyParts);
+        for (const QString& ep : eps) {
+            const QString t = ep.trimmed();
+            if (!t.isEmpty()) ap->add_endpoints(t.toStdString());
+        }
+    }
+    sendRequest(req);
+}
+
+void WireLoomBridge::updateLocalEndpoints(const QString& csvEndpoints) {
+    Request req;
+    auto* ue = req.mutable_update_local_endpoints();
+    static const QRegularExpression sep(QStringLiteral("[,;\\n]+"));
+    const QStringList eps = csvEndpoints.split(sep, Qt::SkipEmptyParts);
+    for (const QString& ep : eps) {
+        const QString t = ep.trimmed();
+        if (!t.isEmpty()) ue->add_endpoints(t.toStdString());
+    }
+    sendRequest(req);
+}
+
+void WireLoomBridge::setAdapterOverride(const QString& adapterIdOrName, int kindEnum) {
+    if (adapterIdOrName.trimmed().isEmpty()) return;
+    Request req;
+    auto* ao = req.mutable_set_adapter_override();
+    ao->set_adapter_id_or_name(adapterIdOrName.trimmed().toStdString());
+    ao->set_kind(static_cast<AdapterKind>(kindEnum));
+    sendRequest(req);
+}
+
+void WireLoomBridge::getFileStatus(const QString& fileIdHex) {
+    if (fileIdHex.isEmpty()) return;
+    Request req;
+    req.mutable_get_file_status()->set_file_id(fromHex(fileIdHex));
+    sendRequest(req);
+}
+
 void WireLoomBridge::editMessage(const QString& eventIdHex, const QString& newBody) {
     const QString trimmed = newBody.trimmed();
     if (eventIdHex.isEmpty() || trimmed.isEmpty()) return;
-
     Request req;
     auto* em = req.mutable_edit_message();
     em->set_target_event_id(fromHex(eventIdHex));
@@ -867,6 +1148,9 @@ void WireLoomBridge::deleteMessage(const QString& eventIdHex) {
 
 void WireLoomBridge::putFile(const QString& localPath) {
     QString p = localPath.trimmed();
+    if (p.startsWith(QStringLiteral("file://"))) {
+        p = QUrl(p).toLocalFile();
+    }
     if (p.startsWith(QLatin1Char('"')) && p.endsWith(QLatin1Char('"')) && p.size() >= 2) {
         p = p.mid(1, p.size() - 2);
     }
@@ -938,12 +1222,69 @@ void WireLoomBridge::forzaAction(const QString& action, int demoHz, bool hasImpe
     sendRequest(req);
 }
 
+void WireLoomBridge::forzaSetDemoHz(int demoHz) {
+    const QString act = m_forzaDemoDual ? QStringLiteral("start_demo_dual") : QStringLiteral("start_demo");
+    forzaAction(act, demoHz);
+}
+
+void WireLoomBridge::forzaSelectDrivers(const QString& primaryId, const QString& secondaryId) {
+    Request req;
+    auto* fz = req.mutable_forza_action();
+    fz->set_action("select_drivers");
+    fz->set_primary_driver_id(primaryId.toStdString());
+    fz->set_secondary_driver_id(secondaryId.toStdString());
+    sendRequest(req);
+}
+
+void WireLoomBridge::forzaSetCarName(int carOrdinal, const QString& customName) {
+    if (customName.trimmed().isEmpty()) return;
+    Request req;
+    auto* fz = req.mutable_forza_action();
+    fz->set_action("set_car_name");
+    fz->set_car_ordinal(carOrdinal);
+    fz->set_custom_name(customName.trimmed().toStdString());
+    sendRequest(req);
+}
+
+void WireLoomBridge::forzaSetDriverAlias(const QString& driverId, const QString& customName) {
+    if (driverId.trimmed().isEmpty() || customName.trimmed().isEmpty()) return;
+    Request req;
+    auto* fz = req.mutable_forza_action();
+    fz->set_action("set_driver_alias");
+    fz->set_primary_driver_id(driverId.trimmed().toStdString());
+    fz->set_custom_name(customName.trimmed().toStdString());
+    sendRequest(req);
+}
+
+void WireLoomBridge::forzaSetUdpPorts(const QString& csvPorts) {
+    Request req;
+    auto* fz = req.mutable_forza_action();
+    fz->set_action("set_udp_ports");
+    static const QRegularExpression sep(QStringLiteral("[,;\\s]+"));
+    const QStringList parts = csvPorts.split(sep, Qt::SkipEmptyParts);
+    for (const QString& p : parts) {
+        bool ok = false;
+        int val = p.toInt(&ok);
+        if (ok && val >= 1 && val <= 65535) {
+            fz->add_udp_ports(static_cast<uint32_t>(val));
+        }
+    }
+    if (fz->udp_ports_size() > 0) {
+        sendRequest(req);
+    }
+}
+
 void WireLoomBridge::launchForzaHud() {
     QStringList args{QStringLiteral("--mode"), QStringLiteral("hud")};
     if (!m_forzaShmPath.isEmpty()) {
         args << QStringLiteral("--forza-shm") << m_forzaShmPath;
     }
-    QProcess::startDetached(QStringLiteral("wireloom-viewer"), args);
+    args << QStringLiteral("--hud-layout") << m_forzaHudLayout;
+    args << QStringLiteral("--hud-opacity") << QString::number(std::clamp(m_forzaHudOpacity, 0.25, 1.0), 'f', 2);
+    if (m_forzaHudLocked) {
+        args << QStringLiteral("--hud-locked");
+    }
+    QProcess::startDetached(resolveViewerBinary(), args);
 }
 
 void WireLoomBridge::diagnoseRoutes() {
@@ -956,7 +1297,7 @@ void WireLoomBridge::voiceAction(const QString& action) {
     Request req;
     auto* va = req.mutable_voice_action();
     va->set_action(action.toStdString());
-    va->set_room_id("general");
+    va->set_room_id(m_activeChannel.toStdString());
     if (action == QStringLiteral("set_ptt_mode")) {
         va->set_flag(!m_voicePttMode);
     }
@@ -965,10 +1306,11 @@ void WireLoomBridge::voiceAction(const QString& action) {
 
 void WireLoomBridge::setVoiceMasterVolume(double volume) {
     m_voiceMasterVolume = std::clamp(std::round(volume * 20.0) / 20.0, 0.0, 2.0);
+    saveUiState();
     Request req;
     auto* va = req.mutable_voice_action();
     va->set_action("set_master_volume");
-    va->set_room_id("general");
+    va->set_room_id(m_activeChannel.toStdString());
     va->set_volume(static_cast<float>(m_voiceMasterVolume));
     sendRequest(req);
     Q_EMIT mediaStateChanged();
@@ -976,10 +1318,11 @@ void WireLoomBridge::setVoiceMasterVolume(double volume) {
 
 void WireLoomBridge::setVoiceVadThreshold(double db) {
     m_voiceVadThresholdDb = std::clamp(db, -80.0, -10.0);
+    saveUiState();
     Request req;
     auto* va = req.mutable_voice_action();
     va->set_action("set_vad_threshold");
-    va->set_room_id("general");
+    va->set_room_id(m_activeChannel.toStdString());
     va->set_vad_threshold_db(static_cast<float>(m_voiceVadThresholdDb));
     sendRequest(req);
     Q_EMIT mediaStateChanged();
@@ -987,21 +1330,23 @@ void WireLoomBridge::setVoiceVadThreshold(double db) {
 
 void WireLoomBridge::setVoiceQuality(const QString& preset) {
     m_voiceQualityPreset = preset;
+    saveUiState();
     Request req;
     auto* va = req.mutable_voice_action();
     va->set_action("set_quality");
-    va->set_room_id("general");
+    va->set_room_id(m_activeChannel.toStdString());
     va->set_quality_preset(preset.toStdString());
     sendRequest(req);
     Q_EMIT mediaStateChanged();
 }
 
 void WireLoomBridge::setVoicePttPressed(bool pressed) {
+    if (m_voicePttPressed == pressed) return;
     m_voicePttPressed = pressed;
     Request req;
     auto* va = req.mutable_voice_action();
     va->set_action("set_ptt_pressed");
-    va->set_room_id("general");
+    va->set_room_id(m_activeChannel.toStdString());
     va->set_flag(pressed);
     sendRequest(req);
     Q_EMIT mediaStateChanged();
@@ -1022,7 +1367,7 @@ void WireLoomBridge::setPeerMix(const QString& nodeIdHex, double volume, bool lo
     Request req;
     auto* va = req.mutable_voice_action();
     va->set_action("set_peer_mix");
-    va->set_room_id("general");
+    va->set_room_id(m_activeChannel.toStdString());
     const QByteArray rawId = QByteArray::fromHex(nodeIdHex.toLatin1());
     va->set_target_node_id(rawId.constData(), static_cast<size_t>(rawId.size()));
     va->set_volume(static_cast<float>(clamped));
@@ -1031,10 +1376,55 @@ void WireLoomBridge::setPeerMix(const QString& nodeIdHex, double volume, bool lo
     Q_EMIT peersChanged();
 }
 
+void WireLoomBridge::cycleScreenTarget() {
+    QList<QPair<QString, QString>> remotes;
+    for (const auto& item : m_peers) {
+        const QVariantMap m = item.toMap();
+        if (!m.value(QStringLiteral("isSelf")).toBool()) {
+            remotes.append(qMakePair(
+                m.value(QStringLiteral("nodeIdHex")).toString(),
+                m.value(QStringLiteral("rawName")).toString()));
+        }
+    }
+    if (remotes.isEmpty()) {
+        m_screenTargetNodeIdHex.clear();
+        m_screenTargetLabel.clear();
+    } else if (m_screenTargetNodeIdHex.isEmpty()) {
+        m_screenTargetNodeIdHex = remotes[0].first;
+        m_screenTargetLabel = remotes[0].second;
+    } else {
+        int found = -1;
+        for (int i = 0; i < remotes.size(); ++i) {
+            if (remotes[i].first == m_screenTargetNodeIdHex) {
+                found = i;
+                break;
+            }
+        }
+        if (found >= 0 && found + 1 < remotes.size()) {
+            m_screenTargetNodeIdHex = remotes[found + 1].first;
+            m_screenTargetLabel = remotes[found + 1].second;
+        } else {
+            m_screenTargetNodeIdHex.clear();
+            m_screenTargetLabel.clear();
+        }
+    }
+    Q_EMIT mediaStateChanged();
+}
+
+void WireLoomBridge::watchPeerScreen(const QString& nodeIdHex, const QString& label, int bitrateMbps, int fps) {
+    m_screenTargetNodeIdHex = nodeIdHex;
+    m_screenTargetLabel = label;
+    Q_EMIT mediaStateChanged();
+    screenShareAction(QStringLiteral("watch"), bitrateMbps, fps);
+}
+
 void WireLoomBridge::screenShareAction(const QString& action, int bitrateMbps, int fps) {
     Request req;
     auto* sa = req.mutable_screen_share_action();
     sa->set_action(action.toStdString());
+    if (!m_screenTargetNodeIdHex.isEmpty()) {
+        sa->set_target_node_id(fromHex(m_screenTargetNodeIdHex));
+    }
     sa->set_target_bitrate_mbps(static_cast<uint32_t>(bitrateMbps));
     sa->set_target_fps(static_cast<uint32_t>(fps));
     sa->set_mtu_override(0);
@@ -1058,6 +1448,8 @@ void WireLoomBridge::onEnvelopeReceived(QByteArray raw) {
         Q_EMIT stateChanged();
         refreshAll(m_activeSearchQuery, true);
         voiceAction(QStringLiteral("status"));
+        screenShareAction(QStringLiteral("status"));
+        forzaAction(QStringLiteral("get_state"), m_forzaDemoHz);
         break;
     }
     case IpcEnvelope::kResponse:
@@ -1087,11 +1479,31 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     }
 
     const QVariantMap t = strings();
+    auto adapterKindStr = [&](AdapterKind k) -> QString {
+        switch (k) {
+        case ADAPTER_KIND_WIREGUARD_TUN: return t.value(QStringLiteral("adapterKindWireguard")).toString();
+        case ADAPTER_KIND_PHYSICAL_LAN: return t.value(QStringLiteral("adapterKindLan")).toString();
+        case ADAPTER_KIND_PROXY_TUN: return t.value(QStringLiteral("adapterProxyExcluded")).toString();
+        case ADAPTER_KIND_VIRTUAL_BRIDGE: return t.value(QStringLiteral("adapterKindBridge")).toString();
+        case ADAPTER_KIND_LOOPBACK: return t.value(QStringLiteral("adapterKindLoopback")).toString();
+        default: return t.value(QStringLiteral("adapterKindOther")).toString();
+        }
+    };
+    auto peerStateStr = [&](PeerConnectionState st) -> QString {
+        switch (st) {
+        case PEER_CONNECTION_STATE_ONLINE: return t.value(QStringLiteral("peerStateOnline")).toString();
+        case PEER_CONNECTION_STATE_CONNECTING: return t.value(QStringLiteral("peerStateConnecting")).toString();
+        default: return t.value(QStringLiteral("peerStateOffline")).toString();
+        }
+    };
+
     switch (resp.payload_case()) {
     case Response::kGetStatus: {
         const auto& st = resp.get_status();
         m_localDisplayName = QString::fromStdString(st.display_name());
-        const QString role = (st.role() == NODE_ROLE_LIGHT) ? QStringLiteral("LIGHT") : QStringLiteral("FULL");
+        const QString role = (st.role() == NODE_ROLE_LIGHT)
+            ? t.value(QStringLiteral("roleLight")).toString()
+            : t.value(QStringLiteral("roleFull")).toString();
         m_nodeSummary = QStringLiteral("%1 (%2) | %3 | MTU %4 | %5/%6 | IPC: %7")
             .arg(m_localDisplayName)
             .arg(QString::fromStdString(st.fingerprint()))
@@ -1124,8 +1536,30 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     case Response::kCreateChannel:
     case Response::kEditMessage:
     case Response::kDeleteMessage:
+    case Response::kAddPeer:
         refreshAll(m_activeSearchQuery, false);
         break;
+    case Response::kUpdateLocalEndpoints: {
+        const auto& u = resp.update_local_endpoints();
+        QStringList eps;
+        for (const auto& e : u.endpoints()) eps.append(QString::fromStdString(e));
+        m_actionBanner = QStringLiteral("Endpoints #%1: %2").arg(u.new_endpoint_seq()).arg(eps.join(QStringLiteral(", ")));
+        Q_EMIT stateChanged();
+        break;
+    }
+    case Response::kSetAdapterOverride:
+        refreshAll(m_activeSearchQuery, true);
+        break;
+    case Response::kGetFileStatus: {
+        const auto& m = resp.get_file_status().manifest();
+        m_actionBanner = QStringLiteral("%1 (%2): %3/%4 chunks · RF=%5")
+            .arg(QString::fromStdString(m.filename()), formatBytes(m.total_bytes()))
+            .arg(m.chunks_present_locally())
+            .arg(m.total_chunks())
+            .arg(m.complete_cluster_replicas());
+        Q_EMIT stateChanged();
+        break;
+    }
     case Response::kListPeers: {
         m_peers.clear();
         m_peerMixes.clear();
@@ -1136,13 +1570,18 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             QString name = rawName;
             if (p.is_self()) name += QStringLiteral(" ") + t.value(QStringLiteral("selfSuffix")).toString();
             row.insert(QStringLiteral("nodeIdHex"), nodeHex);
+            row.insert(QStringLiteral("fingerprint"), QString::fromStdString(p.fingerprint()));
             row.insert(QStringLiteral("isSelf"), p.is_self());
+            row.insert(QStringLiteral("rawName"), rawName);
             row.insert(QStringLiteral("name"), name);
             row.insert(QStringLiteral("role"), p.role() == NODE_ROLE_LIGHT
                 ? t.value(QStringLiteral("roleLight")).toString()
                 : t.value(QStringLiteral("roleFull")).toString());
             row.insert(QStringLiteral("online"), p.state() == PEER_CONNECTION_STATE_ONLINE);
-            row.insert(QStringLiteral("metrics"), QStringLiteral("%1ms | MTU %2").arg(p.rtt_ms()).arg(p.effective_mtu()));
+            row.insert(QStringLiteral("metrics"), QStringLiteral("%1 · %2 · %3ms · MTU %4")
+                .arg(peerStateStr(p.state()), adapterKindStr(p.link_kind()))
+                .arg(p.rtt_ms())
+                .arg(p.effective_mtu()));
             QStringList eps;
             for (const auto& ep : p.endpoints()) eps.append(QString::fromStdString(ep));
             row.insert(QStringLiteral("endpoints"), eps.join(QStringLiteral(", ")));
@@ -1230,25 +1669,15 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     case Response::kListAdapters: {
         m_adapters.clear();
         for (const auto& a : resp.list_adapters().adapters()) {
-            QString kind = QStringLiteral("Other");
-            bool isProxy = false;
-            switch (a.kind()) {
-            case ADAPTER_KIND_WIREGUARD_TUN: kind = QStringLiteral("WireGuardTun"); break;
-            case ADAPTER_KIND_PHYSICAL_LAN: kind = QStringLiteral("PhysicalLan"); break;
-            case ADAPTER_KIND_PROXY_TUN:
-                kind = t.value(QStringLiteral("adapterProxyExcluded")).toString();
-                isProxy = true;
-                break;
-            case ADAPTER_KIND_VIRTUAL_BRIDGE: kind = QStringLiteral("VirtualBridge"); break;
-            case ADAPTER_KIND_LOOPBACK: kind = QStringLiteral("Loopback"); break;
-            default: break;
-            }
+            const bool isProxy = (a.kind() == ADAPTER_KIND_PROXY_TUN);
+            const QString rawName = QString::fromStdString(a.name());
+            QString name = rawName;
+            if (a.is_selected_bind()) name = QStringLiteral("★ %1 [BIND]").arg(rawName);
             QVariantMap row;
-            QString name = QString::fromStdString(a.name());
-            if (a.is_selected_bind()) name = QStringLiteral("★ %1 [BIND]").arg(name);
             row.insert(QStringLiteral("ipv4"), QString::fromStdString(a.ipv4_address()));
+            row.insert(QStringLiteral("rawName"), rawName);
             row.insert(QStringLiteral("name"), name);
-            row.insert(QStringLiteral("kind"), kind);
+            row.insert(QStringLiteral("kind"), adapterKindStr(a.kind()));
             row.insert(QStringLiteral("isSelected"), a.is_selected_bind());
             row.insert(QStringLiteral("isProxy"), isProxy);
             row.insert(QStringLiteral("canBind"), a.is_up() && !isProxy && !a.is_selected_bind());
@@ -1293,6 +1722,7 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     }
     case Response::kCreateInvite: {
         m_lastInvite = QString::fromStdString(resp.create_invite().invite_code());
+        m_actionBanner = t.value(QStringLiteral("copyInvite")).toString();
         Q_EMIT stateChanged();
         break;
     }
@@ -1332,6 +1762,9 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         m_forzaUdpListening = fz.udp_listening();
         m_forzaDemoActive = fz.demo_active();
         m_forzaDemoDual = fz.demo_dual();
+        if (fz.demo_hz() > 0) m_forzaDemoHz = static_cast<int>(fz.demo_hz());
+        m_forzaDriverCount = static_cast<int>(fz.driver_count());
+        m_forzaPacketsTotal = static_cast<qulonglong>(fz.udp_packets_total());
         m_forzaUseImperial = fz.use_imperial();
         m_forzaRecording = fz.recording();
         if (!fz.game_profile().empty()) m_forzaGameProfile = QString::fromStdString(fz.game_profile());
@@ -1364,13 +1797,14 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     }
     case Response::kScreenShareAction: {
         const auto& s = resp.screen_share_action();
+        const bool wasWatching = m_screenWatching;
         m_screenSharing = s.sharing();
         m_screenWatching = s.watching();
         m_screenCodec = QString::fromStdString(s.codec());
         m_screenMtu = s.negotiated_mtu();
         m_screenZeroCopy = s.zero_copy_active();
-        if (s.watching()) {
-            trySpawnViewer(m_socketPath);
+        if (!wasWatching && s.watching()) {
+            trySpawnViewer(m_socketPath, m_screenTargetNodeIdHex);
         }
         Q_EMIT mediaStateChanged();
         Q_EMIT stateChanged();
@@ -1447,6 +1881,9 @@ void WireLoomBridge::handleEvent(const Event& ev) {
         m_forzaUdpListening = fz.udp_listening();
         m_forzaDemoActive = fz.demo_active();
         m_forzaDemoDual = fz.demo_dual();
+        if (fz.demo_hz() > 0) m_forzaDemoHz = static_cast<int>(fz.demo_hz());
+        m_forzaDriverCount = static_cast<int>(fz.driver_count());
+        m_forzaPacketsTotal = static_cast<qulonglong>(fz.udp_packets_total());
         m_forzaUseImperial = fz.use_imperial();
         m_forzaRecording = fz.recording();
         if (!fz.game_profile().empty()) m_forzaGameProfile = QString::fromStdString(fz.game_profile());

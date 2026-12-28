@@ -60,21 +60,35 @@ GIT_SHA="${WIRELOOM_GIT_SHA:-$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD 2>
 # 1. Windows x64 (`win-x64`) native RID framework-dependent publish
 # ------------------------------------------------------------------------------
 WIN_STAGE="${WORK_DIR}/win-x64"
-echo "==> Publishing Avalonia 12 for win-x64 (.NET 11 framework-dependent, apphost, no PDB)..."
+echo "==> Publishing Avalonia 12 for win-x64 (.NET 11 framework-dependent, apphost, zero PDB)..."
 dotnet restore "${CSPROJ}" -r win-x64 "${DOTNET_RESTORE_EXTRA[@]}"
 dotnet publish "${CSPROJ}" -c Release -r win-x64 --no-restore --no-self-contained \
-  -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true \
+  -p:DebugType=None -p:DebugSymbols=false -p:CopyOutputSymbolsToPublishDirectory=false -p:UseAppHost=true \
   -p:InformationalVersion="${VERSION}+${GIT_SHA}" -o "${WIN_STAGE}"
 
+if find "${WIN_STAGE}" -iname '*.pdb' | grep -q .; then
+  echo "ERROR: .pdb file leaked into win-x64 Avalonia publish output!" >&2
+  find "${WIN_STAGE}" -iname '*.pdb' >&2
+  exit 1
+fi
+
 WIN_HAS_CORE="false"
+WIN_GUIS=('"avalonia"')
 if [[ -n "${WIN_CORE_DIR}" && -d "${WIN_CORE_DIR}" ]]; then
-  for exe in wireloomd.exe wireloom-cli.exe wireloom-viewer.exe; do
+  for exe in wireloomd.exe wireloom-cli.exe wireloom-viewer.exe wireloom-ui-iced.exe wireloom-ui-gpui.exe wireloom-ui-qt6.exe; do
     if [[ -f "${WIN_CORE_DIR}/${exe}" ]]; then
       cp -f "${WIN_CORE_DIR}/${exe}" "${WIN_STAGE}/${exe}"
       [[ "${exe}" == "wireloomd.exe" ]] && WIN_HAS_CORE="true"
+      [[ "${exe}" == "wireloom-ui-iced.exe" ]] && WIN_GUIS+=('"iced"')
+      [[ "${exe}" == "wireloom-ui-gpui.exe" ]] && WIN_GUIS+=('"gpui"')
+      [[ "${exe}" == "wireloom-ui-qt6.exe" ]] && WIN_GUIS+=('"qt6"')
     fi
   done
+  if [[ -d "${WIN_CORE_DIR}/qt6-runtime" ]]; then
+    cp -a "${WIN_CORE_DIR}/qt6-runtime/." "${WIN_STAGE}/"
+  fi
 fi
+WIN_GUIS_JSON="$(IFS=,; echo "[${WIN_GUIS[*]}]")"
 
 WIN_ARCHIVE="wireloom-win-x64-${VERSION}.zip"
 WIN_ZIP_PATH="${OUT_DIR}/win-x64/${WIN_ARCHIVE}"
@@ -98,6 +112,7 @@ cat > "${OUT_DIR}/win-x64/manifest.json" <<EOF
   "platform": "win-x64",
   "deployment": "framework-dependent-net11",
   "includes_core_daemon": ${WIN_HAS_CORE},
+  "included_guis": ${WIN_GUIS_JSON},
   "archive": "${WIN_ARCHIVE}",
   "sha256": "${WIN_SHA}",
   "published_utc": "${NOW_UTC}"
@@ -108,25 +123,36 @@ EOF
 # 2. macOS Apple Silicon (`osx-arm64`) native RID framework-dependent publish
 # ------------------------------------------------------------------------------
 MAC_STAGE="${WORK_DIR}/osx-arm64"
-echo "==> Publishing Avalonia 12 for osx-arm64 (.NET 11 framework-dependent, apphost, no PDB)..."
+echo "==> Publishing Avalonia 12 for osx-arm64 (.NET 11 framework-dependent, apphost, zero PDB)..."
 dotnet restore "${CSPROJ}" -r osx-arm64 "${DOTNET_RESTORE_EXTRA[@]}"
 dotnet publish "${CSPROJ}" -c Release -r osx-arm64 --no-restore --no-self-contained \
-  -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true \
+  -p:DebugType=None -p:DebugSymbols=false -p:CopyOutputSymbolsToPublishDirectory=false -p:UseAppHost=true \
   -p:InformationalVersion="${VERSION}+${GIT_SHA}" -o "${MAC_STAGE}"
 
+if find "${MAC_STAGE}" -iname '*.pdb' | grep -q .; then
+  echo "ERROR: .pdb file leaked into osx-arm64 Avalonia publish output!" >&2
+  find "${MAC_STAGE}" -iname '*.pdb' >&2
+  exit 1
+fi
+
 MAC_HAS_CORE="false"
+MAC_GUIS=('"avalonia"')
 if [[ -z "${MACOS_CORE_DIR}" && -d "${OUT_DIR}/osx-arm64/core" ]]; then
   MACOS_CORE_DIR="${OUT_DIR}/osx-arm64/core"
 fi
 if [[ -n "${MACOS_CORE_DIR}" && -d "${MACOS_CORE_DIR}" ]]; then
-  for bin in wireloomd wireloom-cli; do
+  for bin in wireloomd wireloom-cli wireloom-viewer wireloom-ui-iced wireloom-ui-gpui wireloom-ui-qt6; do
     if [[ -f "${MACOS_CORE_DIR}/${bin}" ]]; then
       cp -f "${MACOS_CORE_DIR}/${bin}" "${MAC_STAGE}/${bin}"
       chmod +x "${MAC_STAGE}/${bin}"
       [[ "${bin}" == "wireloomd" ]] && MAC_HAS_CORE="true"
+      [[ "${bin}" == "wireloom-ui-iced" ]] && MAC_GUIS+=('"iced"')
+      [[ "${bin}" == "wireloom-ui-gpui" ]] && MAC_GUIS+=('"gpui"')
+      [[ "${bin}" == "wireloom-ui-qt6" ]] && MAC_GUIS+=('"qt6"')
     fi
   done
 fi
+MAC_GUIS_JSON="$(IFS=,; echo "[${MAC_GUIS[*]}]")"
 
 MAC_ARCHIVE="wireloom-osx-arm64-${VERSION}.tar.gz"
 MAC_TAR_PATH="${OUT_DIR}/osx-arm64/${MAC_ARCHIVE}"
@@ -141,6 +167,7 @@ cat > "${OUT_DIR}/osx-arm64/manifest.json" <<EOF
   "platform": "osx-arm64",
   "deployment": "framework-dependent-net11",
   "includes_core_daemon": ${MAC_HAS_CORE},
+  "included_guis": ${MAC_GUIS_JSON},
   "archive": "${MAC_ARCHIVE}",
   "sha256": "${MAC_SHA}",
   "published_utc": "${NOW_UTC}"

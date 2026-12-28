@@ -3,13 +3,15 @@ mod ime_input;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, KeyBinding, MouseButton,
-    ObjectFit, Render, ResizeEdge, ScrollHandle, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, div, img, prelude::*, px, rgb, rgba, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, ResizeEdge,
+    ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowOptions, actions, div, img, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 use ime_input::{
@@ -19,19 +21,41 @@ use ime_input::{
 use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
 use wireloom_proto::ipc::v1::{
-    self as ipc, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
+    self as ipc, AddPeerRequest, CreateChannelRequest, CreateInviteRequest, DeleteChannelRequest,
     DeleteFileRequest, DeleteMessageRequest, EditMessageRequest, FetchFileRequest,
-    GetStatusRequest, InitClusterRequest, JoinClusterRequest, ListAdaptersRequest,
-    ListChannelsRequest, ListFilesRequest, ListMessagesRequest, ListPeersRequest, NodeRole,
-    PutFileRequest, ReconnectPeersRequest, RemovePeerRequest, Request, ScreenShareActionRequest,
-    SelectBindAdapterRequest, SendMessageRequest, VoiceActionRequest, event as ipc_event, request,
-    response,
+    GetFileStatusRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
+    ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
+    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, RemovePeerRequest, Request,
+    ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest,
+    SetAdapterOverrideRequest, UpdateLocalEndpointsRequest, VoiceActionRequest, event as ipc_event,
+    request, response,
 };
 use wireloom_ui_common::{
-    ChannelScrollState, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings, UI_BUILD_VERSION,
-    UI_GIT_SHA, UiState, format_date_pill, format_full_time, format_short_time, open_file_native,
-    open_url_native, parse_markdown, pick_image_file, spawn_forza_hud_process, spans_to_plain,
+    ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO, DEFAULT_LEFT_CHANNELS_HEIGHT,
+    DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH, ForzaHudLaunchOptions, LanguagePref,
+    MAX_FORZA_SPLIT_RATIO, MAX_LEFT_CHANNELS_HEIGHT, MAX_LEFT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH,
+    MIN_FORZA_SPLIT_RATIO, MIN_LEFT_CHANNELS_HEIGHT, MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH,
+    MdBlock, MdSpan, OsNotifier, Strings, UI_BUILD_VERSION, UI_GIT_SHA, UiState, format_date_pill,
+    format_full_time, format_short_time, open_file_native, open_url_native, parse_markdown,
+    pick_any_file, pick_image_file, spawn_forza_hud_process_with_options,
+    spawn_screen_viewer_process, spans_to_plain,
 };
+
+use forza_view::ForzaPanelMode;
+
+actions!(
+    wl_app,
+    [
+        DismissOverlay,
+        NavChat,
+        NavForza,
+        NavFiles,
+        NavSettings,
+        ToggleLeftPane,
+        ToggleRightPane,
+        RefreshSnapshot,
+    ]
+);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,20 +69,94 @@ struct Args {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RightTab {
+enum ActiveWorkspace {
+    Chat,
+    Forza,
     Files,
-    Media,
-    Network,
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenMenu {
+    Voice,
+    Screen,
+    Channel,
+    Cluster,
+    Forza,
+    More,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitterKind {
+    DailyLeft,
+    DailyRight,
+    LeftChannels,
+    ForzaSplit,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveSplitter {
+    kind: SplitterKind,
+    start_coord: f32,
+    initial_val: f32,
+    container_extent: f32,
+}
+
 #[derive(Clone, Debug)]
-enum ContextMenuTarget {
-    Composer,
-    Search,
-    Invite,
-    Upload,
-    Message { msg_idx: usize },
+enum ContextMenuKind {
+    TextInput {
+        entity: Entity<ImeInput>,
+        read_only: bool,
+    },
+    Message {
+        event_id: Vec<u8>,
+    },
+    Peer {
+        node_id: Vec<u8>,
+    },
+    File {
+        file_id: Vec<u8>,
+    },
+    Adapter {
+        adapter_name: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct FloatingContextMenu {
+    pos: Point<Pixels>,
+    kind: ContextMenuKind,
+}
+
+#[derive(Clone, Debug)]
+enum ConfirmKind {
+    DeleteChannel { channel_id: String },
+    DeleteMessage { event_id: Vec<u8> },
+    DeleteFile { file_id: Vec<u8>, filename: String },
+    RemovePeer { node_id: Vec<u8>, name: String },
+    InitCluster,
+    ResetForzaStats,
+}
+
+#[derive(Clone, Debug)]
+enum PromptKind {
+    NewChannel,
+    AddPeer,
+    JoinCluster,
+    EditDisplayName,
+    UpdateEndpoints,
+    ForzaSelectDrivers,
+    ForzaDriverAlias { driver_id: String },
+    ForzaCarName { car_ordinal: i32 },
+    ForzaUdpPorts,
+    ForzaHudConfig,
+}
+
+#[derive(Clone, Debug)]
+struct PromptDialog {
+    title: String,
+    hint: String,
+    kind: PromptKind,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +168,7 @@ struct ChannelView {
 #[derive(Clone, Debug)]
 struct PeerView {
     node_id: Vec<u8>,
+    fingerprint: String,
     display_name: String,
     is_self: bool,
     is_light: bool,
@@ -138,8 +237,6 @@ impl MessageView {
             }
         };
         if !body.is_empty() {
-            // Merge consecutive Paragraph + ListItem blocks into a single selectable ImeInput
-            // so users can drag-select across an entire formatted list seamlessly.
             let mut merged_lines: Vec<String> = Vec::new();
             let flush_merged = |merged: &mut Vec<String>,
                                 blocks: &mut Vec<GpuiMdBlock>,
@@ -314,6 +411,9 @@ enum DaemonCmd {
         channel_id: String,
         local_path: String,
     },
+    GetFileStatus {
+        file_id: Vec<u8>,
+    },
     FetchFile {
         file_id: Vec<u8>,
         filename: String,
@@ -321,8 +421,20 @@ enum DaemonCmd {
     DeleteFile {
         file_id: Vec<u8>,
     },
+    AddPeer {
+        node_id: Vec<u8>,
+        display_name: String,
+        endpoints: Vec<String>,
+    },
     RemovePeer {
         node_id: Vec<u8>,
+    },
+    UpdateLocalEndpoints {
+        endpoints: Vec<String>,
+    },
+    SetAdapterOverride {
+        adapter_id_or_name: String,
+        kind: i32,
     },
     InitCluster,
     CreateInvite,
@@ -333,7 +445,6 @@ enum DaemonCmd {
     SelectBindAdapter(String),
     VoiceAction {
         action: String,
-        #[allow(dead_code)]
         room_id: String,
         flag: bool,
         volume: f32,
@@ -347,11 +458,17 @@ enum DaemonCmd {
         game_profile: String,
         use_imperial: Option<bool>,
         recording: Option<bool>,
+        primary_driver_id: String,
+        secondary_driver_id: String,
+        car_ordinal: i32,
+        custom_name: String,
         channel_id: String,
+        udp_ports: Vec<u32>,
     },
     DiagnoseRoutes,
     ScreenShareAction {
         action: String,
+        target_node_id: Vec<u8>,
         bitrate_mbps: u32,
         fps: u32,
     },
@@ -397,6 +514,7 @@ enum DaemonUpdate {
         game_profile: String,
         shm_path: String,
         udp_ports: Vec<u32>,
+        driver_count: u32,
         udp_packets_total: u64,
     },
     RouteDiag {
@@ -414,6 +532,7 @@ enum DaemonUpdate {
     Telemetry {
         text: Option<String>,
         voice_active: bool,
+        voice_deafened: bool,
         screen_sharing: bool,
         screen_watching: bool,
     },
@@ -424,6 +543,7 @@ enum DaemonUpdate {
 struct WireLoomGpuiView {
     cmd_tx: mpsc::UnboundedSender<DaemonCmd>,
     ui_state: UiState,
+    shared_state_for_close: Arc<Mutex<UiState>>,
     notifier: OsNotifier,
     connected_version: Option<String>,
     offline_reason: Option<String>,
@@ -432,6 +552,12 @@ struct WireLoomGpuiView {
     action_banner: SharedString,
     chunk_progress: SharedString,
     last_invite: SharedString,
+    workspace: ActiveWorkspace,
+    open_menu: Option<OpenMenu>,
+    context_menu: Option<FloatingContextMenu>,
+    confirm_dialog: Option<ConfirmKind>,
+    prompt_dialog: Option<PromptDialog>,
+    active_splitter: Option<ActiveSplitter>,
     active_channel: String,
     channels: Vec<ChannelView>,
     peers: Vec<PeerView>,
@@ -447,17 +573,14 @@ struct WireLoomGpuiView {
     last_win_size: (f32, f32),
     last_chat_vp_h: f32,
     was_window_active: bool,
-    context_menu: Option<ContextMenuTarget>,
     files: Vec<FileView>,
     adapters: Vec<AdapterView>,
-    right_tab: RightTab,
     editing_target: Option<(Vec<u8>, String)>,
     reply_target: Option<(Vec<u8>, String, String)>,
     pending_image_path: Option<String>,
     local_display_name: String,
     forza_udp_ports: Vec<u32>,
     forza_packets_total: u64,
-    confirm_delete_channel: bool,
     voice_active: bool,
     voice_muted: bool,
     voice_deafened: bool,
@@ -468,7 +591,6 @@ struct WireLoomGpuiView {
     voice_quality: String,
     peer_mix: HashMap<Vec<u8>, (f32, bool)>,
     forza_game_profile: String,
-    forza_mode: bool,
     forza: forza_view::ForzaGpuiState,
     route_diag_summary: String,
     route_diag_json: String,
@@ -480,13 +602,14 @@ struct WireLoomGpuiView {
     screen_zero_copy: bool,
     share_bitrate_mbps: u32,
     share_fps: u32,
+    share_target_peer: Option<(Vec<u8>, String)>,
     // Native EntityInputHandler inputs
     search_input: Entity<ImeInput>,
     composer_input: Entity<ImeInput>,
-    invite_input: Entity<ImeInput>,
     new_channel_input: Entity<ImeInput>,
     upload_path_input: Entity<ImeInput>,
     display_name_input: Entity<ImeInput>,
+    modal_input: Entity<ImeInput>,
 }
 
 impl WireLoomGpuiView {
@@ -494,27 +617,46 @@ impl WireLoomGpuiView {
         Strings::for_pref(self.ui_state.language)
     }
 
+    fn sync_shared_state(&self) {
+        if let Ok(mut guard) = self.shared_state_for_close.lock() {
+            *guard = self.ui_state.clone();
+        }
+    }
+
+    fn persist_ui_state(&mut self) {
+        self.ui_state.clamp_layout();
+        self.sync_shared_state();
+        self.ui_state.save();
+    }
+
     fn new(
         cmd_tx: mpsc::UnboundedSender<DaemonCmd>,
         upd_rx: async_channel::Receiver<DaemonUpdate>,
+        shared_state_for_close: Arc<Mutex<UiState>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let ui_state = UiState::load();
+        if let Ok(mut g) = shared_state_for_close.lock() {
+            *g = ui_state.clone();
+        }
         let s = Strings::for_pref(ui_state.language);
+        let init_vol = ui_state.voice_master_volume;
+        let init_vad = ui_state.voice_vad_threshold_db;
+        let init_qual = ui_state.voice_quality_preset.clone();
 
         let search_input = cx.new(|cx| ImeInput::new(s.search_placeholder, cx));
         let composer_input = cx.new(|cx| ImeInput::new_multiline(s.composer_placeholder, cx));
-        let invite_input = cx.new(|cx| ImeInput::new(s.invite_paste_placeholder, cx));
         let new_channel_input = cx.new(|cx| ImeInput::new(s.new_channel_placeholder, cx));
         let upload_path_input = cx.new(|cx| ImeInput::new(s.upload_placeholder, cx));
         let display_name_input = cx.new(|cx| ImeInput::new(s.display_name_placeholder, cx));
+        let modal_input = cx.new(|cx| ImeInput::new("", cx));
 
         cx.subscribe_in(
             &display_name_input,
             window,
-            |this, _, ev: &ImeInputEvent, _, cx| {
-                if let ImeInputEvent::Submit(name) = ev {
+            |this, input, ev: &ImeInputEvent, _, cx| match ev {
+                ImeInputEvent::Submit(name) => {
                     let trimmed = name.trim().to_string();
                     if !trimmed.is_empty() {
                         let _ = this.cmd_tx.send(DaemonCmd::SetDisplayName {
@@ -523,6 +665,18 @@ impl WireLoomGpuiView {
                         cx.notify();
                     }
                 }
+                ImeInputEvent::ContextMenu(pos) => {
+                    this.open_menu = None;
+                    this.context_menu = Some(FloatingContextMenu {
+                        pos: *pos,
+                        kind: ContextMenuKind::TextInput {
+                            entity: input.clone(),
+                            read_only: false,
+                        },
+                    });
+                    cx.notify();
+                }
+                _ => {}
             },
         )
         .detach();
@@ -533,6 +687,7 @@ impl WireLoomGpuiView {
             |this, input, ev: &ImeInputEvent, window, cx| match ev {
                 ImeInputEvent::Submit(text) => {
                     this.context_menu = None;
+                    this.open_menu = None;
                     let trimmed = text.trim().to_string();
                     let img = this.pending_image_path.take().unwrap_or_default();
                     if !trimmed.is_empty() || !img.is_empty() {
@@ -558,8 +713,15 @@ impl WireLoomGpuiView {
                     }
                     cx.notify();
                 }
-                ImeInputEvent::ContextMenu => {
-                    this.context_menu = Some(ContextMenuTarget::Composer);
+                ImeInputEvent::ContextMenu(pos) => {
+                    this.open_menu = None;
+                    this.context_menu = Some(FloatingContextMenu {
+                        pos: *pos,
+                        kind: ContextMenuKind::TextInput {
+                            entity: input.clone(),
+                            read_only: false,
+                        },
+                    });
                     cx.notify();
                 }
                 ImeInputEvent::PastedImage(path) => {
@@ -571,7 +733,7 @@ impl WireLoomGpuiView {
         )
         .detach();
 
-        cx.subscribe(&search_input, |this, _, ev: &ImeInputEvent, cx| match ev {
+        cx.subscribe(&search_input, |this, input, ev: &ImeInputEvent, cx| match ev {
             ImeInputEvent::Submit(q) => {
                 let _ = this.cmd_tx.send(DaemonCmd::Refresh {
                     channel_id: this.active_channel.clone(),
@@ -580,8 +742,15 @@ impl WireLoomGpuiView {
                 });
                 cx.notify();
             }
-            ImeInputEvent::ContextMenu => {
-                this.context_menu = Some(ContextMenuTarget::Search);
+            ImeInputEvent::ContextMenu(pos) => {
+                this.open_menu = None;
+                this.context_menu = Some(FloatingContextMenu {
+                    pos: *pos,
+                    kind: ContextMenuKind::TextInput {
+                        entity: input.clone(),
+                        read_only: false,
+                    },
+                });
                 cx.notify();
             }
             _ => {}
@@ -589,31 +758,10 @@ impl WireLoomGpuiView {
         .detach();
 
         cx.subscribe_in(
-            &invite_input,
-            window,
-            |this, input, ev: &ImeInputEvent, window, cx| match ev {
-                ImeInputEvent::Submit(code) => {
-                    let trimmed = code.trim().to_string();
-                    if !trimmed.is_empty() {
-                        let _ = this.cmd_tx.send(DaemonCmd::JoinCluster { invite: trimmed });
-                        input.update(cx, |i, cx| i.clear(window, cx));
-                        cx.notify();
-                    }
-                }
-                ImeInputEvent::ContextMenu => {
-                    this.context_menu = Some(ContextMenuTarget::Invite);
-                    cx.notify();
-                }
-                _ => {}
-            },
-        )
-        .detach();
-
-        cx.subscribe_in(
             &new_channel_input,
             window,
-            |this, input, ev: &ImeInputEvent, window, cx| {
-                if let ImeInputEvent::Submit(name) = ev {
+            |this, input, ev: &ImeInputEvent, window, cx| match ev {
+                ImeInputEvent::Submit(name) => {
                     let raw = name.trim().trim_start_matches('#');
                     if !raw.is_empty() {
                         this.save_scroll_state();
@@ -625,6 +773,18 @@ impl WireLoomGpuiView {
                         cx.notify();
                     }
                 }
+                ImeInputEvent::ContextMenu(pos) => {
+                    this.open_menu = None;
+                    this.context_menu = Some(FloatingContextMenu {
+                        pos: *pos,
+                        kind: ContextMenuKind::TextInput {
+                            entity: input.clone(),
+                            read_only: false,
+                        },
+                    });
+                    cx.notify();
+                }
+                _ => {}
             },
         )
         .detach();
@@ -644,8 +804,15 @@ impl WireLoomGpuiView {
                         cx.notify();
                     }
                 }
-                ImeInputEvent::ContextMenu => {
-                    this.context_menu = Some(ContextMenuTarget::Upload);
+                ImeInputEvent::ContextMenu(pos) => {
+                    this.open_menu = None;
+                    this.context_menu = Some(FloatingContextMenu {
+                        pos: *pos,
+                        kind: ContextMenuKind::TextInput {
+                            entity: input.clone(),
+                            read_only: false,
+                        },
+                    });
                     cx.notify();
                 }
                 _ => {}
@@ -653,7 +820,29 @@ impl WireLoomGpuiView {
         )
         .detach();
 
-        // ZERO-IDLE EVENT-DRIVEN ASYNC RECEIVER (0 wakeups/sec when idle — NO 25ms timer!)
+        cx.subscribe_in(
+            &modal_input,
+            window,
+            |this, input, ev: &ImeInputEvent, window, cx| match ev {
+                ImeInputEvent::Submit(_) => {
+                    this.submit_prompt_dialog(window, cx);
+                }
+                ImeInputEvent::ContextMenu(pos) => {
+                    this.context_menu = Some(FloatingContextMenu {
+                        pos: *pos,
+                        kind: ContextMenuKind::TextInput {
+                            entity: input.clone(),
+                            read_only: false,
+                        },
+                    });
+                    cx.notify();
+                }
+                _ => {}
+            },
+        )
+        .detach();
+
+        // ZERO-IDLE EVENT-DRIVEN ASYNC RECEIVER (0 wakeups/sec when idle!)
         cx.spawn(async move |this, cx| {
             while let Ok(first) = upd_rx.recv().await {
                 let mut batch = vec![first];
@@ -676,6 +865,7 @@ impl WireLoomGpuiView {
         Self {
             cmd_tx,
             ui_state,
+            shared_state_for_close,
             notifier: OsNotifier::new("org.wireloom.ui.gpui"),
             connected_version: None,
             offline_reason: None,
@@ -684,6 +874,12 @@ impl WireLoomGpuiView {
             action_banner: "".into(),
             chunk_progress: "".into(),
             last_invite: "".into(),
+            workspace: ActiveWorkspace::Chat,
+            open_menu: None,
+            context_menu: None,
+            confirm_dialog: None,
+            prompt_dialog: None,
+            active_splitter: None,
             active_channel: "general".into(),
             channels: vec![ChannelView {
                 id: "general".into(),
@@ -702,28 +898,24 @@ impl WireLoomGpuiView {
             last_win_size: (0.0, 0.0),
             last_chat_vp_h: 0.0,
             was_window_active: true,
-            context_menu: None,
             files: Vec::new(),
             adapters: Vec::new(),
-            right_tab: RightTab::Files,
             editing_target: None,
             reply_target: None,
             pending_image_path: None,
             local_display_name: String::new(),
             forza_udp_ports: vec![5300, 5555],
             forza_packets_total: 0,
-            confirm_delete_channel: false,
             voice_active: false,
             voice_muted: false,
             voice_deafened: false,
             voice_ptt_mode: false,
             voice_ptt_pressed: false,
-            voice_master_vol: 1.0,
-            voice_vad_db: -45.0,
-            voice_quality: "voip_32k".into(),
+            voice_master_vol: init_vol,
+            voice_vad_db: init_vad,
+            voice_quality: init_qual,
             peer_mix: HashMap::new(),
             forza_game_profile: "auto".into(),
-            forza_mode: false,
             forza: forza_view::ForzaGpuiState::default(),
             route_diag_summary: String::new(),
             route_diag_json: String::new(),
@@ -735,13 +927,231 @@ impl WireLoomGpuiView {
             screen_zero_copy: false,
             share_bitrate_mbps: 50,
             share_fps: 60,
+            share_target_peer: None,
             search_input,
             composer_input,
-            invite_input,
             new_channel_input,
             upload_path_input,
             display_name_input,
+            modal_input,
         }
+    }
+
+    fn open_prompt(
+        &mut self,
+        title: impl Into<String>,
+        hint: impl Into<String>,
+        initial: impl Into<String>,
+        kind: PromptKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        self.context_menu = None;
+        self.confirm_dialog = None;
+        let hint_s = hint.into();
+        let init_s = initial.into();
+        self.modal_input.update(cx, |i, cx| {
+            i.set_placeholder(hint_s.clone(), cx);
+            i.set_text(init_s, window, cx);
+        });
+        self.prompt_dialog = Some(PromptDialog {
+            title: title.into(),
+            hint: hint_s,
+            kind,
+        });
+        cx.notify();
+    }
+
+    fn submit_prompt_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dlg) = self.prompt_dialog.take() else {
+            return;
+        };
+        let raw = self.modal_input.read(cx).text().trim().to_string();
+        self.modal_input.update(cx, |i, cx| i.clear(window, cx));
+        if raw.is_empty() {
+            cx.notify();
+            return;
+        }
+        match dlg.kind {
+            PromptKind::NewChannel => {
+                let id = raw
+                    .trim_start_matches('#')
+                    .to_ascii_lowercase()
+                    .replace(' ', "-");
+                if !id.is_empty() {
+                    self.save_scroll_state();
+                    self.active_channel = id.clone();
+                    self.chat_needs_initial_scroll = true;
+                    let _ = self.cmd_tx.send(DaemonCmd::CreateChannel { channel_id: id });
+                }
+            }
+            PromptKind::AddPeer => {
+                let parts: Vec<&str> = raw.split('|').map(|p| p.trim()).collect();
+                if let Some(hex) = parts.first()
+                    && let Some(nid) = decode_hex(hex)
+                {
+                    let dname = parts.get(1).copied().unwrap_or("peer").to_string();
+                    let eps: Vec<String> = parts
+                        .get(2)
+                        .map(|s| {
+                            s.split(',')
+                                .map(|e| e.trim().to_string())
+                                .filter(|e| !e.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let _ = self.cmd_tx.send(DaemonCmd::AddPeer {
+                        node_id: nid,
+                        display_name: dname,
+                        endpoints: eps,
+                    });
+                }
+            }
+            PromptKind::JoinCluster => {
+                let _ = self.cmd_tx.send(DaemonCmd::JoinCluster { invite: raw });
+            }
+            PromptKind::EditDisplayName => {
+                let _ = self
+                    .cmd_tx
+                    .send(DaemonCmd::SetDisplayName { display_name: raw });
+            }
+            PromptKind::UpdateEndpoints => {
+                let eps: Vec<String> = raw
+                    .split(',')
+                    .map(|e| e.trim().to_string())
+                    .filter(|e| !e.is_empty())
+                    .collect();
+                if !eps.is_empty() {
+                    let _ = self
+                        .cmd_tx
+                        .send(DaemonCmd::UpdateLocalEndpoints { endpoints: eps });
+                }
+            }
+            PromptKind::ForzaSelectDrivers => {
+                let mut parts = raw.split(',').map(|x| x.trim().to_string());
+                let p = parts.next().unwrap_or_default();
+                let sec = parts.next().unwrap_or_default();
+                let _ = self.cmd_tx.send(DaemonCmd::ForzaAction {
+                    action: "select_drivers".into(),
+                    demo_hz: self.forza.demo_hz,
+                    game_profile: String::new(),
+                    use_imperial: None,
+                    recording: None,
+                    primary_driver_id: p,
+                    secondary_driver_id: sec,
+                    car_ordinal: 0,
+                    custom_name: String::new(),
+                    channel_id: self.active_channel.clone(),
+                    udp_ports: vec![],
+                });
+            }
+            PromptKind::ForzaDriverAlias { driver_id } => {
+                let _ = self.cmd_tx.send(DaemonCmd::ForzaAction {
+                    action: "set_driver_alias".into(),
+                    demo_hz: self.forza.demo_hz,
+                    game_profile: String::new(),
+                    use_imperial: None,
+                    recording: None,
+                    primary_driver_id: driver_id,
+                    secondary_driver_id: String::new(),
+                    car_ordinal: 0,
+                    custom_name: raw,
+                    channel_id: self.active_channel.clone(),
+                    udp_ports: vec![],
+                });
+            }
+            PromptKind::ForzaCarName { car_ordinal } => {
+                let _ = self.cmd_tx.send(DaemonCmd::ForzaAction {
+                    action: "set_car_name".into(),
+                    demo_hz: self.forza.demo_hz,
+                    game_profile: String::new(),
+                    use_imperial: None,
+                    recording: None,
+                    primary_driver_id: String::new(),
+                    secondary_driver_id: String::new(),
+                    car_ordinal,
+                    custom_name: raw,
+                    channel_id: self.active_channel.clone(),
+                    udp_ports: vec![],
+                });
+            }
+            PromptKind::ForzaUdpPorts => {
+                let ports: Vec<u32> = raw
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<u32>().ok())
+                    .filter(|&p| (1024..=65535).contains(&p))
+                    .collect();
+                if !ports.is_empty() {
+                    let _ = self.cmd_tx.send(DaemonCmd::ForzaAction {
+                        action: "set_udp_ports".into(),
+                        demo_hz: self.forza.demo_hz,
+                        game_profile: String::new(),
+                        use_imperial: None,
+                        recording: None,
+                        primary_driver_id: String::new(),
+                        secondary_driver_id: String::new(),
+                        car_ordinal: 0,
+                        custom_name: String::new(),
+                        channel_id: self.active_channel.clone(),
+                        udp_ports: ports,
+                    });
+                }
+            }
+            PromptKind::ForzaHudConfig => {
+                let parts: Vec<&str> = raw.split(',').map(|x| x.trim()).collect();
+                if let Some(l) = parts.first() {
+                    self.ui_state.forza_hud_layout = l.to_ascii_lowercase();
+                }
+                if let Some(op) = parts.get(1).and_then(|v| v.parse::<f32>().ok()) {
+                    self.ui_state.forza_hud_opacity = op;
+                }
+                if let Some(lk) = parts.get(2) {
+                    self.ui_state.forza_hud_locked =
+                        lk.eq_ignore_ascii_case("locked") || *lk == "true";
+                }
+                self.persist_ui_state();
+                spawn_forza_hud_process_with_options(&ForzaHudLaunchOptions {
+                    shm_path: self.forza.shm_path.as_deref(),
+                    layout: &self.ui_state.forza_hud_layout,
+                    opacity: self.ui_state.forza_hud_opacity,
+                    locked: self.ui_state.forza_hud_locked,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_workspace(&mut self, ws: ActiveWorkspace, cx: &mut Context<Self>) {
+        let prev = self.workspace;
+        self.workspace = ws;
+        self.open_menu = None;
+        self.context_menu = None;
+        if ws == ActiveWorkspace::Forza && prev != ActiveWorkspace::Forza {
+            let _ = self.cmd_tx.send(DaemonCmd::ForzaAction {
+                action: "get_state".into(),
+                demo_hz: self.forza.demo_hz,
+                game_profile: String::new(),
+                use_imperial: None,
+                recording: None,
+                primary_driver_id: String::new(),
+                secondary_driver_id: String::new(),
+                car_ordinal: 0,
+                custom_name: String::new(),
+                channel_id: self.active_channel.clone(),
+                udp_ports: vec![],
+            });
+        } else if ws != ActiveWorkspace::Forza && prev == ActiveWorkspace::Forza {
+            self.forza.rate.reset();
+        }
+        if ws == ActiveWorkspace::Settings {
+            let _ = self.cmd_tx.send(DaemonCmd::Refresh {
+                channel_id: self.active_channel.clone(),
+                search_query: self.search_input.read(cx).text().to_string(),
+                refresh_adapters: true,
+            });
+        }
+        cx.notify();
     }
 
     fn compute_scroll_metrics(&self) -> (bool, f32) {
@@ -750,7 +1160,6 @@ impl WireLoomGpuiView {
         if max_y <= 2.0 {
             return (true, 1.0);
         }
-        // In GPUI, scrolling down moves offset.y negatively from 0 down to -max_y.
         let scrolled = (-off_y).clamp(0.0, max_y);
         let at_bottom = scrolled >= max_y - 18.0;
         (at_bottom, (scrolled / max_y).clamp(0.0, 1.0))
@@ -766,7 +1175,7 @@ impl WireLoomGpuiView {
                 anchor_event_id: String::new(),
             },
         ) {
-            self.ui_state.save();
+            self.persist_ui_state();
         }
     }
 
@@ -779,7 +1188,8 @@ impl WireLoomGpuiView {
             let max_idx = self.messages.len().saturating_sub(1);
             let idx = ((saved.fraction.clamp(0.0, 1.0) * max_idx as f32).floor() as usize)
                 .min(max_idx);
-            self.chat_scroll_handle.scroll_to_item(idx);
+            let item_offset = usize::from(self.has_older_messages);
+            self.chat_scroll_handle.scroll_to_item(idx + item_offset);
             return;
         }
         self.chat_at_bottom = true;
@@ -817,20 +1227,71 @@ impl WireLoomGpuiView {
 
     fn set_language(&mut self, pref: LanguagePref, cx: &mut Context<Self>) {
         self.ui_state.language = pref;
-        self.ui_state.save();
+        self.persist_ui_state();
         let s = Strings::for_pref(pref);
         self.search_input
             .update(cx, |i, cx| i.set_placeholder(s.search_placeholder, cx));
         self.composer_input
             .update(cx, |i, cx| i.set_placeholder(s.composer_placeholder, cx));
-        self.invite_input
-            .update(cx, |i, cx| i.set_placeholder(s.invite_paste_placeholder, cx));
         self.new_channel_input
             .update(cx, |i, cx| i.set_placeholder(s.new_channel_placeholder, cx));
         self.upload_path_input
             .update(cx, |i, cx| i.set_placeholder(s.upload_placeholder, cx));
+        self.display_name_input
+            .update(cx, |i, cx| i.set_placeholder(s.display_name_placeholder, cx));
         self.action_banner = s.settings_saved.into();
         cx.notify();
+    }
+
+    fn send_voice(&self, action: &str, flag: bool, volume: f32, vad_db: f32, quality: String, target: Vec<u8>) {
+        let _ = self.cmd_tx.send(DaemonCmd::VoiceAction {
+            action: action.to_string(),
+            room_id: self.active_channel.clone(),
+            flag,
+            volume,
+            vad_threshold_db: vad_db,
+            quality_preset: quality,
+            target_node_id: target,
+        });
+    }
+
+    fn send_screen(&self, action: &str, override_target: Option<Vec<u8>>) {
+        let target_node_id = override_target.unwrap_or_else(|| {
+            self.share_target_peer
+                .as_ref()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default()
+        });
+        let _ = self.cmd_tx.send(DaemonCmd::ScreenShareAction {
+            action: action.to_string(),
+            target_node_id,
+            bitrate_mbps: self.share_bitrate_mbps,
+            fps: self.share_fps,
+        });
+    }
+
+    fn cycle_screen_target(&mut self) {
+        let remotes: Vec<(Vec<u8>, String)> = self
+            .peers
+            .iter()
+            .filter(|p| !p.is_self)
+            .map(|p| (p.node_id.clone(), p.display_name.clone()))
+            .collect();
+        if remotes.is_empty() {
+            self.share_target_peer = None;
+            return;
+        }
+        let next = match &self.share_target_peer {
+            None => Some(remotes[0].clone()),
+            Some((cid, _)) => {
+                let idx = remotes.iter().position(|(id, _)| id == cid);
+                match idx {
+                    Some(i) if i + 1 < remotes.len() => Some(remotes[i + 1].clone()),
+                    _ => None,
+                }
+            }
+        };
+        self.share_target_peer = next;
     }
 
     fn apply_daemon_update(&mut self, upd: DaemonUpdate, cx: &mut Context<Self>) {
@@ -898,7 +1359,8 @@ impl WireLoomGpuiView {
                     self.messages = older_views;
                     self.has_older_messages = has_more;
                     if let Some(pending) = self.pending_jump_event_id.clone() {
-                        if let Some(idx) = self.messages.iter().position(|m| m.event_id == pending) {
+                        if let Some(idx) = self.messages.iter().position(|m| m.event_id == pending)
+                        {
                             let item_offset = usize::from(self.has_older_messages);
                             self.chat_at_bottom = false;
                             self.chat_scroll_handle.scroll_to_item(idx + item_offset);
@@ -1000,15 +1462,19 @@ impl WireLoomGpuiView {
                 game_profile,
                 shm_path,
                 udp_ports,
+                driver_count,
                 udp_packets_total,
             } => {
                 self.forza.streaming = active;
                 self.forza.udp_listening = udp_listening;
                 self.forza.demo_active = demo_active;
                 self.forza.demo_dual = demo_dual;
-                self.forza.demo_hz = demo_hz;
+                if demo_hz > 0 {
+                    self.forza.demo_hz = demo_hz;
+                }
                 self.forza.use_imperial = use_imperial;
                 self.forza.recording = recording;
+                self.forza.driver_count = driver_count;
                 if !game_profile.is_empty() {
                     self.forza_game_profile = game_profile;
                 }
@@ -1050,17 +1516,21 @@ impl WireLoomGpuiView {
             DaemonUpdate::Telemetry {
                 text,
                 voice_active,
+                voice_deafened,
                 screen_sharing,
                 screen_watching,
             } => {
                 self.telemetry_summary = text.map(Into::into);
                 self.voice_active = voice_active;
+                self.voice_deafened = voice_deafened;
                 self.screen_sharing = screen_sharing;
                 self.screen_watching = screen_watching;
             }
             DaemonUpdate::Banner(b) => self.action_banner = b.into(),
             DaemonUpdate::InviteGenerated(inv) => {
-                self.last_invite = inv.into();
+                self.last_invite = inv.clone().into();
+                cx.write_to_clipboard(ClipboardItem::new_string(inv));
+                self.action_banner = self.strings().invite_copied.into();
                 let _ = self.cmd_tx.send(DaemonCmd::Refresh {
                     channel_id: self.active_channel.clone(),
                     search_query: self.search_input.read(cx).text().to_string(),
@@ -1076,16 +1546,44 @@ fn btn(label: impl Into<SharedString>, id: impl Into<gpui::ElementId>) -> gpui::
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(9.0))
-        .py(px(4.5))
+        .px(px(8.0))
+        .py(px(4.0))
         .rounded(px(6.0))
         .bg(rgb(0x1a2333))
         .border_1()
         .border_color(rgb(0x2a384f))
-        .text_size(px(12.0))
+        .text_size(px(11.5))
         .text_color(rgb(0xe2e8f0))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x25334a)).border_color(rgb(0x3b4f6e)))
+        .child(label.into())
+}
+
+fn menu_item(
+    label: impl Into<SharedString>,
+    id: impl Into<gpui::ElementId>,
+    danger: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(5.0))
+        .text_size(px(11.5))
+        .text_color(if danger { rgb(0xfca5a5) } else { rgb(0xe2e8f0) })
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| {
+            if danger {
+                s.bg(rgb(0x45121d)).text_color(rgb(0xfecaca))
+            } else {
+                s.bg(rgb(0x1f2d42)).text_color(rgb(0xffffff))
+            }
+        })
         .child(label.into())
 }
 
@@ -1114,37 +1612,6 @@ fn btn_ghost(
         .child(label.into())
 }
 
-fn btn_tab(
-    label: impl Into<SharedString>,
-    id: impl Into<gpui::ElementId>,
-    active: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .flex()
-        .justify_center()
-        .items_center()
-        .whitespace_nowrap()
-        .px(px(6.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .bg(if active { rgb(0x162d4d) } else { rgb(0x111827) })
-        .border_1()
-        .border_color(if active { rgb(0x38bdf8) } else { rgb(0x1f2b3e) })
-        .text_size(px(11.5))
-        .text_color(if active { rgb(0xe0f2fe) } else { rgb(0x94a3b8) })
-        .cursor_pointer()
-        .hover(move |s| {
-            if active {
-                s.bg(rgb(0x1b375e))
-            } else {
-                s.bg(rgb(0x1a2436)).text_color(rgb(0xe2e8f0))
-            }
-        })
-        .child(label.into())
-}
-
 fn btn_stateful(
     label: impl Into<SharedString>,
     id: impl Into<gpui::ElementId>,
@@ -1157,17 +1624,46 @@ fn btn_stateful(
         .id(id)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(7.0))
+        .px(px(9.0))
+        .py(px(4.5))
+        .rounded(px(6.0))
         .bg(rgb(bg_hex))
         .border_1()
         .border_color(rgb(border_hex))
-        .text_size(px(12.0))
+        .text_size(px(11.5))
         .text_color(rgb(text_hex))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover_hex)))
         .child(label.into())
+}
+
+fn nav_rail_btn(
+    glyph: &'static str,
+    id: &'static str,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(38.0))
+        .h(px(38.0))
+        .rounded(px(8.0))
+        .bg(if active { rgb(0x1d4ed8) } else { rgb(0x111827) })
+        .border_1()
+        .border_color(if active { rgb(0x60a5fa) } else { rgb(0x1f2b3e) })
+        .text_size(px(16.0))
+        .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
+        .cursor_pointer()
+        .hover(move |s| {
+            if active {
+                s.bg(rgb(0x2563eb))
+            } else {
+                s.bg(rgb(0x1e293b)).text_color(rgb(0xf8fafc))
+            }
+        })
+        .child(glyph)
 }
 
 fn sender_initial(name: &str) -> String {
@@ -1221,21 +1717,17 @@ fn resize_handle(
 
 impl Render for WireLoomGpuiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Native Wayland/display adaptive VSync: request next frame ONLY when Forza mode is open & streaming.
-        // Returns to 0.0% idle CPU immediately when Forza stops or view closes!
-        if self.forza_mode && self.forza.streaming {
+        // Adaptive VSync: ONLY animate while Forza workspace is active & streaming (0.0% idle CPU!)
+        if self.workspace == ActiveWorkspace::Forza && self.forza.streaming {
             let _ = self.forza.on_vsync_frame();
             window.request_animation_frame();
         }
 
         let s = self.strings();
         let locale = self.ui_state.language.resolve();
-        let scale = window.scale_factor();
         let vp = window.viewport_size();
         let log_w: f32 = vp.width.into();
         let log_h: f32 = vp.height.into();
-        let phys_w = (log_w * scale).round() as u32;
-        let phys_h = (log_h * scale).round() as u32;
 
         let decorations = window.window_decorations();
         let is_csd = matches!(decorations, Decorations::Client { .. });
@@ -1249,7 +1741,6 @@ impl Render for WireLoomGpuiView {
         }
         self.was_window_active = is_active;
 
-        // Preserve bottom scroll pinning when window is maximized/resized!
         let chat_vp_h: f32 = self.chat_scroll_handle.bounds().size.height.into();
         let size_changed = (log_w - self.last_win_size.0).abs() > 1.5
             || (log_h - self.last_win_size.1).abs() > 1.5
@@ -1280,25 +1771,28 @@ impl Render for WireLoomGpuiView {
         {
             self.highlighted_event_id = None;
         }
+        // Fix sticky_date offset: subtract has_older_messages top-button item!
         let sticky_date = if !at_bottom_now && !self.messages.is_empty() {
-            let top_ix = self
-                .chat_scroll_handle
-                .top_item()
+            let raw_top = self.chat_scroll_handle.top_item();
+            let offset = usize::from(self.has_older_messages);
+            let msg_ix = raw_top
+                .saturating_sub(offset)
                 .min(self.messages.len().saturating_sub(1));
-            format_date_pill(self.messages[top_ix].hlc_physical_ms, locale)
+            format_date_pill(self.messages[msg_ix].hlc_physical_ms, locale)
         } else {
             String::new()
         };
 
-        let search_q = self.search_input.read(cx).text().to_string();
         let cur_ch = self.active_channel.clone();
         let cur_br = self.share_bitrate_mbps;
         let cur_fps = self.share_fps;
+        let is_forza = self.workspace == ActiveWorkspace::Forza;
+        let chat_visible = matches!(self.workspace, ActiveWorkspace::Chat | ActiveWorkspace::Forza);
 
         let conn_status_text: SharedString = if let Some(ver) = &self.connected_version {
-            format!("{} (v{ver})", s.connected).into()
+            format!("● {} (v{ver})", s.connected).into()
         } else if let Some(reason) = &self.offline_reason {
-            format!("{}: {reason}", s.offline).into()
+            format!("○ {}: {reason}", s.offline).into()
         } else {
             s.connecting_daemon.into()
         };
@@ -1312,7 +1806,101 @@ impl Render for WireLoomGpuiView {
             .clone()
             .unwrap_or_else(|| s.telemetry_idle.into());
 
+        // Root with global shortcuts + zero-disk-write splitter drag handling!
         let mut root = div()
+            .key_context("WlApp")
+            .on_action(cx.listener(|v, _: &DismissOverlay, _, cx| {
+                v.open_menu = None;
+                v.context_menu = None;
+                v.confirm_dialog = None;
+                v.prompt_dialog = None;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &NavChat, _, cx| v.set_workspace(ActiveWorkspace::Chat, cx)))
+            .on_action(cx.listener(|v, _: &NavForza, _, cx| v.set_workspace(ActiveWorkspace::Forza, cx)))
+            .on_action(cx.listener(|v, _: &NavFiles, _, cx| v.set_workspace(ActiveWorkspace::Files, cx)))
+            .on_action(cx.listener(|v, _: &NavSettings, _, cx| v.set_workspace(ActiveWorkspace::Settings, cx)))
+            .on_action(cx.listener(|v, _: &ToggleLeftPane, _, cx| {
+                if v.workspace != ActiveWorkspace::Forza {
+                    v.ui_state.left_pane_collapsed = !v.ui_state.left_pane_collapsed;
+                    v.persist_ui_state();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|v, _: &ToggleRightPane, _, cx| {
+                if v.workspace != ActiveWorkspace::Forza {
+                    v.ui_state.right_pane_collapsed = !v.ui_state.right_pane_collapsed;
+                    v.persist_ui_state();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|v, _: &RefreshSnapshot, _, cx| {
+                let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                    channel_id: v.active_channel.clone(),
+                    search_query: v.search_input.read(cx).text().to_string(),
+                    refresh_adapters: false,
+                });
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                let Some(sp) = v.active_splitter else {
+                    return;
+                };
+                let cur_x: f32 = ev.position.x.into();
+                let cur_y: f32 = ev.position.y.into();
+                // Memory-only update during drag (ZERO disk writes while dragging!)
+                match sp.kind {
+                    SplitterKind::DailyLeft => {
+                        let dx = cur_x - sp.start_coord;
+                        v.ui_state.left_pane_width =
+                            (sp.initial_val + dx).clamp(MIN_LEFT_PANE_WIDTH, MAX_LEFT_PANE_WIDTH);
+                    }
+                    SplitterKind::DailyRight => {
+                        let dx = cur_x - sp.start_coord;
+                        v.ui_state.right_pane_width =
+                            (sp.initial_val - dx).clamp(MIN_RIGHT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH);
+                    }
+                    SplitterKind::LeftChannels => {
+                        let dy = cur_y - sp.start_coord;
+                        v.ui_state.left_channels_height = (sp.initial_val + dy)
+                            .clamp(MIN_LEFT_CHANNELS_HEIGHT, MAX_LEFT_CHANNELS_HEIGHT);
+                    }
+                    SplitterKind::ForzaSplit => {
+                        let dx = cur_x - sp.start_coord;
+                        let delta_ratio = dx / sp.container_extent.max(600.0);
+                        let next = if v.ui_state.forza_chat_mirrored {
+                            sp.initial_val - delta_ratio
+                        } else {
+                            sp.initial_val + delta_ratio
+                        };
+                        v.ui_state.forza_split_ratio =
+                            next.clamp(MIN_FORZA_SPLIT_RATIO, MAX_FORZA_SPLIT_RATIO);
+                    }
+                }
+                v.sync_shared_state();
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _: &MouseUpEvent, _, cx| {
+                    if v.active_splitter.take().is_some() {
+                        v.persist_ui_state();
+                        cx.notify();
+                    }
+                    if v.voice_ptt_pressed {
+                        v.voice_ptt_pressed = false;
+                        v.send_voice(
+                            "set_ptt_pressed",
+                            false,
+                            v.voice_master_vol,
+                            v.voice_vad_db,
+                            String::new(),
+                            Vec::new(),
+                        );
+                        cx.notify();
+                    }
+                }),
+            )
             .relative()
             .flex()
             .flex_col()
@@ -1325,6 +1913,7 @@ impl Render for WireLoomGpuiView {
             root = root.border_1().border_color(rgb(0x334155));
         }
 
+        // Optional Linux Wayland CSD titlebar
         if is_csd {
             let mut win_buttons = div().flex().flex_row().items_center().gap(px(6.0));
             if controls.minimize {
@@ -1347,6 +1936,7 @@ impl Render for WireLoomGpuiView {
                     .window_control_area(WindowControlArea::Close)
                     .on_click(cx.listener(|v, _, window, _| {
                         v.save_scroll_state();
+                        v.persist_ui_state();
                         window.remove_window();
                     })),
             );
@@ -1358,11 +1948,11 @@ impl Render for WireLoomGpuiView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .h(px(36.0))
-                    .px(px(12.0))
-                    .bg(rgb(0x111723))
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .bg(rgb(0x0f1520))
                     .border_b_1()
-                    .border_color(rgb(0x243044))
+                    .border_color(rgb(0x1f2b3e))
                     .window_control_area(WindowControlArea::Drag)
                     .on_mouse_down(MouseButton::Left, |ev, window, _| {
                         if ev.click_count >= 2 {
@@ -1383,8 +1973,8 @@ impl Render for WireLoomGpuiView {
                             .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(rgb(0x38bdf8)))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0xe2e8f0))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(0xcbd5e1))
                                     .child("WireLoom — GPUI 0.3"),
                             ),
                     )
@@ -1392,684 +1982,19 @@ impl Render for WireLoomGpuiView {
             );
         }
 
-        // Right tab body (Files / Media / Network / Settings)
-        let right_body = match self.right_tab {
-            RightTab::Files => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .gap(px(6.0))
-                .child(div().text_size(px(13.0)).child(s.files_header))
-                .child(self.upload_path_input.clone())
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(0x86efac))
-                        .child(self.chunk_progress.clone()),
-                )
-                .child(
-                    div()
-                        .id("files-scroll")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .gap(px(6.0))
-                        .children(self.files.iter().enumerate().map(|(idx, f)| {
-                            let fid = f.file_id.clone();
-                            let fid_del = f.file_id.clone();
-                            let fname = f.filename.clone();
-                            let tx = self.cmd_tx.clone();
-                            let tx_del = self.cmd_tx.clone();
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_size(px(12.0))
-                                                .child(f.filename.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .gap(px(4.0))
-                                                .child(
-                                                    btn(s.fetch, ("btn-fetch", idx)).on_click(
-                                                        move |_, _, _| {
-                                                            let _ = tx.send(DaemonCmd::FetchFile {
-                                                                file_id: fid.clone(),
-                                                                filename: fname.clone(),
-                                                            });
-                                                        },
-                                                    ),
-                                                )
-                                                .child(
-                                                    btn(s.delete_file, ("btn-delfile", idx))
-                                                        .on_click(move |_, _, _| {
-                                                            let _ = tx_del.send(
-                                                                DaemonCmd::DeleteFile {
-                                                                    file_id: fid_del.clone(),
-                                                                },
-                                                            );
-                                                        }),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(0x94a3b8))
-                                        .child(format!(
-                                            "{} | {} | {}/{} | RF={}",
-                                            f.short_id,
-                                            f.size_label,
-                                            f.chunks_present,
-                                            f.total_chunks,
-                                            f.replicas
-                                        )),
-                                )
-                        })),
-                ),
-            RightTab::Media => {
-                let tx_vj = self.cmd_tx.clone();
-                let tx_vm = self.cmd_tx.clone();
-                let tx_ss = self.cmd_tx.clone();
-                let tx_sw = self.cmd_tx.clone();
-                let tx_pli = self.cmd_tx.clone();
-                let screen_mode = if self.screen_sharing {
-                    s.screen_sharing
-                } else if self.screen_watching {
-                    s.screen_watching
-                } else {
-                    s.screen_idle
-                };
-                let screen_info_str = if self.screen_codec.is_empty() {
-                    screen_mode.to_string()
-                } else {
-                    format!(
-                        "{screen_mode} | {} | MTU {} | ZC:{}",
-                        self.screen_codec,
-                        self.screen_mtu,
-                        if self.screen_zero_copy { "ON" } else { "OFF" }
-                    )
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(8.0))
-                    .child(div().text_size(px(13.0)).child(s.voice_header))
-                    .child(div().text_size(px(12.0)).text_color(rgb(0x86efac)).child(
-                        format!(
-                            "{}: {} | {}: {}",
-                            s.voice_state_prefix,
-                            if self.voice_active { s.voice_in_room } else { s.voice_off },
-                            s.mic_prefix,
-                            if self.voice_muted { s.mic_muted } else { s.mic_live }
-                        ),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(5.0))
-                            .child(
-                                btn(
-                                    if self.voice_active {
-                                        s.leave_voice
-                                    } else {
-                                        s.join_voice
-                                    },
-                                    "pm-vj",
-                                )
-                                .on_click(move |_, _, _| {
-                                    let _ = tx_vj.send(DaemonCmd::VoiceAction {
-                                        action: "toggle_join".into(),
-                                        room_id: "general".into(),
-                                        flag: false,
-                                        volume: 1.0,
-                                        vad_threshold_db: -45.0,
-                                        quality_preset: String::new(),
-                                        target_node_id: Vec::new(),
-                                    });
-                                }),
-                            )
-                            .child(
-                                btn(if self.voice_muted { s.unmute } else { s.mute }, "pm-vm")
-                                    .on_click(move |_, _, _| {
-                                        let _ = tx_vm.send(DaemonCmd::VoiceAction {
-                                            action: "toggle_mute".into(),
-                                            room_id: "general".into(),
-                                            flag: false,
-                                            volume: 1.0,
-                                            vad_threshold_db: -45.0,
-                                            quality_preset: String::new(),
-                                            target_node_id: Vec::new(),
-                                        });
-                                    }),
-                            )
-                            .child(
-                                btn(if self.voice_deafened { s.undeafen } else { s.deafen }, "pm-vd")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        let _ = v.cmd_tx.send(DaemonCmd::VoiceAction {
-                                            action: "toggle_deafen".into(),
-                                            room_id: "general".into(),
-                                            flag: false,
-                                            volume: v.voice_master_vol,
-                                            vad_threshold_db: v.voice_vad_db,
-                                            quality_preset: v.voice_quality.clone(),
-                                            target_node_id: Vec::new(),
-                                        });
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(div().text_size(px(11.0)).child(format!("{}: {:.0}%", s.master_volume, self.voice_master_vol * 100.0)))
-                            .child(btn("-", "pm-vol-m").on_click(cx.listener(|v, _, _, cx| {
-                                let next = ((v.voice_master_vol - 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
-                                v.voice_master_vol = next;
-                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_master_volume".into(), room_id: "general".into(), flag: false, volume: next, vad_threshold_db: v.voice_vad_db, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
-                                cx.notify();
-                            })))
-                            .child(btn("+", "pm-vol-p").on_click(cx.listener(|v, _, _, cx| {
-                                let next = ((v.voice_master_vol + 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
-                                v.voice_master_vol = next;
-                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_master_volume".into(), room_id: "general".into(), flag: false, volume: next, vad_threshold_db: v.voice_vad_db, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
-                                cx.notify();
-                            })))
-                            .child(btn(if self.voice_ptt_mode { format!("● {}", s.ptt_mode) } else { s.ptt_mode.to_string() }, "pm-ptt").on_click(cx.listener(|v, _, _, cx| {
-                                let next = !v.voice_ptt_mode;
-                                v.voice_ptt_mode = next;
-                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_ptt_mode".into(), room_id: "general".into(), flag: next, volume: v.voice_master_vol, vad_threshold_db: v.voice_vad_db, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
-                                cx.notify();
-                            }))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(div().text_size(px(11.0)).child(format!("{}: {:.0} dB", s.vad_threshold, self.voice_vad_db)))
-                            .child(btn("-", "pm-vad-m").on_click(cx.listener(|v, _, _, cx| {
-                                let next = (v.voice_vad_db - 5.0).clamp(-80.0, -10.0);
-                                v.voice_vad_db = next;
-                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_vad_threshold".into(), room_id: "general".into(), flag: false, volume: v.voice_master_vol, vad_threshold_db: next, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
-                                cx.notify();
-                            })))
-                            .child(btn("+", "pm-vad-p").on_click(cx.listener(|v, _, _, cx| {
-                                let next = (v.voice_vad_db + 5.0).clamp(-80.0, -10.0);
-                                v.voice_vad_db = next;
-                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_vad_threshold".into(), room_id: "general".into(), flag: false, volume: v.voice_master_vol, vad_threshold_db: next, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
-                                cx.notify();
-                            })))
-                            .child(btn(if self.voice_ptt_pressed { format!("● {}", s.ptt_hold) } else { s.ptt_hold.to_string() }, "pm-ptt-hold").on_click(cx.listener(|v, _, _, cx| {
-                                v.voice_ptt_pressed = !v.voice_ptt_pressed;
-                                let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_ptt_pressed".into(), room_id: "general".into(), flag: v.voice_ptt_pressed, volume: v.voice_master_vol, vad_threshold_db: v.voice_vad_db, quality_preset: v.voice_quality.clone(), target_node_id: Vec::new() });
-                                cx.notify();
-                            }))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(3.0))
-                            .children([
-                                ("voip_32k", "32k"),
-                                ("voip_64k", "64k"),
-                                ("music_128k", "128k"),
-                                ("music_256k", "256k"),
-                                ("studio_510k", "510k"),
-                                ("pcm_16", "PCM16"),
-                                ("pcm_24", "PCM24"),
-                            ].into_iter().map(|(code, lbl)| {
-                                let txt = if self.voice_quality == code { format!("[{lbl}]") } else { lbl.to_string() };
-                                let id = SharedString::from(format!("pm-q-{code}"));
-                                let preset = code.to_string();
-                                btn(txt, id).on_click(cx.listener(move |v, _, _, cx| {
-                                    v.voice_quality = preset.clone();
-                                    let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_quality".into(), room_id: "general".into(), flag: false, volume: v.voice_master_vol, vad_threshold_db: v.voice_vad_db, quality_preset: preset.clone(), target_node_id: Vec::new() });
-                                    cx.notify();
-                                }))
-                            })),
-                    )
-                    .child(div().text_size(px(11.0)).text_color(rgb(0x94a3b8)).child(s.peer_mix_header))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .children({
-                                let remotes: Vec<_> = self.peers.iter().filter(|p| !p.is_self).cloned().collect();
-                                remotes.into_iter().enumerate().map(|(idx, p)| {
-                                    let (vol, muted) = self.peer_mix.get(&p.node_id).copied().unwrap_or((1.0, false));
-                                    let n1 = p.node_id.clone();
-                                    let n2 = p.node_id.clone();
-                                    let n3 = p.node_id.clone();
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(3.0))
-                                        .child(div().text_size(px(11.0)).child(p.display_name.clone()))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(3.0))
-                                                .child(btn("-", SharedString::from(format!("pmix-d-{idx}"))).on_click(cx.listener(move |v, _, _, cx| {
-                                                    let cur = v.peer_mix.get(&n1).copied().unwrap_or((1.0, false));
-                                                    let nv = ((cur.0 - 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
-                                                    v.peer_mix.insert(n1.clone(), (nv, cur.1));
-                                                    let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_peer_mix".into(), room_id: "general".into(), flag: cur.1, volume: nv, vad_threshold_db: v.voice_vad_db, quality_preset: String::new(), target_node_id: n1.clone() });
-                                                    cx.notify();
-                                                })))
-                                                .child(div().text_size(px(10.5)).child(format!("{:.0}%", vol * 100.0)))
-                                                .child(btn("+", SharedString::from(format!("pmix-u-{idx}"))).on_click(cx.listener(move |v, _, _, cx| {
-                                                    let cur = v.peer_mix.get(&n2).copied().unwrap_or((1.0, false));
-                                                    let nv = ((cur.0 + 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
-                                                    v.peer_mix.insert(n2.clone(), (nv, cur.1));
-                                                    let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_peer_mix".into(), room_id: "general".into(), flag: cur.1, volume: nv, vad_threshold_db: v.voice_vad_db, quality_preset: String::new(), target_node_id: n2.clone() });
-                                                    cx.notify();
-                                                })))
-                                                .child(btn(if muted { "🔇" } else { "🔊" }, SharedString::from(format!("pmix-m-{idx}"))).on_click(cx.listener(move |v, _, _, cx| {
-                                                    let cur = v.peer_mix.get(&n3).copied().unwrap_or((1.0, false));
-                                                    let nm = !cur.1;
-                                                    v.peer_mix.insert(n3.clone(), (cur.0, nm));
-                                                    let _ = v.cmd_tx.send(DaemonCmd::VoiceAction { action: "set_peer_mix".into(), room_id: "general".into(), flag: nm, volume: cur.0, vad_threshold_db: v.voice_vad_db, quality_preset: String::new(), target_node_id: n3.clone() });
-                                                    cx.notify();
-                                                }))),
-                                        )
-                                })
-                            }),
-                    )
-                    .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
-                    .child(div().text_size(px(13.0)).child(s.screen_header))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(0xa5f3fc))
-                            .child(screen_info_str),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(4.0))
-                            .child(
-                                btn(if cur_br == 10 { "[10M]" } else { "10M" }, "br-10")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.share_bitrate_mbps = 10;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                btn(if cur_br == 25 { "[25M]" } else { "25M" }, "br-25")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.share_bitrate_mbps = 25;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                btn(if cur_br == 50 { "[50M]" } else { "50M" }, "br-50")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.share_bitrate_mbps = 50;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                btn(if cur_br == 80 { "[80M]" } else { "80M" }, "br-80")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.share_bitrate_mbps = 80;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .child(
-                                btn(if cur_fps == 60 { "[60fps]" } else { "60fps" }, "fps-60")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.share_fps = 60;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                btn(if cur_fps == 120 { "[120fps]" } else { "120fps" }, "fps-120")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.share_fps = 120;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        btn(
-                            if self.screen_sharing {
-                                s.stop_screen_share
-                            } else {
-                                s.start_screen_share
-                            },
-                            "pm-ss",
-                        )
-                        .on_click(move |_, _, _| {
-                            let _ = tx_ss.send(DaemonCmd::ScreenShareAction {
-                                action: "toggle_share".into(),
-                                bitrate_mbps: cur_br,
-                                fps: cur_fps,
-                            });
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .child(btn(s.watch_viewer, "pm-sw").on_click(move |_, _, _| {
-                                let _ = tx_sw.send(DaemonCmd::ScreenShareAction {
-                                    action: "watch".into(),
-                                    bitrate_mbps: cur_br,
-                                    fps: cur_fps,
-                                });
-                            }))
-                            .child(btn(s.request_pli, "pm-pli").on_click(move |_, _, _| {
-                                let _ = tx_pli.send(DaemonCmd::ScreenShareAction {
-                                    action: "pli".into(),
-                                    bitrate_mbps: cur_br,
-                                    fps: cur_fps,
-                                });
-                            })),
-                    )
-            }
-            RightTab::Network => {
-                let tx_ad = self.cmd_tx.clone();
-                let tx_auto = self.cmd_tx.clone();
-                let tx_dial = self.cmd_tx.clone();
-                let tx_bind_base = self.cmd_tx.clone();
-                let ch_ad = cur_ch.clone();
-                let sq_ad = search_q.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(6.0))
-                    .child(div().text_size(px(13.0)).child(s.network_header))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .child(btn(s.refresh, "btn-ref-ad").on_click(move |_, _, _| {
-                                let _ = tx_ad.send(DaemonCmd::Refresh {
-                                    channel_id: ch_ad.clone(),
-                                    search_query: sq_ad.clone(),
-                                    refresh_adapters: true,
-                                });
-                            }))
-                            .child(btn(s.auto_bind, "btn-auto-bind").on_click(move |_, _, _| {
-                                let _ = tx_auto.send(DaemonCmd::SelectBindAdapter(String::new()));
-                            }))
-                            .child(btn(s.dial, "btn-dial-net").on_click(move |_, _, _| {
-                                let _ = tx_dial.send(DaemonCmd::ReconnectPeers);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("adapters-scroll")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .gap(px(6.0))
-                            .children(self.adapters.iter().enumerate().map(|(idx, a)| {
-                                let badge_col = if a.is_selected {
-                                    rgb(0x22c55e)
-                                } else if a.is_proxy {
-                                    rgb(0xf87171)
-                                } else {
-                                    rgb(0x94a3b8)
-                                };
-                                let kind_txt = match ipc::AdapterKind::try_from(a.kind_enum)
-                                    .unwrap_or(ipc::AdapterKind::Other)
-                                {
-                                    ipc::AdapterKind::WireguardTun => "WireGuardTun",
-                                    ipc::AdapterKind::PhysicalLan => "PhysicalLan",
-                                    ipc::AdapterKind::ProxyTun => s.adapter_proxy_excluded,
-                                    ipc::AdapterKind::VirtualBridge => "VirtualBridge",
-                                    ipc::AdapterKind::Loopback => "Loopback",
-                                    _ => "Other",
-                                };
-                                let ip_mtu = format!(
-                                    "{}/{} | MTU {} | {}",
-                                    a.ipv4,
-                                    a.prefix_len,
-                                    a.mtu,
-                                    if a.is_up { s.adapter_up } else { s.adapter_down }
-                                );
-                                let ip = a.ipv4.clone();
-                                let tx_b = tx_bind_base.clone();
-                                let can_bind = a.is_up && !a.is_proxy && !a.is_selected;
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .justify_between()
-                                            .child(div().text_size(px(12.0)).child(a.name.clone()))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(badge_col)
-                                                    .child(kind_txt),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(rgb(0x94a3b8))
-                                                    .child(ip_mtu),
-                                            )
-                                            .when(can_bind, |el| {
-                                                el.child(
-                                                    btn(
-                                                        s.bind,
-                                                        SharedString::from(format!("btn-bind-{idx}")),
-                                                    )
-                                                    .on_click(move |_, _, _| {
-                                                        let _ = tx_b.send(
-                                                            DaemonCmd::SelectBindAdapter(ip.clone()),
-                                                        );
-                                                    }),
-                                                )
-                                            }),
-                                    )
-                            })),
-                    )
-            }
-            RightTab::Settings => {
-                let cur_lang = self.ui_state.language;
-                let lang_lbl = |pref: LanguagePref, txt: &str| -> String {
-                    if cur_lang == pref {
-                        format!("● {txt}")
-                    } else {
-                        format!("  {txt}")
-                    }
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(8.0))
-                    .child(div().text_size(px(13.0)).child(s.settings_header))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .child(format!("{}: {}", s.display_name_label, self.local_display_name)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .items_center()
-                            .child(div().flex_1().child(self.display_name_input.clone()))
-                            .child(btn(s.save_display_name, "btn-save-name").on_click(cx.listener(
-                                |v, _, _, cx| {
-                                    let name = v.display_name_input.read(cx).text().trim().to_string();
-                                    if !name.is_empty() {
-                                        let _ = v.cmd_tx.send(DaemonCmd::SetDisplayName {
-                                            display_name: name,
-                                        });
-                                        cx.notify();
-                                    }
-                                },
-                            ))),
-                    )
-                    .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
-                    .child(div().text_size(px(12.0)).child(s.language_label))
-                    .child(
-                        btn(lang_lbl(LanguagePref::Auto, s.lang_auto), "lang-auto").on_click(
-                            cx.listener(|v, _, _, cx| v.set_language(LanguagePref::Auto, cx)),
-                        ),
-                    )
-                    .child(
-                        btn(lang_lbl(LanguagePref::EnUs, s.lang_en_us), "lang-en").on_click(
-                            cx.listener(|v, _, _, cx| v.set_language(LanguagePref::EnUs, cx)),
-                        ),
-                    )
-                    .child(
-                        btn(lang_lbl(LanguagePref::ZhHans, s.lang_zh_hans), "lang-zh").on_click(
-                            cx.listener(|v, _, _, cx| v.set_language(LanguagePref::ZhHans, cx)),
-                        ),
-                    )
-                    .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
-                    .child(div().text_size(px(12.0)).text_color(rgb(0x38bdf8)).child(s.version_header))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0xe2e8f0))
-                            .child(format!("{}: GPUI · v{} ({})", s.gui_version_label, UI_BUILD_VERSION, UI_GIT_SHA)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0x86efac))
-                            .child(format!(
-                                "{}: {}",
-                                s.core_version_label,
-                                self.connected_version
-                                    .as_deref()
-                                    .map(|v| format!("wireloomd v{v}"))
-                                    .unwrap_or_else(|| s.not_connected.to_string())
-                            )),
-                    )
-                    .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(if self.route_has_hijack { rgb(0xf87171) } else { rgb(0x86efac) })
-                            .child(s.route_diag_header),
-                    )
-                    .child(btn(s.diagnose_routes, "btn-diag-routes").on_click(cx.listener(|v, _, _, cx| {
-                        let _ = v.cmd_tx.send(DaemonCmd::DiagnoseRoutes);
-                        cx.notify();
-                    })))
-                    .when(!self.route_diag_summary.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(rgb(0xcbd5e1))
-                                .child(self.route_diag_summary.clone()),
-                        )
-                    })
-                    .when(!self.route_diag_json.is_empty(), |el| {
-                        let snippet = self.route_diag_json.clone();
-                        el.child(btn(s.copy_snippet, "btn-copy-sb").on_click(cx.listener(move |v, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(snippet.clone()));
-                            v.action_banner = v.strings().text_copied.into();
-                            cx.notify();
-                        })))
-                    })
-                    .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0x94a3b8))
-                            .child(s.settings_notifications_note),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0x94a3b8))
-                            .child(s.settings_shortcuts_note),
-                    )
-            }
-        };
-
-        let cmd_reconn = self.cmd_tx.clone();
-        let cmd_ref = self.cmd_tx.clone();
-        let cmd_init = self.cmd_tx.clone();
-        let cmd_inv = self.cmd_tx.clone();
-        let cmd_dial = self.cmd_tx.clone();
-        let cmd_vj = self.cmd_tx.clone();
-        let cmd_vm = self.cmd_tx.clone();
-        let cmd_ss = self.cmd_tx.clone();
-        let cmd_sw = self.cmd_tx.clone();
-        let ch_ref = cur_ch.clone();
-        let sq_ref = search_q.clone();
-
-        // Chat viewport (ScrollHandle + Load Older Button + Sticky Date + Jump FAB)
+        // =========================================================================
+        // FULL CHAT COMPONENT (`center_col`, reused 100% identically in Daily & Forza!)
+        // =========================================================================
         let chat_scroll_list = div()
             .id("chat-scroll")
             .track_scroll(&self.chat_scroll_handle)
-            .on_scroll(cx.listener(|_, _, _, cx| {
-                cx.notify();
-            }))
+            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
             .flex()
             .flex_col()
             .size_full()
             .overflow_y_scroll()
-            .gap(px(10.0))
-            .pr(px(12.0))
+            .gap(px(8.0))
+            .pr(px(10.0))
             .when(self.has_older_messages, |el| {
                 el.child(
                     div().flex().justify_center().child(
@@ -2104,20 +2029,21 @@ impl Render for WireLoomGpuiView {
                     ""
                 };
                 let eid_ts = m.event_id.clone();
-
+                let eid_ctx = m.event_id.clone();
                 let initial = sender_initial(&m.sender);
+
                 let mut hdr = div()
                     .flex()
                     .flex_row()
                     .justify_between()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .flex()
@@ -2133,7 +2059,7 @@ impl Render for WireLoomGpuiView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(12.0))
                                     .text_color(if m.is_self { rgb(0x7dd3fc) } else { rgb(0x60a5fa) })
                                     .child(m.sender.clone()),
                             )
@@ -2141,7 +2067,7 @@ impl Render for WireLoomGpuiView {
                                 div()
                                     .id(("msg-ts", idx))
                                     .cursor_pointer()
-                                    .text_size(px(11.0))
+                                    .text_size(px(10.5))
                                     .text_color(rgb(0x64748b))
                                     .hover(|st| st.text_color(rgb(0x93c5fd)))
                                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -2154,7 +2080,7 @@ impl Render for WireLoomGpuiView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(10.0))
                                     .text_color(rgb(0xfbbf24))
                                     .child(tag_str),
                             ),
@@ -2184,10 +2110,8 @@ impl Render for WireLoomGpuiView {
                         let eid = m.event_id.clone();
                         let short = m.short_id.clone();
                         let body_str = m.body.clone();
-                        let del_id = m.event_id.clone();
-                        let tx_del = self.cmd_tx.clone();
-                        right_btns = right_btns
-                            .child(btn_ghost(s.edit, ("msg-ed", idx), false).on_click(cx.listener(
+                        right_btns = right_btns.child(
+                            btn_ghost(s.edit, ("msg-ed", idx), false).on_click(cx.listener(
                                 move |v, _, win, cx| {
                                     v.reply_target = None;
                                     v.editing_target = Some((eid.clone(), short.clone()));
@@ -2196,19 +2120,19 @@ impl Render for WireLoomGpuiView {
                                     });
                                     cx.notify();
                                 },
-                            )))
-                            .child(btn_ghost(s.delete, ("msg-dl", idx), true).on_click(
-                                move |_, _, _| {
-                                    let _ = tx_del.send(DaemonCmd::DeleteMessage {
-                                        event_id: del_id.clone(),
-                                    });
-                                },
-                            ));
+                            )),
+                        );
                     }
                     hdr = hdr.child(right_btns);
                 }
 
-                let mut body_col = div().flex().flex_col().w_full().min_w_0().gap(px(5.0)).pl(px(30.0));
+                let mut body_col = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(5.0))
+                    .pl(px(28.0));
                 if !m.is_deleted && !m.reply_to_preview.is_empty() {
                     let target_eid = m.reply_to_event_id.clone();
                     let can_jump = !target_eid.is_empty();
@@ -2246,9 +2170,7 @@ impl Render for WireLoomGpuiView {
                                 .border_color(rgb(0x2b3a52))
                                 .max_w(px(320.0))
                                 .max_h(px(240.0))
-                                .on_click(move |_, _, _| {
-                                    open_file_native(&open_p);
-                                })
+                                .on_click(move |_, _, _| open_file_native(&open_p))
                                 .child(
                                     img(PathBuf::from(&m.attachment_local_path))
                                         .max_w(px(320.0))
@@ -2319,7 +2241,7 @@ impl Render for WireLoomGpuiView {
                                                 .items_center()
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.0))
+                                                        .text_size(px(10.5))
                                                         .text_color(rgb(0x94a3b8))
                                                         .child(if lang.is_empty() {
                                                             "code".to_string()
@@ -2386,14 +2308,15 @@ impl Render for WireLoomGpuiView {
                                             .child(div().flex_1().min_w_0().child(entity.clone())),
                                     );
                                 } else {
-                                    body_col =
-                                        body_col.child(div().w_full().min_w_0().child(entity.clone()));
+                                    body_col = body_col
+                                        .child(div().w_full().min_w_0().child(entity.clone()));
                                 }
                             }
                         }
                     }
                     if !m.links.is_empty() {
-                        let mut links_row = div().flex().flex_row().flex_wrap().gap(px(6.0)).pt(px(2.0));
+                        let mut links_row =
+                            div().flex().flex_row().flex_wrap().gap(px(6.0)).pt(px(2.0));
                         for (lidx, (lbl, url)) in m.links.iter().enumerate() {
                             let url_open = url.clone();
                             links_row = links_row.child(
@@ -2409,9 +2332,7 @@ impl Render for WireLoomGpuiView {
                                     .text_color(rgb(0x38bdf8))
                                     .cursor_pointer()
                                     .hover(|st| st.bg(rgb(0x164e63)))
-                                    .on_click(move |_, _, _| {
-                                        open_url_native(&url_open);
-                                    })
+                                    .on_click(move |_, _, _| open_url_native(&url_open))
                                     .child(format!("↗ {lbl}")),
                             );
                         }
@@ -2430,9 +2351,9 @@ impl Render for WireLoomGpuiView {
                     .w_full()
                     .min_w_0()
                     .gap(px(4.0))
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .rounded(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(9.0))
                     .bg(if is_highlighted {
                         rgb(0x163459)
                     } else if m.is_self {
@@ -2450,8 +2371,15 @@ impl Render for WireLoomGpuiView {
                     })
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |v, _, _, cx| {
-                            v.context_menu = Some(ContextMenuTarget::Message { msg_idx: idx });
+                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            v.open_menu = None;
+                            v.context_menu = Some(FloatingContextMenu {
+                                pos: ev.position,
+                                kind: ContextMenuKind::Message {
+                                    event_id: eid_ctx.clone(),
+                                },
+                            });
                             cx.notify();
                         }),
                     )
@@ -2466,7 +2394,6 @@ impl Render for WireLoomGpuiView {
             .w_full()
             .child(chat_scroll_list);
 
-        // Visible vertical scrollbar for chat message list
         {
             let max_y: f32 = self.chat_scroll_handle.max_offset().y.into();
             let vp_h: f32 = self.chat_scroll_handle.bounds().size.height.into();
@@ -2518,7 +2445,7 @@ impl Render for WireLoomGpuiView {
                             .bg(rgb(0x131d2f))
                             .border_1()
                             .border_color(rgb(0x334155))
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .text_color(rgb(0xe2e8f0))
                             .child(sticky_date),
                     ),
@@ -2549,12 +2476,10 @@ impl Render for WireLoomGpuiView {
                     })
                     .border_1()
                     .border_color(rgb(0x60a5fa))
-                    .text_size(px(13.0))
+                    .text_size(px(12.5))
                     .text_color(rgb(0xffffff))
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|v, _, _, cx| {
                         cx.stop_propagation();
                         v.chat_at_bottom = true;
@@ -2567,14 +2492,15 @@ impl Render for WireLoomGpuiView {
             );
         }
 
-        let mut center_col = div()
+        let mut center_chat = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
+            .h_full()
             .overflow_hidden()
             .p(px(8.0))
-            .gap(px(8.0))
+            .gap(px(6.0))
             .rounded(px(6.0))
             .bg(rgb(0x131720))
             .border_1()
@@ -2585,10 +2511,14 @@ impl Render for WireLoomGpuiView {
                     .flex_row()
                     .justify_between()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5))
                             .child(format!("#{cur_ch} — {}", s.chat_header_suffix)),
                     )
                     .child(
@@ -2596,78 +2526,25 @@ impl Render for WireLoomGpuiView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
-                            .when(cur_ch != "general", |el| {
-                                el.child(btn(s.delete_channel_btn, "btn-prompt-del-ch").on_click(
-                                    cx.listener(|v, _, _, cx| {
-                                        v.confirm_delete_channel = true;
-                                        cx.notify();
-                                    }),
-                                ))
-                            })
-                            .child(div().w(px(210.0)).child(self.search_input.clone())),
+                            .gap(px(4.0))
+                            .child(div().w(px(165.0)).child(self.search_input.clone()))
+                            .child(btn(s.search, "btn-search-go").on_click(cx.listener(
+                                |v, _, _, cx| {
+                                    let q = v.search_input.read(cx).text().to_string();
+                                    let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                        channel_id: v.active_channel.clone(),
+                                        search_query: q,
+                                        refresh_adapters: false,
+                                    });
+                                    cx.notify();
+                                },
+                            ))),
                     ),
             )
-            .when(self.confirm_delete_channel && cur_ch != "general", |el| {
-                let del_ch1 = cur_ch.clone();
-                let del_ch2 = cur_ch.clone();
-                el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(0xfbbf24))
-                                .child(format!("{} #{cur_ch}?", s.delete_channel_prompt_prefix)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(4.0))
-                                .child(btn(s.keep_messages_general, "btn-del-ch-keep").on_click(
-                                    cx.listener(move |v, _, _, cx| {
-                                        v.confirm_delete_channel = false;
-                                        v.active_channel = "general".into();
-                                        v.editing_target = None;
-                                        v.chat_needs_initial_scroll = true;
-                                        let _ = v.cmd_tx.send(DaemonCmd::DeleteChannel {
-                                            channel_id: del_ch1.clone(),
-                                            move_messages_to_general: true,
-                                        });
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(btn(s.delete_messages, "btn-del-ch-purge").on_click(
-                                    cx.listener(move |v, _, _, cx| {
-                                        v.confirm_delete_channel = false;
-                                        v.active_channel = "general".into();
-                                        v.editing_target = None;
-                                        v.chat_needs_initial_scroll = true;
-                                        let _ = v.cmd_tx.send(DaemonCmd::DeleteChannel {
-                                            channel_id: del_ch2.clone(),
-                                            move_messages_to_general: false,
-                                        });
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(btn(s.cancel, "btn-del-ch-cancel").on_click(cx.listener(
-                                    |v, _, _, cx| {
-                                        v.confirm_delete_channel = false;
-                                        cx.notify();
-                                    },
-                                ))),
-                        ),
-                )
-            })
             .child(chat_viewport);
 
         if let Some((_, short_id)) = &self.editing_target {
-            center_col = center_col.child(
+            center_chat = center_chat.child(
                 div()
                     .flex()
                     .flex_row()
@@ -2675,7 +2552,7 @@ impl Render for WireLoomGpuiView {
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .text_color(rgb(0xfbbf24))
                             .child(format!("{} {short_id}", s.editing_prefix)),
                     )
@@ -2689,7 +2566,7 @@ impl Render for WireLoomGpuiView {
             );
         }
         if let Some((_, ref r_sender, ref r_prev)) = self.reply_target {
-            center_col = center_col.child(
+            center_chat = center_chat.child(
                 div()
                     .flex()
                     .flex_row()
@@ -2697,7 +2574,11 @@ impl Render for WireLoomGpuiView {
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
                             .text_color(rgb(0x38bdf8))
                             .child(format!("↩ {} {r_sender}: {r_prev}", s.replying_to)),
                     )
@@ -2715,7 +2596,7 @@ impl Render for WireLoomGpuiView {
                 .and_then(|n| n.to_str())
                 .unwrap_or(img_p)
                 .to_string();
-            center_col = center_col.child(
+            center_chat = center_chat.child(
                 div()
                     .flex()
                     .flex_row()
@@ -2723,7 +2604,7 @@ impl Render for WireLoomGpuiView {
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .text_color(rgb(0x86efac))
                             .child(format!("🖼 {}: {fname}", s.image_attached_prefix)),
                     )
@@ -2734,195 +2615,12 @@ impl Render for WireLoomGpuiView {
             );
         }
 
-        // Right-Click Context Menu Bar for Chat Messages & Text Inputs
-        if let Some(target) = self.context_menu.clone() {
-            let mut mrow = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(rgb(0x1b2435))
-                .border_1()
-                .border_color(rgb(0x38bdf8));
-            let mut actions_row = div().flex().flex_row().gap(px(6.0));
-            match target {
-                ContextMenuTarget::Composer
-                | ContextMenuTarget::Search
-                | ContextMenuTarget::Invite
-                | ContextMenuTarget::Upload => {
-                    let inp_ent = match target {
-                        ContextMenuTarget::Composer => self.composer_input.clone(),
-                        ContextMenuTarget::Search => self.search_input.clone(),
-                        ContextMenuTarget::Invite => self.invite_input.clone(),
-                        ContextMenuTarget::Upload => self.upload_path_input.clone(),
-                        _ => unreachable!(),
-                    };
-                    let i_undo = inp_ent.clone();
-                    let i_redo = inp_ent.clone();
-                    let i_cut = inp_ent.clone();
-                    let i_cp = inp_ent.clone();
-                    let i_ps = inp_ent.clone();
-                    let i_sa = inp_ent.clone();
-                    actions_row = actions_row
-                        .child(btn(s.menu_undo, "ctx-undo").on_click(cx.listener(
-                            move |v, _, win, cx| {
-                                i_undo.update(cx, |i, cx| {
-                                    i.undo_edit(win, cx);
-                                });
-                                v.context_menu = None;
-                                cx.notify();
-                            },
-                        )))
-                        .child(btn(s.menu_redo, "ctx-redo").on_click(cx.listener(
-                            move |v, _, win, cx| {
-                                i_redo.update(cx, |i, cx| {
-                                    i.redo_edit(win, cx);
-                                });
-                                v.context_menu = None;
-                                cx.notify();
-                            },
-                        )))
-                        .child(btn(s.menu_cut, "ctx-cut").on_click(cx.listener(
-                            move |v, _, win, cx| {
-                                i_cut.update(cx, |i, cx| {
-                                    i.cut_selected(win, cx);
-                                });
-                                v.context_menu = None;
-                                cx.notify();
-                            },
-                        )))
-                        .child(btn(s.menu_copy, "ctx-copy").on_click(cx.listener(
-                            move |v, _, _, cx| {
-                                i_cp.update(cx, |i, cx| {
-                                    i.copy_selected_or_all(cx);
-                                });
-                                v.context_menu = None;
-                                cx.notify();
-                            },
-                        )))
-                        .child(btn(s.menu_paste, "ctx-paste").on_click(cx.listener(
-                            move |v, _, win, cx| {
-                                i_ps.update(cx, |i, cx| {
-                                    i.paste_clipboard(win, cx);
-                                });
-                                v.context_menu = None;
-                                cx.notify();
-                            },
-                        )))
-                        .child(btn(s.menu_select_all, "ctx-selall").on_click(cx.listener(
-                            move |v, _, win, cx| {
-                                i_sa.update(cx, |i, cx| {
-                                    i.select_all_text(win, cx);
-                                });
-                                v.context_menu = None;
-                                cx.notify();
-                            },
-                        )));
-                }
-                ContextMenuTarget::Message { msg_idx } => {
-                    if let Some(m) = self.messages.get(msg_idx) {
-                        if let Some(sel) = m.selected_text(cx) {
-                            let cp_txt = s.text_copied;
-                            actions_row = actions_row.child(btn(s.menu_copy, "ctx-m-sel").on_click(
-                                cx.listener(move |v, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(sel.clone()));
-                                    v.action_banner = cp_txt.into();
-                                    v.context_menu = None;
-                                    cx.notify();
-                                }),
-                            ));
-                        }
-                        if !m.body.is_empty() {
-                            let body_c = m.body.clone();
-                            let cp_txt = s.text_copied;
-                            actions_row = actions_row.child(
-                                btn(s.menu_copy_message, "ctx-m-all").on_click(cx.listener(
-                                    move |v, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            body_c.clone(),
-                                        ));
-                                        v.action_banner = cp_txt.into();
-                                        v.context_menu = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            );
-                        }
-                        if let Some(code) = m.first_code_block() {
-                            let code_c = code.to_string();
-                            let cp_txt = s.code_copied;
-                            actions_row = actions_row.child(
-                                btn(s.menu_copy_code, "ctx-m-code").on_click(cx.listener(
-                                    move |v, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            code_c.clone(),
-                                        ));
-                                        v.action_banner = cp_txt.into();
-                                        v.context_menu = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            );
-                        }
-                        let eid_ts = m.event_id.clone();
-                        actions_row = actions_row.child(
-                            btn(s.menu_toggle_timestamp, "ctx-m-ts").on_click(cx.listener(
-                                move |v, _, _, cx| {
-                                    if !v.expanded_timestamps.remove(&eid_ts) {
-                                        v.expanded_timestamps.insert(eid_ts.clone());
-                                    }
-                                    v.context_menu = None;
-                                    cx.notify();
-                                },
-                            )),
-                        );
-                        if m.is_self && !m.is_deleted {
-                            let eid = m.event_id.clone();
-                            let short = m.short_id.clone();
-                            let body_s = m.body.clone();
-                            let del_id = m.event_id.clone();
-                            actions_row = actions_row
-                                .child(btn(s.edit, "ctx-m-ed").on_click(cx.listener(
-                                    move |v, _, win, cx| {
-                                        v.editing_target = Some((eid.clone(), short.clone()));
-                                        v.composer_input.update(cx, |i, cx| {
-                                            i.set_text(body_s.clone(), win, cx);
-                                        });
-                                        v.context_menu = None;
-                                        cx.notify();
-                                    },
-                                )))
-                                .child(btn(s.delete, "ctx-m-del").on_click(cx.listener(
-                                    move |v, _, _, cx| {
-                                        let _ = v.cmd_tx.send(DaemonCmd::DeleteMessage {
-                                            event_id: del_id.clone(),
-                                        });
-                                        v.context_menu = None;
-                                        cx.notify();
-                                    },
-                                )));
-                        }
-                    }
-                }
-            }
-            mrow = mrow
-                .child(actions_row)
-                .child(btn("✕", "ctx-close").on_click(cx.listener(|v, _, _, cx| {
-                    v.context_menu = None;
-                    cx.notify();
-                })));
-            center_col = center_col.child(mrow);
-        }
-
-        center_col = center_col.child(
+        center_chat = center_chat.child(
             div()
                 .flex()
                 .flex_row()
                 .items_end()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .p(px(6.0))
                 .rounded(px(10.0))
                 .bg(rgb(0x0d1320))
@@ -2933,13 +2631,13 @@ impl Render for WireLoomGpuiView {
                         .id("btn-pick-img")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(11.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
                         .bg(rgb(0x162438))
                         .border_1()
                         .border_color(rgb(0x2a3f5c))
-                        .text_size(px(12.0))
+                        .text_size(px(11.5))
                         .text_color(rgb(0x38bdf8))
                         .cursor_pointer()
                         .hover(|st| st.bg(rgb(0x1e3a5f)).border_color(rgb(0x38bdf8)))
@@ -2966,13 +2664,13 @@ impl Render for WireLoomGpuiView {
                         .id("btn-send-chat")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(14.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
                         .bg(rgb(0x2563eb))
                         .border_1()
                         .border_color(rgb(0x3b82f6))
-                        .text_size(px(12.5))
+                        .text_size(px(12.0))
                         .text_color(rgb(0xffffff))
                         .cursor_pointer()
                         .hover(|st| st.bg(rgb(0x1d4ed8)))
@@ -3003,684 +2701,3149 @@ impl Render for WireLoomGpuiView {
                                 cx.notify();
                             }
                         }))
-                        .child(if self.editing_target.is_some() { s.save } else { s.send }),
+                        .child(if self.editing_target.is_some() {
+                            s.save
+                        } else {
+                            s.send
+                        }),
                 ),
         );
 
-        let content = div()
+        // =========================================================================
+        // 1. SINGLE-ROW 44px TOP BAR
+        // =========================================================================
+        let top_bar = div()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .p(px(8.0))
+            .flex_row()
+            .justify_between()
+            .items_center()
+            .h(px(44.0))
+            .px(px(10.0))
             .gap(px(8.0))
-            // Top bar
+            .bg(rgb(0x161b26))
+            .border_b_1()
+            .border_color(rgb(0x283140))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .justify_between()
                     .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.0))
+                            .text_color(if self.connected_version.is_some() {
+                                rgb(0x38bdf8)
+                            } else {
+                                rgb(0xf87171)
+                            })
+                            .whitespace_nowrap()
+                            .child(conn_status_text),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .text_color(rgb(0x94a3b8))
+                            .child(node_text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(5.0))
+                    .when(chat_visible, |el| {
+                        el.child(
+                            btn(format!("{} ▾", s.menu_channel), "trig-ch-menu").on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.context_menu = None;
+                                    v.open_menu = if v.open_menu == Some(OpenMenu::Channel) {
+                                        None
+                                    } else {
+                                        Some(OpenMenu::Channel)
+                                    };
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        btn(format!("{} ▾", s.menu_cluster), "trig-cl-menu").on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.context_menu = None;
+                                v.open_menu = if v.open_menu == Some(OpenMenu::Cluster) {
+                                    None
+                                } else {
+                                    Some(OpenMenu::Cluster)
+                                };
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .when(!is_forza, |el| {
+                        el.child(
+                            btn(
+                                if self.ui_state.left_pane_collapsed {
+                                    "◧"
+                                } else {
+                                    "●◧"
+                                },
+                                "btn-tog-left",
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.ui_state.left_pane_collapsed = !v.ui_state.left_pane_collapsed;
+                                v.persist_ui_state();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            btn(
+                                if self.ui_state.right_pane_collapsed {
+                                    "◨"
+                                } else {
+                                    "●◨"
+                                },
+                                "btn-tog-right",
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.ui_state.right_pane_collapsed = !v.ui_state.right_pane_collapsed;
+                                v.persist_ui_state();
+                                cx.notify();
+                            })),
+                        )
+                    })
+                    .child(btn("⋯", "trig-more-menu").on_click(cx.listener(|v, _, _, cx| {
+                        v.context_menu = None;
+                        v.open_menu = if v.open_menu == Some(OpenMenu::More) {
+                            None
+                        } else {
+                            Some(OpenMenu::More)
+                        };
+                        cx.notify();
+                    }))),
+            );
+
+        // =========================================================================
+        // 2. FIXED 52px LEFT NAV RAIL (Always visible in Daily & Forza!)
+        // =========================================================================
+        let nav_rail = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w(px(52.0))
+            .flex_shrink_0()
+            .h_full()
+            .py(px(8.0))
+            .gap(px(8.0))
+            .bg(rgb(0x0f1520))
+            .border_r_1()
+            .border_color(rgb(0x1f2b3e))
+            .child(
+                nav_rail_btn("💬", "nav-chat", self.workspace == ActiveWorkspace::Chat)
+                    .on_click(cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Chat, cx))),
+            )
+            .child(
+                nav_rail_btn("🏎", "nav-forza", self.workspace == ActiveWorkspace::Forza)
+                    .on_click(cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Forza, cx))),
+            )
+            .child(
+                nav_rail_btn("📁", "nav-files", self.workspace == ActiveWorkspace::Files)
+                    .on_click(cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Files, cx))),
+            )
+            .child(div().flex_1())
+            .child(div().w(px(30.0)).h(px(1.0)).bg(rgb(0x283140)))
+            .child(
+                nav_rail_btn(
+                    "⚙",
+                    "nav-settings",
+                    self.workspace == ActiveWorkspace::Settings,
+                )
+                .on_click(
+                    cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Settings, cx)),
+                ),
+            );
+
+        // =========================================================================
+        // 3. WORKSPACE BODY: Daily 3-Pane Resizable OR Forza 2-Pane Resizable!
+        // =========================================================================
+        let workspace_body = if is_forza {
+            let fz_arc = self.forza.frame_arc();
+            let ports_str = self
+                .forza_udp_ports
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let live_txt = if self.forza.streaming {
+                format!(
+                    "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
+                    s.forza_live,
+                    self.forza.rate.vsync_hz,
+                    self.forza.rate.draw_hz,
+                    self.forza.hdr.udp_hz(),
+                )
+            } else if self.forza.udp_listening {
+                format!("○ {} | UDP {ports_str}", s.forza_idle)
+            } else {
+                format!("○ {}", s.forza_idle)
+            };
+
+            let avail_forza_w = (log_w - 52.0 - 22.0).max(880.0);
+            let ratio = self
+                .ui_state
+                .forza_split_ratio
+                .clamp(MIN_FORZA_SPLIT_RATIO, MAX_FORZA_SPLIT_RATIO);
+            let forza_px = (avail_forza_w * ratio).clamp(560.0, (avail_forza_w - 320.0).max(560.0));
+
+            let forza_stage = div()
+                .flex()
+                .flex_col()
+                .w(px(forza_px))
+                .min_w(px(560.0))
+                .h_full()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(0x131720))
+                        .border_1()
+                        .border_color(rgb(0x283140))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .text_color(rgb(0xe2e8f0))
+                                .child(self.forza.car_badge()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(4.0))
+                                .child(
+                                    btn(
+                                        if self.forza.udp_listening {
+                                            s.forza_udp_stop
+                                        } else {
+                                            s.forza_udp_start
+                                        },
+                                        "fz-top-udp",
+                                    )
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        let act = if v.forza.udp_listening {
+                                            "stop_udp"
+                                        } else {
+                                            "start_udp"
+                                        };
+                                        let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                            action: act.into(),
+                                            demo_hz: v.forza.demo_hz,
+                                            game_profile: String::new(),
+                                            use_imperial: None,
+                                            recording: None,
+                                            primary_driver_id: String::new(),
+                                            secondary_driver_id: String::new(),
+                                            car_ordinal: 0,
+                                            custom_name: String::new(),
+                                            channel_id: v.active_channel.clone(),
+                                            udp_ports: vec![],
+                                        });
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    btn(
+                                        if self.forza.dual_pk_mode {
+                                            s.forza_single_view
+                                        } else {
+                                            s.forza_dual_pk_view
+                                        },
+                                        "fz-pk",
+                                    )
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.forza.dual_pk_mode = !v.forza.dual_pk_mode;
+                                        v.forza.rebuild_cached_frame();
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(btn(s.forza_send_report, "fz-report").on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                            action: "send_report".into(),
+                                            demo_hz: v.forza.demo_hz,
+                                            game_profile: String::new(),
+                                            use_imperial: None,
+                                            recording: None,
+                                            primary_driver_id: String::new(),
+                                            secondary_driver_id: String::new(),
+                                            car_ordinal: 0,
+                                            custom_name: String::new(),
+                                            channel_id: v.active_channel.clone(),
+                                            udp_ports: vec![],
+                                        });
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(btn(s.forza_hud, "fz-hud").on_click(cx.listener(
+                                    |v, _, _, _| {
+                                        spawn_forza_hud_process_with_options(
+                                            &ForzaHudLaunchOptions {
+                                                shm_path: v.forza.shm_path.as_deref(),
+                                                layout: &v.ui_state.forza_hud_layout,
+                                                opacity: v.ui_state.forza_hud_opacity,
+                                                locked: v.ui_state.forza_hud_locked,
+                                            },
+                                        );
+                                    },
+                                )))
+                                .child(
+                                    btn(format!("⇄ {}", s.forza_mirror_chat), "fz-mirror").on_click(
+                                        cx.listener(|v, _, _, cx| {
+                                            v.ui_state.forza_chat_mirrored =
+                                                !v.ui_state.forza_chat_mirrored;
+                                            v.persist_ui_state();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    btn(format!("{} ▾", s.menu_forza), "trig-fz-menu").on_click(
+                                        cx.listener(|v, _, _, cx| {
+                                            v.context_menu = None;
+                                            v.open_menu = if v.open_menu == Some(OpenMenu::Forza) {
+                                                None
+                                            } else {
+                                                Some(OpenMenu::Forza)
+                                            };
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .whitespace_nowrap()
+                                        .text_color(if self.forza.streaming {
+                                            rgb(0x23e685)
+                                        } else {
+                                            rgb(0x94a3b8)
+                                        })
+                                        .child(live_txt),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .rounded(px(6.0))
+                        .overflow_hidden()
+                        .child(forza_view::render_forza_canvas(
+                            fz_arc,
+                            s,
+                            &self.forza_udp_ports,
+                        )),
+                );
+
+            let forza_splitter = div()
+                .id("split-forza")
+                .w(px(6.0))
+                .h_full()
+                .flex_shrink_0()
+                .rounded(px(3.0))
+                .bg(rgb(0x1e2b3f))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|st| st.bg(rgb(0x38bdf8)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count >= 2 {
+                            v.ui_state.forza_split_ratio = DEFAULT_FORZA_SPLIT_RATIO;
+                            v.persist_ui_state();
+                            cx.notify();
+                            return;
+                        }
+                        v.active_splitter = Some(ActiveSplitter {
+                            kind: SplitterKind::ForzaSplit,
+                            start_coord: ev.position.x.into(),
+                            initial_val: v.ui_state.forza_split_ratio,
+                            container_extent: avail_forza_w,
+                        });
+                    }),
+                );
+
+            let forza_chat_wrap = div().flex().flex_1().min_w(px(320.0)).h_full().child(center_chat);
+
+            let row = div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .p(px(6.0))
+                .gap(px(2.0));
+            if self.ui_state.forza_chat_mirrored {
+                row.child(forza_chat_wrap)
+                    .child(forza_splitter)
+                    .child(forza_stage)
+            } else {
+                row.child(forza_stage)
+                    .child(forza_splitter)
+                    .child(forza_chat_wrap)
+            }
+        } else {
+            // DAILY 3-PANE RESIZABLE WORKSPACE
+            let mut daily_row = div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .p(px(6.0))
+                .gap(px(2.0));
+
+            // 1. Left Pane (Channels + Vertical Splitter + Peers; NO bottom 135px cluster block!)
+            if !self.ui_state.left_pane_collapsed {
+                let lw = self
+                    .ui_state
+                    .left_pane_width
+                    .clamp(MIN_LEFT_PANE_WIDTH, MAX_LEFT_PANE_WIDTH);
+                let lch = self
+                    .ui_state
+                    .left_channels_height
+                    .clamp(MIN_LEFT_CHANNELS_HEIGHT, MAX_LEFT_CHANNELS_HEIGHT);
+
+                let left_pane = div()
+                    .flex()
+                    .flex_col()
+                    .w(px(lw))
+                    .flex_shrink_0()
+                    .h_full()
+                    .overflow_hidden()
                     .p(px(8.0))
+                    .gap(px(4.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x161b26))
+                    .bg(rgb(0x131720))
                     .border_1()
-                    .border_color(rgb(0x2d3748))
+                    .border_color(rgb(0x283140))
+                    .child(div().text_size(px(12.0)).text_color(rgb(0x94a3b8)).child(s.channels))
+                    .child(
+                        div()
+                            .id("ch-scroll")
+                            .flex()
+                            .flex_col()
+                            .h(px(lch))
+                            .flex_shrink_0()
+                            .overflow_y_scroll()
+                            .gap(px(3.0))
+                            .children(self.channels.iter().enumerate().map(|(idx, c)| {
+                                let is_active = c.id == self.active_channel;
+                                let cid = c.id.clone();
+                                div()
+                                    .id(("ch-btn", idx))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(if is_active { rgb(0x142845) } else { rgb(0x111827) })
+                                    .border_1()
+                                    .border_color(if is_active {
+                                        rgb(0x38bdf8)
+                                    } else {
+                                        rgb(0x1c2638)
+                                    })
+                                    .text_size(px(12.0))
+                                    .text_color(if is_active {
+                                        rgb(0xe0f2fe)
+                                    } else {
+                                        rgb(0xb8c5d6)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if cid != v.active_channel {
+                                            v.save_scroll_state();
+                                            v.active_channel = cid.clone();
+                                            v.editing_target = None;
+                                            v.context_menu = None;
+                                            v.unread_below = 0;
+                                            v.chat_needs_initial_scroll = true;
+                                            v.workspace = ActiveWorkspace::Chat;
+                                            let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                                channel_id: cid.clone(),
+                                                search_query: v.search_input.read(cx).text().to_string(),
+                                                refresh_adapters: false,
+                                            });
+                                            cx.notify();
+                                        } else {
+                                            v.workspace = ActiveWorkspace::Chat;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(format!("# {}", c.name))
+                            })),
+                    )
+                    .child(self.new_channel_input.clone())
+                    // Vertical draggable splitter between Channels & Peers
+                    .child(
+                        div()
+                            .id("split-left-v")
+                            .h(px(6.0))
+                            .w_full()
+                            .my(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(0x1e2b3f))
+                            .cursor(CursorStyle::ResizeUpDown)
+                            .hover(|st| st.bg(rgb(0x38bdf8)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if ev.click_count >= 2 {
+                                        v.ui_state.left_channels_height =
+                                            DEFAULT_LEFT_CHANNELS_HEIGHT;
+                                        v.persist_ui_state();
+                                        cx.notify();
+                                        return;
+                                    }
+                                    v.active_splitter = Some(ActiveSplitter {
+                                        kind: SplitterKind::LeftChannels,
+                                        start_coord: ev.position.y.into(),
+                                        initial_val: v.ui_state.left_channels_height,
+                                        container_extent: 400.0,
+                                    });
+                                }),
+                            ),
+                    )
+                    .child(div().text_size(px(12.0)).text_color(rgb(0x94a3b8)).child(s.peers_header))
+                    .child(
+                        div()
+                            .id("peers-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap(px(5.0))
+                            .children(self.peers.iter().enumerate().map(|(pidx, p)| {
+                                let display = if p.is_self {
+                                    format!("{} {}", p.display_name, s.self_suffix)
+                                } else {
+                                    p.display_name.clone()
+                                };
+                                let role = if p.is_light { s.role_light } else { s.role_full };
+                                let nid_ctx = p.node_id.clone();
+                                div()
+                                    .id(("peer-row", pidx))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .px(px(7.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x111a29))
+                                    .border_1()
+                                    .border_color(if p.online {
+                                        rgb(0x1f3649)
+                                    } else {
+                                        rgb(0x1c2536)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            v.open_menu = None;
+                                            v.context_menu = Some(FloatingContextMenu {
+                                                pos: ev.position,
+                                                kind: ContextMenuKind::Peer {
+                                                    node_id: nid_ctx.clone(),
+                                                },
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_color(if p.online {
+                                                        rgb(0x22c55e)
+                                                    } else {
+                                                        rgb(0x64748b)
+                                                    })
+                                                    .child(if p.online { "●" } else { "○" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.5))
+                                                    .child(display),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(rgb(0x17253b))
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(0x93c5fd))
+                                                    .child(role),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(0x94a3b8))
+                                            .child(format!(
+                                                "{}ms | MTU {}",
+                                                p.rtt_ms, p.effective_mtu
+                                            )),
+                                    )
+                            })),
+                    );
+
+                let left_splitter = div()
+                    .id("split-left")
+                    .w(px(6.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .rounded(px(3.0))
+                    .bg(rgb(0x1e2b3f))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|st| st.bg(rgb(0x38bdf8)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                v.ui_state.left_pane_width = DEFAULT_LEFT_PANE_WIDTH;
+                                v.persist_ui_state();
+                                cx.notify();
+                                return;
+                            }
+                            v.active_splitter = Some(ActiveSplitter {
+                                kind: SplitterKind::DailyLeft,
+                                start_coord: ev.position.x.into(),
+                                initial_val: v.ui_state.left_pane_width,
+                                container_extent: 0.0,
+                            });
+                        }),
+                    );
+
+                daily_row = daily_row.child(left_pane).child(left_splitter);
+            }
+
+            // 2. Main Stage (Chat / Files / Settings; flex_1 min_w >= 380)
+            let center_stage = match self.workspace {
+                ActiveWorkspace::Chat | ActiveWorkspace::Forza => center_chat,
+                ActiveWorkspace::Files => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(380.0))
+                    .h_full()
+                    .p(px(10.0))
+                    .gap(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x131720))
+                    .border_1()
+                    .border_color(rgb(0x283140))
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(12.0))
+                            .justify_between()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().text_size(px(13.0)).child(s.files_header))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(0x38bdf8))
-                                    .child(conn_status_text),
-                            )
-                            .child(div().text_size(px(12.0)).child(node_text)),
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.0))
+                                    .child(btn(s.pick_file, "btn-files-pick").on_click(
+                                        cx.listener(|_v, _, _, cx| {
+                                            cx.spawn(async move |this, cx| {
+                                                let picked = cx
+                                                    .background_executor()
+                                                    .spawn(async move { pick_any_file() })
+                                                    .await;
+                                                if let Some(p) = picked {
+                                                    let _ = this.update(cx, |view, cx| {
+                                                        let _ = view.cmd_tx.send(DaemonCmd::PutFile {
+                                                            channel_id: view.active_channel.clone(),
+                                                            local_path: p,
+                                                        });
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            })
+                                            .detach();
+                                        }),
+                                    ))
+                                    .child(btn(s.refresh, "btn-files-ref").on_click(cx.listener(
+                                        |v, _, _, cx| {
+                                            let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                                channel_id: v.active_channel.clone(),
+                                                search_query: v.search_input.read(cx).text().to_string(),
+                                                refresh_adapters: false,
+                                            });
+                                            cx.notify();
+                                        },
+                                    ))),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .gap(px(6.0))
                             .items_center()
-                            .gap(px(8.0))
+                            .child(div().flex_1().child(self.upload_path_input.clone()))
+                            .child(btn(s.upload, "btn-files-up").on_click(cx.listener(
+                                |v, _, win, cx| {
+                                    let p = v
+                                        .upload_path_input
+                                        .read(cx)
+                                        .text()
+                                        .trim()
+                                        .trim_matches('"')
+                                        .to_string();
+                                    if !p.is_empty() {
+                                        let _ = v.cmd_tx.send(DaemonCmd::PutFile {
+                                            channel_id: v.active_channel.clone(),
+                                            local_path: p,
+                                        });
+                                        v.upload_path_input.update(cx, |i, cx| i.clear(win, cx));
+                                        cx.notify();
+                                    }
+                                },
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0x86efac))
+                            .child(self.chunk_progress.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("files-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap(px(6.0))
+                            .when(self.files.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(0x64748b))
+                                        .child(s.files_empty),
+                                )
+                            })
+                            .children(self.files.iter().enumerate().map(|(idx, f)| {
+                                let fid = f.file_id.clone();
+                                let fid_ctx = f.file_id.clone();
+                                let fname = f.filename.clone();
+                                let tx = self.cmd_tx.clone();
+                                div()
+                                    .id(("file-row", idx))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .p(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x111a29))
+                                    .border_1()
+                                    .border_color(rgb(0x1e2c40))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            v.open_menu = None;
+                                            v.context_menu = Some(FloatingContextMenu {
+                                                pos: ev.position,
+                                                kind: ContextMenuKind::File {
+                                                    file_id: fid_ctx.clone(),
+                                                },
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_size(px(12.0))
+                                                    .child(f.filename.clone()),
+                                            )
+                                            .child(
+                                                btn(s.fetch, ("btn-fetch", idx)).on_click(
+                                                    move |_, _, _| {
+                                                        let _ = tx.send(DaemonCmd::FetchFile {
+                                                            file_id: fid.clone(),
+                                                            filename: fname.clone(),
+                                                        });
+                                                    },
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(0x94a3b8))
+                                            .child(format!(
+                                                "{} | {} | {}/{} | RF={}",
+                                                f.short_id,
+                                                f.size_label,
+                                                f.chunks_present,
+                                                f.total_chunks,
+                                                f.replicas
+                                            )),
+                                    )
+                            })),
+                    ),
+                ActiveWorkspace::Settings => {
+                    let cur_lang = self.ui_state.language;
+                    let lang_lbl = |pref: LanguagePref, txt: &str| -> String {
+                        if cur_lang == pref {
+                            format!("● {txt}")
+                        } else {
+                            txt.to_string()
+                        }
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(380.0))
+                        .h_full()
+                        .rounded(px(6.0))
+                        .bg(rgb(0x131720))
+                        .border_1()
+                        .border_color(rgb(0x283140))
+                        .child(
+                            div()
+                                .id("settings-scroll")
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p(px(12.0))
+                                .gap(px(10.0))
+                        .child(div().text_size(px(14.0)).child(s.settings_header))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .child(format!("{}: {}", s.display_name_label, self.local_display_name)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.0))
+                                .items_center()
+                                .child(div().flex_1().child(self.display_name_input.clone()))
+                                .child(btn(s.save_display_name, "btn-save-name").on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        let name =
+                                            v.display_name_input.read(cx).text().trim().to_string();
+                                        if !name.is_empty() {
+                                            let _ = v.cmd_tx.send(DaemonCmd::SetDisplayName {
+                                                display_name: name,
+                                            });
+                                            cx.notify();
+                                        }
+                                    }),
+                                )),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                        .child(div().text_size(px(12.0)).child(s.language_label))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(
+                                    btn(lang_lbl(LanguagePref::Auto, s.lang_auto), "lang-auto")
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.set_language(LanguagePref::Auto, cx)
+                                        })),
+                                )
+                                .child(
+                                    btn(lang_lbl(LanguagePref::EnUs, s.lang_en_us), "lang-en")
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.set_language(LanguagePref::EnUs, cx)
+                                        })),
+                                )
+                                .child(
+                                    btn(lang_lbl(LanguagePref::ZhHans, s.lang_zh_hans), "lang-zh")
+                                        .on_click(cx.listener(|v, _, _, cx| {
+                                            v.set_language(LanguagePref::ZhHans, cx)
+                                        })),
+                                ),
+                        )
+                        .when(!self.last_invite.is_empty(), |el| {
+                            let inv_c = self.last_invite.to_string();
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0x94a3b8))
+                                            .child(self.last_invite.clone()),
+                                    )
+                                    .child(btn(s.copy_invite, "btn-copy-inv-set").on_click(
+                                        cx.listener(move |v, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                inv_c.clone(),
+                                            ));
+                                            v.action_banner = v.strings().invite_copied.into();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        })
+                        .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                        .child(div().text_size(px(13.0)).child(s.network_header))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(btn(s.refresh, "btn-ref-ad").on_click(cx.listener(
+                                    |v, _, _, cx| {
+                                        let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                            channel_id: v.active_channel.clone(),
+                                            search_query: v.search_input.read(cx).text().to_string(),
+                                            refresh_adapters: true,
+                                        });
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(btn(s.auto_bind, "btn-auto-bind").on_click(cx.listener(
+                                    |v, _, _, _| {
+                                        let _ = v
+                                            .cmd_tx
+                                            .send(DaemonCmd::SelectBindAdapter(String::new()));
+                                    },
+                                )))
+                                .child(btn(s.update_endpoints, "btn-upd-ep").on_click(
+                                    cx.listener(|v, _, win, cx| {
+                                        let st = v.strings();
+                                        v.open_prompt(
+                                            st.update_endpoints,
+                                            st.update_endpoints_hint,
+                                            "",
+                                            PromptKind::UpdateEndpoints,
+                                            win,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(btn(s.diagnose_routes, "btn-diag-routes").on_click(
+                                    cx.listener(|v, _, _, cx| {
+                                        let _ = v.cmd_tx.send(DaemonCmd::DiagnoseRoutes);
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .children(self.adapters.iter().enumerate().map(|(idx, a)| {
+                                    let badge_col = if a.is_selected {
+                                        rgb(0x22c55e)
+                                    } else if a.is_proxy {
+                                        rgb(0xf87171)
+                                    } else {
+                                        rgb(0x94a3b8)
+                                    };
+                                    let kind_txt = if a.is_proxy {
+                                        s.adapter_proxy_excluded
+                                    } else {
+                                        s.adapter_kind_label(a.kind_enum)
+                                    };
+                                    let ip = a.ipv4.clone();
+                                    let aname = a.name.clone();
+                                    let can_bind = a.is_up && !a.is_proxy && !a.is_selected;
+                                    div()
+                                        .id(("ad-row", idx))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .p(px(6.0))
+                                        .rounded(px(5.0))
+                                        .bg(rgb(0x111a29))
+                                        .border_1()
+                                        .border_color(rgb(0x1e2c40))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                v.open_menu = None;
+                                                v.context_menu = Some(FloatingContextMenu {
+                                                    pos: ev.position,
+                                                    kind: ContextMenuKind::Adapter {
+                                                        adapter_name: aname.clone(),
+                                                    },
+                                                });
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .child(format!(
+                                                            "{}{}",
+                                                            if a.is_selected { "★ " } else { "" },
+                                                            a.name
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(badge_col)
+                                                        .child(kind_txt),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(0x94a3b8))
+                                                        .child(format!(
+                                                            "{}/{} | MTU {} | {}",
+                                                            a.ipv4,
+                                                            a.prefix_len,
+                                                            a.mtu,
+                                                            if a.is_up {
+                                                                s.adapter_up
+                                                            } else {
+                                                                s.adapter_down
+                                                            }
+                                                        )),
+                                                )
+                                                .when(can_bind, |el| {
+                                                    el.child(
+                                                        btn(
+                                                            s.bind,
+                                                            SharedString::from(format!(
+                                                                "btn-bind-{idx}"
+                                                            )),
+                                                        )
+                                                        .on_click(cx.listener(move |v, _, _, _| {
+                                                            let _ = v.cmd_tx.send(
+                                                                DaemonCmd::SelectBindAdapter(
+                                                                    ip.clone(),
+                                                                ),
+                                                            );
+                                                        })),
+                                                    )
+                                                }),
+                                        )
+                                })),
+                        )
+                        .when(!self.route_diag_summary.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if self.route_has_hijack {
+                                        rgb(0xf87171)
+                                    } else {
+                                        rgb(0x86efac)
+                                    })
+                                    .child(self.route_diag_summary.clone()),
+                            )
+                        })
+                        .when(!self.route_diag_json.is_empty(), |el| {
+                            let snippet = self.route_diag_json.clone();
+                            el.child(btn(s.copy_snippet, "btn-copy-sb").on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        snippet.clone(),
+                                    ));
+                                    v.action_banner = v.strings().text_copied.into();
+                                    cx.notify();
+                                },
+                            )))
+                        })
+                        .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(0x38bdf8))
+                                .child(s.version_header),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .child(format!(
+                                    "{}: GPUI 0.3 · v{} ({})",
+                                    s.gui_version_label, UI_BUILD_VERSION, UI_GIT_SHA
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x86efac))
+                                .child(format!(
+                                    "{}: {}",
+                                    s.core_version_label,
+                                    self.connected_version
+                                        .as_deref()
+                                        .map(|v| format!("wireloomd v{v}"))
+                                        .unwrap_or_else(|| s.not_connected.to_string())
+                                )),
+                        )
+                        .child(btn(s.about_copy_version, "btn-copy-ver").on_click(cx.listener(
+                            |v, _, _, cx| {
+                                let st = v.strings();
+                                let core_v = v
+                                    .connected_version
+                                    .as_deref()
+                                    .unwrap_or(st.not_connected);
+                                cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                                    "WireLoom GPUI 0.3 v{} ({}) | wireloomd {}",
+                                    UI_BUILD_VERSION, UI_GIT_SHA, core_v
+                                )));
+                                v.action_banner = st.version_copied.into();
+                                cx.notify();
+                            },
+                        )))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(0x94a3b8))
+                                .child(s.settings_notifications_note),
+                        )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(0x94a3b8))
+                                        .child(s.settings_shortcuts_note),
+                                ),
+                        )
+                }
+            };
+
+            daily_row = daily_row.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(380.0))
+                    .h_full()
+                    .child(center_stage),
+            );
+
+            // 3. Right Inspector Drawer (Scrollable! NO duplicate P0 media buttons!)
+            if !self.ui_state.right_pane_collapsed {
+                let rw = self
+                    .ui_state
+                    .right_pane_width
+                    .clamp(MIN_RIGHT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH);
+                let screen_mode = if self.screen_sharing {
+                    s.screen_sharing
+                } else if self.screen_watching {
+                    s.screen_watching
+                } else {
+                    s.screen_idle
+                };
+                let screen_info_str = if self.screen_codec.is_empty() {
+                    screen_mode.to_string()
+                } else {
+                    format!(
+                        "{screen_mode} | {} | MTU {} | ZC:{}",
+                        self.screen_codec,
+                        self.screen_mtu,
+                        if self.screen_zero_copy { "ON" } else { "OFF" }
+                    )
+                };
+                let tgt_name = self
+                    .share_target_peer
+                    .as_ref()
+                    .map(|(_, n)| n.as_str())
+                    .unwrap_or(s.target_all_peers)
+                    .to_string();
+
+                let right_splitter = div()
+                    .id("split-right")
+                    .w(px(6.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .rounded(px(3.0))
+                    .bg(rgb(0x1e2b3f))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|st| st.bg(rgb(0x38bdf8)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                v.ui_state.right_pane_width = DEFAULT_RIGHT_PANE_WIDTH;
+                                v.persist_ui_state();
+                                cx.notify();
+                                return;
+                            }
+                            v.active_splitter = Some(ActiveSplitter {
+                                kind: SplitterKind::DailyRight,
+                                start_coord: ev.position.x.into(),
+                                initial_val: v.ui_state.right_pane_width,
+                                container_extent: 0.0,
+                            });
+                        }),
+                    );
+
+                let right_inspector = div()
+                    .id("inspector-scroll")
+                    .flex()
+                    .flex_col()
+                    .w(px(rw))
+                    .flex_shrink_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .p(px(10.0))
+                    .gap(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x131720))
+                    .border_1()
+                    .border_color(rgb(0x283140))
+                    .child(div().text_size(px(12.5)).child(s.voice_header))
+                    .child(div().text_size(px(11.0)).text_color(rgb(0x86efac)).child(
+                        format!(
+                            "{}: {} | {}: {}",
+                            s.voice_state_prefix,
+                            if self.voice_active { s.voice_in_room } else { s.voice_off },
+                            s.mic_prefix,
+                            if self.voice_muted { s.mic_muted } else { s.mic_live }
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.0))
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(format!("GPUI 0.3 | {scale:.2}x ({phys_w}x{phys_h})")),
+                                    .child(format!("{}: {:.0}%", s.master_volume, self.voice_master_vol * 100.0)),
                             )
-                            .child(btn(
-                                if self.forza_mode {
-                                    format!("● {}", s.nav_forza)
-                                } else {
-                                    format!("🏎 {}", s.nav_forza)
-                                },
-                                "btn-forza-mode",
-                            ).on_click(cx.listener(|v, _, _, cx| {
-                                v.forza_mode = !v.forza_mode;
-                                if v.forza_mode {
-                                    let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
-                                        action: "get_state".into(),
-                                        demo_hz: v.forza.demo_hz,
-                                        game_profile: String::new(),
-                                        use_imperial: None,
-                                        recording: None,
-                                        channel_id: v.active_channel.clone(),
-                                    });
-                                } else {
-                                    v.forza.rate.reset();
-                                }
+                            .child(btn("-", "pm-vol-m").on_click(cx.listener(|v, _, _, cx| {
+                                let next = ((v.voice_master_vol - 0.05).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                v.voice_master_vol = next;
+                                v.ui_state.voice_master_volume = next;
+                                v.persist_ui_state();
+                                v.send_voice("set_master_volume", false, next, v.voice_vad_db, String::new(), Vec::new());
                                 cx.notify();
                             })))
-                            .child(btn(s.reconnect, "btn-reconn").on_click(move |_, _, _| {
-                                let _ = cmd_reconn.send(DaemonCmd::Reconnect);
-                            }))
-                            .child(btn(s.refresh, "btn-refresh").on_click(move |_, _, _| {
-                                let _ = cmd_ref.send(DaemonCmd::Refresh {
-                                    channel_id: ch_ref.clone(),
-                                    search_query: sq_ref.clone(),
-                                    refresh_adapters: false,
-                                });
+                            .child(btn("+", "pm-vol-p").on_click(cx.listener(|v, _, _, cx| {
+                                let next = ((v.voice_master_vol + 0.05).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                v.voice_master_vol = next;
+                                v.ui_state.voice_master_volume = next;
+                                v.persist_ui_state();
+                                v.send_voice("set_master_volume", false, next, v.voice_vad_db, String::new(), Vec::new());
+                                cx.notify();
+                            })))
+                            .child(
+                                btn(
+                                    if self.voice_ptt_mode {
+                                        format!("● {}", s.ptt_mode)
+                                    } else {
+                                        s.ptt_mode.to_string()
+                                    },
+                                    "pm-ptt",
+                                )
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    let next = !v.voice_ptt_mode;
+                                    v.voice_ptt_mode = next;
+                                    v.send_voice("set_ptt_mode", next, v.voice_master_vol, v.voice_vad_db, String::new(), Vec::new());
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .child(format!("{}: {:.0} dB", s.vad_threshold, self.voice_vad_db)),
+                            )
+                            .child(btn("-", "pm-vad-m").on_click(cx.listener(|v, _, _, cx| {
+                                let next = (v.voice_vad_db - 5.0).clamp(-80.0, -10.0);
+                                v.voice_vad_db = next;
+                                v.ui_state.voice_vad_threshold_db = next;
+                                v.persist_ui_state();
+                                v.send_voice("set_vad_threshold", false, v.voice_master_vol, next, String::new(), Vec::new());
+                                cx.notify();
+                            })))
+                            .child(btn("+", "pm-vad-p").on_click(cx.listener(|v, _, _, cx| {
+                                let next = (v.voice_vad_db + 5.0).clamp(-80.0, -10.0);
+                                v.voice_vad_db = next;
+                                v.ui_state.voice_vad_threshold_db = next;
+                                v.persist_ui_state();
+                                v.send_voice("set_vad_threshold", false, v.voice_master_vol, next, String::new(), Vec::new());
+                                cx.notify();
+                            })))
+                            // TRUE press-down / release / mouse-up-out PTT Hold!
+                            .when(self.voice_ptt_mode, |el| {
+                                el.child(
+                                    btn(
+                                        if self.voice_ptt_pressed {
+                                            format!("● {}", s.ptt_hold)
+                                        } else {
+                                            s.ptt_hold.to_string()
+                                        },
+                                        "pm-ptt-hold",
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, _, cx| {
+                                            v.voice_ptt_pressed = true;
+                                            v.send_voice("set_ptt_pressed", true, v.voice_master_vol, v.voice_vad_db, String::new(), Vec::new());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, _, cx| {
+                                            if v.voice_ptt_pressed {
+                                                v.voice_ptt_pressed = false;
+                                                v.send_voice("set_ptt_pressed", false, v.voice_master_vol, v.voice_vad_db, String::new(), Vec::new());
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .on_mouse_up_out(
+                                        MouseButton::Left,
+                                        cx.listener(|v, _, _, cx| {
+                                            if v.voice_ptt_pressed {
+                                                v.voice_ptt_pressed = false;
+                                                v.send_voice("set_ptt_pressed", false, v.voice_master_vol, v.voice_vad_db, String::new(), Vec::new());
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(3.0))
+                            .children(
+                                [
+                                    ("voip_32k", "32k"),
+                                    ("voip_64k", "64k"),
+                                    ("music_128k", "128k"),
+                                    ("music_256k", "256k"),
+                                    ("studio_510k", "510k"),
+                                    ("pcm_16", "PCM16"),
+                                    ("pcm_24", "PCM24"),
+                                ]
+                                .into_iter()
+                                .map(|(code, lbl)| {
+                                    let txt = if self.voice_quality == code {
+                                        format!("[{lbl}]")
+                                    } else {
+                                        lbl.to_string()
+                                    };
+                                    let id = SharedString::from(format!("pm-q-{code}"));
+                                    let preset = code.to_string();
+                                    btn(txt, id).on_click(cx.listener(move |v, _, _, cx| {
+                                        v.voice_quality = preset.clone();
+                                        v.ui_state.voice_quality_preset = preset.clone();
+                                        v.persist_ui_state();
+                                        v.send_voice("set_quality", false, v.voice_master_vol, v.voice_vad_db, preset.clone(), Vec::new());
+                                        cx.notify();
+                                    }))
+                                }),
+                            ),
+                    )
+                    .child(div().text_size(px(11.0)).text_color(rgb(0x94a3b8)).child(s.peer_mix_header))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .when(self.peers.iter().all(|p| p.is_self), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(0x64748b))
+                                        .child(s.peer_mix_empty),
+                                )
+                            })
+                            .children(
+                                self.peers
+                                    .iter()
+                                    .filter(|p| !p.is_self)
+                                    .cloned()
+                                    .enumerate()
+                                    .map(|(idx, p)| {
+                                        let (vol, muted) =
+                                            self.peer_mix.get(&p.node_id).copied().unwrap_or((1.0, false));
+                                        let n1 = p.node_id.clone();
+                                        let n2 = p.node_id.clone();
+                                        let n3 = p.node_id.clone();
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.0))
+                                                    .child(p.display_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .child(btn("-", SharedString::from(format!("pmix-d-{idx}"))).on_click(cx.listener(move |v, _, _, cx| {
+                                                        let cur = v.peer_mix.get(&n1).copied().unwrap_or((1.0, false));
+                                                        let nv = ((cur.0 - 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                                        v.peer_mix.insert(n1.clone(), (nv, cur.1));
+                                                        v.send_voice("set_peer_mix", cur.1, nv, v.voice_vad_db, String::new(), n1.clone());
+                                                        cx.notify();
+                                                    })))
+                                                    .child(div().text_size(px(10.5)).child(format!("{:.0}%", vol * 100.0)))
+                                                    .child(btn("+", SharedString::from(format!("pmix-u-{idx}"))).on_click(cx.listener(move |v, _, _, cx| {
+                                                        let cur = v.peer_mix.get(&n2).copied().unwrap_or((1.0, false));
+                                                        let nv = ((cur.0 + 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                                        v.peer_mix.insert(n2.clone(), (nv, cur.1));
+                                                        v.send_voice("set_peer_mix", cur.1, nv, v.voice_vad_db, String::new(), n2.clone());
+                                                        cx.notify();
+                                                    })))
+                                                    .child(btn(if muted { "🔇" } else { "🔊" }, SharedString::from(format!("pmix-m-{idx}"))).on_click(cx.listener(move |v, _, _, cx| {
+                                                        let cur = v.peer_mix.get(&n3).copied().unwrap_or((1.0, false));
+                                                        let nm = !cur.1;
+                                                        v.peer_mix.insert(n3.clone(), (cur.0, nm));
+                                                        v.send_voice("set_peer_mix", nm, cur.0, v.voice_vad_db, String::new(), n3.clone());
+                                                        cx.notify();
+                                                    }))),
+                                            )
+                                    }),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                    .child(div().text_size(px(12.5)).child(s.screen_header))
+                    .child(div().text_size(px(11.0)).text_color(rgb(0xa5f3fc)).child(screen_info_str))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(format!("{}: {tgt_name}", s.target_prefix)),
+                            )
+                            .child(btn(s.switch_target, "pm-tgt").on_click(cx.listener(
+                                |v, _, _, cx| {
+                                    v.cycle_screen_target();
+                                    cx.notify();
+                                },
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .children([10u32, 25, 50, 80].into_iter().map(|val| {
+                                btn(
+                                    if cur_br == val {
+                                        format!("[{val}M]")
+                                    } else {
+                                        format!("{val}M")
+                                    },
+                                    SharedString::from(format!("br-{val}")),
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.share_bitrate_mbps = val;
+                                    cx.notify();
+                                }))
                             })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .children([60u32, 120].into_iter().map(|val| {
+                                btn(
+                                    if cur_fps == val {
+                                        format!("[{val}fps]")
+                                    } else {
+                                        format!("{val}fps")
+                                    },
+                                    SharedString::from(format!("fps-{val}")),
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.share_fps = val;
+                                    cx.notify();
+                                }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(btn(s.share_portal, "pm-portal").on_click(cx.listener(
+                                |v, _, _, _| v.send_screen("start_share_portal", None),
+                            )))
+                            .child(btn(s.share_test, "pm-test").on_click(cx.listener(
+                                |v, _, _, _| v.send_screen("start_share_test", None),
+                            )))
+                            .child(btn(s.request_pli, "pm-pli").on_click(cx.listener(
+                                |v, _, _, _| v.send_screen("pli", None),
+                            ))),
+                    );
+
+                daily_row = daily_row.child(right_splitter).child(right_inspector);
+            }
+
+            daily_row
+        };
+
+        // =========================================================================
+        // 4. FIXED 42px BOTTOM MEDIA BAR (Unique P0 Media Controls!)
+        // =========================================================================
+        let bottom_bar = div()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .items_center()
+            .h(px(42.0))
+            .px(px(10.0))
+            .gap(px(8.0))
+            .bg(rgb(0x161b26))
+            .border_t_1()
+            .border_color(rgb(0x283140))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(5.0))
+                    .child(
+                        btn_stateful(
+                            if self.voice_active {
+                                format!("● {}", s.leave_voice)
+                            } else {
+                                s.join_voice.to_string()
+                            },
+                            "btn-vj",
+                            if self.voice_active { 0x0d2b1d } else { 0x1a2333 },
+                            if self.voice_active { 0x22c55e } else { 0x2a384f },
+                            if self.voice_active { 0x86efac } else { 0xe2e8f0 },
+                            if self.voice_active { 0x143d2a } else { 0x25334a },
+                        )
+                        .on_click(cx.listener(|v, _, _, _| {
+                            v.send_voice("toggle_join", false, v.voice_master_vol, v.voice_vad_db, String::new(), Vec::new());
+                        })),
+                    )
+                    .child(
+                        btn_stateful(
+                            if self.voice_muted {
+                                format!("🔇 {}", s.unmute)
+                            } else {
+                                s.mute.to_string()
+                            },
+                            "btn-vm",
+                            if self.voice_muted { 0x33220a } else { 0x1a2333 },
+                            if self.voice_muted { 0xf59e0b } else { 0x2a384f },
+                            if self.voice_muted { 0xfde68a } else { 0xe2e8f0 },
+                            if self.voice_muted { 0x472f0e } else { 0x25334a },
+                        )
+                        .on_click(cx.listener(|v, _, _, _| {
+                            v.send_voice("toggle_mute", false, v.voice_master_vol, v.voice_vad_db, String::new(), Vec::new());
+                        })),
+                    )
+                    .child(
+                        btn_stateful(
+                            if self.voice_deafened {
+                                format!("🔇 {}", s.undeafen)
+                            } else {
+                                s.deafen.to_string()
+                            },
+                            "btn-vd",
+                            if self.voice_deafened { 0x331b1b } else { 0x1a2333 },
+                            if self.voice_deafened { 0xef4444 } else { 0x2a384f },
+                            if self.voice_deafened { 0xfca5a5 } else { 0xe2e8f0 },
+                            if self.voice_deafened { 0x452222 } else { 0x25334a },
+                        )
+                        .on_click(cx.listener(|v, _, _, _| {
+                            v.send_voice("toggle_deafen", false, v.voice_master_vol, v.voice_vad_db, String::new(), Vec::new());
+                        })),
+                    )
+                    .child(
+                        btn_stateful(
+                            if self.screen_sharing {
+                                format!("■ {}", s.stop_share_short)
+                            } else {
+                                s.start_share_short.to_string()
+                            },
+                            "btn-ss",
+                            if self.screen_sharing { 0x3b131d } else { 0x1a2333 },
+                            if self.screen_sharing { 0xef4444 } else { 0x2a384f },
+                            if self.screen_sharing { 0xfca5a5 } else { 0xe2e8f0 },
+                            if self.screen_sharing { 0x521927 } else { 0x25334a },
+                        )
+                        .on_click(cx.listener(|v, _, _, _| v.send_screen("toggle_share", None))),
+                    )
+                    .child(
+                        btn_stateful(
+                            if self.screen_watching {
+                                format!("■ {}", s.stop_watching)
+                            } else {
+                                s.watch_viewer.to_string()
+                            },
+                            "btn-sw",
+                            if self.screen_watching { 0x162d4d } else { 0x1a2333 },
+                            if self.screen_watching { 0x38bdf8 } else { 0x2a384f },
+                            if self.screen_watching { 0xe0f2fe } else { 0xe2e8f0 },
+                            if self.screen_watching { 0x1e3a5f } else { 0x25334a },
+                        )
+                        .on_click(cx.listener(|v, _, _, _| v.send_screen("toggle_watch", None))),
+                    )
+                    .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(0x283140)))
+                    .child(
+                        btn(format!("{} ▾", s.menu_voice), "trig-voice-menu").on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.context_menu = None;
+                                v.open_menu = if v.open_menu == Some(OpenMenu::Voice) {
+                                    None
+                                } else {
+                                    Some(OpenMenu::Voice)
+                                };
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        btn(format!("{} ▾", s.menu_screen), "trig-screen-menu").on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.context_menu = None;
+                                v.open_menu = if v.open_menu == Some(OpenMenu::Screen) {
+                                    None
+                                } else {
+                                    Some(OpenMenu::Screen)
+                                };
+                                cx.notify();
+                            }),
+                        ),
                     ),
             )
-            // Main 3-column layout
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0x86efac))
+                            .child(telemetry_text),
+                    )
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xfde047))
+                            .child(self.action_banner.clone()),
+                    ),
+            );
+
+        root = root
+            .child(top_bar)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .gap(px(8.0))
-                    // Left: Channels + Peers + Invites
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w(px(275.0))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .p(px(8.0))
-                            .gap(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x131720))
-                            .border_1()
-                            .border_color(rgb(0x283140))
-                            .child(div().text_size(px(13.0)).child(s.channels))
-                            .child(
-                                div()
-                                    .id("ch-scroll")
-                                    .flex()
-                                    .flex_col()
-                                    .h(px(110.0))
-                                    .overflow_y_scroll()
-                                    .gap(px(4.0))
-                                    .children(self.channels.iter().enumerate().map(|(idx, c)| {
-                                        let is_active = c.id == self.active_channel;
-                                        let cid = c.id.clone();
-                                        div()
-                                            .id(("ch-btn", idx))
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .w_full()
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .rounded(px(7.0))
-                                            .bg(if is_active {
-                                                rgb(0x142845)
-                                            } else {
-                                                rgb(0x111827)
-                                            })
-                                            .border_1()
-                                            .border_color(if is_active {
-                                                rgb(0x38bdf8)
-                                            } else {
-                                                rgb(0x1c2638)
-                                            })
-                                            .text_size(px(12.5))
-                                            .text_color(if is_active {
-                                                rgb(0xe0f2fe)
-                                            } else {
-                                                rgb(0xb8c5d6)
-                                            })
-                                            .cursor_pointer()
-                                            .hover(move |st| {
-                                                if is_active {
-                                                    st.bg(rgb(0x193257))
-                                                } else {
-                                                    st.bg(rgb(0x1a2436)).text_color(rgb(0xf1f5f9))
-                                                }
-                                            })
-                                            .on_click(cx.listener(move |v, _, _, cx| {
-                                                if cid != v.active_channel {
-                                                    v.save_scroll_state();
-                                                    v.active_channel = cid.clone();
-                                                    v.editing_target = None;
-                                                    v.confirm_delete_channel = false;
-                                                    v.context_menu = None;
-                                                    v.unread_below = 0;
-                                                    v.chat_needs_initial_scroll = true;
-                                                    let _ = v.cmd_tx.send(DaemonCmd::Refresh {
-                                                        channel_id: cid.clone(),
-                                                        search_query: v
-                                                            .search_input
-                                                            .read(cx)
-                                                            .text()
-                                                            .to_string(),
-                                                        refresh_adapters: false,
-                                                    });
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(format!("# {}", c.name))
-                                    })),
-                            )
-                            .child(self.new_channel_input.clone())
-                            .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(div().text_size(px(13.0)).child(s.peers_header))
-                                    .child(btn(s.dial, "btn-dial-left").on_click(move |_, _, _| {
-                                        let _ = cmd_dial.send(DaemonCmd::ReconnectPeers);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("peers-scroll")
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .gap(px(6.0))
-                                    .children(self.peers.iter().enumerate().map(|(pidx, p)| {
-                                        let display = if p.is_self {
-                                            format!("{} {}", p.display_name, s.self_suffix)
-                                        } else {
-                                            p.display_name.clone()
-                                        };
-                                        let role = if p.is_light { s.role_light } else { s.role_full };
-                                        let nid = p.node_id.clone();
-                                        let tx_rm = self.cmd_tx.clone();
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .px(px(8.0))
-                                            .py(px(6.0))
-                                            .rounded(px(7.0))
-                                            .bg(rgb(0x111a29))
-                                            .border_1()
-                                            .border_color(if p.online {
-                                                rgb(0x1f3649)
-                                            } else {
-                                                rgb(0x1c2536)
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(4.0))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_row()
-                                                            .items_center()
-                                                            .gap(px(6.0))
-                                                            .min_w_0()
-                                                            .overflow_hidden()
-                                                            .child(
-                                                                div()
-                                                                    .text_color(if p.online {
-                                                                        rgb(0x22c55e)
-                                                                    } else {
-                                                                        rgb(0x64748b)
-                                                                    })
-                                                                    .child(if p.online {
-                                                                        "●"
-                                                                    } else {
-                                                                        "○"
-                                                                    }),
-                                                            )
-                                                            .child(div().text_size(px(12.5)).child(display))
-                                                            .child(
-                                                                div()
-                                                                    .px(px(4.0))
-                                                                    .py(px(1.0))
-                                                                    .rounded(px(4.0))
-                                                                    .bg(rgb(0x17253b))
-                                                                    .text_size(px(10.0))
-                                                                    .text_color(rgb(0x93c5fd))
-                                                                    .whitespace_nowrap()
-                                                                    .child(role),
-                                                            ),
-                                                    )
-                                                    .when(!p.is_self, |row_el| {
-                                                        row_el.child(
-                                                            btn_ghost("✕", ("btn-rm-peer", pidx), true)
-                                                                .on_click(move |_, _, _| {
-                                                                    let _ = tx_rm.send(
-                                                                        DaemonCmd::RemovePeer {
-                                                                            node_id: nid.clone(),
-                                                                        },
-                                                                    );
-                                                                }),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(rgb(0x94a3b8))
-                                                    .child(format!(
-                                                        "{}ms | MTU {}",
-                                                        p.rtt_ms, p.effective_mtu
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.0))
-                                                    .text_color(rgb(0x64748b))
-                                                    .child(p.endpoints.clone()),
-                                            )
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(btn(s.init_cluster, "btn-init").on_click(
-                                        move |_, _, _| {
-                                            let _ = cmd_init.send(DaemonCmd::InitCluster);
-                                        },
-                                    ))
-                                    .child(btn(s.new_invite, "btn-new-inv").on_click(
-                                        move |_, _, _| {
-                                            let _ = cmd_inv.send(DaemonCmd::CreateInvite);
-                                        },
-                                    )),
-                            )
-                            .child(div().text_size(px(10.0)).text_color(rgb(0x94a3b8)).child(
-                                if self.last_invite.is_empty() {
-                                    SharedString::from(s.invite_none)
-                                } else {
-                                    self.last_invite.clone()
-                                },
-                            ))
-                            .child(self.invite_input.clone()),
-                    )
-                    // Center: Chat + Markdown + Scroll FAB + Context Menu + Multiline Composer
-                    .when(!self.forza_mode, |el| el.child(center_col))
-                    // Forza dual-mode stage (replaces left/right rails; keeps chat permanently visible on right or mirrored left!)
-                    .when(self.forza_mode, |el| {
-                        let fz_snap = self.forza.snapshot();
-                        let ports_str = self
-                            .forza_udp_ports
-                            .iter()
-                            .map(|p| p.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        let live_txt = if self.forza.streaming {
-                            format!(
-                                "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz ({})",
-                                s.forza_live,
-                                self.forza.rate.vsync_hz,
-                                self.forza.rate.draw_hz,
-                                self.forza.hdr.udp_hz(),
-                                self.forza.hdr.udp_packets_total.max(self.forza_packets_total)
-                            )
-                        } else if self.forza.udp_listening {
-                            format!("○ {} | UDP {ports_str}", s.forza_idle)
-                        } else {
-                            format!("○ {}", s.forza_idle)
-                        };
-                        let stage = div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(0x131720))
-                                    .border_1()
-                                    .border_color(rgb(0x283140))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(rgb(0xe2e8f0))
-                                                    .whitespace_nowrap()
-                                                    .overflow_hidden()
-                                                    .child(self.forza.car_badge()),
-                                            )
-                                            .child(btn(
-                                                if self.forza.dual_pk_mode { s.forza_single_view } else { s.forza_dual_pk_view },
-                                                "fz-pk",
-                                            ).on_click(cx.listener(|v, _, _, cx| {
-                                                v.forza.dual_pk_mode = !v.forza.dual_pk_mode;
-                                                cx.notify();
-                                            }))),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .flex_shrink_0()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .whitespace_nowrap()
-                                                    .text_color(if self.forza.streaming { rgb(0x23e685) } else { rgb(0x94a3b8) })
-                                                    .child(live_txt),
-                                            )
-                                            .child(btn(s.forza_send_report, "fz-report").on_click(cx.listener(|v, _, _, cx| {
-                                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
-                                                    action: "send_report".into(),
-                                                    demo_hz: v.forza.demo_hz,
-                                                    game_profile: String::new(),
-                                                    use_imperial: None,
-                                                    recording: None,
-                                                    channel_id: v.active_channel.clone(),
-                                                });
-                                                cx.notify();
-                                            })))
-                                            .child(btn(s.forza_hud, "fz-hud").on_click(cx.listener(|v, _, _, _| {
-                                                spawn_forza_hud_process(v.forza.shm_path.as_deref());
-                                            })))
-                                            .child(btn(s.forza_controls, "fz-ctrl").on_click(cx.listener(|v, _, _, cx| {
-                                                v.forza.show_controls = !v.forza.show_controls;
-                                                cx.notify();
-                                            }))),
-                                    ),
-                            )
-                            .when(self.forza.show_controls, |st_el| {
-                                let udp_act = if self.forza.udp_listening { "stop_udp" } else { "start_udp" };
-                                let demo_act = if self.forza.demo_active && !self.forza.demo_dual { "stop_demo" } else { "start_demo" };
-                                let dual_act = if self.forza.demo_active && self.forza.demo_dual { "stop_demo" } else { "start_demo_dual" };
-                                let hz_cur = self.forza.demo_hz;
-                                st_el.child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(4.0))
-                                        .child(btn(if self.forza.udp_listening { s.forza_udp_stop } else { s.forza_udp_start }, "fz-udp").on_click(cx.listener(move |v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: udp_act.into(), demo_hz: hz_cur, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn(if self.forza.demo_active && !self.forza.demo_dual { s.forza_demo_stop } else { s.forza_demo_single }, "fz-d1").on_click(cx.listener(move |v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: demo_act.into(), demo_hz: hz_cur, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn(if self.forza.demo_active && self.forza.demo_dual { s.forza_demo_stop } else { s.forza_demo_dual }, "fz-d2").on_click(cx.listener(move |v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: dual_act.into(), demo_hz: hz_cur, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn("60Hz", "fz-60").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 60, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn("120Hz", "fz-120").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 120, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn("144Hz", "fz-144").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 144, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn("240Hz", "fz-240").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "start_demo".into(), demo_hz: 240, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn(format!("{}:{}", s.forza_profile_label, self.forza_game_profile.to_ascii_uppercase()), "fz-prof").on_click(cx.listener(|v, _, _, cx| {
-                                            let order = ["auto", "fh6", "fh5", "fh4", "fm"];
-                                            let idx = order.iter().position(|&p| p.eq_ignore_ascii_case(&v.forza_game_profile)).unwrap_or(0);
-                                            let next = order[(idx + 1) % order.len()].to_string();
-                                            v.forza_game_profile = next.clone();
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: v.forza.demo_hz, game_profile: next, use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn(if self.forza.use_imperial { s.forza_units_imperial } else { s.forza_units_metric }, "fz-unit").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: v.forza.demo_hz, game_profile: String::new(), use_imperial: Some(!v.forza.use_imperial), recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn(if self.forza.recording { s.forza_csv_stop } else { s.forza_csv_record }, "fz-rec").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "set_options".into(), demo_hz: v.forza.demo_hz, game_profile: String::new(), use_imperial: None, recording: Some(!v.forza.recording), channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        })))
-                                        .child(btn(s.forza_reset_stats, "fz-rst").on_click(cx.listener(|v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::ForzaAction { action: "reset_stats".into(), demo_hz: v.forza.demo_hz, game_profile: String::new(), use_imperial: None, recording: None, channel_id: v.active_channel.clone() });
-                                            cx.notify();
-                                        }))),
-                                )
-                            })
-                            .child(div().flex_1().w_full().min_h_0().rounded(px(6.0)).overflow_hidden().child(forza_view::render_forza_canvas(fz_snap)));
-                        el.child(stage)
-                    })
-                    // Right: 4-Tab Utility Panel
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w(px(355.0))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .p(px(8.0))
-                            .gap(px(8.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x131720))
-                            .border_1()
-                            .border_color(rgb(0x283140))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(4.0))
-                                    .child(
-                                        btn_tab(
-                                            s.tab_files,
-                                            "tab-files",
-                                            self.right_tab == RightTab::Files,
-                                        )
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.right_tab = RightTab::Files;
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        btn_tab(
-                                            s.tab_media,
-                                            "tab-media",
-                                            self.right_tab == RightTab::Media,
-                                        )
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.right_tab = RightTab::Media;
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        btn_tab(
-                                            s.tab_network,
-                                            "tab-net",
-                                            self.right_tab == RightTab::Network,
-                                        )
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.right_tab = RightTab::Network;
-                                            let _ = v.cmd_tx.send(DaemonCmd::Refresh {
-                                                channel_id: v.active_channel.clone(),
-                                                search_query: v
-                                                    .search_input
-                                                    .read(cx)
-                                                    .text()
-                                                    .to_string(),
-                                                refresh_adapters: true,
-                                            });
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        btn_tab(
-                                            s.tab_settings,
-                                            "tab-settings",
-                                            self.right_tab == RightTab::Settings,
-                                        )
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.right_tab = RightTab::Settings;
-                                            cx.notify();
-                                        })),
-                                    ),
-                            )
-                            .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
-                            .child(right_body),
-                    ),
+                    .w_full()
+                    .child(nav_rail)
+                    .child(workspace_body),
             )
-            // Bottom stateful bar
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x161b26))
-                    .border_1()
-                    .border_color(rgb(0x2d3748))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(
-                                btn_stateful(
-                                    if self.voice_active {
-                                        format!("● {}", s.leave_voice)
-                                    } else {
-                                        s.join_voice.to_string()
-                                    },
-                                    "btn-vj",
-                                    if self.voice_active { 0x0d2b1d } else { 0x1a2333 },
-                                    if self.voice_active { 0x22c55e } else { 0x2a384f },
-                                    if self.voice_active { 0x86efac } else { 0xe2e8f0 },
-                                    if self.voice_active { 0x143d2a } else { 0x25334a },
-                                )
-                                .on_click(move |_, _, _| {
-                                    let _ = cmd_vj.send(DaemonCmd::VoiceAction {
-                                        action: "toggle_join".into(),
-                                        room_id: "general".into(),
-                                        flag: false,
-                                        volume: 1.0,
-                                        vad_threshold_db: -45.0,
-                                        quality_preset: String::new(),
-                                        target_node_id: Vec::new(),
-                                    });
-                                }),
-                            )
-                            .child(
-                                btn_stateful(
-                                    if self.voice_muted {
-                                        format!("🔇 {}", s.unmute)
-                                    } else {
-                                        s.mute.to_string()
-                                    },
-                                    "btn-vm",
-                                    if self.voice_muted { 0x33220a } else { 0x1a2333 },
-                                    if self.voice_muted { 0xf59e0b } else { 0x2a384f },
-                                    if self.voice_muted { 0xfde68a } else { 0xe2e8f0 },
-                                    if self.voice_muted { 0x472f0e } else { 0x25334a },
-                                )
-                                .on_click(move |_, _, _| {
-                                    let _ = cmd_vm.send(DaemonCmd::VoiceAction {
-                                        action: "toggle_mute".into(),
-                                        room_id: "general".into(),
-                                        flag: false,
-                                        volume: 1.0,
-                                        vad_threshold_db: -45.0,
-                                        quality_preset: String::new(),
-                                        target_node_id: Vec::new(),
-                                    });
-                                }),
-                            )
-                            .child(
-                                btn_stateful(
-                                    if self.screen_sharing {
-                                        format!("■ {}", s.stop_share_short)
-                                    } else {
-                                        s.start_share_short.to_string()
-                                    },
-                                    "btn-ss",
-                                    if self.screen_sharing { 0x3b131d } else { 0x1a2333 },
-                                    if self.screen_sharing { 0xef4444 } else { 0x2a384f },
-                                    if self.screen_sharing { 0xfca5a5 } else { 0xe2e8f0 },
-                                    if self.screen_sharing { 0x521927 } else { 0x25334a },
-                                )
-                                .on_click(move |_, _, _| {
-                                    let _ = cmd_ss.send(DaemonCmd::ScreenShareAction {
-                                        action: "toggle_share".into(),
-                                        bitrate_mbps: cur_br,
-                                        fps: cur_fps,
-                                    });
-                                }),
-                            )
-                            .child(btn(s.watch_viewer, "btn-sw").on_click(move |_, _, _| {
-                                let _ = cmd_sw.send(DaemonCmd::ScreenShareAction {
-                                    action: "watch".into(),
-                                    bitrate_mbps: cur_br,
-                                    fps: cur_fps,
+            .child(bottom_bar);
+
+        // =========================================================================
+        // 5. FLOATING OVERLAYS: 6 Secondary/Overflow Menus, 5 Context Menus, Modals!
+        // =========================================================================
+        if let Some(menu) = self.open_menu {
+            let mut panel = div()
+                .id("open-menu-panel")
+                .occlude()
+                .flex()
+                .flex_col()
+                .w(px(240.0))
+                .max_h(px((log_h - 120.0).max(220.0)))
+                .overflow_y_scroll()
+                .p(px(6.0))
+                .gap(px(3.0))
+                .rounded(px(8.0))
+                .bg(rgb(0x161f30))
+                .border_1()
+                .border_color(rgb(0x38bdf8))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+            let div_sep = || div().h(px(1.0)).w_full().my(px(2.0)).bg(rgb(0x283548));
+
+            match menu {
+                OpenMenu::Channel => {
+                    panel = panel
+                        .child(menu_item(s.new_channel_placeholder, "m-ch-new", false).on_click(
+                            cx.listener(|v, _, win, cx| {
+                                let st = v.strings();
+                                v.open_prompt(
+                                    st.channels,
+                                    st.new_channel_placeholder,
+                                    "",
+                                    PromptKind::NewChannel,
+                                    win,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(menu_item(s.refresh, "m-ch-ref", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                    channel_id: v.active_channel.clone(),
+                                    search_query: v.search_input.read(cx).text().to_string(),
+                                    refresh_adapters: false,
                                 });
+                                cx.notify();
+                            },
+                        )));
+                    if self.active_channel != "general" {
+                        let ch_del = self.active_channel.clone();
+                        panel = panel.child(div_sep()).child(
+                            menu_item(s.delete_channel_btn, "m-ch-del", true).on_click(
+                                cx.listener(move |v, _, _, cx| {
+                                    v.open_menu = None;
+                                    v.confirm_dialog = Some(ConfirmKind::DeleteChannel {
+                                        channel_id: ch_del.clone(),
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    }
+                }
+                OpenMenu::Cluster => {
+                    panel = panel
+                        .child(menu_item(s.dial, "m-cl-dial", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::ReconnectPeers);
+                                cx.notify();
+                            },
+                        )))
+                        .child(menu_item(s.add_peer, "m-cl-add", false).on_click(cx.listener(
+                            |v, _, win, cx| {
+                                let st = v.strings();
+                                v.open_prompt(
+                                    st.add_peer,
+                                    st.add_peer_hint,
+                                    "",
+                                    PromptKind::AddPeer,
+                                    win,
+                                    cx,
+                                );
+                            },
+                        )))
+                        .child(menu_item(s.refresh, "m-cl-ref", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                    channel_id: v.active_channel.clone(),
+                                    search_query: v.search_input.read(cx).text().to_string(),
+                                    refresh_adapters: false,
+                                });
+                                cx.notify();
+                            },
+                        )))
+                        .child(div_sep())
+                        .child(menu_item(s.new_invite, "m-cl-inv", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::CreateInvite);
+                                cx.notify();
+                            },
+                        )))
+                        .child(menu_item(s.copy_invite, "m-cl-cp", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                if !v.last_invite.is_empty() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        v.last_invite.to_string(),
+                                    ));
+                                    v.action_banner = v.strings().invite_copied.into();
+                                }
+                                cx.notify();
+                            },
+                        )))
+                        .child(menu_item(s.join, "m-cl-join", false).on_click(cx.listener(
+                            |v, _, win, cx| {
+                                let st = v.strings();
+                                v.open_prompt(
+                                    st.join,
+                                    st.invite_paste_placeholder,
+                                    "",
+                                    PromptKind::JoinCluster,
+                                    win,
+                                    cx,
+                                );
+                            },
+                        )))
+                        .child(div_sep())
+                        .child(menu_item(s.init_cluster, "m-cl-init", true).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                v.confirm_dialog = Some(ConfirmKind::InitCluster);
+                                cx.notify();
+                            }),
+                        ));
+                }
+                OpenMenu::Voice => {
+                    panel = panel
+                        .child(
+                            menu_item(
+                                if self.voice_ptt_mode {
+                                    format!("● {}", s.ptt_mode)
+                                } else {
+                                    s.ptt_mode.to_string()
+                                },
+                                "m-v-ptt",
+                                false,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let next = !v.voice_ptt_mode;
+                                v.voice_ptt_mode = next;
+                                v.send_voice("set_ptt_mode", next, v.voice_master_vol, v.voice_vad_db, String::new(), Vec::new());
+                                cx.notify();
                             })),
+                        )
+                        .child(menu_item(s.toggle_right_pane, "m-v-insp", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                v.ui_state.right_pane_collapsed = false;
+                                v.persist_ui_state();
+                                if v.workspace == ActiveWorkspace::Forza {
+                                    v.set_workspace(ActiveWorkspace::Chat, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .child(div_sep())
+                        .child(menu_item(s.sync_voice_state, "m-v-sync", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                v.send_voice("status", false, v.voice_master_vol, v.voice_vad_db, String::new(), Vec::new());
+                                cx.notify();
+                            }),
+                        ));
+                }
+                OpenMenu::Screen => {
+                    panel = panel
+                        .child(menu_item(s.switch_target, "m-s-tgt", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.cycle_screen_target();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div_sep())
+                        .child(menu_item(s.share_portal, "m-s-portal", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                v.send_screen("start_share_portal", None);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(menu_item(s.share_test, "m-s-test", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                v.send_screen("start_share_test", None);
+                                cx.notify();
+                            },
+                        )))
+                        .child(menu_item(s.request_pli, "m-s-pli", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                v.send_screen("pli", None);
+                                cx.notify();
+                            },
+                        )))
+                        .child(menu_item(s.sync_screen_state, "m-s-sync", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                v.send_screen("status", None);
+                                cx.notify();
+                            }),
+                        ));
+                }
+                OpenMenu::Forza => {
+                    let hz_cur = self.forza.demo_hz;
+                    panel = panel
+                        .child(menu_item(s.forza_demo_single, "m-fz-d1", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: "start_demo".into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: String::new(),
+                                    use_imperial: None,
+                                    recording: None,
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .child(menu_item(s.forza_demo_dual, "m-fz-d2", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                v.forza.dual_pk_mode = true;
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: "start_demo_dual".into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: String::new(),
+                                    use_imperial: None,
+                                    recording: None,
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .child(menu_item(s.forza_demo_stop, "m-fz-stop", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: "stop_demo".into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: String::new(),
+                                    use_imperial: None,
+                                    recording: None,
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(3.0))
+                                .px(px(4.0))
+                                .children([60u32, 120, 144, 240].into_iter().map(|hz| {
+                                    btn(
+                                        if hz_cur == hz {
+                                            format!("[{hz}]")
+                                        } else {
+                                            format!("{hz}")
+                                        },
+                                        SharedString::from(format!("m-fz-hz-{hz}")),
+                                    )
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.forza.demo_hz = hz;
+                                        let act = if v.forza.demo_active && v.forza.demo_dual {
+                                            "start_demo_dual"
+                                        } else {
+                                            "start_demo"
+                                        };
+                                        let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                            action: act.into(),
+                                            demo_hz: hz,
+                                            game_profile: String::new(),
+                                            use_imperial: None,
+                                            recording: None,
+                                            primary_driver_id: String::new(),
+                                            secondary_driver_id: String::new(),
+                                            car_ordinal: 0,
+                                            custom_name: String::new(),
+                                            channel_id: v.active_channel.clone(),
+                                            udp_ports: vec![],
+                                        });
+                                        cx.notify();
+                                    }))
+                                })),
+                        )
+                        .child(div_sep())
+                        .child(menu_item(s.forza_drivers_select, "m-fz-drv", false).on_click(
+                            cx.listener(|v, _, win, cx| {
+                                let list = v
+                                    .forza
+                                    .active_drivers()
+                                    .iter()
+                                    .map(|d| format!("{} ({})", d.driver_id, d.display_name))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let init = {
+                                    let p = v.forza.primary_driver_id();
+                                    let sec = v.forza.secondary_driver_id();
+                                    if sec.is_empty() { p } else { format!("{p}, {sec}") }
+                                };
+                                let st = v.strings();
+                                v.open_prompt(
+                                    st.forza_drivers_select,
+                                    if list.is_empty() {
+                                        "primary_id, secondary_id".to_string()
+                                    } else {
+                                        list
+                                    },
+                                    init,
+                                    PromptKind::ForzaSelectDrivers,
+                                    win,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(
+                            menu_item(
+                                if self.forza.auto_follow {
+                                    format!("● {}", s.forza_auto_follow)
+                                } else {
+                                    s.forza_auto_follow.to_string()
+                                },
+                                "m-fz-af",
+                                false,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.forza.auto_follow = !v.forza.auto_follow;
+                                cx.notify();
+                            })),
+                        )
+                        .child(menu_item(s.forza_swap_pk, "m-fz-swap", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                let p = v.forza.primary_driver_id();
+                                let sec = v.forza.secondary_driver_id();
+                                if !p.is_empty() && !sec.is_empty() {
+                                    let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                        action: "select_drivers".into(),
+                                        demo_hz: v.forza.demo_hz,
+                                        game_profile: String::new(),
+                                        use_imperial: None,
+                                        recording: None,
+                                        primary_driver_id: sec,
+                                        secondary_driver_id: p,
+                                        car_ordinal: 0,
+                                        custom_name: String::new(),
+                                        channel_id: v.active_channel.clone(),
+                                        udp_ports: vec![],
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(menu_item(s.forza_edit_driver, "m-fz-alias", false).on_click(
+                            cx.listener(|v, _, win, cx| {
+                                let pid = v.forza.primary_driver_id();
+                                if !pid.is_empty() {
+                                    let cur = v.forza.primary.name_str().to_string();
+                                    let st = v.strings();
+                                    v.open_prompt(
+                                        st.forza_edit_driver,
+                                        pid.clone(),
+                                        cur,
+                                        PromptKind::ForzaDriverAlias { driver_id: pid },
+                                        win,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ))
+                        .child(div_sep())
+                        .child(
+                            menu_item(
+                                format!(
+                                    "{}: {}",
+                                    s.forza_profile_label,
+                                    self.forza_game_profile.to_ascii_uppercase()
+                                ),
+                                "m-fz-prof",
+                                false,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let order = ["auto", "fh6", "fh5", "fh4", "fm"];
+                                let idx = order
+                                    .iter()
+                                    .position(|&p| p.eq_ignore_ascii_case(&v.forza_game_profile))
+                                    .unwrap_or(0);
+                                let next = order[(idx + 1) % order.len()].to_string();
+                                v.forza_game_profile = next.clone();
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: "set_options".into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: next,
+                                    use_imperial: None,
+                                    recording: None,
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            menu_item(
+                                if self.forza.use_imperial {
+                                    s.forza_units_imperial
+                                } else {
+                                    s.forza_units_metric
+                                },
+                                "m-fz-unit",
+                                false,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: "set_options".into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: String::new(),
+                                    use_imperial: Some(!v.forza.use_imperial),
+                                    recording: None,
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            menu_item(
+                                if self.forza.recording {
+                                    s.forza_csv_stop
+                                } else {
+                                    s.forza_csv_record
+                                },
+                                "m-fz-rec",
+                                false,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: "set_options".into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: String::new(),
+                                    use_imperial: None,
+                                    recording: Some(!v.forza.recording),
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            div().flex().flex_row().gap(px(3.0)).px(px(4.0)).children(
+                                [
+                                    (ForzaPanelMode::Split, s.forza_panel_split),
+                                    (ForzaPanelMode::Map, s.forza_panel_map),
+                                    (ForzaPanelMode::Chart, s.forza_panel_chart),
+                                    (ForzaPanelMode::Pro, s.forza_panel_pro),
+                                ]
+                                .into_iter()
+                                .map(|(mode, lbl)| {
+                                    btn(
+                                        if self.forza.panel_mode == mode {
+                                            format!("[{lbl}]")
+                                        } else {
+                                            lbl.to_string()
+                                        },
+                                        SharedString::from(format!("m-fz-pm-{}", mode as u8)),
+                                    )
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.forza.panel_mode = mode;
+                                        v.forza.rebuild_cached_frame();
+                                        cx.notify();
+                                    }))
+                                }),
+                            ),
+                        )
+                        .child(menu_item(s.forza_hud_config, "m-fz-hudcfg", false).on_click(
+                            cx.listener(|v, _, win, cx| {
+                                let cur = format!(
+                                    "{}, {:.2}, {}",
+                                    v.ui_state.forza_hud_layout,
+                                    v.ui_state.forza_hud_opacity,
+                                    if v.ui_state.forza_hud_locked {
+                                        "locked"
+                                    } else {
+                                        "unlocked"
+                                    }
+                                );
+                                let st = v.strings();
+                                v.open_prompt(
+                                    st.forza_hud_config,
+                                    "standard|compact|dual, 0.25..1.0, locked|unlocked",
+                                    cur,
+                                    PromptKind::ForzaHudConfig,
+                                    win,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(div_sep())
+                        .child(menu_item(s.forza_udp_ports_label, "m-fz-ports", false).on_click(
+                            cx.listener(|v, _, win, cx| {
+                                let cur = v
+                                    .forza_udp_ports
+                                    .iter()
+                                    .map(|p| p.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let st = v.strings();
+                                v.open_prompt(
+                                    st.forza_udp_ports_label,
+                                    "5300, 5555",
+                                    cur,
+                                    PromptKind::ForzaUdpPorts,
+                                    win,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(menu_item(s.forza_edit_car, "m-fz-car", false).on_click(
+                            cx.listener(|v, _, win, cx| {
+                                let ord = v.forza.primary_car_ordinal();
+                                if ord != 0 {
+                                    let cur = v.forza.primary.car_name_str().to_string();
+                                    let st = v.strings();
+                                    v.open_prompt(
+                                        st.forza_edit_car,
+                                        format!("Car Ordinal #{ord}"),
+                                        cur,
+                                        PromptKind::ForzaCarName { car_ordinal: ord },
+                                        win,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ))
+                        .child(menu_item(s.forza_sync_state, "m-fz-sync", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: "get_state".into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: String::new(),
+                                    use_imperial: None,
+                                    recording: None,
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div_sep())
+                        .child(menu_item(s.forza_reset_stats, "m-fz-rst", true).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                v.confirm_dialog = Some(ConfirmKind::ResetForzaStats);
+                                cx.notify();
+                            }),
+                        ));
+                }
+                OpenMenu::More => {
+                    panel = panel
+                        .child(menu_item(s.display_name_label, "mo-name", false).on_click(
+                            cx.listener(|v, _, win, cx| {
+                                let cur = v.local_display_name.clone();
+                                let st = v.strings();
+                                v.open_prompt(
+                                    st.display_name_label,
+                                    st.display_name_placeholder,
+                                    cur,
+                                    PromptKind::EditDisplayName,
+                                    win,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(menu_item(s.language_label, "mo-lang", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                let next = match v.ui_state.language {
+                                    LanguagePref::Auto => LanguagePref::EnUs,
+                                    LanguagePref::EnUs => LanguagePref::ZhHans,
+                                    LanguagePref::ZhHans => LanguagePref::Auto,
+                                };
+                                v.set_language(next, cx);
+                            }),
+                        ))
+                        .child(menu_item(s.reset_layout, "mo-rst-lay", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                v.ui_state.reset_layout();
+                                v.persist_ui_state();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(menu_item(s.settings_header, "mo-set", false).on_click(
+                            cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Settings, cx)),
+                        ))
+                        .child(menu_item(s.about_copy_version, "mo-ver", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                let st = v.strings();
+                                let core_v = v
+                                    .connected_version
+                                    .as_deref()
+                                    .unwrap_or(st.not_connected);
+                                cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                                    "WireLoom GPUI 0.3 v{} ({}) | wireloomd {}",
+                                    UI_BUILD_VERSION, UI_GIT_SHA, core_v
+                                )));
+                                v.action_banner = st.version_copied.into();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div_sep())
+                        .child(menu_item(s.network_header, "mo-ad", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                    channel_id: v.active_channel.clone(),
+                                    search_query: v.search_input.read(cx).text().to_string(),
+                                    refresh_adapters: true,
+                                });
+                                cx.notify();
+                            },
+                        )))
+                        .child(menu_item(s.auto_bind, "mo-ab", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v
+                                    .cmd_tx
+                                    .send(DaemonCmd::SelectBindAdapter(String::new()));
+                                cx.notify();
+                            },
+                        )))
+                        .child(menu_item(s.update_endpoints, "mo-ep", false).on_click(
+                            cx.listener(|v, _, win, cx| {
+                                let st = v.strings();
+                                v.open_prompt(
+                                    st.update_endpoints,
+                                    st.update_endpoints_hint,
+                                    "",
+                                    PromptKind::UpdateEndpoints,
+                                    win,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(menu_item(s.diagnose_routes, "mo-diag", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::DiagnoseRoutes);
+                                cx.notify();
+                            }),
+                        ))
+                        .when(!self.route_diag_json.is_empty(), |el| {
+                            let snip = self.route_diag_json.clone();
+                            el.child(menu_item(s.copy_snippet, "mo-sb", false).on_click(
+                                cx.listener(move |v, _, _, cx| {
+                                    v.open_menu = None;
+                                    cx.write_to_clipboard(ClipboardItem::new_string(snip.clone()));
+                                    v.action_banner = v.strings().text_copied.into();
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        .child(
+                            menu_item(format!("{} (F5)", s.refresh), "mo-ref", false).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.open_menu = None;
+                                    let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                        channel_id: v.active_channel.clone(),
+                                        search_query: v.search_input.read(cx).text().to_string(),
+                                        refresh_adapters: false,
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(div_sep())
+                        .child(menu_item(s.reconnect, "mo-reconn", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.open_menu = None;
+                                let _ = v.cmd_tx.send(DaemonCmd::Reconnect);
+                                cx.notify();
+                            },
+                        )));
+                }
+            }
+
+            let positioned = match menu {
+                OpenMenu::Voice => panel.absolute().left(px(340.0)).bottom(px(48.0)),
+                OpenMenu::Screen => panel.absolute().left(px(410.0)).bottom(px(48.0)),
+                OpenMenu::Forza => panel.absolute().left(px(420.0)).top(px(120.0)),
+                OpenMenu::Channel => panel.absolute().right(px(210.0)).top(px(80.0)),
+                OpenMenu::Cluster => panel.absolute().right(px(140.0)).top(px(80.0)),
+                OpenMenu::More => panel.absolute().right(px(12.0)).top(px(80.0)),
+            };
+
+            root = root.child(
+                div()
+                    .id("menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, _, cx| {
+                            v.open_menu = None;
+                            cx.notify();
+                        }),
                     )
+                    .child(positioned),
+            );
+        }
+
+        // Coordinate-Anchored Floating Context Menu (Works in BOTH Daily & Forza modes!)
+        if let Some(ctx) = self.context_menu.clone() {
+            let mx: f32 = ctx.pos.x.into();
+            let my: f32 = ctx.pos.y.into();
+            let left_px = mx.clamp(8.0, (log_w - 230.0).max(8.0));
+            let top_px = my.clamp(8.0, (log_h - 260.0).max(8.0));
+            let div_sep = || div().h(px(1.0)).w_full().my(px(2.0)).bg(rgb(0x283548));
+
+            let mut menu_box = div()
+                .occlude()
+                .absolute()
+                .left(px(left_px))
+                .top(px(top_px))
+                .w(px(220.0))
+                .flex()
+                .flex_col()
+                .p(px(6.0))
+                .gap(px(2.0))
+                .rounded(px(8.0))
+                .bg(rgb(0x161f30))
+                .border_1()
+                .border_color(rgb(0x38bdf8))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+            match ctx.kind {
+                ContextMenuKind::TextInput { entity, read_only } => {
+                    if !read_only {
+                        let e1 = entity.clone();
+                        let e2 = entity.clone();
+                        let e3 = entity.clone();
+                        let e4 = entity.clone();
+                        menu_box = menu_box
+                            .child(menu_item(s.menu_undo, "ctx-undo", false).on_click(
+                                cx.listener(move |v, _, win, cx| {
+                                    e1.update(cx, |i, cx| i.undo_edit(win, cx));
+                                    v.context_menu = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(menu_item(s.menu_redo, "ctx-redo", false).on_click(
+                                cx.listener(move |v, _, win, cx| {
+                                    e2.update(cx, |i, cx| i.redo_edit(win, cx));
+                                    v.context_menu = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div_sep())
+                            .child(menu_item(s.menu_cut, "ctx-cut", false).on_click(cx.listener(
+                                move |v, _, win, cx| {
+                                    e3.update(cx, |i, cx| i.cut_selected(win, cx));
+                                    v.context_menu = None;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(menu_item(s.menu_paste, "ctx-paste", false).on_click(
+                                cx.listener(move |v, _, win, cx| {
+                                    e4.update(cx, |i, cx| i.paste_clipboard(win, cx));
+                                    v.context_menu = None;
+                                    cx.notify();
+                                }),
+                            ));
+                    }
+                    let e_cp = entity.clone();
+                    let e_sa = entity.clone();
+                    menu_box = menu_box
+                        .child(menu_item(s.menu_copy, "ctx-copy", false).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                e_cp.update(cx, |i, cx| i.copy_selected_or_all(cx));
+                                v.context_menu = None;
+                                cx.notify();
+                            },
+                        )))
+                        .child(menu_item(s.menu_select_all, "ctx-selall", false).on_click(
+                            cx.listener(move |v, _, win, cx| {
+                                e_sa.update(cx, |i, cx| i.select_all_text(win, cx));
+                                v.context_menu = None;
+                                cx.notify();
+                            }),
+                        ));
+                }
+                ContextMenuKind::Message { event_id } => {
+                    if let Some(m) = self.messages.iter().find(|m| m.event_id == event_id) {
+                        if let Some(sel) = m.selected_text(cx) {
+                            let cp_txt = s.text_copied;
+                            menu_box = menu_box.child(
+                                menu_item(s.menu_copy, "ctx-m-sel", false).on_click(cx.listener(
+                                    move |v, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(sel.clone()));
+                                        v.action_banner = cp_txt.into();
+                                        v.context_menu = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                        if !m.is_deleted && !m.body.is_empty() {
+                            let body_c = m.body.clone();
+                            let cp_txt = s.text_copied;
+                            menu_box = menu_box.child(
+                                menu_item(s.menu_copy_message, "ctx-m-body", false).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            body_c.clone(),
+                                        ));
+                                        v.action_banner = cp_txt.into();
+                                        v.context_menu = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            );
+                        }
+                        if let Some(code) = m.first_code_block() {
+                            let code_c = code.to_string();
+                            let cp_txt = s.code_copied;
+                            menu_box = menu_box.child(
+                                menu_item(s.menu_copy_code, "ctx-m-code", false).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            code_c.clone(),
+                                        ));
+                                        v.action_banner = cp_txt.into();
+                                        v.context_menu = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            );
+                        }
+                        if !m.attachment_file_id.is_empty() || !m.attachment_local_path.is_empty() {
+                            let ready = m.attachment_ready;
+                            let lp = m.attachment_local_path.clone();
+                            let fid = m.attachment_file_id.clone();
+                            let fname = m.attachment_filename.clone();
+                            menu_box = menu_box.child(
+                                menu_item(s.open_image, "ctx-m-att", false).on_click(cx.listener(
+                                    move |v, _, _, cx| {
+                                        v.context_menu = None;
+                                        if ready && !lp.is_empty() {
+                                            open_file_native(&lp);
+                                        } else if !fid.is_empty() {
+                                            let _ = v.cmd_tx.send(DaemonCmd::FetchFile {
+                                                file_id: fid.clone(),
+                                                filename: fname.clone(),
+                                            });
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                        menu_box = menu_box.child(div_sep());
+                        if !m.is_deleted {
+                            let eid_r = m.event_id.clone();
+                            let sender_r = m.sender.clone();
+                            let prev_r: String = m.body.replace('\n', " ").chars().take(60).collect();
+                            menu_box = menu_box.child(
+                                menu_item(s.reply, "ctx-m-rep", false).on_click(cx.listener(
+                                    move |v, _, _, cx| {
+                                        v.editing_target = None;
+                                        v.reply_target = Some((
+                                            eid_r.clone(),
+                                            sender_r.clone(),
+                                            prev_r.clone(),
+                                        ));
+                                        v.context_menu = None;
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                        let eid_ts = m.event_id.clone();
+                        menu_box = menu_box.child(
+                            menu_item(s.menu_toggle_timestamp, "ctx-m-ts", false).on_click(
+                                cx.listener(move |v, _, _, cx| {
+                                    if !v.expanded_timestamps.remove(&eid_ts) {
+                                        v.expanded_timestamps.insert(eid_ts.clone());
+                                    }
+                                    v.context_menu = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                        if m.is_self && !m.is_deleted {
+                            let eid_ed = m.event_id.clone();
+                            let short = m.short_id.clone();
+                            let body_s = m.body.clone();
+                            let eid_del = m.event_id.clone();
+                            menu_box = menu_box
+                                .child(menu_item(s.edit, "ctx-m-ed", false).on_click(cx.listener(
+                                    move |v, _, win, cx| {
+                                        v.editing_target = Some((eid_ed.clone(), short.clone()));
+                                        v.composer_input.update(cx, |i, cx| {
+                                            i.set_text(body_s.clone(), win, cx);
+                                        });
+                                        v.context_menu = None;
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(div_sep())
+                                .child(menu_item(s.delete, "ctx-m-del", true).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.context_menu = None;
+                                        v.confirm_dialog = Some(ConfirmKind::DeleteMessage {
+                                            event_id: eid_del.clone(),
+                                        });
+                                        cx.notify();
+                                    }),
+                                ));
+                        }
+                    }
+                }
+                ContextMenuKind::Peer { node_id } => {
+                    if let Some(p) = self.peers.iter().find(|p| p.node_id == node_id).cloned() {
+                        if !p.is_self {
+                            let (vol, muted) =
+                                self.peer_mix.get(&p.node_id).copied().unwrap_or((1.0, false));
+                            let n1 = p.node_id.clone();
+                            let n2 = p.node_id.clone();
+                            let n3 = p.node_id.clone();
+                            menu_box = menu_box.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(6.0))
+                                    .py(px(3.0))
+                                    .child(div().text_size(px(11.0)).child(format!("{:.0}%", vol * 100.0)))
+                                    .child(btn("-", "ctx-p-vm").on_click(cx.listener(move |v, _, _, cx| {
+                                        let cur = v.peer_mix.get(&n1).copied().unwrap_or((1.0, false));
+                                        let nv = ((cur.0 - 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                        v.peer_mix.insert(n1.clone(), (nv, cur.1));
+                                        v.send_voice("set_peer_mix", cur.1, nv, v.voice_vad_db, String::new(), n1.clone());
+                                        cx.notify();
+                                    })))
+                                    .child(btn("+", "ctx-p-vp").on_click(cx.listener(move |v, _, _, cx| {
+                                        let cur = v.peer_mix.get(&n2).copied().unwrap_or((1.0, false));
+                                        let nv = ((cur.0 + 0.1).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                        v.peer_mix.insert(n2.clone(), (nv, cur.1));
+                                        v.send_voice("set_peer_mix", cur.1, nv, v.voice_vad_db, String::new(), n2.clone());
+                                        cx.notify();
+                                    })))
+                                    .child(btn(if muted { "🔇" } else { "🔊" }, "ctx-p-mut").on_click(cx.listener(move |v, _, _, cx| {
+                                        let cur = v.peer_mix.get(&n3).copied().unwrap_or((1.0, false));
+                                        let nm = !cur.1;
+                                        v.peer_mix.insert(n3.clone(), (cur.0, nm));
+                                        v.send_voice("set_peer_mix", nm, cur.0, v.voice_vad_db, String::new(), n3.clone());
+                                        cx.notify();
+                                    }))),
+                            );
+                            let nw = p.node_id.clone();
+                            menu_box = menu_box.child(
+                                menu_item(s.watch_peer_screen, "ctx-p-watch", false).on_click(
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.context_menu = None;
+                                        v.send_screen("watch", Some(nw.clone()));
+                                        cx.notify();
+                                    }),
+                                ),
+                            );
+                        }
+                        let info = format!("{} ({}) {}", p.display_name, p.fingerprint, p.endpoints);
+                        menu_box = menu_box.child(
+                            menu_item(s.copy_peer_info, "ctx-p-copy", false).on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(info.clone()));
+                                    v.action_banner = v.strings().text_copied.into();
+                                    v.context_menu = None;
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                        if !p.is_self {
+                            let nrm = p.node_id.clone();
+                            let pname = p.display_name.clone();
+                            menu_box = menu_box.child(div_sep()).child(
+                                menu_item(s.remove_peer, "ctx-p-rm", true).on_click(cx.listener(
+                                    move |v, _, _, cx| {
+                                        v.context_menu = None;
+                                        v.confirm_dialog = Some(ConfirmKind::RemovePeer {
+                                            node_id: nrm.clone(),
+                                            name: pname.clone(),
+                                        });
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                    }
+                }
+                ContextMenuKind::File { file_id } => {
+                    if let Some(f) = self.files.iter().find(|f| f.file_id == file_id).cloned() {
+                        let f1 = f.file_id.clone();
+                        let fn1 = f.filename.clone();
+                        let f2 = f.file_id.clone();
+                        let f3 = f.file_id.clone();
+                        let fn3 = f.filename.clone();
+                        menu_box = menu_box
+                            .child(menu_item(s.fetch, "ctx-f-fetch", false).on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    v.context_menu = None;
+                                    let _ = v.cmd_tx.send(DaemonCmd::FetchFile {
+                                        file_id: f1.clone(),
+                                        filename: fn1.clone(),
+                                    });
+                                    cx.notify();
+                                },
+                            )))
+                            .child(menu_item(s.inspect_file_status, "ctx-f-stat", false).on_click(
+                                cx.listener(move |v, _, _, cx| {
+                                    v.context_menu = None;
+                                    let _ = v.cmd_tx.send(DaemonCmd::GetFileStatus {
+                                        file_id: f2.clone(),
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div_sep())
+                            .child(menu_item(s.delete_file, "ctx-f-del", true).on_click(
+                                cx.listener(move |v, _, _, cx| {
+                                    v.context_menu = None;
+                                    v.confirm_dialog = Some(ConfirmKind::DeleteFile {
+                                        file_id: f3.clone(),
+                                        filename: fn3.clone(),
+                                    });
+                                    cx.notify();
+                                }),
+                            ));
+                    }
+                }
+                ContextMenuKind::Adapter { adapter_name } => {
+                    if let Some(a) = self
+                        .adapters
+                        .iter()
+                        .find(|a| a.name == adapter_name)
+                        .cloned()
+                    {
+                        if a.is_up && !a.is_proxy && !a.is_selected {
+                            let ip = a.ipv4.clone();
+                            menu_box = menu_box
+                                .child(menu_item(s.bind, "ctx-a-bind", false).on_click(cx.listener(
+                                    move |v, _, _, cx| {
+                                        v.context_menu = None;
+                                        let _ = v
+                                            .cmd_tx
+                                            .send(DaemonCmd::SelectBindAdapter(ip.clone()));
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(div_sep());
+                        }
+                        for (idx, (lbl, kv)) in [
+                            (s.adapter_kind_wireguard, ipc::AdapterKind::WireguardTun as i32),
+                            (s.adapter_kind_lan, ipc::AdapterKind::PhysicalLan as i32),
+                            (s.adapter_kind_proxy, ipc::AdapterKind::ProxyTun as i32),
+                            (s.adapter_kind_bridge, ipc::AdapterKind::VirtualBridge as i32),
+                            (s.clear_override, ipc::AdapterKind::Unspecified as i32),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let an = a.name.clone();
+                            menu_box = menu_box.child(
+                                menu_item(lbl, SharedString::from(format!("ctx-a-ov-{idx}")), false)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.context_menu = None;
+                                        let _ = v.cmd_tx.send(DaemonCmd::SetAdapterOverride {
+                                            adapter_id_or_name: an.clone(),
+                                            kind: kv,
+                                        });
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                    }
+                }
+            }
+
+            root = root.child(
+                div()
+                    .id("ctx-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, _, cx| {
+                            v.context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(menu_box),
+            );
+        }
+
+        // Destructive Confirmation Modal (ALL 6 `danger: true` actions!)
+        if let Some(conf) = self.confirm_dialog.clone() {
+            let (title, body) = match &conf {
+                ConfirmKind::DeleteChannel { channel_id } => (
+                    s.delete_channel_btn.to_string(),
+                    format!("{} #{channel_id}?", s.delete_channel_prompt_prefix),
+                ),
+                ConfirmKind::DeleteMessage { .. } => {
+                    (s.delete.to_string(), s.confirm_delete_message.to_string())
+                }
+                ConfirmKind::DeleteFile { filename, .. } => (
+                    s.delete_file.to_string(),
+                    format!("{} ({filename})", s.confirm_delete_file),
+                ),
+                ConfirmKind::RemovePeer { name, .. } => (
+                    s.remove_peer.to_string(),
+                    format!("{} ({name})", s.confirm_remove_peer),
+                ),
+                ConfirmKind::InitCluster => (
+                    s.init_cluster.to_string(),
+                    s.confirm_init_cluster.to_string(),
+                ),
+                ConfirmKind::ResetForzaStats => (
+                    s.forza_reset_stats.to_string(),
+                    s.confirm_reset_forza.to_string(),
+                ),
+            };
+            let mut btns = div().flex().flex_row().justify_end().gap(px(8.0));
+            btns = btns.child(btn(s.cancel, "conf-cancel").on_click(cx.listener(|v, _, _, cx| {
+                v.confirm_dialog = None;
+                cx.notify();
+            })));
+            match conf {
+                ConfirmKind::DeleteChannel { channel_id } => {
+                    let c1 = channel_id.clone();
+                    let c2 = channel_id;
+                    btns = btns
+                        .child(btn(s.keep_messages_general, "conf-keep").on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                v.save_scroll_state();
+                                v.confirm_dialog = None;
+                                v.active_channel = "general".into();
+                                v.chat_needs_initial_scroll = true;
+                                let _ = v.cmd_tx.send(DaemonCmd::DeleteChannel {
+                                    channel_id: c1.clone(),
+                                    move_messages_to_general: true,
+                                });
+                                cx.notify();
+                            },
+                        )))
+                        .child(
+                            btn_stateful(
+                                s.delete_messages,
+                                "conf-purge",
+                                0x5c1421,
+                                0xef4444,
+                                0xfecaca,
+                                0x7f1d1d,
+                            )
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.save_scroll_state();
+                                v.confirm_dialog = None;
+                                v.active_channel = "general".into();
+                                v.chat_needs_initial_scroll = true;
+                                let _ = v.cmd_tx.send(DaemonCmd::DeleteChannel {
+                                    channel_id: c2.clone(),
+                                    move_messages_to_general: false,
+                                });
+                                cx.notify();
+                            })),
+                        );
+                }
+                other => {
+                    btns = btns.child(
+                        btn_stateful(
+                            s.confirm_action,
+                            "conf-ok",
+                            0x5c1421,
+                            0xef4444,
+                            0xfecaca,
+                            0x7f1d1d,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.confirm_dialog = None;
+                            match &other {
+                                ConfirmKind::DeleteMessage { event_id } => {
+                                    let _ = v.cmd_tx.send(DaemonCmd::DeleteMessage {
+                                        event_id: event_id.clone(),
+                                    });
+                                }
+                                ConfirmKind::DeleteFile { file_id, .. } => {
+                                    let _ = v.cmd_tx.send(DaemonCmd::DeleteFile {
+                                        file_id: file_id.clone(),
+                                    });
+                                }
+                                ConfirmKind::RemovePeer { node_id, .. } => {
+                                    let _ = v.cmd_tx.send(DaemonCmd::RemovePeer {
+                                        node_id: node_id.clone(),
+                                    });
+                                }
+                                ConfirmKind::InitCluster => {
+                                    let _ = v.cmd_tx.send(DaemonCmd::InitCluster);
+                                }
+                                ConfirmKind::ResetForzaStats => {
+                                    let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                        action: "reset_stats".into(),
+                                        demo_hz: v.forza.demo_hz,
+                                        game_profile: String::new(),
+                                        use_imperial: None,
+                                        recording: None,
+                                        primary_driver_id: String::new(),
+                                        secondary_driver_id: String::new(),
+                                        car_ordinal: 0,
+                                        custom_name: String::new(),
+                                        channel_id: v.active_channel.clone(),
+                                        udp_ports: vec![],
+                                    });
+                                }
+                                ConfirmKind::DeleteChannel { .. } => {}
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
+            }
+
+            root = root.child(
+                div()
+                    .id("confirm-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(0x00000099))
                     .child(
                         div()
+                            .occlude()
                             .flex()
-                            .flex_row()
+                            .flex_col()
+                            .w(px(420.0))
+                            .p(px(16.0))
                             .gap(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(0x161f30))
+                            .border_1()
+                            .border_color(rgb(0xef4444))
+                            .child(div().text_size(px(14.0)).text_color(rgb(0xfca5a5)).child(title))
+                            .child(div().text_size(px(12.0)).text_color(rgb(0xe2e8f0)).child(body))
+                            .child(btns),
+                    ),
+            );
+        }
+
+        // Input Prompt Modal (AddPeer, JoinCluster, UpdateEndpoints, Forza configs, etc.)
+        if let Some(dlg) = &self.prompt_dialog {
+            root = root.child(
+                div()
+                    .id("prompt-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(0x00000099))
+                    .child(
+                        div()
+                            .occlude()
+                            .flex()
+                            .flex_col()
+                            .w(px(440.0))
+                            .p(px(16.0))
+                            .gap(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(0x161f30))
+                            .border_1()
+                            .border_color(rgb(0x38bdf8))
+                            .child(div().text_size(px(14.0)).child(dlg.title.clone()))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0x86efac))
-                                    .child(telemetry_text),
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(dlg.hint.clone()),
                             )
+                            .child(self.modal_input.clone())
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(0xfde047))
-                                    .child(self.action_banner.clone()),
+                                    .flex()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(btn(s.cancel, "prm-cancel").on_click(cx.listener(
+                                        |v, _, win, cx| {
+                                            v.prompt_dialog = None;
+                                            v.modal_input.update(cx, |i, cx| i.clear(win, cx));
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(
+                                        btn_stateful(
+                                            s.confirm_action,
+                                            "prm-ok",
+                                            0x1d4ed8,
+                                            0x3b82f6,
+                                            0xffffff,
+                                            0x2563eb,
+                                        )
+                                        .on_click(cx.listener(|v, _, win, cx| {
+                                            v.submit_prompt_dialog(win, cx);
+                                        })),
+                                    ),
                             ),
                     ),
             );
+        }
 
-        root = root.child(content);
-
+        // CSD edge resize handles
         if show_resize_handles {
             root = root
                 .child(
@@ -3712,26 +5875,18 @@ impl Render for WireLoomGpuiView {
                         .w(px(5.0)),
                 )
                 .child(
-                    resize_handle(
-                        "rz-tl",
-                        ResizeEdge::TopLeft,
-                        CursorStyle::ResizeUpLeftDownRight,
-                    )
-                    .top_0()
-                    .left_0()
-                    .w(px(10.0))
-                    .h(px(10.0)),
+                    resize_handle("rz-tl", ResizeEdge::TopLeft, CursorStyle::ResizeUpLeftDownRight)
+                        .top_0()
+                        .left_0()
+                        .w(px(10.0))
+                        .h(px(10.0)),
                 )
                 .child(
-                    resize_handle(
-                        "rz-tr",
-                        ResizeEdge::TopRight,
-                        CursorStyle::ResizeUpRightDownLeft,
-                    )
-                    .top_0()
-                    .right_0()
-                    .w(px(8.0))
-                    .h(px(8.0)),
+                    resize_handle("rz-tr", ResizeEdge::TopRight, CursorStyle::ResizeUpRightDownLeft)
+                        .top_0()
+                        .right_0()
+                        .w(px(8.0))
+                        .h(px(8.0)),
                 )
                 .child(
                     resize_handle(
@@ -3773,6 +5928,7 @@ fn main() {
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DaemonCmd>();
     let (upd_tx, upd_rx) = async_channel::unbounded::<DaemonUpdate>();
+    let shared_state = Arc::new(Mutex::new(UiState::load()));
 
     std::thread::Builder::new()
         .name("wireloom-gpui-ipc".into())
@@ -3782,8 +5938,13 @@ fn main() {
         })
         .expect("spawn ipc thread");
 
+    let state_on_close = Arc::clone(&shared_state);
     application().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx, _| {
+        let close_ref = Arc::clone(&state_on_close);
+        cx.on_window_closed(move |cx, _| {
+            if let Ok(st) = close_ref.lock() {
+                st.save();
+            }
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -3813,12 +5974,22 @@ fn main() {
             KeyBinding::new("shift-end", SelectEnd, Some("WlInput")),
             KeyBinding::new("shift-enter", Newline, Some("WlInput")),
             KeyBinding::new("enter", Submit, Some("WlInput")),
+            KeyBinding::new("escape", DismissOverlay, Some("WlApp")),
+            KeyBinding::new("ctrl-1", NavChat, Some("WlApp")),
+            KeyBinding::new("ctrl-2", NavForza, Some("WlApp")),
+            KeyBinding::new("ctrl-3", NavFiles, Some("WlApp")),
+            KeyBinding::new("ctrl-,", NavSettings, Some("WlApp")),
+            KeyBinding::new("ctrl-b", ToggleLeftPane, Some("WlApp")),
+            KeyBinding::new("ctrl-shift-b", ToggleRightPane, Some("WlApp")),
+            KeyBinding::new("f5", RefreshSnapshot, Some("WlApp")),
         ]);
 
-        let bounds = Bounds::centered(None, size(px(1340.0), px(860.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1360.0), px(880.0)), cx);
+        let st_view = Arc::clone(&shared_state);
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(980.0), px(640.0))),
                 app_id: Some("org.wireloom.gpui".into()),
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(gpui::WindowDecorations::Client),
@@ -3829,7 +6000,15 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                cx.new(|cx| WireLoomGpuiView::new(cmd_tx.clone(), upd_rx.clone(), window, cx))
+                cx.new(|cx| {
+                    WireLoomGpuiView::new(
+                        cmd_tx.clone(),
+                        upd_rx.clone(),
+                        Arc::clone(&st_view),
+                        window,
+                        cx,
+                    )
+                })
             },
         );
         cx.activate(true);
@@ -3849,11 +6028,12 @@ async fn ipc_worker_loop(
     upd_tx: async_channel::Sender<DaemonUpdate>,
 ) {
     let mut current_channel = "general".to_string();
+    let mut last_watching = false;
     loop {
         let mut client = match IpcClient::connect(
             &socket_path,
             "gpui",
-            env!("CARGO_PKG_VERSION"),
+            UI_BUILD_VERSION,
             vec!["all".into()],
         )
         .await
@@ -3871,11 +6051,90 @@ async fn ipc_worker_loop(
             }
         };
 
-        let _ = upd_tx.send(DaemonUpdate::Connected(
-            client.hello_ack().daemon_version.clone(),
-        ))
-        .await;
+        let _ = upd_tx
+            .send(DaemonUpdate::Connected(
+                client.hello_ack().daemon_version.clone(),
+            ))
+            .await;
         let mut events_rx = client.take_event_receiver();
+
+        // Startup sync: Voice, ScreenShare, Forza status!
+        if let Ok(r) = client
+            .request(Request {
+                payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
+                    action: "status".into(),
+                    room_id: current_channel.clone(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            && r.ok
+            && let Some(response::Payload::VoiceAction(v)) = r.payload
+        {
+            let _ = upd_tx
+                .send(DaemonUpdate::VoiceState {
+                    active: v.active,
+                    muted: v.muted,
+                    deafened: v.deafened,
+                    ptt_mode: v.ptt_mode,
+                    master_volume: v.master_volume,
+                    vad_threshold_db: v.vad_threshold_db,
+                    quality_preset: v.quality_preset,
+                })
+                .await;
+        }
+        if let Ok(r) = client
+            .request(Request {
+                payload: Some(request::Payload::ScreenShareAction(
+                    ScreenShareActionRequest {
+                        action: "status".into(),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            && r.ok
+            && let Some(response::Payload::ScreenShareAction(s)) = r.payload
+        {
+            last_watching = s.watching;
+            let _ = upd_tx
+                .send(DaemonUpdate::ScreenState {
+                    sharing: s.sharing,
+                    watching: s.watching,
+                    codec: s.codec,
+                    mtu: s.negotiated_mtu,
+                    zero_copy: s.zero_copy_active,
+                })
+                .await;
+        }
+        if let Ok(r) = client
+            .request(Request {
+                payload: Some(request::Payload::ForzaAction(ipc::ForzaActionRequest {
+                    action: "get_state".into(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            && r.ok
+            && let Some(response::Payload::ForzaAction(fz)) = r.payload
+        {
+            let _ = upd_tx
+                .send(DaemonUpdate::ForzaState {
+                    active: fz.active,
+                    udp_listening: fz.udp_listening,
+                    demo_active: fz.demo_active,
+                    demo_dual: fz.demo_dual,
+                    demo_hz: fz.demo_hz,
+                    use_imperial: fz.use_imperial,
+                    recording: fz.recording,
+                    game_profile: fz.game_profile,
+                    shm_path: fz.shm_path,
+                    udp_ports: fz.udp_ports,
+                    driver_count: fz.driver_count,
+                    udp_packets_total: fz.udp_packets_total,
+                })
+                .await;
+        }
 
         loop {
             tokio::select! {
@@ -4037,6 +6296,22 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
+                        DaemonCmd::GetFileStatus { file_id } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::GetFileStatus(GetFileStatusRequest { file_id })),
+                            }).await {
+                                if r.ok && let Some(response::Payload::GetFileStatus(gs)) = r.payload
+                                    && let Some(m) = gs.manifest
+                                {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!(
+                                        "{}: {}/{} | RF={} | {} holders",
+                                        m.filename, m.chunks_present_locally, m.total_chunks, m.complete_cluster_replicas, m.holder_node_ids.len()
+                                    ))).await;
+                                } else if let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
+                                }
+                            }
+                        }
                         DaemonCmd::FetchFile { file_id, filename } => {
                             let dir = default_export_dir();
                             let _ = std::fs::create_dir_all(&dir);
@@ -4071,6 +6346,27 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
+                        DaemonCmd::AddPeer { node_id, display_name, endpoints } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::AddPeer(AddPeerRequest {
+                                    node_id,
+                                    display_name,
+                                    endpoints,
+                                    role: NodeRole::Full as i32,
+                                })),
+                            }).await {
+                                if r.ok && let Some(response::Payload::AddPeer(ap)) = r.payload
+                                    && let Some(p) = ap.peer
+                                {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("+ {}", p.display_name))).await;
+                                } else if let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                    let _ = upd_tx.send(snap).await;
+                                }
+                            }
+                        }
                         DaemonCmd::RemovePeer { node_id } => {
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::RemovePeer(RemovePeerRequest { node_id })),
@@ -4079,6 +6375,35 @@ async fn ipc_worker_loop(
                                     let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
                                 }
                                 if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                    let _ = upd_tx.send(snap).await;
+                                }
+                            }
+                        }
+                        DaemonCmd::UpdateLocalEndpoints { endpoints } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::UpdateLocalEndpoints(UpdateLocalEndpointsRequest { endpoints })),
+                            }).await {
+                                if r.ok && let Some(response::Payload::UpdateLocalEndpoints(ue)) = r.payload {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("seq={} ({})", ue.new_endpoint_seq, ue.endpoints.join(", ")))).await;
+                                } else if let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                    let _ = upd_tx.send(snap).await;
+                                }
+                            }
+                        }
+                        DaemonCmd::SetAdapterOverride { adapter_id_or_name, kind } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::SetAdapterOverride(SetAdapterOverrideRequest {
+                                    adapter_id_or_name,
+                                    kind,
+                                })),
+                            }).await {
+                                if !r.ok && let Some(err) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, &current_channel, "", true).await {
                                     let _ = upd_tx.send(snap).await;
                                 }
                             }
@@ -4164,11 +6489,11 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
-                        DaemonCmd::VoiceAction { action, room_id: _, flag, volume, vad_threshold_db, quality_preset, target_node_id } => {
+                        DaemonCmd::VoiceAction { action, room_id, flag, volume, vad_threshold_db, quality_preset, target_node_id } => {
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::VoiceAction(VoiceActionRequest {
                                     action,
-                                    room_id: "general".into(),
+                                    room_id,
                                     flag,
                                     volume,
                                     vad_threshold_db,
@@ -4191,7 +6516,19 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
-                        DaemonCmd::ForzaAction { action, demo_hz, game_profile, use_imperial, recording, channel_id } => {
+                        DaemonCmd::ForzaAction {
+                            action,
+                            demo_hz,
+                            game_profile,
+                            use_imperial,
+                            recording,
+                            primary_driver_id,
+                            secondary_driver_id,
+                            car_ordinal,
+                            custom_name,
+                            channel_id,
+                            udp_ports,
+                        } => {
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::ForzaAction(ipc::ForzaActionRequest {
                                     action,
@@ -4199,8 +6536,12 @@ async fn ipc_worker_loop(
                                     game_profile,
                                     use_imperial,
                                     recording,
+                                    primary_driver_id,
+                                    secondary_driver_id,
+                                    car_ordinal,
+                                    custom_name,
                                     channel_id,
-                                    ..Default::default()
+                                    udp_ports,
                                 })),
                             }).await {
                                 if r.ok && let Some(response::Payload::ForzaAction(fz)) = r.payload {
@@ -4215,8 +6556,11 @@ async fn ipc_worker_loop(
                                         game_profile: fz.game_profile,
                                         shm_path: fz.shm_path,
                                         udp_ports: fz.udp_ports,
+                                        driver_count: fz.driver_count,
                                         udp_packets_total: fz.udp_packets_total,
                                     }).await;
+                                } else if let Some(e) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message))).await;
                                 }
                             }
                         }
@@ -4235,23 +6579,27 @@ async fn ipc_worker_loop(
                                         sing_box_json: dr.sing_box_exclude_json,
                                         has_hijack: dr.has_hijack,
                                     }).await;
+                                } else if let Some(e) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message))).await;
                                 }
                             }
                         }
-                        DaemonCmd::ScreenShareAction { action, bitrate_mbps, fps } => {
+                        DaemonCmd::ScreenShareAction { action, target_node_id, bitrate_mbps, fps } => {
+                            let target_hex = (!target_node_id.is_empty()).then(|| encode_hex(&target_node_id));
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::ScreenShareAction(ScreenShareActionRequest {
                                     action: action.clone(),
-                                    target_node_id: vec![],
+                                    target_node_id,
                                     target_bitrate_mbps: bitrate_mbps,
                                     target_fps: fps,
                                     mtu_override: 0,
                                 })),
                             }).await {
                                 if r.ok && let Some(response::Payload::ScreenShareAction(s)) = r.payload {
-                                    if action == "watch" {
-                                        let _ = try_spawn_viewer(&socket_path);
+                                    if s.watching && !last_watching && matches!(action.as_str(), "watch" | "toggle_watch") {
+                                        spawn_screen_viewer_process(&socket_path, target_hex.as_deref());
                                     }
+                                    last_watching = s.watching;
                                     let _ = upd_tx.send(DaemonUpdate::ScreenState {
                                         sharing: s.sharing,
                                         watching: s.watching,
@@ -4299,6 +6647,7 @@ async fn ipc_worker_loop(
                             ))).await;
                         }
                         Some(ipc_event::Payload::MediaTelemetry(t)) => {
+                            last_watching = t.screen_watching;
                             let text = if !t.voice_active && !t.screen_sharing && !t.screen_watching
                                 && t.video_bitrate_kbps == 0 && t.video_fps <= 0.01 && t.voice_level_db <= -89.5
                             {
@@ -4319,6 +6668,7 @@ async fn ipc_worker_loop(
                             let _ = upd_tx.send(DaemonUpdate::Telemetry {
                                 text,
                                 voice_active: t.voice_active,
+                                voice_deafened: t.deafened,
                                 screen_sharing: t.screen_sharing,
                                 screen_watching: t.screen_watching,
                             }).await;
@@ -4335,6 +6685,7 @@ async fn ipc_worker_loop(
                                 game_profile: fz.game_profile,
                                 shm_path: fz.shm_path,
                                 udp_ports: fz.udp_ports,
+                                driver_count: fz.driver_count,
                                 udp_packets_total: fz.udp_packets_total,
                             }).await;
                         }
@@ -4411,6 +6762,7 @@ async fn fetch_snapshot(
         .into_iter()
         .map(|p| PeerView {
             node_id: p.node_id,
+            fingerprint: p.fingerprint,
             display_name: p.display_name,
             is_self: p.is_self,
             is_light: p.role == NodeRole::Light as i32,
@@ -4454,9 +6806,10 @@ async fn fetch_snapshot(
         .into_iter()
         .map(|f| {
             let hex = encode_hex(&f.file_id);
+            let short_id = hex[..hex.len().min(8)].to_string();
             FileView {
                 file_id: f.file_id,
-                short_id: hex.chars().take(8).collect(),
+                short_id,
                 filename: f.filename,
                 size_label: format_bytes(f.total_bytes),
                 chunks_present: f.chunks_present_locally,
@@ -4480,22 +6833,15 @@ async fn fetch_snapshot(
         })
         .unwrap_or_default()
         .into_iter()
-        .map(|a| {
-            let kind_enum = ipc::AdapterKind::try_from(a.kind).unwrap_or(ipc::AdapterKind::Other);
-            AdapterView {
-                ipv4: a.ipv4_address,
-                name: if a.is_selected_bind {
-                    format!("★ {} [BIND]", a.name)
-                } else {
-                    a.name
-                },
-                kind_enum: a.kind,
-                prefix_len: a.prefix_len,
-                mtu: a.mtu,
-                is_selected: a.is_selected_bind,
-                is_proxy: kind_enum == ipc::AdapterKind::ProxyTun,
-                is_up: a.is_up,
-            }
+        .map(|a| AdapterView {
+            ipv4: a.ipv4_address,
+            name: a.name,
+            kind_enum: a.kind,
+            prefix_len: a.prefix_len,
+            mtu: a.mtu,
+            is_selected: a.is_selected_bind,
+            is_proxy: a.kind == ipc::AdapterKind::ProxyTun as i32,
+            is_up: a.is_up,
         })
         .collect();
 
@@ -4521,6 +6867,21 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    let trimmed = s.trim();
+    if trimmed.len() % 2 != 0 || trimmed.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    let bytes = trimmed.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16)? as u8;
+        let lo = (bytes[i + 1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
 fn format_bytes(b: u64) -> String {
     if b >= 1024 * 1024 {
         format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0))
@@ -4532,43 +6893,11 @@ fn format_bytes(b: u64) -> String {
 }
 
 fn default_export_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+    if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home).join("Downloads").join("WireLoom")
+    } else if let Ok(prof) = std::env::var("USERPROFILE") {
+        PathBuf::from(prof).join("Downloads").join("WireLoom")
     } else {
         std::env::temp_dir().join("wireloom-exports")
     }
-}
-
-fn try_spawn_viewer(socket_path: &std::path::Path) -> bool {
-    let exe_name = if cfg!(windows) {
-        "wireloom-viewer.exe"
-    } else {
-        "wireloom-viewer"
-    };
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
-        candidates.push(dir.join(exe_name));
-    }
-    candidates.push(PathBuf::from("clients/viewer/target/release").join(exe_name));
-    candidates.push(PathBuf::from("clients/viewer/target/debug").join(exe_name));
-    candidates.push(PathBuf::from("../viewer/target/release").join(exe_name));
-    candidates.push(PathBuf::from("../viewer/target/debug").join(exe_name));
-    candidates.push(PathBuf::from(exe_name));
-
-    for cand in candidates {
-        if cand.components().count() > 1 && !cand.exists() {
-            continue;
-        }
-        if std::process::Command::new(&cand)
-            .arg("--socket")
-            .arg(socket_path)
-            .spawn()
-            .is_ok()
-        {
-            return true;
-        }
-    }
-    false
 }

@@ -6,699 +6,618 @@
         x:DataType="vm:MainWindowViewModel"
         Title="WireLoom — Avalonia 12"
         Background="#090D16"
-        Width="1360" Height="880">
-  <DockPanel Margin="10">
-    <!-- Top Bar -->
-    <Border DockPanel.Dock="Top" Padding="10,8" Margin="0,0,0,8" CornerRadius="6" Background="#1E2430" BorderBrush="#334155" BorderThickness="1">
-      <DockPanel>
-        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-          <TextBlock Text="{Binding ScalingDiagnostics}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
-          <Button Content="{Binding ForzaModeLabel}" Command="{Binding ToggleForzaModeCommand}" />
-          <Button Content="{Binding Str.Reconnect}" Command="{Binding ReconnectCommand}" />
-          <Button Content="{Binding Str.Refresh}" Command="{Binding RefreshAllCommand}" />
-        </StackPanel>
-        <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-          <TextBlock Text="{Binding ConnectionStatus}" FontWeight="Bold" Foreground="#38BDF8" />
-          <TextBlock Text="{Binding NodeSummary}" Foreground="#E2E8F0" />
-        </StackPanel>
-      </DockPanel>
-    </Border>
+        Width="1360" Height="880"
+        MinWidth="980" MinHeight="640">
+  <Grid>
+    <!-- Root Shell: Fixed 52px Nav Rail + Right Content Shell -->
+    <Grid ColumnDefinitions="52,*">
+      <!-- Zone 1: Fixed 52px Left Navigation Rail (always visible in Daily & Forza) -->
+      <Border Grid.Column="0" Background="#0B101B" BorderBrush="#1E293B" BorderThickness="0,0,1,0" Padding="4,10">
+        <DockPanel>
+          <Button DockPanel.Dock="Bottom" Width="44" Height="46" Padding="2"
+                  Command="{Binding SwitchWorkspaceCommand}" CommandParameter="settings"
+                  ToolTip.Tip="{Binding Str.NavSettings}">
+            <StackPanel HorizontalAlignment="Center" Spacing="1">
+              <TextBlock Text="⚙" FontSize="15" HorizontalAlignment="Center" />
+              <TextBlock Text="{Binding Str.NavSettings}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+          </Button>
+          <StackPanel Spacing="8" VerticalAlignment="Top">
+            <Button Width="44" Height="46" Padding="2"
+                    Command="{Binding SwitchWorkspaceCommand}" CommandParameter="chat"
+                    ToolTip.Tip="{Binding Str.NavChat}">
+              <StackPanel HorizontalAlignment="Center" Spacing="1">
+                <TextBlock Text="💬" FontSize="15" HorizontalAlignment="Center" />
+                <TextBlock Text="{Binding Str.NavChat}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
+              </StackPanel>
+            </Button>
+            <Button Width="44" Height="46" Padding="2"
+                    Command="{Binding SwitchWorkspaceCommand}" CommandParameter="forza"
+                    ToolTip.Tip="{Binding Str.NavForza}">
+              <StackPanel HorizontalAlignment="Center" Spacing="1">
+                <TextBlock Text="🏎" FontSize="15" HorizontalAlignment="Center" />
+                <TextBlock Text="{Binding Str.NavForza}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
+              </StackPanel>
+            </Button>
+            <Button Width="44" Height="46" Padding="2"
+                    Command="{Binding SwitchWorkspaceCommand}" CommandParameter="files"
+                    ToolTip.Tip="{Binding Str.NavFiles}">
+              <StackPanel HorizontalAlignment="Center" Spacing="1">
+                <TextBlock Text="📁" FontSize="15" HorizontalAlignment="Center" />
+                <TextBlock Text="{Binding Str.NavFiles}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
+              </StackPanel>
+            </Button>
+          </StackPanel>
+        </DockPanel>
+      </Border>
 
-    <!-- Bottom Stateful Media Bar -->
-    <Border DockPanel.Dock="Bottom" Padding="10,8" Margin="0,8,0,0" CornerRadius="6" Background="#1E2430" BorderBrush="#334155" BorderThickness="1">
-      <DockPanel>
-        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="8">
-          <Button Content="{Binding VoiceJoinLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_join" />
-          <Button Content="{Binding VoiceMuteLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_mute" />
-          <Button Content="{Binding ScreenShareLabel}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_share" />
-          <Button Content="{Binding Str.WatchViewer}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="watch" />
-        </StackPanel>
-        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-          <TextBlock Text="{Binding TelemetrySummary}" FontSize="12" Foreground="#86EFAC" />
-          <TextBlock Text="{Binding ActionBanner}" FontSize="12" Foreground="#FDE047" />
-        </StackPanel>
-      </DockPanel>
-    </Border>
+      <!-- Right Shell: 44px Top Header + Main Workspace + 42px Bottom Media Bar -->
+      <DockPanel Grid.Column="1">
+        <!-- Zone 2: Single-row 44px Top Header Bar -->
+        <Border DockPanel.Dock="Top" Height="44" Padding="10,0" Background="#101624" BorderBrush="#1E293B" BorderThickness="0,0,0,1">
+          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+            <TextBlock Grid.Column="0" Text="{Binding ConnectionStatus}" FontWeight="Bold" FontSize="12"
+                       Foreground="#38BDF8" VerticalAlignment="Center" />
+            <TextBlock Grid.Column="1" Text="{Binding NodeSummary}" FontSize="11.5" Foreground="#CBD5E1"
+                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Button Content="{Binding Str.MenuChannel}" FontSize="11" Padding="8,4">
+                <Button.Flyout>
+                  <MenuFlyout>
+                    <MenuItem Header="{Binding Str.NewChannelPlaceholder}" Command="{Binding OpenPromptCommand}" CommandParameter="create_channel" />
+                    <MenuItem Header="{Binding Str.LoadOlderMessages}" Command="{Binding LoadOlderMessagesCommand}" />
+                    <MenuItem Header="{Binding Str.Refresh}" Command="{Binding RefreshAllCommand}" />
+                    <Separator IsVisible="{Binding CanDeleteChannel}" />
+                    <MenuItem Header="{Binding Str.DeleteChannelBtn}" IsVisible="{Binding CanDeleteChannel}" Foreground="#FCA5A5"
+                              Command="{Binding RequestDeleteCurrentChannelCommand}" />
+                  </MenuFlyout>
+                </Button.Flyout>
+              </Button>
 
-    <!-- Main Dual-Mode Layout: Daily Chat vs Forza Monitoring Collaboration -->
-    <Grid>
-      <Grid ColumnDefinitions="2.2*,1*" ColumnSpacing="10" IsVisible="{Binding ForzaMode}">
-        <DockPanel Grid.Column="0">
-          <!-- Homealo-Parity Motorsport Header + Toolbar + Multi-Driver Bar + Inline Editors -->
-          <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,6">
-            <!-- Row 0: Car Identity + Session Strip (POS/LAP/FUEL/DIST) + Live Status & Rate -->
-            <Border Padding="8,6" CornerRadius="8" Background="#111827" BorderBrush="#283140" BorderThickness="1">
-              <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
-                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                  <Border Background="{Binding ForzaCarClassBg}" CornerRadius="6" Padding="8,3" MinWidth="46" VerticalAlignment="Center">
-                    <StackPanel HorizontalAlignment="Center">
-                      <TextBlock Text="{Binding ForzaCarClass}" FontWeight="Black" FontSize="12.5" Foreground="White" HorizontalAlignment="Center" />
-                      <TextBlock Text="{Binding ForzaCarPi}" FontSize="10" Foreground="#F8FAFC" HorizontalAlignment="Center" />
-                    </StackPanel>
-                  </Border>
-                  <StackPanel VerticalAlignment="Center" Spacing="1">
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                      <TextBlock Text="{Binding ForzaCarTitle}" FontSize="13.5" FontWeight="Bold" Foreground="#F8FAFC" VerticalAlignment="Center" />
-                      <Button Content="{Binding Str.ForzaEditCar}" Command="{Binding OpenForzaCarEditorCommand}" Padding="6,1" FontSize="10" />
-                    </StackPanel>
-                    <TextBlock Text="{Binding ForzaCarSpecs}" FontSize="10.5" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" />
-                  </StackPanel>
-                </StackPanel>
+              <Button Content="{Binding Str.MenuCluster}" FontSize="11" Padding="8,4">
+                <Button.Flyout>
+                  <MenuFlyout>
+                    <MenuItem Header="{Binding Str.NewInvite}" Command="{Binding CreateInviteCommand}" />
+                    <MenuItem Header="{Binding Str.CopyInvite}" IsEnabled="{Binding HasLastInvite}" Click="OnCopyLatestInviteClicked" />
+                    <MenuItem Header="{Binding Str.Join}" Command="{Binding OpenPromptCommand}" CommandParameter="join_cluster" />
+                    <MenuItem Header="{Binding Str.AddPeer}" Command="{Binding OpenPromptCommand}" CommandParameter="add_peer" />
+                    <MenuItem Header="{Binding Str.Dial}" Command="{Binding ReconnectPeersCommand}" />
+                    <MenuItem Header="{Binding Str.UpdateEndpoints}" Command="{Binding OpenPromptCommand}" CommandParameter="update_endpoints" />
+                    <Separator />
+                    <MenuItem Header="{Binding Str.InitCluster}" Foreground="#FCA5A5" Command="{Binding RequestInitClusterCommand}" />
+                  </MenuFlyout>
+                </Button.Flyout>
+              </Button>
 
-                <!-- Session Strip -->
-                <Border Grid.Column="1" Background="#0B1120" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="6" Padding="8,4" VerticalAlignment="Center">
-                  <StackPanel Orientation="Horizontal" Spacing="10">
-                    <StackPanel HorizontalAlignment="Center">
-                      <TextBlock Text="POS" FontSize="9" Foreground="#64748B" HorizontalAlignment="Center" />
-                      <TextBlock Text="{Binding ForzaRacePos}" FontSize="12" FontWeight="Bold" Foreground="#C8FF2E" HorizontalAlignment="Center" />
-                    </StackPanel>
-                    <StackPanel HorizontalAlignment="Center">
-                      <TextBlock Text="LAP" FontSize="9" Foreground="#64748B" HorizontalAlignment="Center" />
-                      <TextBlock Text="{Binding ForzaLapText}" FontSize="12" FontWeight="Bold" Foreground="#F8FAFC" HorizontalAlignment="Center" />
-                    </StackPanel>
-                    <StackPanel HorizontalAlignment="Center">
-                      <TextBlock Text="FUEL" FontSize="9" Foreground="#64748B" HorizontalAlignment="Center" />
-                      <TextBlock Text="{Binding ForzaFuelText}" FontSize="12" FontWeight="Bold" Foreground="#22C55E" HorizontalAlignment="Center" />
-                    </StackPanel>
-                    <StackPanel HorizontalAlignment="Center">
-                      <TextBlock Text="DIST" FontSize="9" Foreground="#64748B" HorizontalAlignment="Center" />
-                      <TextBlock Text="{Binding ForzaDistText}" FontSize="12" FontWeight="Bold" Foreground="#38BDF8" HorizontalAlignment="Center" />
-                    </StackPanel>
-                  </StackPanel>
-                </Border>
+              <Button Content="◧" FontSize="12" Padding="7,4" ToolTip.Tip="{Binding Str.ToggleLeftPane}"
+                      Command="{Binding ToggleLeftPaneCommand}" />
+              <Button Content="◨" FontSize="12" Padding="7,4" ToolTip.Tip="{Binding Str.ToggleRightPane}"
+                      Command="{Binding ToggleRightPaneCommand}" />
 
-                <!-- Live Pill + Rate Badge + Quick Actions -->
-                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                  <Border Background="{Binding ForzaLiveStatusBg}" CornerRadius="10" Padding="8,2" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding ForzaLiveStatusText}" FontSize="10.5" FontWeight="Bold" Foreground="White" />
-                  </Border>
-                  <Border Background="#0B1120" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="7,2" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding ForzaRateBadge}" FontSize="10.5" Foreground="#38BDF8" />
-                  </Border>
-                  <Button Content="{Binding Str.ForzaSendReport}" Command="{Binding SendForzaActionCommand}" CommandParameter="send_report|120" FontSize="10.5" Padding="7,3" />
-                  <Button Content="{Binding Str.ForzaControls}" Command="{Binding ToggleForzaControlsCommand}" FontSize="10.5" Padding="7,3" />
-                </StackPanel>
+              <Button Content="{Binding Str.MenuMore}" FontSize="11" Padding="8,4">
+                <Button.Flyout>
+                  <MenuFlyout>
+                    <MenuItem Header="{Binding Str.Reconnect}" Command="{Binding ReconnectCommand}" />
+                    <MenuItem Header="{Binding Str.Refresh}" Command="{Binding RefreshAllCommand}" />
+                    <MenuItem Header="{Binding Str.DiagnoseRoutes}" Click="OnQuickDiagnoseRoutesClicked" />
+                    <MenuItem Header="{Binding Str.ResetLayout}" Command="{Binding ResetLayoutCommand}" />
+                    <MenuItem Header="{Binding Str.CopyVersion}" Click="OnCopyVersionClicked" />
+                  </MenuFlyout>
+                </Button.Flyout>
+              </Button>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Zone 2b: Single-row 42px Bottom Media Bar (5 unique P0 toggles + Voice/Screen Flyouts) -->
+        <Border DockPanel.Dock="Bottom" Height="42" Padding="10,0" Background="#101624" BorderBrush="#1E293B" BorderThickness="0,1,0,0">
+          <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Button Content="{Binding VoiceJoinLabel}" FontSize="11" Padding="8,4"
+                      Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_join" />
+              <Button Content="{Binding VoiceMuteLabel}" FontSize="11" Padding="8,4"
+                      Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_mute" />
+              <Button Content="{Binding VoiceDeafenLabel}" FontSize="11" Padding="8,4"
+                      Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_deafen" />
+              <Button Content="{Binding Str.MenuVoice}" FontSize="11" Padding="7,4">
+                <Button.Flyout>
+                  <MenuFlyout>
+                    <MenuItem Header="{Binding VoicePttModeLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="set_ptt_mode" />
+                    <MenuItem Header="{Binding Str.SyncVoiceState}" Command="{Binding TriggerVoiceCommand}" CommandParameter="status" />
+                    <MenuItem Header="{Binding Str.ToggleRightPane}" Command="{Binding ToggleRightPaneCommand}" />
+                  </MenuFlyout>
+                </Button.Flyout>
+              </Button>
+              <Button Content="{Binding ScreenShareLabel}" FontSize="11" Padding="8,4"
+                      Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_share" />
+              <Button Content="{Binding ScreenWatchLabel}" FontSize="11" Padding="8,4"
+                      Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_watch" />
+              <Button Content="{Binding Str.MenuScreen}" FontSize="11" Padding="7,4">
+                <Button.Flyout>
+                  <MenuFlyout>
+                    <MenuItem Header="{Binding Str.SharePortal}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="start_share_portal" />
+                    <MenuItem Header="{Binding Str.ShareTest}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="start_share_test" />
+                    <MenuItem Header="{Binding Str.RequestPli}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="pli" />
+                    <MenuItem Header="{Binding Str.SwitchTarget}" Command="{Binding CycleScreenTargetCommand}" />
+                    <MenuItem Header="{Binding Str.SyncScreenState}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="status" />
+                  </MenuFlyout>
+                </Button.Flyout>
+              </Button>
+            </StackPanel>
+
+            <TextBlock Grid.Column="1" Text="{Binding BottomStatusText}" FontSize="11.5"
+                       Foreground="#86EFAC" HorizontalAlignment="Right" VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" />
+          </Grid>
+        </Border>
+
+        <!-- Main Workspace Host: Daily 3-Pane vs Forza 2-Pane -->
+        <Grid>
+          <!-- DAILY 3-PANE RESIZABLE GRID -->
+          <Grid x:Name="DailyGrid" IsVisible="{Binding IsDailyWorkspace}">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="250" MinWidth="200" MaxWidth="380" />
+              <ColumnDefinition Width="6" />
+              <ColumnDefinition Width="*" MinWidth="380" />
+              <ColumnDefinition Width="6" />
+              <ColumnDefinition Width="330" MinWidth="280" MaxWidth="480" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left Sidebar: Vertical Split Channels + Peers -->
+            <Border x:Name="LeftSidebarPane" Grid.Column="0" Background="#0F1420" BorderBrush="#1E293B" BorderThickness="0,0,1,0" Padding="6">
+              <Grid x:Name="LeftVerticalGrid">
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="150" MinHeight="90" MaxHeight="360" />
+                  <RowDefinition Height="6" />
+                  <RowDefinition Height="*" MinHeight="100" />
+                </Grid.RowDefinitions>
+
+                <!-- Channels -->
+                <DockPanel Grid.Row="0">
+                  <TextBlock DockPanel.Dock="Top" Text="{Binding Str.Channels}" FontWeight="Bold" FontSize="12"
+                             Foreground="#E2E8F0" Margin="2,0,0,5" />
+                  <Grid DockPanel.Dock="Bottom" ColumnDefinitions="*,Auto" ColumnSpacing="4" Margin="0,5,0,0">
+                    <TextBox x:Name="NewChannelBox" Grid.Column="0" FontSize="11.5"
+                             Text="{Binding NewChannelInput}" PlaceholderText="{Binding Str.NewChannelPlaceholder}" />
+                    <Button Grid.Column="1" Content="+" Padding="8,3" Command="{Binding CreateChannelCommand}" />
+                  </Grid>
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <ItemsControl ItemsSource="{Binding Channels}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:ChannelRow">
+                          <Button Content="{Binding DisplayLabel}" HorizontalAlignment="Stretch"
+                                  HorizontalContentAlignment="Left" FontSize="12" Padding="8,4" Margin="0,1"
+                                  Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectChannelCommand}"
+                                  CommandParameter="{Binding Id}" />
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                  </ScrollViewer>
+                </DockPanel>
+
+                <GridSplitter x:Name="LeftChannelsSplitter" Grid.Row="1" Height="6" Background="#1A2333"
+                              ResizeDirection="Rows" DragCompleted="OnSplitterDragCompleted" DoubleTapped="OnLeftChannelsSplitterDoubleTapped" />
+
+                <!-- Peers -->
+                <DockPanel Grid.Row="2" Margin="0,4,0,0">
+                  <TextBlock DockPanel.Dock="Top" Text="{Binding Str.PeersHeader}" FontWeight="Bold" FontSize="12"
+                             Foreground="#E2E8F0" Margin="2,0,0,5" />
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <ItemsControl ItemsSource="{Binding Peers}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:PeerRow">
+                          <Border Background="#111A29" BorderBrush="#1F3649" BorderThickness="1" CornerRadius="6"
+                                  Padding="7,5" Margin="0,2"
+                                  Loaded="OnPeerCardLoaded" DataContextChanged="OnPeerCardDataContextChanged">
+                            <StackPanel Spacing="2">
+                              <DockPanel>
+                                <TextBlock DockPanel.Dock="Right" Text="{Binding RoleText}" FontSize="10" Foreground="#93C5FD" />
+                                <StackPanel Orientation="Horizontal" Spacing="5">
+                                  <TextBlock Text="●" FontSize="10" Foreground="#22C55E" IsVisible="{Binding IsOnline}" />
+                                  <TextBlock Text="○" FontSize="10" Foreground="#64748B" IsVisible="{Binding !IsOnline}" />
+                                  <TextBlock Text="{Binding Name}" FontWeight="Bold" FontSize="12" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis" />
+                                </StackPanel>
+                              </DockPanel>
+                              <TextBlock Text="{Binding MetricsText}" FontSize="10.5" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                          </Border>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                  </ScrollViewer>
+                </DockPanel>
               </Grid>
             </Border>
 
-            <!-- Row 1: Multi-Driver Bar + Single/Dual PK + Right Panel Mode (Split/Map/Chart/Pro) -->
-            <Border Padding="7,5" CornerRadius="8" Background="#111827" BorderBrush="#283140" BorderThickness="1">
-              <DockPanel>
-                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                  <Button Content="{Binding ForzaPkLabel}" Command="{Binding ToggleForzaDualPkCommand}" FontSize="11" Padding="8,3" Background="#0369A1" Foreground="White" />
-                  <Button Content="{Binding Str.ForzaSwapPk}" IsVisible="{Binding ForzaDualPkMode}" Command="{Binding SwapForzaPkDriversCommand}" FontSize="11" Padding="7,3" />
-                  <Button Content="{Binding Str.ForzaAutoFollow}" IsVisible="{Binding !ForzaDualPkMode}" Command="{Binding SelectForzaAutoFollowCommand}" FontSize="10.5" Padding="7,3" />
-                  <Button Content="{Binding Str.ForzaEditDriver}" Command="{Binding OpenForzaDriverEditorCommand}" FontSize="10.5" Padding="7,3" />
-                  <Border Background="#1E293B" CornerRadius="9" Padding="7,2" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding ForzaOnlineDriversBadge}" FontSize="10.5" FontWeight="Bold" Foreground="#C8FF2E" />
-                  </Border>
-                </StackPanel>
+            <GridSplitter x:Name="DailyLeftSplitter" Grid.Column="1" Width="6" Background="#1A2333"
+                          ResizeDirection="Columns" DragCompleted="OnSplitterDragCompleted" DoubleTapped="OnDailyLeftSplitterDoubleTapped" />
 
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
-                  <Button Content="{Binding ForzaRightSplitLabel}" Command="{Binding SetForzaRightModeCommand}" CommandParameter="split" FontSize="10.5" Padding="6,2" />
-                  <Button Content="{Binding ForzaRightMapLabel}" Command="{Binding SetForzaRightModeCommand}" CommandParameter="map" FontSize="10.5" Padding="6,2" />
-                  <Button Content="{Binding ForzaRightChartLabel}" Command="{Binding SetForzaRightModeCommand}" CommandParameter="chart" FontSize="10.5" Padding="6,2" />
-                  <Button Content="{Binding ForzaRightProLabel}" Command="{Binding SetForzaRightModeCommand}" CommandParameter="pro" FontSize="10.5" Padding="6,2" />
-                  <Button Content="{Binding ForzaWin1Label}" Command="{Binding SetForzaChartWindowCommand}" CommandParameter="1" FontSize="10" Padding="5,2" />
-                  <Button Content="{Binding ForzaWin5Label}" Command="{Binding SetForzaChartWindowCommand}" CommandParameter="5" FontSize="10" Padding="5,2" />
-                  <Button Content="{Binding ForzaWin10Label}" Command="{Binding SetForzaChartWindowCommand}" CommandParameter="10" FontSize="10" Padding="5,2" />
-                </StackPanel>
+            <!-- Center Workspace: Chat / Files / Settings -->
+            <Border Grid.Column="2" Background="#111724">
+              <Grid>
+                <!-- Chat Host -->
+                <ContentControl x:Name="DailyChatHost" IsVisible="{Binding IsChatWorkspace}" />
 
-                <!-- Active Driver Pills -->
-                <ScrollViewer Margin="6,0" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
-                  <ItemsControl ItemsSource="{Binding ForzaDrivers}">
-                    <ItemsControl.ItemsPanel>
-                      <ItemsPanelTemplate>
-                        <StackPanel Orientation="Horizontal" Spacing="5" />
-                      </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
+                <!-- Files Workspace -->
+                <DockPanel IsVisible="{Binding IsFilesWorkspace}" Margin="12">
+                  <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="0,0,0,8">
+                    <TextBlock Text="{Binding Str.FilesHeader}" FontSize="15" FontWeight="Bold" Foreground="#F1F5F9" />
+                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                      <TextBox x:Name="UploadPathBox" Grid.Column="0" FontSize="12"
+                               Text="{Binding UploadPathInput}" PlaceholderText="{Binding Str.UploadPlaceholder}" />
+                      <Button Grid.Column="1" Content="{Binding Str.PickFile}" Click="OnPickAnyFileClicked" />
+                      <Button Grid.Column="2" Content="{Binding Str.Upload}" Command="{Binding PutFileCommand}" />
+                    </Grid>
+                    <TextBlock Text="{Binding ChunkProgress}" FontSize="11" Foreground="#86EFAC" />
+                  </StackPanel>
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <ItemsControl ItemsSource="{Binding Files}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:FileRow">
+                          <Border Background="#151D2E" BorderBrush="#223047" BorderThickness="1" CornerRadius="6"
+                                  Padding="8,6" Margin="0,3"
+                                  Loaded="OnFileCardLoaded" DataContextChanged="OnFileCardDataContextChanged">
+                            <DockPanel>
+                              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Fetch}" FontSize="11" Padding="8,3"
+                                        Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).FetchFileCommand}" CommandParameter="{Binding}" />
+                                <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.DeleteFile}" FontSize="11" Padding="8,3" Foreground="#FCA5A5"
+                                        Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).RequestDeleteFileCommand}" CommandParameter="{Binding}" />
+                              </StackPanel>
+                              <StackPanel Spacing="2">
+                                <TextBlock Text="{Binding Filename}" FontWeight="Bold" FontSize="12.5" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding MetaText}" FontSize="11" Foreground="#94A3B8" />
+                              </StackPanel>
+                            </DockPanel>
+                          </Border>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                  </ScrollViewer>
+                </DockPanel>
+
+                <!-- Settings Workspace (Scrollable) -->
+                <ScrollViewer IsVisible="{Binding IsSettingsWorkspace}" VerticalScrollBarVisibility="Auto" Padding="14">
+                  <StackPanel Spacing="10">
+                    <TextBlock Text="{Binding Str.SettingsHeader}" FontSize="16" FontWeight="Bold" Foreground="#F1F5F9" />
+                    <Border Height="1" Background="#2D3748" />
+
+                    <TextBlock Text="{Binding Str.DisplayNameLabel}" FontSize="12.5" Foreground="#CBD5E1" />
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                      <TextBox x:Name="DisplayNameBox" Grid.Column="0" Text="{Binding DisplayNameInput}"
+                               PlaceholderText="{Binding Str.DisplayNamePlaceholder}" />
+                      <Button Grid.Column="1" Content="{Binding Str.SaveDisplayName}" Command="{Binding SaveDisplayNameCommand}" />
+                    </Grid>
+
+                    <Border Height="1" Background="#2D3748" />
+                    <TextBlock Text="{Binding Str.LanguageLabel}" FontSize="12.5" Foreground="#CBD5E1" />
+                    <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6">
+                      <Button Content="{Binding LangAutoButtonLabel}" Command="{Binding SetLanguageCommand}" CommandParameter="auto" />
+                      <Button Content="{Binding LangEnUsButtonLabel}" Command="{Binding SetLanguageCommand}" CommandParameter="en-US" />
+                      <Button Content="{Binding LangZhHansButtonLabel}" Command="{Binding SetLanguageCommand}" CommandParameter="zh-Hans" />
+                    </WrapPanel>
+                    <TextBlock Text="{Binding Str.SettingsNotificationsNote}" FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding Str.SettingsShortcutsNote}" FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" />
+
+                    <Border Height="1" Background="#2D3748" />
+                    <DockPanel>
+                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
+                        <Button Content="{Binding Str.AutoBind}" FontSize="11" Command="{Binding SelectBindAdapterCommand}" CommandParameter="" />
+                        <Button Content="{Binding Str.UpdateEndpoints}" FontSize="11" Command="{Binding OpenPromptCommand}" CommandParameter="update_endpoints" />
+                        <Button Content="{Binding Str.Refresh}" FontSize="11" Command="{Binding RefreshAdaptersCommand}" />
+                      </StackPanel>
+                      <TextBlock Text="{Binding Str.NetworkHeader}" FontWeight="Bold" FontSize="13" Foreground="#F1F5F9" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <ItemsControl ItemsSource="{Binding Adapters}">
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:AdapterRow">
+                          <Border Background="#151D2E" BorderBrush="#223047" BorderThickness="1" CornerRadius="6"
+                                  Padding="8,6" Margin="0,2"
+                                  Loaded="OnAdapterCardLoaded" DataContextChanged="OnAdapterCardDataContextChanged">
+                            <DockPanel>
+                              <Button DockPanel.Dock="Right" IsVisible="{Binding CanBind}" FontSize="11" Padding="8,2"
+                                      Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Bind}"
+                                      Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectBindAdapterCommand}"
+                                      CommandParameter="{Binding Ipv4}" />
+                              <StackPanel Spacing="2">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                  <TextBlock Text="{Binding Name}" FontWeight="Bold" FontSize="12" Foreground="#F8FAFC" />
+                                  <TextBlock Text="{Binding KindText}" FontSize="11" Foreground="#94A3B8" />
+                                </StackPanel>
+                                <TextBlock Text="{Binding IpMtuText}" FontSize="11" Foreground="#94A3B8" />
+                              </StackPanel>
+                            </DockPanel>
+                          </Border>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <Border Height="1" Background="#2D3748" />
+                    <DockPanel>
+                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
+                        <Button Content="{Binding Str.DiagnoseRoutes}" FontSize="11" Command="{Binding DiagnoseRoutesCommand}" />
+                        <Button Content="{Binding Str.CopySnippet}" FontSize="11" IsVisible="{Binding HasRouteJson}" Click="OnCopyRouteSnippetClicked" />
+                      </StackPanel>
+                      <TextBlock Text="{Binding Str.RouteDiagHeader}" FontWeight="Bold" FontSize="13" Foreground="#86EFAC" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <TextBlock Text="{Binding RouteDiagSummary}" IsVisible="{Binding HasRouteDiag}" FontSize="11" Foreground="#CBD5E1" TextWrapping="Wrap" />
+
+                    <Border Height="1" Background="#2D3748" />
+                    <DockPanel>
+                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
+                        <Button Content="{Binding Str.CopyVersion}" FontSize="11" Click="OnCopyVersionClicked" />
+                        <Button Content="{Binding Str.ResetLayout}" FontSize="11" Command="{Binding ResetLayoutCommand}" />
+                      </StackPanel>
+                      <TextBlock Text="{Binding Str.VersionHeader}" FontWeight="Bold" FontSize="13" Foreground="#38BDF8" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <TextBlock Text="{Binding FullVersionCopyText}" FontSize="11" Foreground="#CBD5E1" TextWrapping="Wrap" />
+                  </StackPanel>
+                </ScrollViewer>
+              </Grid>
+            </Border>
+
+            <GridSplitter x:Name="DailyRightSplitter" Grid.Column="3" Width="6" Background="#1A2333"
+                          ResizeDirection="Columns" DragCompleted="OnSplitterDragCompleted" DoubleTapped="OnDailyRightSplitterDoubleTapped" />
+
+            <!-- Right Inspector Drawer (Scrollable, Voice Fine-Tuning + Per-Peer Mix + Screen Params — ZERO duplicate P0 buttons) -->
+            <Border x:Name="RightInspectorPane" Grid.Column="4" Background="#0F1420" BorderBrush="#1E293B" BorderThickness="1,0,0,0">
+              <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="10">
+                <StackPanel Spacing="8">
+                  <TextBlock Text="{Binding Str.VoiceHeader}" FontWeight="Bold" FontSize="12.5" Foreground="#38BDF8" />
+                  <TextBlock Text="{Binding VoiceStateText}" FontSize="11" Foreground="#86EFAC" TextWrapping="Wrap" />
+
+                  <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
+                    <Button Grid.Column="0" HorizontalAlignment="Stretch" Content="{Binding VoicePttModeLabel}" FontSize="11"
+                            Command="{Binding TriggerVoiceCommand}" CommandParameter="set_ptt_mode" />
+                    <Button x:Name="PttHoldButton" Grid.Column="1" HorizontalAlignment="Stretch" IsEnabled="{Binding VoicePttMode}"
+                            Content="{Binding VoicePttHoldLabel}" FontSize="11" />
+                  </Grid>
+
+                  <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
+                      <Button Content="-" Padding="8,2" Command="{Binding AdjustVoiceMasterVolumeCommand}" CommandParameter="-0.1" />
+                      <Button Content="+" Padding="8,2" Command="{Binding AdjustVoiceMasterVolumeCommand}" CommandParameter="0.1" />
+                    </StackPanel>
+                    <TextBlock Text="{Binding VoiceMasterVolumeLabel}" FontSize="11.5" Foreground="#CBD5E1" VerticalAlignment="Center" />
+                  </DockPanel>
+
+                  <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
+                      <Button Content="-" Padding="8,2" Command="{Binding AdjustVoiceVadCommand}" CommandParameter="-5" />
+                      <Button Content="+" Padding="8,2" Command="{Binding AdjustVoiceVadCommand}" CommandParameter="5" />
+                    </StackPanel>
+                    <TextBlock Text="{Binding VoiceVadLabel}" FontSize="11.5" Foreground="#CBD5E1" VerticalAlignment="Center" />
+                  </DockPanel>
+
+                  <TextBlock Text="{Binding Str.VoiceQuality}" FontSize="11" Foreground="#94A3B8" />
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="4" LineSpacing="4">
+                    <Button Content="{Binding VoiceQ32Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetVoiceQualityCommand}" CommandParameter="voip_32k" />
+                    <Button Content="{Binding VoiceQ64Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetVoiceQualityCommand}" CommandParameter="voip_64k" />
+                    <Button Content="{Binding VoiceQ128Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetVoiceQualityCommand}" CommandParameter="music_128k" />
+                    <Button Content="{Binding VoiceQ256Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetVoiceQualityCommand}" CommandParameter="music_256k" />
+                    <Button Content="{Binding VoiceQ510Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetVoiceQualityCommand}" CommandParameter="studio_510k" />
+                    <Button Content="{Binding VoiceQPcm16Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetVoiceQualityCommand}" CommandParameter="pcm_16" />
+                    <Button Content="{Binding VoiceQPcm24Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetVoiceQualityCommand}" CommandParameter="pcm_24" />
+                  </WrapPanel>
+
+                  <Border Height="1" Background="#2D3748" />
+                  <TextBlock Text="{Binding Str.PeerMixHeader}" FontSize="11.5" FontWeight="Bold" Foreground="#CBD5E1" />
+                  <TextBlock Text="{Binding Str.PeerMixEmpty}" IsVisible="{Binding !HasPeerMixes}" FontSize="11" Foreground="#64748B" />
+                  <ItemsControl ItemsSource="{Binding PeerMixes}">
                     <ItemsControl.ItemTemplate>
-                      <DataTemplate x:DataType="vm:ForzaDriverPillRow">
-                        <Button Padding="7,2" CornerRadius="6" Background="{Binding PillBackground}" BorderBrush="{Binding PillBorder}" BorderThickness="1"
-                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectForzaDriverCommand}"
-                                CommandParameter="{Binding Id}">
-                          <StackPanel Orientation="Horizontal" Spacing="5">
-                            <TextBlock Text="●" FontSize="9" Foreground="{Binding DotColor}" VerticalAlignment="Center" />
-                            <TextBlock Text="{Binding Name}" FontSize="10.5" FontWeight="SemiBold" Foreground="#F8FAFC" />
-                            <TextBlock Text="{Binding SpeedText}" FontSize="10" Foreground="#38BDF8" />
+                      <DataTemplate x:DataType="vm:PeerMixRow">
+                        <DockPanel Margin="0,2">
+                          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="3">
+                            <Button Content="-" Padding="6,1" FontSize="10" Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).PeerMixVolumeDownCommand}" CommandParameter="{Binding}" />
+                            <TextBlock Text="{Binding VolumeLabel}" Width="34" TextAlignment="Center" FontSize="10.5" VerticalAlignment="Center" Foreground="#CBD5E1" />
+                            <Button Content="+" Padding="6,1" FontSize="10" Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).PeerMixVolumeUpCommand}" CommandParameter="{Binding}" />
+                            <Button Content="{Binding MuteButtonText}" Padding="6,1" FontSize="10" Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).TogglePeerMixMuteCommand}" CommandParameter="{Binding}" />
                           </StackPanel>
-                        </Button>
+                          <TextBlock Text="{Binding Name}" FontSize="11.5" Foreground="#E2E8F0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                        </DockPanel>
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
                   </ItemsControl>
-                </ScrollViewer>
-              </DockPanel>
-            </Border>
 
-            <!-- Row 2 (Expandable): UDP/Demo/Profile/CSV/Ports + HUD Controls -->
-            <Border Padding="8,6" CornerRadius="8" Background="#111827" BorderBrush="#283140" BorderThickness="1" IsVisible="{Binding ForzaControlsOpen}">
-              <StackPanel Spacing="6">
-                <WrapPanel Orientation="Horizontal" ItemSpacing="5" LineSpacing="5">
-                  <Button Content="{Binding ForzaUdpLabel}" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_udp|120" FontSize="11" />
-                  <Button Content="{Binding ForzaDemoSingleLabel}" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_demo|120" FontSize="11" />
-                  <Button Content="{Binding ForzaDemoDualLabel}" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_dual|120" FontSize="11" />
-                  <Button Content="60Hz" Command="{Binding SendForzaActionCommand}" CommandParameter="start_demo|60" FontSize="10" />
-                  <Button Content="120Hz" Command="{Binding SendForzaActionCommand}" CommandParameter="start_demo|120" FontSize="10" />
-                  <Button Content="144Hz" Command="{Binding SendForzaActionCommand}" CommandParameter="start_demo|144" FontSize="10" />
-                  <Button Content="240Hz" Command="{Binding SendForzaActionCommand}" CommandParameter="start_demo|240" FontSize="10" />
-                  <Button Content="{Binding ForzaProfileLabel}" Command="{Binding CycleForzaProfileCommand}" FontSize="10.5" />
-                  <Button Content="{Binding ForzaUnitLabel}" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_unit|120" FontSize="10.5" />
-                  <Button Content="{Binding ForzaCsvLabel}" Command="{Binding ToggleForzaRecordingCommand}" FontSize="10.5" />
-                  <Button Content="{Binding Str.ForzaReset}" Command="{Binding SendForzaActionCommand}" CommandParameter="reset_stats|120" FontSize="10.5" />
-                </WrapPanel>
-                <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="5">
-                  <TextBlock Text="{Binding Str.ForzaUdpPorts}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
-                  <TextBox Width="115" FontSize="11" Text="{Binding ForzaUdpPortsInput}" />
-                  <Button Content="{Binding Str.ForzaApply}" Command="{Binding ApplyForzaUdpPortsCommand}" FontSize="10.5" />
-                  <Border Width="1" Height="18" Background="#334155" Margin="4,0" />
-                  <Button Content="{Binding Str.ForzaHudLayout}" Command="{Binding LaunchForzaHudCommand}" Background="#0F766E" Foreground="White" FontWeight="SemiBold" FontSize="11" />
-                  <ComboBox ItemsSource="{x:Static vm:MainWindowViewModel.ForzaHudLayouts}" SelectedItem="{Binding ForzaHudLayout}" Width="100" FontSize="10.5" />
-                  <TextBlock Text="{Binding ForzaHudOpacityLabel}" FontSize="10.5" Foreground="#94A3B8" VerticalAlignment="Center" />
-                  <Slider Minimum="0.25" Maximum="1.0" Value="{Binding ForzaHudOpacity}" Width="75" VerticalAlignment="Center" />
-                  <CheckBox Content="{Binding Str.ForzaHudLock}" IsChecked="{Binding ForzaHudLocked}" FontSize="10.5" VerticalAlignment="Center" />
-                </WrapPanel>
-              </StackPanel>
-            </Border>
+                  <Border Height="1" Background="#2D3748" />
+                  <TextBlock Text="{Binding Str.ScreenHeader}" FontWeight="Bold" FontSize="12.5" Foreground="#38BDF8" />
+                  <TextBlock Text="{Binding ScreenInfo}" FontSize="11" Foreground="#A5F3FC" TextWrapping="Wrap" />
 
-            <!-- Inline Custom Car Name Editor -->
-            <Border IsVisible="{Binding IsEditingForzaCar}" Padding="8,6" CornerRadius="8" Background="#0F172A" BorderBrush="#0EA5E9" BorderThickness="1">
-              <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6">
-                <TextBlock Text="{Binding Str.ForzaEditCar}" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
-                <TextBox Width="80" PlaceholderText="Ordinal" Text="{Binding EditForzaCarOrdinal}" FontSize="11" />
-                <TextBox Width="210" PlaceholderText="2026 Porsche 911 GT3 RS" Text="{Binding EditForzaCarName}" FontSize="11" />
-                <Button Content="{Binding Str.Save}" Command="{Binding SaveForzaCarNameCommand}" Background="#0284C7" Foreground="White" FontSize="11" />
-                <Button Content="{Binding Str.Cancel}" Command="{Binding CancelForzaCarEditorCommand}" FontSize="11" />
-              </WrapPanel>
-            </Border>
-
-            <!-- Inline Driver Nickname Editor -->
-            <Border IsVisible="{Binding IsEditingForzaDriver}" Padding="8,6" CornerRadius="8" Background="#0F172A" BorderBrush="#0EA5E9" BorderThickness="1">
-              <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6">
-                <TextBlock Text="{Binding Str.ForzaEditDriver}" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
-                <TextBox Width="115" PlaceholderText="Driver ID / IP" Text="{Binding EditForzaDriverId}" FontSize="11" />
-                <TextBox Width="165" PlaceholderText="Nickname" Text="{Binding EditForzaDriverAlias}" FontSize="11" />
-                <Button Content="{Binding Str.Save}" Command="{Binding SaveForzaDriverAliasCommand}" Background="#0284C7" Foreground="White" FontSize="11" />
-                <Button Content="{Binding Str.Cancel}" Command="{Binding CancelForzaDriverEditorCommand}" FontSize="11" />
-              </WrapPanel>
-            </Border>
-          </StackPanel>
-
-          <Border CornerRadius="8" ClipToBounds="True" BorderBrush="#283140" BorderThickness="1">
-            <fz:ForzaDashboardView x:Name="ForzaDashControl" />
-          </Border>
-        </DockPanel>
-
-        <!-- Permanent right chat mirror in Forza Mode -->
-        <Border Grid.Column="1" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
-          <DockPanel>
-            <TextBlock DockPanel.Dock="Top" Text="{Binding ActiveChannelTitle}" FontWeight="SemiBold" Margin="0,0,0,6" />
-            <StackPanel DockPanel.Dock="Bottom" Spacing="4" Margin="0,6,0,0">
-              <DockPanel IsVisible="{Binding IsReplying}">
-                <Button DockPanel.Dock="Right" Content="{Binding Str.CancelReply}" FontSize="10" Command="{Binding CancelReplyCommand}" />
-                <TextBlock Text="{Binding ReplyBanner}" Foreground="#38BDF8" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-              </DockPanel>
-              <DockPanel IsVisible="{Binding HasPendingImage}">
-                <Button DockPanel.Dock="Right" Content="✕" FontSize="10" Command="{Binding ClearPendingImageCommand}" />
-                <TextBlock Text="{Binding PendingImageBanner}" Foreground="#86EFAC" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-              </DockPanel>
-              <DockPanel>
-                <Button DockPanel.Dock="Left" Content="+" FontSize="15" FontWeight="Bold" Width="34" Margin="0,0,6,0"
-                        CornerRadius="6" Background="#162438" BorderBrush="#2A3F5C" Foreground="#38BDF8"
-                        ToolTip.Tip="{Binding Str.PasteImageHint}"
-                        Click="OnPickImageClicked" VerticalAlignment="Stretch" />
-                <Button DockPanel.Dock="Right" Content="{Binding SubmitButtonLabel}"
-                        CornerRadius="6" Background="#2563EB" Foreground="#FFFFFF" FontWeight="SemiBold"
-                        Command="{Binding SendMessageCommand}" Margin="6,0,0,0" VerticalAlignment="Stretch" />
-                <TextBox x:Name="ForzaComposerBox"
-                         Text="{Binding ComposerText}"
-                         PlaceholderText="{Binding Str.ComposerPlaceholder}"
-                         AcceptsReturn="True"
-                         TextWrapping="Wrap"
-                         IsUndoEnabled="True"
-                         MinHeight="38"
-                         MaxHeight="100" />
-              </DockPanel>
-            </StackPanel>
-            <ListBox x:Name="ForzaChatList" ItemsSource="{Binding Messages}">
-              <ListBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:MessageRow">
-                  <StackPanel Spacing="2" Margin="0,2">
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                      <TextBlock Text="{Binding Sender}" FontSize="11" Foreground="#60A5FA" FontWeight="SemiBold" />
-                      <TextBlock Text="{Binding DisplayTimestamp}" FontSize="10" Foreground="#94A3B8" VerticalAlignment="Center" />
-                    </StackPanel>
-                    <TextBlock Text="{Binding Body}" FontSize="12" TextWrapping="Wrap" />
-                  </StackPanel>
-                </DataTemplate>
-              </ListBox.ItemTemplate>
-            </ListBox>
-          </DockPanel>
-        </Border>
-      </Grid>
-
-      <Grid ColumnDefinitions="280,*,355" ColumnSpacing="10" IsVisible="{Binding !ForzaMode}">
-      <!-- Left: Channels + Peers + Cluster Invites -->
-      <Border Grid.Column="0" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
-        <DockPanel>
-          <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,8">
-            <TextBlock Text="{Binding Str.Channels}" FontWeight="SemiBold" />
-            <ListBox ItemsSource="{Binding Channels}" MaxHeight="115">
-              <ListBox.ItemTemplate>
-                <DataTemplate x:DataType="vm:ChannelRow">
-                  <Button Content="{Binding DisplayLabel}"
-                          HorizontalAlignment="Stretch"
-                          HorizontalContentAlignment="Left"
-                          Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectChannelCommand}"
-                          CommandParameter="{Binding Id}" />
-                </DataTemplate>
-              </ListBox.ItemTemplate>
-            </ListBox>
-            <DockPanel>
-              <Button DockPanel.Dock="Right" Content="+" Command="{Binding CreateChannelCommand}" Margin="4,0,0,0" />
-              <TextBox x:Name="NewChannelBox" Text="{Binding NewChannelInput}" PlaceholderText="{Binding Str.NewChannelPlaceholder}" FontSize="12" />
-            </DockPanel>
-            <Border Height="1" Background="#30363D" />
-            <DockPanel>
-              <Button DockPanel.Dock="Right" Content="{Binding Str.Dial}" FontSize="11" Command="{Binding ReconnectPeersCommand}" />
-              <TextBlock Text="{Binding Str.PeersHeader}" FontWeight="SemiBold" VerticalAlignment="Center" />
-            </DockPanel>
-          </StackPanel>
-
-          <StackPanel DockPanel.Dock="Bottom" Spacing="6" Margin="0,8,0,0">
-            <Border Height="1" Background="#30363D" />
-            <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
-              <Button Grid.Column="0" Content="{Binding Str.InitCluster}" Command="{Binding InitClusterCommand}" HorizontalAlignment="Stretch" />
-              <Button Grid.Column="1" Content="{Binding Str.NewInvite}" Command="{Binding CreateInviteCommand}" HorizontalAlignment="Stretch" />
-            </Grid>
-            <TextBox x:Name="InviteOutputBox" Text="{Binding LastInviteOutput}" IsReadOnly="True" PlaceholderText="{Binding Str.InviteOutputPlaceholder}" FontSize="11" />
-            <DockPanel>
-              <Button DockPanel.Dock="Right" Content="{Binding Str.Join}" Command="{Binding JoinClusterCommand}" Margin="6,0,0,0" />
-              <TextBox x:Name="InviteInputBox" Text="{Binding InviteInput}" PlaceholderText="{Binding Str.InvitePastePlaceholder}" FontSize="11" />
-            </DockPanel>
-          </StackPanel>
-
-          <ListBox ItemsSource="{Binding Peers}">
-            <ListBox.ItemTemplate>
-              <DataTemplate x:DataType="vm:PeerRow">
-                <StackPanel Spacing="2" Margin="0,2">
                   <DockPanel>
-                    <Button DockPanel.Dock="Right" Content="✕" FontSize="10" Padding="5,1"
-                            IsVisible="{Binding CanRemove}"
-                            ToolTip.Tip="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.RemovePeer}"
-                            Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).RemovePeerCommand}"
-                            CommandParameter="{Binding}" />
-                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                      <TextBlock Text="●" Foreground="#22C55E" IsVisible="{Binding IsOnline}" />
-                      <TextBlock Text="○" Foreground="#94A3B8" IsVisible="{Binding !IsOnline}" />
-                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                      <TextBlock Text="{Binding RoleText}" FontSize="11" Foreground="#93C5FD" VerticalAlignment="Center" />
-                    </StackPanel>
+                    <Button DockPanel.Dock="Right" Content="{Binding Str.SwitchTarget}" FontSize="10.5" Padding="6,2"
+                            Command="{Binding CycleScreenTargetCommand}" />
+                    <TextBlock Text="{Binding ScreenTargetDisplay}" FontSize="11" Foreground="#CBD5E1" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
                   </DockPanel>
-                  <TextBlock Text="{Binding MetricsText}" FontSize="11" Foreground="#94A3B8" />
-                  <TextBlock Text="{Binding EndpointsText}" FontSize="10" Foreground="#64748B" TextTrimming="CharacterEllipsis" />
+
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="4" LineSpacing="4">
+                    <TextBlock Text="{Binding Str.BitrateLabel}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
+                    <Button Content="{Binding Bitrate20Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetBitrateCommand}" CommandParameter="20" />
+                    <Button Content="{Binding Bitrate35Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetBitrateCommand}" CommandParameter="35" />
+                    <Button Content="{Binding Bitrate50Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetBitrateCommand}" CommandParameter="50" />
+                    <Button Content="{Binding Bitrate80Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetBitrateCommand}" CommandParameter="80" />
+                  </WrapPanel>
+
+                  <WrapPanel Orientation="Horizontal" ItemSpacing="4" LineSpacing="4">
+                    <TextBlock Text="{Binding Str.FpsLabel}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
+                    <Button Content="{Binding Fps30Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetFpsCommand}" CommandParameter="30" />
+                    <Button Content="{Binding Fps60Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetFpsCommand}" CommandParameter="60" />
+                    <Button Content="{Binding Fps120Label}" FontSize="10.5" Padding="6,2" Command="{Binding SetFpsCommand}" CommandParameter="120" />
+                  </WrapPanel>
+
+                  <Button HorizontalAlignment="Stretch" Content="{Binding Str.RequestPli}" FontSize="11.5"
+                          Command="{Binding TriggerScreenShareCommand}" CommandParameter="pli" />
                 </StackPanel>
-              </DataTemplate>
-            </ListBox.ItemTemplate>
-          </ListBox>
-        </DockPanel>
-      </Border>
-
-      <!-- Center: Chat + FTS5 Search + Selectable Markdown + Sticky Date + Unread Jump + Multiline Composer -->
-      <Border Grid.Column="1" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
-        <DockPanel>
-          <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,8">
-            <DockPanel>
-              <TextBlock DockPanel.Dock="Left" Text="{Binding ActiveChannelTitle}" FontWeight="SemiBold" VerticalAlignment="Center" />
-              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6">
-                <Button Content="{Binding Str.DeleteChannelBtn}" IsVisible="{Binding CanDeleteChannel}" Command="{Binding PromptDeleteChannelCommand}" />
-                <TextBox x:Name="SearchBox" Width="190" Text="{Binding SearchQuery}" PlaceholderText="{Binding Str.SearchPlaceholder}" />
-                <Button Content="{Binding Str.Search}" Command="{Binding RefreshMessagesCommand}" />
-              </StackPanel>
-            </DockPanel>
-            <DockPanel IsVisible="{Binding ConfirmDeleteChannel}">
-              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
-                <Button Content="{Binding Str.KeepMessagesGeneral}" FontSize="11" Command="{Binding ConfirmDeleteChannelCommand}" CommandParameter="keep" />
-                <Button Content="{Binding Str.DeleteMessages}" FontSize="11" Command="{Binding ConfirmDeleteChannelCommand}" CommandParameter="purge" />
-                <Button Content="{Binding Str.Cancel}" FontSize="11" Command="{Binding CancelDeleteChannelCommand}" />
-              </StackPanel>
-              <TextBlock Text="{Binding DeleteChannelPrompt}" Foreground="#FBBF24" FontSize="12" VerticalAlignment="Center" />
-            </DockPanel>
-          </StackPanel>
-
-          <StackPanel DockPanel.Dock="Bottom" Spacing="6" Margin="0,8,0,0">
-            <DockPanel IsVisible="{Binding IsEditing}">
-              <Button DockPanel.Dock="Right" Content="{Binding Str.CancelEdit}" FontSize="11" Command="{Binding CancelEditCommand}" />
-              <TextBlock Text="{Binding EditingBanner}" Foreground="#FBBF24" FontSize="12" VerticalAlignment="Center" />
-            </DockPanel>
-            <DockPanel IsVisible="{Binding IsReplying}">
-              <Button DockPanel.Dock="Right" Content="{Binding Str.CancelReply}" FontSize="11" Command="{Binding CancelReplyCommand}" />
-              <TextBlock Text="{Binding ReplyBanner}" Foreground="#38BDF8" FontSize="12" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-            </DockPanel>
-            <DockPanel IsVisible="{Binding HasPendingImage}">
-              <Button DockPanel.Dock="Right" Content="✕" FontSize="11" Command="{Binding ClearPendingImageCommand}" />
-              <TextBlock Text="{Binding PendingImageBanner}" Foreground="#86EFAC" FontSize="12" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-            </DockPanel>
-            <Border Padding="6" CornerRadius="10" Background="#0D1320" BorderBrush="#23324A" BorderThickness="1">
-              <DockPanel>
-                <Button DockPanel.Dock="Left" Content="+" FontSize="18" FontWeight="Bold" Width="40" Margin="0,0,8,0"
-                        CornerRadius="8" Background="#162438" BorderBrush="#2A3F5C" Foreground="#38BDF8"
-                        ToolTip.Tip="{Binding Str.PasteImageHint}"
-                        Click="OnPickImageClicked" VerticalAlignment="Stretch" />
-                <Button DockPanel.Dock="Right" Content="{Binding SubmitButtonLabel}"
-                        CornerRadius="8" Background="#2563EB" Foreground="#FFFFFF" FontWeight="SemiBold"
-                        Command="{Binding SendMessageCommand}" Margin="8,0,0,0" Padding="14,0" VerticalAlignment="Stretch" />
-                <TextBox x:Name="ComposerBox"
-                         Text="{Binding ComposerText}"
-                         AcceptsReturn="True"
-                         TextWrapping="Wrap"
-                         IsUndoEnabled="True"
-                         MinHeight="52"
-                         MaxHeight="130"
-                         CornerRadius="8"
-                         PlaceholderText="{Binding Str.ComposerPlaceholder}" />
-              </DockPanel>
+              </ScrollViewer>
             </Border>
-          </StackPanel>
+          </Grid>
 
-          <!-- Chat viewport with overlay for top-center sticky date pill and bottom-right unread jump button -->
-          <Grid>
-            <ScrollViewer x:Name="ChatScrollViewer"
-                          VerticalScrollBarVisibility="Auto"
-                          HorizontalScrollBarVisibility="Disabled">
-              <StackPanel Spacing="6" Margin="0,0,8,0">
-                <Button Content="{Binding LoadOlderLabel}"
-                        IsVisible="{Binding HasMoreMessages}"
-                        HorizontalAlignment="Center"
-                        FontSize="11"
-                        Command="{Binding LoadOlderMessagesCommand}" />
-                <ItemsControl x:Name="MessagesItemsControl" ItemsSource="{Binding Messages}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate x:DataType="vm:MessageRow">
-                    <Border Padding="12,9" Margin="0,4" CornerRadius="10" Background="{Binding CardBackground}" BorderBrush="{Binding CardBorder}" BorderThickness="1"
-                            Loaded="OnMessageCardLoaded" DataContextChanged="OnMessageCardDataContextChanged">
-                      <StackPanel Spacing="5">
-                        <DockPanel>
-                          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="2">
-                            <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Reply}"
-                                    IsVisible="{Binding CanReply}"
-                                    Background="Transparent" BorderThickness="0" Foreground="#8B9BB4"
-                                    FontSize="10.5" Padding="6,2" CornerRadius="5"
-                                    Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).StartReplyCommand}"
-                                    CommandParameter="{Binding}" />
-                            <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Edit}"
-                                    IsVisible="{Binding CanMutate}"
-                                    Background="Transparent" BorderThickness="0" Foreground="#8B9BB4"
-                                    FontSize="10.5" Padding="6,2" CornerRadius="5"
-                                    Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).StartEditMessageCommand}"
-                                    CommandParameter="{Binding}" />
-                            <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Delete}"
-                                    IsVisible="{Binding CanMutate}"
-                                    Background="Transparent" BorderThickness="0" Foreground="#8B9BB4"
-                                    FontSize="10.5" Padding="6,2" CornerRadius="5"
-                                    Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).DeleteMessageCommand}"
-                                    CommandParameter="{Binding}" />
-                          </StackPanel>
-                          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                            <Border Width="22" Height="22" CornerRadius="11" Background="{Binding AvatarBackground}">
-                              <TextBlock Text="{Binding SenderInitial}" FontSize="11" FontWeight="Bold" Foreground="#F0F9FF"
-                                         HorizontalAlignment="Center" VerticalAlignment="Center" />
-                            </Border>
-                            <TextBlock Text="{Binding Sender}" FontWeight="Bold" Foreground="{Binding SenderBrush}" VerticalAlignment="Center" />
-                            <Button Content="{Binding DisplayTimestamp}"
-                                    FontSize="11"
-                                    Foreground="#94A3B8"
-                                    Background="Transparent"
-                                    BorderThickness="0"
-                                    Padding="3,1"
-                                    Cursor="Hand"
-                                    Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).ToggleTimestampCommand}"
-                                    CommandParameter="{Binding}" />
-                            <TextBlock Text="{Binding TagText}" FontSize="11" Foreground="#FBBF24" VerticalAlignment="Center" />
-                          </StackPanel>
-                        </DockPanel>
-                        <Button IsVisible="{Binding HasReplyQuote}" Padding="8,3" CornerRadius="4"
-                                Background="#132035" BorderBrush="#38BDF8" BorderThickness="2,0,0,0"
-                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Cursor="Hand"
-                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).JumpToReplyCommand}"
-                                CommandParameter="{Binding ReplyToEventIdHex}">
-                          <TextBlock Text="{Binding ReplyQuoteText}" FontSize="11" Foreground="#93C5FD" TextTrimming="CharacterEllipsis" />
-                        </Button>
-                        <Button IsVisible="{Binding ShowInlineImage}" Padding="2" Background="#0B0F17" BorderBrush="#2B3A52" BorderThickness="1" HorizontalAlignment="Left" Cursor="Hand"
-                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).OpenImageCommand}"
-                                CommandParameter="{Binding AttachmentLocalPath}">
-                          <Image Source="{Binding AttachmentBitmap}" MaxWidth="320" MaxHeight="240" Stretch="Uniform" />
-                        </Button>
-                        <StackPanel Orientation="Horizontal" Spacing="6" IsVisible="{Binding ShowImageLoading}">
-                          <TextBlock Text="{Binding AttachmentFilename}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
-                          <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Fetch}" FontSize="10" Padding="6,2"
-                                  Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).FetchMessageAttachmentCommand}"
-                                  CommandParameter="{Binding}" />
+          <!-- FORZA 2-PANE RESIZABLE & MIRRORABLE GRID (reuses full ChatWorkspaceView!) -->
+          <Grid x:Name="ForzaGrid" IsVisible="{Binding IsForzaWorkspace}">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="0.66*" MinWidth="320" />
+              <ColumnDefinition Width="6" />
+              <ColumnDefinition Width="0.34*" MinWidth="320" />
+            </Grid.ColumnDefinitions>
+
+            <DockPanel x:Name="ForzaStageHost" Grid.Column="0" Margin="6">
+              <StackPanel DockPanel.Dock="Top" Spacing="5" Margin="0,0,0,6">
+                <!-- Motorsport Header + Session Strip + Controls Flyout -->
+                <Border Padding="8,6" CornerRadius="8" Background="#111827" BorderBrush="#283140" BorderThickness="1">
+                  <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                      <Border Background="{Binding ForzaCarClassBg}" CornerRadius="5" Padding="7,2" MinWidth="42">
+                        <StackPanel HorizontalAlignment="Center">
+                          <TextBlock Text="{Binding ForzaCarClass}" FontWeight="Black" FontSize="12" Foreground="White" HorizontalAlignment="Center" />
+                          <TextBlock Text="{Binding ForzaCarPi}" FontSize="9.5" Foreground="#F8FAFC" HorizontalAlignment="Center" />
                         </StackPanel>
-                        <StackPanel x:Name="MarkdownBodyHost" Spacing="4"
-                                    Loaded="OnMarkdownBodyLoaded"
-                                    DataContextChanged="OnMarkdownBodyDataContextChanged" />
+                      </Border>
+                      <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="{Binding ForzaCarTitle}" FontSize="13" FontWeight="Bold" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding ForzaCarSpecs}" FontSize="10" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" />
+                      </StackPanel>
+                    </StackPanel>
+
+                    <Border Grid.Column="1" Background="#0B1120" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="6" Padding="8,3" VerticalAlignment="Center">
+                      <StackPanel Orientation="Horizontal" Spacing="10">
+                        <StackPanel HorizontalAlignment="Center">
+                          <TextBlock Text="{Binding Str.ForzaPos}" FontSize="8.5" Foreground="#64748B" HorizontalAlignment="Center" />
+                          <TextBlock Text="{Binding ForzaRacePos}" FontSize="11.5" FontWeight="Bold" Foreground="#C8FF2E" HorizontalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel HorizontalAlignment="Center">
+                          <TextBlock Text="{Binding Str.ForzaLap}" FontSize="8.5" Foreground="#64748B" HorizontalAlignment="Center" />
+                          <TextBlock Text="{Binding ForzaLapText}" FontSize="11.5" FontWeight="Bold" Foreground="#F8FAFC" HorizontalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel HorizontalAlignment="Center">
+                          <TextBlock Text="{Binding Str.ForzaFuel}" FontSize="8.5" Foreground="#64748B" HorizontalAlignment="Center" />
+                          <TextBlock Text="{Binding ForzaFuelText}" FontSize="11.5" FontWeight="Bold" Foreground="#22C55E" HorizontalAlignment="Center" />
+                        </StackPanel>
+                        <StackPanel HorizontalAlignment="Center">
+                          <TextBlock Text="{Binding Str.ForzaDist}" FontSize="8.5" Foreground="#64748B" HorizontalAlignment="Center" />
+                          <TextBlock Text="{Binding ForzaDistText}" FontSize="11.5" FontWeight="Bold" Foreground="#38BDF8" HorizontalAlignment="Center" />
+                        </StackPanel>
                       </StackPanel>
                     </Border>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-              </StackPanel>
-            </ScrollViewer>
 
-            <!-- Top-Center Sticky Date Pill (visible while scrolling upward) -->
-            <Border IsVisible="{Binding ShowStickyDatePill}"
-                    IsHitTestVisible="False"
-                    HorizontalAlignment="Center"
-                    VerticalAlignment="Top"
-                    Margin="0,8,0,0"
-                    Padding="12,4"
-                    CornerRadius="12"
-                    Background="#E01E293B"
-                    BorderBrush="#475569"
-                    BorderThickness="1">
-              <TextBlock Text="{Binding StickyDateText}" FontSize="11.5" FontWeight="SemiBold" Foreground="#E2E8F0" />
-            </Border>
-
-            <!-- Bottom-Right Telegram-Style Jump-to-Bottom Button with Unread Badge -->
-            <Button IsVisible="{Binding ShowJumpToBottom}"
-                    HorizontalAlignment="Right"
-                    VerticalAlignment="Bottom"
-                    Margin="0,0,18,14"
-                    Padding="12,7"
-                    CornerRadius="18"
-                    Background="#1D4ED8"
-                    Foreground="#F8FAFC"
-                    FontWeight="Bold"
-                    Content="{Binding JumpToBottomLabel}"
-                    ToolTip.Tip="{Binding Str.JumpToBottom}"
-                    Command="{Binding JumpToBottomCommand}" />
-          </Grid>
-        </DockPanel>
-      </Border>
-
-      <!-- Right: 4-Tab Utility Panel (Files / Media / Network / Settings) -->
-      <Border Grid.Column="2" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
-        <TabControl>
-          <TabItem Header="{Binding Str.TabFiles}">
-            <DockPanel Margin="0,6,0,0">
-              <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,6">
-                <TextBlock Text="{Binding Str.FilesHeader}" FontWeight="SemiBold" />
-                <DockPanel>
-                  <Button DockPanel.Dock="Right" Content="{Binding Str.Upload}" Command="{Binding PutFileCommand}" Margin="4,0,0,0" />
-                  <TextBox x:Name="UploadPathBox" Text="{Binding UploadPathInput}" PlaceholderText="{Binding Str.UploadPlaceholder}" FontSize="12" />
-                </DockPanel>
-                <TextBlock Text="{Binding ChunkProgress}" FontSize="11" Foreground="#86EFAC" TextWrapping="Wrap" />
-              </StackPanel>
-              <ListBox ItemsSource="{Binding Files}">
-                <ListBox.ItemTemplate>
-                  <DataTemplate x:DataType="vm:FileRow">
-                    <StackPanel Spacing="2" Margin="0,2">
-                      <DockPanel>
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
-                          <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Fetch}" FontSize="11"
-                                  Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).FetchFileCommand}"
-                                  CommandParameter="{Binding}" />
-                          <Button Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.DeleteFile}" FontSize="11"
-                                  Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).DeleteFileCommand}"
-                                  CommandParameter="{Binding}" />
-                        </StackPanel>
-                        <TextBlock Text="{Binding Filename}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                      </DockPanel>
-                      <TextBlock Text="{Binding MetaText}" FontSize="11" Foreground="#94A3B8" />
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                      <Border Background="{Binding ForzaLiveStatusBg}" CornerRadius="9" Padding="7,2">
+                        <TextBlock Text="{Binding ForzaLiveStatusText}" FontSize="10" FontWeight="Bold" Foreground="White" />
+                      </Border>
+                      <TextBlock Text="{Binding ForzaRateBadge}" FontSize="10" Foreground="#38BDF8" VerticalAlignment="Center" />
                     </StackPanel>
-                  </DataTemplate>
-                </ListBox.ItemTemplate>
-              </ListBox>
-            </DockPanel>
-          </TabItem>
+                  </Grid>
+                </Border>
 
-          <TabItem Header="{Binding Str.TabMedia}">
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
-            <StackPanel Spacing="7" Margin="0,6,4,0">
-              <TextBlock Text="{Binding Str.VoiceHeader}" FontWeight="SemiBold" />
-              <TextBlock Text="{Binding VoiceStateText}" FontSize="11.5" Foreground="#86EFAC" />
-              <Grid ColumnDefinitions="*,*,*" ColumnSpacing="5">
-                <Button Grid.Column="0" Content="{Binding VoiceJoinLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_join" HorizontalAlignment="Stretch" FontSize="11.5" />
-                <Button Grid.Column="1" Content="{Binding VoiceMuteLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_mute" HorizontalAlignment="Stretch" FontSize="11.5" />
-                <Button Grid.Column="2" Content="{Binding VoiceDeafenLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_deafen" HorizontalAlignment="Stretch" FontSize="11.5" />
-              </Grid>
-              <DockPanel>
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
-                  <Button Content="-" Padding="8,2" FontSize="11" Command="{Binding AdjustVoiceMasterVolumeCommand}" CommandParameter="-0.1" />
-                  <Button Content="+" Padding="8,2" FontSize="11" Command="{Binding AdjustVoiceMasterVolumeCommand}" CommandParameter="0.1" />
-                </StackPanel>
-                <TextBlock Text="{Binding VoiceMasterVolumeLabel}" FontSize="11.5" VerticalAlignment="Center" />
-              </DockPanel>
-              <DockPanel>
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
-                  <Button Content="-" Padding="8,2" FontSize="11" Command="{Binding AdjustVoiceVadCommand}" CommandParameter="-5" />
-                  <Button Content="+" Padding="8,2" FontSize="11" Command="{Binding AdjustVoiceVadCommand}" CommandParameter="5" />
-                </StackPanel>
-                <TextBlock Text="{Binding VoiceVadLabel}" FontSize="11.5" VerticalAlignment="Center" />
-              </DockPanel>
-              <Grid ColumnDefinitions="*,*" ColumnSpacing="5">
-                <Button Grid.Column="0" Content="{Binding VoicePttModeLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="set_ptt_mode" HorizontalAlignment="Stretch" FontSize="11" />
-                <Button Grid.Column="1" x:Name="PttHoldButton" Content="{Binding VoicePttHoldLabel}" IsEnabled="{Binding VoicePttMode}" HorizontalAlignment="Stretch" FontSize="11" />
-              </Grid>
-              <TextBlock Text="{Binding Str.VoiceQuality}" FontSize="11" Foreground="#94A3B8" />
-              <WrapPanel Orientation="Horizontal" ItemSpacing="4" LineSpacing="4">
-                <Button Content="{Binding VoiceQ32Label}" Command="{Binding SetVoiceQualityCommand}" CommandParameter="voip_32k" FontSize="10.5" Padding="6,2" />
-                <Button Content="{Binding VoiceQ64Label}" Command="{Binding SetVoiceQualityCommand}" CommandParameter="voip_64k" FontSize="10.5" Padding="6,2" />
-                <Button Content="{Binding VoiceQ128Label}" Command="{Binding SetVoiceQualityCommand}" CommandParameter="music_128k" FontSize="10.5" Padding="6,2" />
-                <Button Content="{Binding VoiceQ256Label}" Command="{Binding SetVoiceQualityCommand}" CommandParameter="music_256k" FontSize="10.5" Padding="6,2" />
-                <Button Content="{Binding VoiceQ510Label}" Command="{Binding SetVoiceQualityCommand}" CommandParameter="studio_510k" FontSize="10.5" Padding="6,2" />
-                <Button Content="{Binding VoiceQPcm16Label}" Command="{Binding SetVoiceQualityCommand}" CommandParameter="pcm_16" FontSize="10.5" Padding="6,2" />
-                <Button Content="{Binding VoiceQPcm24Label}" Command="{Binding SetVoiceQualityCommand}" CommandParameter="pcm_24" FontSize="10.5" Padding="6,2" />
-              </WrapPanel>
-              <TextBlock Text="{Binding Str.PeerMixHeader}" FontSize="11" Foreground="#94A3B8" Margin="0,2,0,0" />
-              <TextBlock Text="{Binding Str.PeerMixEmpty}" IsVisible="{Binding !HasPeerMixes}" FontSize="10.5" Foreground="#64748B" />
-              <ItemsControl ItemsSource="{Binding PeerMixes}" IsVisible="{Binding HasPeerMixes}">
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate x:DataType="vm:PeerMixRow">
-                    <DockPanel Margin="0,2">
-                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="3">
-                        <Button Content="-" FontSize="10" Padding="5,1"
-                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).PeerMixVolumeDownCommand}"
-                                CommandParameter="{Binding}" />
-                        <TextBlock Text="{Binding VolumeLabel}" FontSize="10.5" Width="36" TextAlignment="Center" VerticalAlignment="Center" />
-                        <Button Content="+" FontSize="10" Padding="5,1"
-                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).PeerMixVolumeUpCommand}"
-                                CommandParameter="{Binding}" />
-                        <Button Content="{Binding MuteButtonText}" FontSize="10" Padding="5,1"
-                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).TogglePeerMixMuteCommand}"
-                                CommandParameter="{Binding}" />
-                      </StackPanel>
-                      <TextBlock Text="{Binding Name}" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                    </DockPanel>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
-              <Border Height="1" Background="#30363D" Margin="0,2" />
-              <TextBlock Text="{Binding Str.ScreenHeader}" FontWeight="SemiBold" />
-              <TextBlock Text="{Binding ScreenInfo}" FontSize="12" Foreground="#A5F3FC" />
-              <StackPanel Orientation="Horizontal" Spacing="4">
-                <TextBlock Text="{Binding Str.BitrateLabel}" FontSize="12" VerticalAlignment="Center" />
-                <Button Content="{Binding Bitrate10Label}" Command="{Binding SetBitrateCommand}" CommandParameter="10" />
-                <Button Content="{Binding Bitrate25Label}" Command="{Binding SetBitrateCommand}" CommandParameter="25" />
-                <Button Content="{Binding Bitrate50Label}" Command="{Binding SetBitrateCommand}" CommandParameter="50" />
-                <Button Content="{Binding Bitrate80Label}" Command="{Binding SetBitrateCommand}" CommandParameter="80" />
-              </StackPanel>
-              <StackPanel Orientation="Horizontal" Spacing="6">
-                <TextBlock Text="{Binding Str.FpsLabel}" FontSize="12" VerticalAlignment="Center" />
-                <Button Content="{Binding Fps60Label}" Command="{Binding SetFpsCommand}" CommandParameter="60" />
-                <Button Content="{Binding Fps120Label}" Command="{Binding SetFpsCommand}" CommandParameter="120" />
-              </StackPanel>
-              <Button Content="{Binding ScreenShareLongLabel}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_share" HorizontalAlignment="Stretch" />
-              <Grid ColumnDefinitions="*,*" ColumnSpacing="6">
-                <Button Grid.Column="0" Content="{Binding Str.WatchViewer}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="watch" HorizontalAlignment="Stretch" />
-                <Button Grid.Column="1" Content="{Binding Str.RequestPli}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="pli" HorizontalAlignment="Stretch" />
-              </Grid>
-            </StackPanel>
-            </ScrollViewer>
-          </TabItem>
-
-          <TabItem Header="{Binding Str.TabNetwork}">
-            <DockPanel Margin="0,6,0,0">
-              <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,0,6">
-                <TextBlock Text="{Binding Str.NetworkHeader}" FontWeight="SemiBold" />
-                <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
-                  <Button Grid.Column="0" Content="{Binding Str.Refresh}" Command="{Binding RefreshAdaptersCommand}" HorizontalAlignment="Stretch" />
-                  <Button Grid.Column="1" Content="{Binding Str.AutoBind}" Command="{Binding SelectBindAdapterCommand}" CommandParameter="" HorizontalAlignment="Stretch" />
-                  <Button Grid.Column="2" Content="{Binding Str.Dial}" Command="{Binding ReconnectPeersCommand}" HorizontalAlignment="Stretch" />
-                </Grid>
-              </StackPanel>
-              <ListBox ItemsSource="{Binding Adapters}">
-                <ListBox.ItemTemplate>
-                  <DataTemplate x:DataType="vm:AdapterRow">
-                    <StackPanel Spacing="1" Margin="0,2">
-                      <DockPanel>
-                        <TextBlock DockPanel.Dock="Right" Text="{Binding KindText}" FontSize="11" Foreground="#93C5FD" />
-                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                      </DockPanel>
-                      <DockPanel>
-                        <Button DockPanel.Dock="Right" Content="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).Str.Bind}" Padding="6,1" FontSize="11"
-                                IsVisible="{Binding CanBind}"
-                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectBindAdapterCommand}"
-                                CommandParameter="{Binding Ipv4}" />
-                        <TextBlock Text="{Binding IpMtuText}" FontSize="11" Foreground="#94A3B8" VerticalAlignment="Center" />
-                      </DockPanel>
-                    </StackPanel>
-                  </DataTemplate>
-                </ListBox.ItemTemplate>
-              </ListBox>
-            </DockPanel>
-          </TabItem>
-
-          <TabItem Header="{Binding Str.TabSettings}">
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
-            <StackPanel Spacing="9" Margin="0,6,4,0">
-              <TextBlock Text="{Binding Str.SettingsHeader}" FontWeight="SemiBold" FontSize="14" />
-              <TextBlock Text="{Binding Str.DisplayNameLabel}" FontSize="12" Foreground="#94A3B8" />
-              <DockPanel>
-                <Button DockPanel.Dock="Right" Content="{Binding Str.SaveDisplayName}" Command="{Binding SaveDisplayNameCommand}" Margin="6,0,0,0" />
-                <TextBox Text="{Binding DisplayNameInput}" PlaceholderText="{Binding Str.DisplayNamePlaceholder}" FontSize="12" />
-              </DockPanel>
-              <Border Height="1" Background="#30363D" Margin="0,2" />
-              <TextBlock Text="{Binding Str.LanguageLabel}" FontSize="12" Foreground="#94A3B8" />
-              <Button Content="{Binding LangAutoButtonLabel}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                      Command="{Binding SetLanguageCommand}" CommandParameter="auto" />
-              <Button Content="{Binding LangEnUsButtonLabel}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                      Command="{Binding SetLanguageCommand}" CommandParameter="en-US" />
-              <Button Content="{Binding LangZhHansButtonLabel}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
-                      Command="{Binding SetLanguageCommand}" CommandParameter="zh-Hans" />
-              <Border Height="1" Background="#30363D" Margin="0,2" />
-              <!-- Version & About Card -->
-              <Border Padding="8,7" CornerRadius="6" Background="#0D1320" BorderBrush="#23324A" BorderThickness="1">
-                <StackPanel Spacing="4">
+                <!-- Forza Primary Toolbar + Forza MenuFlyout -->
+                <Border Padding="6,4" CornerRadius="6" Background="#111827" BorderBrush="#283140" BorderThickness="1">
                   <DockPanel>
-                    <Button DockPanel.Dock="Right" Content="{Binding Str.CopyVersion}" FontSize="10.5" Padding="7,2" Click="OnCopyVersionClicked" />
-                    <TextBlock Text="{Binding Str.VersionHeader}" FontWeight="SemiBold" FontSize="12" Foreground="#38BDF8" VerticalAlignment="Center" />
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="4">
+                      <Button Content="{Binding ForzaRightSplitLabel}" FontSize="10.5" Padding="6,2" Command="{Binding SetForzaRightModeCommand}" CommandParameter="split" />
+                      <Button Content="{Binding ForzaRightMapLabel}" FontSize="10.5" Padding="6,2" Command="{Binding SetForzaRightModeCommand}" CommandParameter="map" />
+                      <Button Content="{Binding ForzaRightChartLabel}" FontSize="10.5" Padding="6,2" Command="{Binding SetForzaRightModeCommand}" CommandParameter="chart" />
+                      <Button Content="{Binding ForzaRightProLabel}" FontSize="10.5" Padding="6,2" Command="{Binding SetForzaRightModeCommand}" CommandParameter="pro" />
+                      <Button Content="{Binding Str.MenuForza}" FontSize="11" Padding="8,2">
+                        <Button.Flyout>
+                          <MenuFlyout>
+                            <MenuItem Header="Demo 60 Hz" Command="{Binding SetForzaDemoHzCommand}" CommandParameter="60" />
+                            <MenuItem Header="Demo 120 Hz" Command="{Binding SetForzaDemoHzCommand}" CommandParameter="120" />
+                            <MenuItem Header="Demo 144 Hz" Command="{Binding SetForzaDemoHzCommand}" CommandParameter="144" />
+                            <MenuItem Header="Demo 240 Hz" Command="{Binding SetForzaDemoHzCommand}" CommandParameter="240" />
+                            <Separator />
+                            <MenuItem Header="{Binding ForzaProfileLabel}" Command="{Binding CycleForzaProfileCommand}" />
+                            <MenuItem Header="{Binding ForzaUnitLabel}" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_unit|120" />
+                            <MenuItem Header="{Binding ForzaCsvLabel}" Command="{Binding ToggleForzaRecordingCommand}" />
+                            <MenuItem Header="{Binding Str.ForzaAutoFollow}" Command="{Binding SelectForzaAutoFollowCommand}" />
+                            <MenuItem Header="{Binding Str.ForzaSwapPk}" Command="{Binding SwapForzaPkDriversCommand}" />
+                            <MenuItem Header="{Binding Str.ForzaEditCar}" Command="{Binding OpenForzaCarEditorCommand}" />
+                            <MenuItem Header="{Binding Str.ForzaEditDriver}" Command="{Binding OpenForzaDriverEditorCommand}" />
+                            <MenuItem Header="{Binding Str.ForzaUdpPorts}" Command="{Binding OpenPromptCommand}" CommandParameter="forza_ports" />
+                            <Separator />
+                            <MenuItem Header="{Binding Str.ForzaHudLaunch}" Command="{Binding LaunchForzaHudCommand}" />
+                            <MenuItem Header="{Binding Str.ForzaHudLock}" Command="{Binding ToggleForzaHudLockedCommand}" />
+                            <MenuItem Header="{Binding Str.ForzaSendReport}" Command="{Binding SendForzaActionCommand}" CommandParameter="send_report|120" />
+                            <MenuItem Header="{Binding Str.ForzaMirrorChat}" Command="{Binding ToggleForzaMirrorCommand}" />
+                            <MenuItem Header="{Binding Str.ForzaSyncState}" Command="{Binding SendForzaActionCommand}" CommandParameter="get_state|120" />
+                            <Separator />
+                            <MenuItem Header="{Binding Str.ForzaReset}" Foreground="#FCA5A5" Command="{Binding RequestResetForzaCommand}" />
+                          </MenuFlyout>
+                        </Button.Flyout>
+                      </Button>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                      <Button Content="{Binding ForzaUdpLabel}" FontSize="11" Padding="7,3" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_udp|120" />
+                      <Button Content="{Binding ForzaDemoSingleLabel}" FontSize="11" Padding="7,3" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_demo|120" />
+                      <Button Content="{Binding ForzaDemoDualLabel}" FontSize="11" Padding="7,3" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_dual|120" />
+                      <Button Content="{Binding ForzaPkLabel}" FontSize="11" Padding="7,3" Command="{Binding ToggleForzaDualPkCommand}" />
+                    </StackPanel>
                   </DockPanel>
-                  <TextBlock FontSize="11" Foreground="#E2E8F0">
-                    <Run Text="{Binding Str.GuiVersionLabel}" /><Run Text=": " /><Run Text="{Binding GuiVersionText}" />
-                  </TextBlock>
-                  <TextBlock FontSize="11" Foreground="#86EFAC">
-                    <Run Text="{Binding Str.CoreVersionLabel}" /><Run Text=": " /><Run Text="{Binding CoreVersionText}" />
-                  </TextBlock>
-                  <TextBlock FontSize="10.5" Foreground="#94A3B8" TextWrapping="Wrap">
-                    <Run Text="{Binding Str.RuntimeLabel}" /><Run Text=": " /><Run Text="{Binding RuntimeVersionText}" />
-                  </TextBlock>
-                </StackPanel>
-              </Border>
-              <Border Height="1" Background="#30363D" Margin="0,2" />
-              <TextBlock Text="Route Health &amp; sing-box Bypass" FontWeight="SemiBold" Foreground="#86EFAC" />
-              <Button Content="Diagnose Routes" HorizontalAlignment="Stretch" Command="{Binding DiagnoseRoutesCommand}" />
-              <TextBlock Text="{Binding RouteDiagSummary}" IsVisible="{Binding HasRouteDiag}" FontSize="11" Foreground="#CBD5E1" TextWrapping="Wrap" />
-              <TextBox Text="{Binding RouteDiagJson}" IsVisible="{Binding HasRouteJson}" IsReadOnly="True" AcceptsReturn="True" MaxHeight="90" FontSize="10" />
-              <Border Height="1" Background="#30363D" Margin="0,2" />
-              <TextBlock Text="{Binding Str.SettingsNotificationsNote}" FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" />
-              <TextBlock Text="{Binding Str.SettingsShortcutsNote}" FontSize="11" Foreground="#94A3B8" TextWrapping="Wrap" />
-            </StackPanel>
-            </ScrollViewer>
-          </TabItem>
-        </TabControl>
-      </Border>
-      </Grid>
+                </Border>
+
+                <!-- Inline Car / Driver Editors -->
+                <Border IsVisible="{Binding IsEditingForzaCar}" Padding="8,5" CornerRadius="6" Background="#151D2E" BorderBrush="#38BDF8" BorderThickness="1">
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBox x:Name="ForzaCarOrdinalBox" Width="80" Text="{Binding EditForzaCarOrdinal}" PlaceholderText="Ordinal" />
+                    <TextBox x:Name="ForzaCarNameBox" Width="220" Text="{Binding EditForzaCarName}" PlaceholderText="{Binding Str.ForzaEditCar}" />
+                    <Button Content="{Binding Str.Save}" Command="{Binding SaveForzaCarNameCommand}" />
+                    <Button Content="{Binding Str.Cancel}" Command="{Binding CancelForzaCarEditorCommand}" />
+                  </StackPanel>
+                </Border>
+                <Border IsVisible="{Binding IsEditingForzaDriver}" Padding="8,5" CornerRadius="6" Background="#151D2E" BorderBrush="#38BDF8" BorderThickness="1">
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBox x:Name="ForzaDriverIdBox" Width="130" Text="{Binding EditForzaDriverId}" PlaceholderText="Driver ID" />
+                    <TextBox x:Name="ForzaDriverAliasBox" Width="200" Text="{Binding EditForzaDriverAlias}" PlaceholderText="{Binding Str.ForzaEditDriver}" />
+                    <Button Content="{Binding Str.Save}" Command="{Binding SaveForzaDriverAliasCommand}" />
+                    <Button Content="{Binding Str.Cancel}" Command="{Binding CancelForzaDriverEditorCommand}" />
+                  </StackPanel>
+                </Border>
+              </StackPanel>
+
+              <fz:ForzaDashboardView x:Name="ForzaDashControl" />
+            </DockPanel>
+
+            <GridSplitter x:Name="ForzaSplitter" Grid.Column="1" Width="6" Background="#1A2333"
+                          ResizeDirection="Columns" DragCompleted="OnSplitterDragCompleted" DoubleTapped="OnForzaSplitterDoubleTapped" />
+
+            <Border x:Name="ForzaChatHostBorder" Grid.Column="2" Background="#111724">
+              <ContentControl x:Name="ForzaChatHost" />
+            </Border>
+          </Grid>
+        </Grid>
+      </DockPanel>
     </Grid>
-  </DockPanel>
+
+    <!-- Modal Text Prompt Overlay -->
+    <Border IsVisible="{Binding IsPromptOpen}" Background="#99000000">
+      <Border Width="420" Padding="16" CornerRadius="10" Background="#111827" BorderBrush="#38BDF8" BorderThickness="1"
+              HorizontalAlignment="Center" VerticalAlignment="Center">
+        <StackPanel Spacing="10">
+          <TextBlock Text="{Binding PromptTitle}" FontSize="14" FontWeight="Bold" Foreground="#F8FAFC" />
+          <TextBox x:Name="PromptInputBox" Text="{Binding PromptInput}" PlaceholderText="{Binding PromptHint}" />
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+            <Button Content="{Binding Str.Cancel}" Command="{Binding CancelPromptCommand}" />
+            <Button Content="{Binding Str.ConfirmAction}" Background="#0369A1" Foreground="White" Command="{Binding SubmitPromptCommand}" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Border>
+
+    <!-- Modal 6-Danger Confirmation Overlay -->
+    <Border IsVisible="{Binding IsDangerOpen}" Background="#A6000000">
+      <Border Width="440" Padding="16" CornerRadius="10" Background="#1B1016" BorderBrush="#EF4444" BorderThickness="1.2"
+              HorizontalAlignment="Center" VerticalAlignment="Center">
+        <StackPanel Spacing="14">
+          <TextBlock Text="{Binding DangerText}" FontSize="13.5" Foreground="#FECACA" TextWrapping="Wrap" />
+          <DockPanel>
+            <Button DockPanel.Dock="Left" Content="{Binding Str.Cancel}" Command="{Binding CancelDangerCommand}" />
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8">
+              <Button IsVisible="{Binding IsDangerDeleteChannel}" Content="{Binding Str.KeepMessagesGeneral}"
+                      Command="{Binding ConfirmDangerCommand}" CommandParameter="keep" />
+              <Button Content="{Binding DangerConfirmButtonLabel}" Background="#991B1B" Foreground="White"
+                      Command="{Binding ConfirmDangerCommand}" CommandParameter="delete" />
+            </StackPanel>
+          </DockPanel>
+        </StackPanel>
+      </Border>
+    </Border>
+  </Grid>
 </Window>

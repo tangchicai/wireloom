@@ -1,12 +1,14 @@
 use std::f32::consts::PI;
 
+use iced::alignment;
 use iced::mouse;
 use iced::widget::canvas::{self, Action, Cache, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 use wireloom_ui_common::forza_shm::{
-    DetectedGame, FORZA_G_TRAIL_POINTS, FORZA_TRACE_POINTS, FORZA_TRACK_POINTS, ForzaDriverSlot,
-    ForzaGPoint, ForzaShmHeader, ForzaShmReader, ForzaTelemetryFrame, ForzaTracePoint,
-    ForzaTrackBounds, ForzaTrackPoint, car_class_to_str, format_lap_time, tire_temp_rgb,
+    DetectedGame, FORZA_G_TRAIL_POINTS, FORZA_MAX_DRIVERS, FORZA_TRACE_POINTS, FORZA_TRACK_POINTS,
+    ForzaDriverSlot, ForzaGPoint, ForzaShmHeader, ForzaShmReader, ForzaTelemetryFrame,
+    ForzaTracePoint, ForzaTrackBounds, ForzaTrackPoint, car_class_to_str, format_lap_time,
+    tire_temp_rgb,
 };
 use wireloom_ui_common::{RefreshRateMeter, Strings};
 
@@ -21,6 +23,15 @@ const AMBER: Color = Color::from_rgb(1.0, 0.72, 0.14);
 const TEXT_HI: Color = Color::from_rgb(0.95, 0.98, 1.0);
 const TEXT_DIM: Color = Color::from_rgb(0.56, 0.66, 0.78);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ForzaPanelMode {
+    #[default]
+    Split,
+    Map,
+    Chart,
+    Pro,
+}
+
 /// Live client-side Forza state driven strictly by `ForzaShmReader` + native VSync `window::frames()`.
 pub struct ForzaDashboardState {
     pub shm_path: Option<String>,
@@ -34,11 +45,13 @@ pub struct ForzaDashboardState {
     pub use_imperial: bool,
     pub recording: bool,
     pub game_profile: String,
-    pub show_controls_drawer: bool,
+    pub panel_mode: ForzaPanelMode,
+    pub auto_follow: bool,
     pub last_gen: u64,
     pub hdr: ForzaShmHeader,
     pub primary: ForzaDriverSlot,
     pub secondary: ForzaDriverSlot,
+    pub scratch_slot: ForzaDriverSlot,
     pub has_primary: bool,
     pub has_secondary: bool,
     pub track_a: Vec<ForzaTrackPoint>,
@@ -69,11 +82,13 @@ impl Default for ForzaDashboardState {
             use_imperial: false,
             recording: false,
             game_profile: "auto".into(),
-            show_controls_drawer: false,
+            panel_mode: ForzaPanelMode::Split,
+            auto_follow: true,
             last_gen: 0,
             hdr: ForzaShmHeader::default(),
             primary: ForzaDriverSlot::default(),
             secondary: ForzaDriverSlot::default(),
+            scratch_slot: ForzaDriverSlot::default(),
             has_primary: false,
             has_secondary: false,
             track_a: vec![ForzaTrackPoint::default(); FORZA_TRACK_POINTS],
@@ -144,6 +159,54 @@ impl ForzaDashboardState {
         let _ = self.on_vsync_frame();
     }
 
+    pub fn active_drivers(&mut self) -> Vec<(String, String)> {
+        if self.reader.is_none()
+            && let Some(path) = self.shm_path.as_deref()
+        {
+            self.reader = ForzaShmReader::open(path).ok();
+        }
+        let Some(reader) = self.reader.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for idx in 0..FORZA_MAX_DRIVERS {
+            if reader.read_driver_into(idx, &mut self.scratch_slot)
+                && self.scratch_slot.active != 0
+            {
+                let id = self.scratch_slot.id_str().to_string();
+                let name = self.scratch_slot.name_str().to_string();
+                if !id.is_empty() {
+                    out.push((id, name));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn primary_driver_id(&self) -> String {
+        if self.has_primary {
+            self.primary.id_str().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn secondary_driver_id(&self) -> String {
+        if self.has_secondary {
+            self.secondary.id_str().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    pub fn primary_car_ordinal(&self) -> i32 {
+        if self.has_primary {
+            self.primary.curr.car_ordinal
+        } else {
+            0
+        }
+    }
+
     pub fn current_car_badge(&self) -> String {
         if !self.has_primary {
             return "—".into();
@@ -198,10 +261,15 @@ impl<'a, Message> canvas::Program<Message> for ForzaCanvas<'a> {
 
             let pad = 10.0;
             // Top 24-LED shift light bar
-            let shift_h = 18.0;
+            let shift_h = 16.0;
             draw_shift_bar(frame, pad, pad, w - pad * 2.0, shift_h, &self.state.primary.curr);
 
-            let top_y = pad + shift_h + 10.0;
+            // Session status strip
+            let strip_y = pad + shift_h + 6.0;
+            let strip_h = 26.0;
+            draw_session_strip(frame, pad, strip_y, w - pad * 2.0, strip_h, self.state, self.strings);
+
+            let top_y = strip_y + strip_h + 8.0;
             let body_h = (h - top_y - pad).max(160.0);
 
             if self.state.dual_pk_mode && self.state.has_secondary {
@@ -230,34 +298,46 @@ fn draw_card(frame: &mut Frame, x: f32, y: f32, w: f32, h: f32, border: Color) {
     frame.stroke(&rect, Stroke::default().with_color(border).with_width(1.0));
 }
 
-fn draw_text(frame: &mut Frame, x: f32, y: f32, size: f32, color: Color, content: String) {
+fn draw_text_left(frame: &mut Frame, x: f32, y: f32, size: f32, color: Color, content: String) {
     frame.fill_text(Text {
         content,
         position: Point::new(x, y),
         color,
         size: size.into(),
+        align_x: alignment::Horizontal::Left.into(),
+        align_y: alignment::Vertical::Top,
+        ..Default::default()
+    });
+}
+
+fn draw_text_center(frame: &mut Frame, cx: f32, cy: f32, size: f32, color: Color, content: String) {
+    frame.fill_text(Text {
+        content,
+        position: Point::new(cx, cy),
+        color,
+        size: size.into(),
+        align_x: alignment::Horizontal::Center.into(),
+        align_y: alignment::Vertical::Center,
+        ..Default::default()
+    });
+}
+
+fn draw_text_right(frame: &mut Frame, rx: f32, y: f32, size: f32, color: Color, content: String) {
+    frame.fill_text(Text {
+        content,
+        position: Point::new(rx, y),
+        color,
+        size: size.into(),
+        align_x: alignment::Horizontal::Right.into(),
+        align_y: alignment::Vertical::Top,
         ..Default::default()
     });
 }
 
 fn draw_idle_screen(frame: &mut Frame, w: f32, h: f32, s: &Strings) {
     draw_card(frame, 16.0, 16.0, w - 32.0, h - 32.0, BORDER_DIM);
-    draw_text(
-        frame,
-        w * 0.5 - 150.0,
-        h * 0.5 - 24.0,
-        18.0,
-        CYAN,
-        s.forza_waiting_signal.to_string(),
-    );
-    draw_text(
-        frame,
-        w * 0.5 - 240.0,
-        h * 0.5 + 10.0,
-        12.0,
-        TEXT_DIM,
-        s.forza_waiting_hint.to_string(),
-    );
+    draw_text_center(frame, w * 0.5, h * 0.5 - 16.0, 18.0, CYAN, s.forza_waiting_signal.to_string());
+    draw_text_center(frame, w * 0.5, h * 0.5 + 14.0, 12.0, TEXT_DIM, s.forza_waiting_hint.to_string());
 }
 
 fn draw_shift_bar(frame: &mut Frame, x: f32, y: f32, w: f32, h: f32, f: &ForzaTelemetryFrame) {
@@ -289,6 +369,63 @@ fn draw_shift_bar(frame: &mut Frame, x: f32, y: f32, w: f32, h: f32, f: &ForzaTe
     }
 }
 
+fn draw_session_strip(
+    frame: &mut Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    st: &ForzaDashboardState,
+    s: &Strings,
+) {
+    draw_card(frame, x, y, w, h, BORDER_DIM);
+    let f = &st.primary.curr;
+    let status_lbl = if st.demo_active {
+        s.forza_demo_badge
+    } else if f.is_race_on() {
+        s.forza_live
+    } else {
+        s.forza_paused
+    };
+    let status_col = if f.is_race_on() { GREEN } else { AMBER };
+    draw_text_left(frame, x + 10.0, y + 6.0, 11.0, status_col, format!("● {status_lbl}"));
+
+    let dist_km = f.distance_m / 1000.0;
+    let mid = format!(
+        "{}: {}  |  {}: {}  |  {}: {:.0}%  |  {}: {:.2} km  |  {}: {}  |  {}: {}",
+        s.forza_pos,
+        f.race_position,
+        s.forza_lap,
+        f.lap_number,
+        s.forza_fuel,
+        f.fuel * 100.0,
+        s.forza_dist,
+        dist_km,
+        s.forza_cur_lap,
+        format_lap_time(f.current_lap_s),
+        s.forza_best_lap,
+        format_lap_time(f.best_lap_s),
+    );
+    draw_text_center(frame, x + w * 0.52, y + h * 0.5, 11.0, TEXT_HI, mid);
+
+    let mut alert = String::new();
+    if f.abs_lock() {
+        alert.push_str("ABS ");
+    }
+    if f.wheel_spin() {
+        alert.push_str("SPIN ");
+    }
+    if f.is_airborne() {
+        alert.push_str("AIR ");
+    }
+    if st.primary.impact_active != 0 {
+        alert.push_str("HIT ");
+    }
+    if !alert.is_empty() {
+        draw_text_right(frame, x + w - 10.0, y + 6.0, 11.0, RED_B, alert.trim().to_string());
+    }
+}
+
 fn draw_single_driver(
     frame: &mut Frame,
     x: f32,
@@ -299,22 +436,18 @@ fn draw_single_driver(
     s: &Strings,
 ) {
     let gap = 10.0;
-    let row1_h = (h * 0.58).max(160.0);
-    let row2_h = (h - row1_h - gap).max(90.0);
+    let row1_h = (h * 0.57).max(165.0);
+    let row2_h = (h - row1_h - gap).max(95.0);
     let row2_y = y + row1_h + gap;
 
     let col1_w = w * 0.34;
-    let col2_w = w * 0.33;
+    let col2_w = w * 0.34;
     let col3_w = w - col1_w - col2_w - gap * 2.0;
 
-    // Row 1 Col 1: Speed/RPM/Gear gauge
     draw_gauge_card(frame, x, y, col1_w, row1_h, &st.primary, st.use_imperial, CYAN, s);
+    draw_tires_and_dynamics_card(frame, x + col1_w + gap, y, col2_w, row1_h, &st.primary, st.use_imperial, s);
 
-    // Row 1 Col 2: 4-Wheel Thermal/Slip/Susp + Dynamics + Powertrain
-    draw_tires_card(frame, x + col1_w + gap, y, col2_w, row1_h, &st.primary.curr, s);
-
-    // Row 1 Col 3: G-Force Radar + Pedals/Steer
-    let r_top_h = row1_h * 0.62;
+    let r_top_h = row1_h * 0.58;
     draw_g_meter(
         frame,
         x + col1_w + col2_w + gap * 2.0,
@@ -326,7 +459,7 @@ fn draw_single_driver(
         st.primary.peak_g,
         s,
     );
-    draw_pedals(
+    draw_pedals_and_steer(
         frame,
         x + col1_w + col2_w + gap * 2.0,
         y + r_top_h + gap * 0.6,
@@ -336,13 +469,27 @@ fn draw_single_driver(
         s,
     );
 
-    // Row 2: Track Map + Speed/RPM Trace + Attitude Horizon
-    let map_w = w * 0.36;
-    let trace_w = w * 0.42;
-    let att_w = w - map_w - trace_w - gap * 2.0;
-    draw_track_map(frame, x, row2_y, map_w, row2_h, st, false, s);
-    draw_trace_chart(frame, x + map_w + gap, row2_y, trace_w, row2_h, &st.trace[..st.trace_len], st.use_imperial, s);
-    draw_attitude_horizon(frame, x + map_w + trace_w + gap * 2.0, row2_y, att_w, row2_h, &st.primary.curr, s);
+    match st.panel_mode {
+        ForzaPanelMode::Split => {
+            let map_w = w * 0.36;
+            let trace_w = w * 0.42;
+            let att_w = w - map_w - trace_w - gap * 2.0;
+            draw_track_map(frame, x, row2_y, map_w, row2_h, st, false, s);
+            draw_trace_chart(frame, x + map_w + gap, row2_y, trace_w, row2_h, &st.trace[..st.trace_len], st.use_imperial, s);
+            draw_attitude_horizon(frame, x + map_w + trace_w + gap * 2.0, row2_y, att_w, row2_h, &st.primary.curr, s);
+        }
+        ForzaPanelMode::Map => {
+            draw_track_map(frame, x, row2_y, w, row2_h, st, false, s);
+        }
+        ForzaPanelMode::Chart => {
+            draw_trace_chart(frame, x, row2_y, w, row2_h, &st.trace[..st.trace_len], st.use_imperial, s);
+        }
+        ForzaPanelMode::Pro => {
+            let left_w = w * 0.45;
+            draw_attitude_horizon(frame, x, row2_y, left_w, row2_h, &st.primary.curr, s);
+            draw_pro_chassis_lab(frame, x + left_w + gap, row2_y, w - left_w - gap, row2_h, &st.primary, s);
+        }
+    }
 }
 
 fn draw_dual_pk(
@@ -355,45 +502,45 @@ fn draw_dual_pk(
     s: &Strings,
 ) {
     let gap = 10.0;
-    let banner_h = 54.0;
+    let banner_h = 52.0;
     draw_card(frame, x, y, w, banner_h, BORDER_DIM);
     let spd_a = if st.use_imperial { st.primary.curr.speed_mph } else { st.primary.curr.speed_kph };
     let spd_b = if st.use_imperial { st.secondary.curr.speed_mph } else { st.secondary.curr.speed_kph };
-    let unit = if st.use_imperial { "mph" } else { "km/h" };
+    let unit = if st.use_imperial { s.forza_units_imperial } else { s.forza_units_metric };
     let diff = spd_a - spd_b;
     let dx = st.primary.curr.pos_x - st.secondary.curr.pos_x;
     let dz = st.primary.curr.pos_z - st.secondary.curr.pos_z;
     let dist_m = (dx * dx + dz * dz).sqrt();
     let ratio = ((diff / 60.0) * 0.5 + 0.5).clamp(0.05, 0.95);
 
-    draw_text(
+    draw_text_left(
         frame,
-        x + 14.0,
+        x + 12.0,
         y + 8.0,
-        13.0,
+        12.0,
         BLUE_A,
         format!("A: {} ({spd_a:.0} {unit})", st.primary.name_str()),
     );
-    draw_text(
+    draw_text_center(
         frame,
-        x + w - 210.0,
+        x + w * 0.5,
+        y + 15.0,
+        12.0,
+        AMBER,
+        format!("{}: {dist_m:.1} m | Δ{diff:+.1} {unit}", s.forza_gap),
+    );
+    draw_text_right(
+        frame,
+        x + w - 12.0,
         y + 8.0,
-        13.0,
+        12.0,
         RED_B,
         format!("B: {} ({spd_b:.0} {unit})", st.secondary.name_str()),
     );
-    draw_text(
-        frame,
-        x + w * 0.5 - 64.0,
-        y + 8.0,
-        12.0,
-        AMBER,
-        format!("{}: {dist_m:.1} m | Δ{diff:+.1}", s.forza_gap),
-    );
-    let bar_w = w - 28.0;
-    frame.fill_rectangle(Point::new(x + 14.0, y + 32.0), Size::new(bar_w * ratio, 10.0), BLUE_A);
+    let bar_w = (w - 24.0).max(20.0);
+    frame.fill_rectangle(Point::new(x + 12.0, y + 32.0), Size::new(bar_w * ratio, 10.0), BLUE_A);
     frame.fill_rectangle(
-        Point::new(x + 14.0 + bar_w * ratio, y + 32.0),
+        Point::new(x + 12.0 + bar_w * ratio, y + 32.0),
         Size::new(bar_w * (1.0 - ratio), 10.0),
         RED_B,
     );
@@ -425,14 +572,13 @@ fn draw_gauge_card(
     let f = &slot.curr;
     let cx = x + w * 0.5;
     let cy = y + h * 0.48;
-    let radius = (w.min(h) * 0.36).max(36.0);
+    let radius = (w.min(h) * 0.35).max(34.0);
     let rpm_norm = if f.max_rpm > 1.0 {
         (f.rpm / f.max_rpm).clamp(0.0, 1.0)
     } else {
         0.0
     };
 
-    // Background arc (240° sweep)
     let start_ang = 150.0 * PI / 180.0;
     let sweep_ang = 240.0 * PI / 180.0;
     let steps = 40usize;
@@ -446,10 +592,9 @@ fn draw_gauge_card(
         &bg_arc.build(),
         Stroke::default()
             .with_color(Color::from_rgb(0.14, 0.18, 0.25))
-            .with_width(10.0),
+            .with_width(9.0),
     );
 
-    // Active RPM arc
     let active_steps = ((steps as f32 * rpm_norm).round() as usize).max(1);
     let mut fg_arc = canvas::path::Builder::new();
     for i in 0..=active_steps {
@@ -458,78 +603,101 @@ fn draw_gauge_card(
         if i == 0 { fg_arc.move_to(p); } else { fg_arc.line_to(p); }
     }
     let arc_col = if rpm_norm > 0.88 { RED_B } else if rpm_norm > 0.72 { AMBER } else { accent };
-    frame.stroke(&fg_arc.build(), Stroke::default().with_color(arc_col).with_width(10.0));
+    frame.stroke(&fg_arc.build(), Stroke::default().with_color(arc_col).with_width(9.0));
 
     let spd = if imperial { f.speed_mph } else { f.speed_kph };
-    let unit = if imperial { "mph" } else { "km/h" };
+    let unit = if imperial { s.forza_units_imperial } else { s.forza_units_metric };
     let top_spd = if imperial { slot.top_speed_kph * 0.621_371 } else { slot.top_speed_kph };
+    let cls = car_class_to_str(f.car_class_raw, DetectedGame::from_u32(slot.game_id), f.car_pi);
 
-    draw_text(frame, cx - 34.0, cy - 26.0, 36.0, TEXT_HI, format!("{spd:.0}"));
-    draw_text(frame, cx - 18.0, cy + 16.0, 12.0, TEXT_DIM, unit.to_string());
-    draw_text(frame, cx - 12.0, cy + 36.0, 24.0, accent, f.gear_str().to_string());
-    draw_text(frame, x + 12.0, y + 8.0, 11.0, TEXT_DIM, slot.name_str().to_string());
-    draw_text(frame, x + 12.0, y + h - 22.0, 11.0, TEXT_DIM, format!("RPM {:.0} / {:.0}", f.rpm, f.max_rpm));
-    draw_text(
-        frame,
-        x + w - 125.0,
-        y + h - 22.0,
-        11.0,
-        AMBER,
-        format!("{}: {top_spd:.0}", s.forza_top_speed),
-    );
+    let spd_size = (radius * 0.48).clamp(20.0, 38.0);
+    let gear_size = (radius * 0.32).clamp(16.0, 26.0);
+    draw_text_center(frame, cx, cy - spd_size * 0.18, spd_size, TEXT_HI, format!("{spd:.0}"));
+    draw_text_center(frame, cx, cy + spd_size * 0.42, 11.0, TEXT_DIM, unit.to_string());
+    draw_text_center(frame, cx, cy + spd_size * 0.92, gear_size, accent, f.gear_str().to_string());
+
+    draw_text_left(frame, x + 10.0, y + 8.0, 11.0, TEXT_HI, slot.name_str().to_string());
+    draw_text_right(frame, x + w - 10.0, y + 8.0, 11.0, CYAN, format!("{cls} {}", f.car_pi));
+    draw_text_left(frame, x + 10.0, y + h - 20.0, 11.0, TEXT_DIM, format!("RPM {:.0}/{:.0}", f.rpm, f.max_rpm));
+    draw_text_right(frame, x + w - 10.0, y + h - 20.0, 11.0, AMBER, format!("{}: {top_spd:.0}", s.forza_top_speed));
 }
 
-fn draw_tires_card(
+fn draw_tires_and_dynamics_card(
     frame: &mut Frame,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    f: &ForzaTelemetryFrame,
+    slot: &ForzaDriverSlot,
+    imperial: bool,
     s: &Strings,
 ) {
     draw_card(frame, x, y, w, h, BORDER_DIM);
-    draw_text(frame, x + 10.0, y + 8.0, 12.0, TEXT_DIM, s.forza_tires.to_string());
-
-    let labels = ["FL", "FR", "RL", "RR"];
-    let tw = (w - 30.0) * 0.5;
-    let th = ((h - 90.0) * 0.5).max(38.0);
+    draw_text_left(frame, x + 10.0, y + 7.0, 11.0, TEXT_DIM, s.forza_tires.to_string());
+    let f = &slot.curr;
+    let labels = [s.forza_fl, s.forza_fr, s.forza_rl, s.forza_rr];
+    let tw = ((w - 28.0) * 0.5).max(32.0);
+    let th = ((h - 108.0) * 0.5).max(36.0);
     for i in 0..4 {
         let col_i = (i % 2) as f32;
         let row_i = (i / 2) as f32;
-        let tx = x + 10.0 + col_i * (tw + 10.0);
-        let ty = y + 30.0 + row_i * (th + 8.0);
+        let tx = x + 10.0 + col_i * (tw + 8.0);
+        let ty = y + 26.0 + row_i * (th + 6.0);
         let (r, g, b) = tire_temp_rgb(f.tire_temp_c[i]);
         let tc = Color::from_rgb(r, g, b);
         let rect = Path::rounded_rectangle(Point::new(tx, ty), Size::new(tw, th), 6.0.into());
         frame.fill(&rect, Color::from_rgba(r, g, b, 0.20));
         frame.stroke(&rect, Stroke::default().with_color(tc).with_width(1.2));
-        draw_text(frame, tx + 6.0, ty + 4.0, 11.0, TEXT_HI, format!("{} {:.0}°C", labels[i], f.tire_temp_c[i]));
-        draw_text(frame, tx + 6.0, ty + 20.0, 10.0, TEXT_DIM, format!("Slip {:.2}", f.tire_slip[i]));
-        let susp_h = (th - 8.0) * f.tire_susp[i].clamp(0.0, 1.0);
+        draw_text_left(frame, tx + 6.0, ty + 4.0, 11.0, TEXT_HI, format!("{} {:.0}°C", labels[i], f.tire_temp_c[i]));
+        let wear_pct = (f.tire_wear[i] * 100.0).clamp(0.0, 100.0);
+        draw_text_left(
+            frame,
+            tx + 6.0,
+            ty + 19.0,
+            10.0,
+            TEXT_DIM,
+            format!("{} {:.2} · {} {:.0}%", s.forza_slip, f.tire_slip[i], s.forza_wear, wear_pct),
+        );
+        let susp_h = (th - 8.0).max(4.0) * f.tire_susp[i].clamp(0.0, 1.0);
         frame.fill_rectangle(Point::new(tx + tw - 8.0, ty + th - 4.0 - susp_h), Size::new(4.0, susp_h), tc);
     }
 
-    let info_y = y + h - 46.0;
-    draw_text(
+    let info_y = y + h - 66.0;
+    draw_text_left(
         frame,
         x + 10.0,
         info_y,
         11.0,
         CYAN,
-        format!("{:.0} HP  |  {:.0} Nm  |  {:.2} bar  |  Fuel {:.0}%", f.power_hp, f.torque_nm, f.boost_bar, f.fuel * 100.0),
+        format!(
+            "{:.0} HP  |  {:.0} Nm  |  {:.2} bar",
+            f.power_hp, f.torque_nm, f.boost_bar
+        ),
     );
-    let mut flags = Vec::new();
-    if f.abs_lock() { flags.push("ABS"); }
-    if f.wheel_spin() { flags.push("SPIN"); }
-    if f.is_airborne() { flags.push("AIR"); }
-    if f.on_rumble() { flags.push("RUMBLE"); }
-    let badge = if flags.is_empty() {
-        format!("Best {}", format_lap_time(f.best_lap_s))
+    let accel_lbl = if imperial { s.forza_accel_0_60 } else { s.forza_accel_0_100 };
+    let accel_val = if slot.accel_result_s > 0.01 {
+        format!("{:.2}s", slot.accel_result_s)
+    } else if slot.accel_phase != 0 {
+        s.forza_running.to_string()
     } else {
-        flags.join(" · ")
+        s.forza_ready.to_string()
     };
-    draw_text(frame, x + 10.0, info_y + 18.0, 11.0, AMBER, badge);
+    draw_text_left(
+        frame,
+        x + 10.0,
+        info_y + 18.0,
+        10.5,
+        TEXT_HI,
+        format!("{accel_lbl}: {accel_val}  |  {}: {:.1}°/{:.1}°", s.forza_drift_peak, f.drift_deg.abs(), slot.peak_drift_deg),
+    );
+    draw_text_left(
+        frame,
+        x + 10.0,
+        info_y + 36.0,
+        10.5,
+        AMBER,
+        format!("{}: {:.2}s / {:.2}s", s.forza_air_time, slot.air_current_s, slot.air_best_s),
+    );
 }
 
 fn draw_g_meter(
@@ -544,10 +712,11 @@ fn draw_g_meter(
     s: &Strings,
 ) {
     draw_card(frame, x, y, w, h, BORDER_DIM);
-    draw_text(frame, x + 10.0, y + 6.0, 11.0, TEXT_DIM, format!("{} ({}: {peak_g:.2}G)", s.forza_g_meter, s.forza_peak_g));
+    draw_text_left(frame, x + 10.0, y + 6.0, 11.0, TEXT_DIM, s.forza_g_meter.to_string());
+    draw_text_right(frame, x + w - 10.0, y + 6.0, 11.0, AMBER, format!("{}: {peak_g:.2}G", s.forza_peak_g));
     let cx = x + w * 0.5;
-    let cy = y + h * 0.55;
-    let r = (w.min(h) * 0.36).max(20.0);
+    let cy = y + h * 0.56;
+    let r = (w.min(h) * 0.35).max(18.0);
     for frac in [0.5, 1.0] {
         frame.stroke(
             &Path::circle(Point::new(cx, cy), r * frac),
@@ -562,14 +731,14 @@ fn draw_g_meter(
         let alpha = (idx as f32 + 1.0) / trail.len().max(1) as f32;
         let px = cx + (p.g_lat / max_g).clamp(-1.0, 1.0) * r;
         let py = cy - (p.g_long / max_g).clamp(-1.0, 1.0) * r;
-        frame.fill(&Path::circle(Point::new(px, py), 2.2), Color::from_rgba(0.0, 0.85, 0.96, alpha * 0.6));
+        frame.fill(&Path::circle(Point::new(px, py), 2.2), Color::from_rgba(0.0, 0.85, 0.96, alpha * 0.65));
     }
     let dx = cx + (f.g_lat / max_g).clamp(-1.0, 1.0) * r;
     let dy = cy - (f.g_long / max_g).clamp(-1.0, 1.0) * r;
-    frame.fill(&Path::circle(Point::new(dx, dy), 5.0), AMBER);
+    frame.fill(&Path::circle(Point::new(dx, dy), 4.8), AMBER);
 }
 
-fn draw_pedals(
+fn draw_pedals_and_steer(
     frame: &mut Frame,
     x: f32,
     y: f32,
@@ -579,21 +748,35 @@ fn draw_pedals(
     s: &Strings,
 ) {
     draw_card(frame, x, y, w, h, BORDER_DIM);
-    draw_text(frame, x + 10.0, y + 6.0, 11.0, TEXT_DIM, s.forza_pedals.to_string());
+    draw_text_left(frame, x + 10.0, y + 5.0, 11.0, TEXT_DIM, s.forza_pedals.to_string());
+
+    // Steering bar (-1..+1)
+    let steer_y = y + 22.0;
+    let steer_w = (w - 20.0).max(20.0);
+    frame.fill_rectangle(Point::new(x + 10.0, steer_y), Size::new(steer_w, 6.0), Color::from_rgb(0.11, 0.15, 0.22));
+    let mid_x = x + 10.0 + steer_w * 0.5;
+    let sw = (f.steer.clamp(-1.0, 1.0)) * (steer_w * 0.5);
+    if sw >= 0.0 {
+        frame.fill_rectangle(Point::new(mid_x, steer_y), Size::new(sw, 6.0), CYAN);
+    } else {
+        frame.fill_rectangle(Point::new(mid_x + sw, steer_y), Size::new(-sw, 6.0), CYAN);
+    }
+
     let bars = [
-        ("T", f.throttle, GREEN),
-        ("B", f.brake, RED_B),
-        ("C", f.clutch, AMBER),
-        ("H", f.handbrake, CYAN),
+        (s.forza_throttle, f.throttle, GREEN),
+        (s.forza_brake, f.brake, RED_B),
+        (s.forza_clutch, f.clutch, AMBER),
+        (s.forza_handbrake, f.handbrake, CYAN),
     ];
-    let bw = ((w - 40.0) / 4.0).max(12.0);
-    let bh = (h - 46.0).max(16.0);
+    let bw = ((w - 38.0) / 4.0).max(12.0);
+    let top_bar_y = steer_y + 12.0;
+    let bh = (h - 54.0).max(14.0);
     for (i, (lbl, val, col)) in bars.iter().enumerate() {
-        let bx = x + 12.0 + i as f32 * (bw + 6.0);
-        frame.fill_rectangle(Point::new(bx, y + 24.0), Size::new(bw, bh), Color::from_rgb(0.10, 0.14, 0.20));
+        let bx = x + 10.0 + i as f32 * (bw + 6.0);
+        frame.fill_rectangle(Point::new(bx, top_bar_y), Size::new(bw, bh), Color::from_rgb(0.10, 0.14, 0.20));
         let fh = bh * val.clamp(0.0, 1.0);
-        frame.fill_rectangle(Point::new(bx, y + 24.0 + bh - fh), Size::new(bw, fh), *col);
-        draw_text(frame, bx + bw * 0.35, y + h - 16.0, 10.0, TEXT_DIM, lbl.to_string());
+        frame.fill_rectangle(Point::new(bx, top_bar_y + bh - fh), Size::new(bw, fh), *col);
+        draw_text_center(frame, bx + bw * 0.5, y + h - 10.0, 9.5, TEXT_DIM, (*lbl).to_string());
     }
 }
 
@@ -608,7 +791,7 @@ fn draw_track_map(
     s: &Strings,
 ) {
     draw_card(frame, x, y, w, h, BORDER_DIM);
-    draw_text(frame, x + 10.0, y + 6.0, 11.0, TEXT_DIM, s.forza_track_map.to_string());
+    draw_text_left(frame, x + 10.0, y + 6.0, 11.0, TEXT_DIM, s.forza_track_map.to_string());
     let bounds = if dual { st.bounds_a.merge(&st.bounds_b) } else { st.bounds_a };
     if !bounds.valid || st.track_a_len < 2 {
         return;
@@ -650,30 +833,44 @@ fn draw_trace_chart(
     s: &Strings,
 ) {
     draw_card(frame, x, y, w, h, BORDER_DIM);
-    draw_text(frame, x + 10.0, y + 6.0, 11.0, TEXT_DIM, s.forza_speed_rpm_chart.to_string());
+    draw_text_left(frame, x + 10.0, y + 6.0, 11.0, TEXT_DIM, s.forza_speed_rpm_chart.to_string());
     if trace.len() < 2 {
         return;
     }
     let gx = x + 10.0;
     let gy = y + 26.0;
-    let gw = w - 20.0;
-    let gh = h - 36.0;
-    let max_spd = if imperial { 240.0 } else { 380.0 };
+    let gw = (w - 20.0).max(20.0);
+    let gh = (h - 36.0).max(20.0);
+
+    let mut peak_spd = if imperial { 180.0_f32 } else { 280.0_f32 };
+    for p in trace {
+        let sv = if imperial { p.speed_kph * 0.621_371 } else { p.speed_kph };
+        if sv > peak_spd {
+            peak_spd = sv;
+        }
+    }
+    let max_spd = (peak_spd * 1.1).max(100.0);
+
     let mut spd_b = canvas::path::Builder::new();
     let mut rpm_b = canvas::path::Builder::new();
+    let mut thr_b = canvas::path::Builder::new();
     for (i, p) in trace.iter().enumerate() {
         let px = gx + gw * (i as f32 / (trace.len() - 1) as f32);
         let sv = if imperial { p.speed_kph * 0.621_371 } else { p.speed_kph };
         let sy = gy + gh * (1.0 - (sv / max_spd).clamp(0.0, 1.0));
         let ry = gy + gh * (1.0 - p.rpm_norm.clamp(0.0, 1.0));
+        let ty = gy + gh * (1.0 - p.throttle.clamp(0.0, 1.0));
         if i == 0 {
             spd_b.move_to(Point::new(px, sy));
             rpm_b.move_to(Point::new(px, ry));
+            thr_b.move_to(Point::new(px, ty));
         } else {
             spd_b.line_to(Point::new(px, sy));
             rpm_b.line_to(Point::new(px, ry));
+            thr_b.line_to(Point::new(px, ty));
         }
     }
+    frame.stroke(&thr_b.build(), Stroke::default().with_color(Color::from_rgba(0.14, 0.90, 0.52, 0.50)).with_width(1.2));
     frame.stroke(&rpm_b.build(), Stroke::default().with_color(Color::from_rgba(1.0, 0.72, 0.14, 0.65)).with_width(1.5));
     frame.stroke(&spd_b.build(), Stroke::default().with_color(CYAN).with_width(2.0));
 }
@@ -688,10 +885,10 @@ fn draw_attitude_horizon(
     s: &Strings,
 ) {
     draw_card(frame, x, y, w, h, BORDER_DIM);
-    draw_text(frame, x + 10.0, y + 6.0, 11.0, TEXT_DIM, s.forza_attitude.to_string());
+    draw_text_left(frame, x + 10.0, y + 6.0, 11.0, TEXT_DIM, s.forza_attitude.to_string());
     let cx = x + w * 0.5;
-    let cy = y + h * 0.56;
-    let r = (w.min(h) * 0.32).max(18.0);
+    let cy = y + h * 0.52;
+    let r = (w.min(h) * 0.30).max(18.0);
     frame.stroke(&Path::circle(Point::new(cx, cy), r), Stroke::default().with_color(BORDER_DIM).with_width(1.2));
     let roll = f.roll_deg * PI / 180.0;
     let pitch_off = (f.pitch_deg / 30.0).clamp(-1.0, 1.0) * r * 0.6;
@@ -701,12 +898,42 @@ fn draw_attitude_horizon(
         &Path::line(Point::new(cx - dx, cy + pitch_off - dy), Point::new(cx + dx, cy + pitch_off + dy)),
         Stroke::default().with_color(CYAN).with_width(2.2),
     );
-    draw_text(
+    draw_text_center(
         frame,
-        x + 8.0,
-        y + h - 18.0,
+        cx,
+        y + h - 12.0,
         10.0,
         TEXT_DIM,
-        format!("P:{:+.1}° R:{:+.1}° D:{:+.1}°", f.pitch_deg, f.roll_deg, f.drift_deg),
+        format!("{}: {:+.1}° / {:+.1}°", s.forza_pitch_roll, f.pitch_deg, f.roll_deg),
     );
+}
+
+fn draw_pro_chassis_lab(
+    frame: &mut Frame,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    slot: &ForzaDriverSlot,
+    s: &Strings,
+) {
+    draw_card(frame, x, y, w, h, BORDER_DIM);
+    draw_text_left(frame, x + 10.0, y + 6.0, 11.0, CYAN, s.forza_pro_lab.to_string());
+    let f = &slot.curr;
+    let rear_slip = (f.tire_slip[2] + f.tire_slip[3]) * 0.5;
+    let front_slip = (f.tire_slip[0] + f.tire_slip[1]) * 0.5;
+    let oversteer = rear_slip - front_slip;
+    let rows = [
+        (s.forza_pitch_roll, format!("{:+.1}° / {:+.1}°", f.pitch_deg, f.roll_deg)),
+        (s.forza_yaw, format!("{:+.1}°", f.yaw_deg)),
+        (s.forza_oversteer, format!("{oversteer:+.2}")),
+        (s.forza_vert_g, format!("{:+.2} G", f.g_vert)),
+        (s.forza_altitude, format!("{:.1} m", f.pos_y)),
+    ];
+    let step = ((h - 32.0) / rows.len() as f32).max(16.0);
+    for (idx, (lbl, val)) in rows.iter().enumerate() {
+        let ry = y + 26.0 + idx as f32 * step;
+        draw_text_left(frame, x + 12.0, ry, 11.0, TEXT_DIM, (*lbl).to_string());
+        draw_text_right(frame, x + w - 12.0, ry, 11.0, TEXT_HI, val.clone());
+    }
 }

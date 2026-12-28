@@ -73,8 +73,72 @@ pub fn pick_image_file() -> Option<String> {
     }
 }
 
+/// Opens a native OS file picker dialog for any file (blocking — run on a background thread).
+pub fn pick_any_file() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(feature = "dbus-notify")]
+        if let Some(p) = pick_file_portal(false) {
+            return Some(p);
+        }
+
+        if let Ok(out) = Command::new("zenity")
+            .args(["--file-selection", "--title=Select File"])
+            .output()
+            && out.status.success()
+        {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        if let Ok(out) = Command::new("kdialog")
+            .args(["--getopenfilename", ".", "* | All Files"])
+            .output()
+            && out.status.success()
+        {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = concat!(
+            "Add-Type -AssemblyName System.Windows.Forms;",
+            "$d = New-Object System.Windows.Forms.OpenFileDialog;",
+            "$d.Filter = 'All Files|*.*';",
+            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
+        );
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            && out.status.success()
+        {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "dbus-notify"))]
 fn pick_image_file_portal() -> Option<String> {
+    pick_file_portal(true)
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus-notify"))]
+fn pick_file_portal(images_only: bool) -> Option<String> {
     use std::collections::HashMap;
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -86,7 +150,7 @@ fn pick_image_file_portal() -> Option<String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let handle_token = format!("wl_img_{}_{}", std::process::id(), ts & 0xffff_ffff);
+    let handle_token = format!("wl_file_{}_{}", std::process::id(), ts & 0xffff_ffff);
     let req_path = format!("/org/freedesktop/portal/desktop/request/{sender_token}/{handle_token}");
 
     let req_proxy = Proxy::new(
@@ -106,31 +170,35 @@ fn pick_image_file_portal() -> Option<String> {
     )
     .ok()?;
 
-    let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![(
-        "Images",
-        vec![
-            (0u32, "*.png"),
-            (0u32, "*.jpg"),
-            (0u32, "*.jpeg"),
-            (0u32, "*.webp"),
-            (0u32, "*.gif"),
-            (0u32, "*.bmp"),
-            (0u32, "*.PNG"),
-            (0u32, "*.JPG"),
-            (0u32, "*.JPEG"),
-            (0u32, "*.WEBP"),
-            (0u32, "*.GIF"),
-            (1u32, "image/*"),
-        ],
-    )];
-    let filters_val = Value::from(filters);
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert("handle_token", Value::from(handle_token.as_str()));
     options.insert("multiple", Value::from(false));
-    options.insert("filters", filters_val);
+    let title = if images_only {
+        let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![(
+            "Images",
+            vec![
+                (0u32, "*.png"),
+                (0u32, "*.jpg"),
+                (0u32, "*.jpeg"),
+                (0u32, "*.webp"),
+                (0u32, "*.gif"),
+                (0u32, "*.bmp"),
+                (0u32, "*.PNG"),
+                (0u32, "*.JPG"),
+                (0u32, "*.JPEG"),
+                (0u32, "*.WEBP"),
+                (0u32, "*.GIF"),
+                (1u32, "image/*"),
+            ],
+        )];
+        options.insert("filters", Value::from(filters));
+        "Select Image"
+    } else {
+        "Select File"
+    };
 
     let _returned_path: OwnedObjectPath = chooser_proxy
-        .call("OpenFile", &("", "Select Image", options))
+        .call("OpenFile", &("", title, options))
         .ok()?;
 
     let sig = responses.next()?;

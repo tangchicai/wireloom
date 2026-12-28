@@ -1,7 +1,9 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonObject>
 #include <QObject>
+#include <QPair>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
@@ -43,11 +45,16 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(QString voiceQualityPreset READ voiceQualityPreset NOTIFY mediaStateChanged)
     Q_PROPERTY(QVariantList peerMixes READ peerMixes NOTIFY peersChanged)
     Q_PROPERTY(bool screenSharing READ screenSharing NOTIFY mediaStateChanged)
+    Q_PROPERTY(bool screenWatching READ screenWatching NOTIFY mediaStateChanged)
+    Q_PROPERTY(QString screenTargetLabel READ screenTargetLabel NOTIFY mediaStateChanged)
     Q_PROPERTY(QString screenInfo READ screenInfo NOTIFY mediaStateChanged)
     Q_PROPERTY(bool forzaStreaming READ forzaStreaming NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaUdpListening READ forzaUdpListening NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaDemoActive READ forzaDemoActive NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaDemoDual READ forzaDemoDual NOTIFY forzaStateChanged)
+    Q_PROPERTY(int forzaDemoHz READ forzaDemoHz NOTIFY forzaStateChanged)
+    Q_PROPERTY(int forzaDriverCount READ forzaDriverCount NOTIFY forzaStateChanged)
+    Q_PROPERTY(qulonglong forzaPacketsTotal READ forzaPacketsTotal NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaUseImperial READ forzaUseImperial NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaRecording READ forzaRecording NOTIFY forzaStateChanged)
     Q_PROPERTY(QString forzaGameProfile READ forzaGameProfile NOTIFY forzaStateChanged)
@@ -62,6 +69,18 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(QString languagePref READ languagePref WRITE setLanguagePref NOTIFY languageChanged)
     Q_PROPERTY(QString effectiveLocale READ effectiveLocale NOTIFY languageChanged)
     Q_PROPERTY(QVariantMap tr READ strings NOTIFY languageChanged)
+
+    // Persisted layout & HUD preferences (synced with ui-state.json, preserving unknown keys)
+    Q_PROPERTY(double leftPaneWidth READ leftPaneWidth WRITE setLeftPaneWidth NOTIFY layoutChanged)
+    Q_PROPERTY(double leftChannelsHeight READ leftChannelsHeight WRITE setLeftChannelsHeight NOTIFY layoutChanged)
+    Q_PROPERTY(double rightPaneWidth READ rightPaneWidth WRITE setRightPaneWidth NOTIFY layoutChanged)
+    Q_PROPERTY(bool leftPaneCollapsed READ leftPaneCollapsed WRITE setLeftPaneCollapsed NOTIFY layoutChanged)
+    Q_PROPERTY(bool rightPaneCollapsed READ rightPaneCollapsed WRITE setRightPaneCollapsed NOTIFY layoutChanged)
+    Q_PROPERTY(double forzaSplitRatio READ forzaSplitRatio WRITE setForzaSplitRatio NOTIFY layoutChanged)
+    Q_PROPERTY(bool forzaChatMirrored READ forzaChatMirrored WRITE setForzaChatMirrored NOTIFY layoutChanged)
+    Q_PROPERTY(QString forzaHudLayout READ forzaHudLayout WRITE setForzaHudLayout NOTIFY layoutChanged)
+    Q_PROPERTY(double forzaHudOpacity READ forzaHudOpacity WRITE setForzaHudOpacity NOTIFY layoutChanged)
+    Q_PROPERTY(bool forzaHudLocked READ forzaHudLocked WRITE setForzaHudLocked NOTIFY layoutChanged)
 
 public:
     explicit WireLoomBridge(const QString& socketPath, QObject* parent = nullptr);
@@ -90,11 +109,16 @@ public:
     QString voiceQualityPreset() const { return m_voiceQualityPreset; }
     QVariantList peerMixes() const { return m_peerMixes; }
     bool screenSharing() const { return m_screenSharing; }
+    bool screenWatching() const { return m_screenWatching; }
+    QString screenTargetLabel() const;
     QString screenInfo() const;
     bool forzaStreaming() const { return m_forzaStreaming; }
     bool forzaUdpListening() const { return m_forzaUdpListening; }
     bool forzaDemoActive() const { return m_forzaDemoActive; }
     bool forzaDemoDual() const { return m_forzaDemoDual; }
+    int forzaDemoHz() const { return m_forzaDemoHz; }
+    int forzaDriverCount() const { return m_forzaDriverCount; }
+    qulonglong forzaPacketsTotal() const { return m_forzaPacketsTotal; }
     bool forzaUseImperial() const { return m_forzaUseImperial; }
     bool forzaRecording() const { return m_forzaRecording; }
     QString forzaGameProfile() const { return m_forzaGameProfile; }
@@ -112,6 +136,31 @@ public:
     QString effectiveLocale() const;
     QVariantMap strings() const;
 
+    double leftPaneWidth() const { return m_leftPaneWidth; }
+    void setLeftPaneWidth(double w);
+    double leftChannelsHeight() const { return m_leftChannelsHeight; }
+    void setLeftChannelsHeight(double h);
+    double rightPaneWidth() const { return m_rightPaneWidth; }
+    void setRightPaneWidth(double w);
+    bool leftPaneCollapsed() const { return m_leftPaneCollapsed; }
+    void setLeftPaneCollapsed(bool c);
+    bool rightPaneCollapsed() const { return m_rightPaneCollapsed; }
+    void setRightPaneCollapsed(bool c);
+    double forzaSplitRatio() const { return m_forzaSplitRatio; }
+    void setForzaSplitRatio(double r);
+    bool forzaChatMirrored() const { return m_forzaChatMirrored; }
+    void setForzaChatMirrored(bool m);
+    QString forzaHudLayout() const { return m_forzaHudLayout; }
+    void setForzaHudLayout(const QString& l);
+    double forzaHudOpacity() const { return m_forzaHudOpacity; }
+    void setForzaHudOpacity(double o);
+    bool forzaHudLocked() const { return m_forzaHudLocked; }
+    void setForzaHudLocked(bool l);
+
+    Q_INVOKABLE void saveLayoutState() const;
+    Q_INVOKABLE void resetLayout();
+    Q_INVOKABLE void copyVersionInfo();
+
     Q_INVOKABLE void reconnect();
     Q_INVOKABLE void refreshAll(const QString& searchQuery = QString(), bool refreshAdapters = false);
     Q_INVOKABLE void selectChannel(const QString& channelId);
@@ -125,19 +174,30 @@ public:
     Q_INVOKABLE void deleteMessage(const QString& eventIdHex);
     Q_INVOKABLE void putFile(const QString& localPath);
     Q_INVOKABLE void fetchFile(const QString& fileIdHex, const QString& filename);
+    Q_INVOKABLE void getFileStatus(const QString& fileIdHex);
     Q_INVOKABLE void initCluster();
     Q_INVOKABLE void createInvite();
     Q_INVOKABLE void joinCluster(const QString& inviteCode);
+    Q_INVOKABLE void addPeer(const QString& rawSpec);
+    Q_INVOKABLE void updateLocalEndpoints(const QString& csvEndpoints);
     Q_INVOKABLE void reconnectPeers();
     Q_INVOKABLE void selectBindAdapter(const QString& adapterIdOrIp);
+    Q_INVOKABLE void setAdapterOverride(const QString& adapterIdOrName, int kindEnum);
     Q_INVOKABLE void voiceAction(const QString& action);
     Q_INVOKABLE void setVoiceMasterVolume(double volume);
     Q_INVOKABLE void setVoiceVadThreshold(double db);
     Q_INVOKABLE void setVoiceQuality(const QString& preset);
     Q_INVOKABLE void setVoicePttPressed(bool pressed);
     Q_INVOKABLE void setPeerMix(const QString& nodeIdHex, double volume, bool localMuted);
+    Q_INVOKABLE void cycleScreenTarget();
+    Q_INVOKABLE void watchPeerScreen(const QString& nodeIdHex, const QString& label, int bitrateMbps = 50, int fps = 60);
     Q_INVOKABLE void screenShareAction(const QString& action, int bitrateMbps = 50, int fps = 60);
     Q_INVOKABLE void forzaAction(const QString& action, int demoHz = 120, bool hasImperial = false, bool useImperial = false, const QString& gameProfile = QString(), bool hasRecording = false, bool recording = false);
+    Q_INVOKABLE void forzaSetDemoHz(int demoHz);
+    Q_INVOKABLE void forzaSelectDrivers(const QString& primaryId, const QString& secondaryId);
+    Q_INVOKABLE void forzaSetCarName(int carOrdinal, const QString& customName);
+    Q_INVOKABLE void forzaSetDriverAlias(const QString& driverId, const QString& customName);
+    Q_INVOKABLE void forzaSetUdpPorts(const QString& csvPorts);
     Q_INVOKABLE void launchForzaHud();
     Q_INVOKABLE void diagnoseRoutes();
     Q_INVOKABLE void copyToClipboard(const QString& text, bool isCode = false);
@@ -164,6 +224,7 @@ Q_SIGNALS:
     void forzaStateChanged();
     void routeDiagChanged();
     void languageChanged();
+    void layoutChanged();
 
 private Q_SLOTS:
     void onEnvelopeReceived(QByteArray raw);
@@ -172,6 +233,7 @@ private Q_SLOTS:
 private:
     void loadUiState();
     void saveUiState() const;
+    void clampLayout();
     void sendNativeNotification(const QString& sender, const QString& channelId, const QString& body);
     void sendRequest(const wireloom::ipc::v1::Request& req);
     void handleResponse(const wireloom::ipc::v1::Response& resp);
@@ -182,8 +244,20 @@ private:
     UnixDomainChannel m_channel;
     uint64_t m_nextCorrId = 2;
 
+    mutable QJsonObject m_rawUiStateJson;
     QString m_languagePref = QStringLiteral("auto");
     QJsonObject m_channelScrollState;
+
+    double m_leftPaneWidth = 250.0;
+    double m_leftChannelsHeight = 150.0;
+    double m_rightPaneWidth = 330.0;
+    bool m_leftPaneCollapsed = false;
+    bool m_rightPaneCollapsed = false;
+    double m_forzaSplitRatio = 0.66;
+    bool m_forzaChatMirrored = false;
+    QString m_forzaHudLayout = QStringLiteral("standard");
+    double m_forzaHudOpacity = 0.85;
+    bool m_forzaHudLocked = false;
 
     QString m_connectedVersion;
     QString m_offlineReason;
@@ -214,6 +288,8 @@ private:
     QHash<QString, QPair<double, bool>> m_peerMixCache;
     bool m_screenSharing = false;
     bool m_screenWatching = false;
+    QString m_screenTargetNodeIdHex;
+    QString m_screenTargetLabel;
     QString m_screenCodec;
     uint32_t m_screenMtu = 1408;
     bool m_screenZeroCopy = false;
@@ -221,6 +297,9 @@ private:
     bool m_forzaUdpListening = false;
     bool m_forzaDemoActive = false;
     bool m_forzaDemoDual = false;
+    int m_forzaDemoHz = 120;
+    int m_forzaDriverCount = 0;
+    qulonglong m_forzaPacketsTotal = 0;
     bool m_forzaUseImperial = false;
     bool m_forzaRecording = false;
     QString m_forzaGameProfile = QStringLiteral("auto");

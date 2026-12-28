@@ -3,6 +3,7 @@ using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using WireLoom.Avalonia.Ui;
 
 namespace WireLoom.Avalonia.Forza;
 
@@ -27,10 +28,8 @@ public sealed record ForzaHeaderTelemetryUpdate(
 /// <summary>
 /// Dynamic-refresh-rate Forza motorsport dashboard driven strictly by
 /// <see cref="TopLevel.RequestAnimationFrame(Action{TimeSpan})"/> (60..360Hz/VRR, NEVER hardcoded 60fps).
+/// Zero per-frame Pen/Brush/array allocations via pre-cached static LUTs.
 /// Stops requesting frames immediately when idle or hidden -> 0.0% idle CPU.
-/// Matches Homealo's full motorsport telemetry suite (Shift LEDs, G-Force Radar, Dynamics/Timing,
-/// Main Cluster, 4-Corner Tires + Wear, Pedals + Steer, Track Map, Speed/RPM/Throttle Trace,
-/// Attitude Horizon Pro Lab, and Dual-Car PK with unified Red/Blue Track Overlay).
 /// </summary>
 public sealed class ForzaDashboardView : Control
 {
@@ -53,6 +52,7 @@ public sealed class ForzaDashboardView : Control
     private string _rightPanelMode = "split"; // "split" | "map" | "chart" | "pro"
     private int _chartWindowMinutes = 1;      // 1 | 5 | 10
     private bool _loopActive;
+    private UiStrings _str = UiStrings.EnUs;
 
     private long _rateStartTs = Stopwatch.GetTimestamp();
     private long _lastHeaderEmitTs;
@@ -77,6 +77,51 @@ public sealed class ForzaDashboardView : Control
     private static readonly IBrush LedOffBrush = new SolidColorBrush(Color.FromRgb(28, 36, 51));
     private static readonly IBrush TextHi = new SolidColorBrush(Color.FromRgb(242, 250, 255));
     private static readonly IBrush TextDim = new SolidColorBrush(Color.FromRgb(143, 168, 199));
+
+    // Pre-cached RPM Pens (zero per-frame Pen allocation!)
+    private static readonly IPen RpmBgPen = new Pen(LedOffBrush, 9.0);
+    private static readonly IPen RpmCyanPen = new Pen(CyanBrush, 9.0);
+    private static readonly IPen RpmRedPen = new Pen(RedBBrush, 9.0);
+    private static readonly IPen RpmBluePen = new Pen(BlueABrush, 9.0);
+    private static readonly IPen RpmAmberPen = new Pen(AmberBrush, 9.0);
+
+    // Pre-cached 4-tier tire temperature LUTs (zero per-frame Brush/Pen allocation!)
+    private static readonly IBrush[] TireBarBrushes =
+    [
+        new SolidColorBrush(Color.FromRgb(72, 143, 245)),
+        new SolidColorBrush(Color.FromRgb(46, 204, 158)),
+        new SolidColorBrush(Color.FromRgb(242, 173, 46)),
+        new SolidColorBrush(Color.FromRgb(242, 71, 82))
+    ];
+    private static readonly IBrush[] TireFills =
+    [
+        new SolidColorBrush(Color.FromArgb(46, 72, 143, 245)),
+        new SolidColorBrush(Color.FromArgb(46, 46, 204, 158)),
+        new SolidColorBrush(Color.FromArgb(46, 242, 173, 46)),
+        new SolidColorBrush(Color.FromArgb(46, 242, 71, 82))
+    ];
+    private static readonly IPen[] TirePens =
+    [
+        new Pen(TireBarBrushes[0], 1.2),
+        new Pen(TireBarBrushes[1], 1.2),
+        new Pen(TireBarBrushes[2], 1.2),
+        new Pen(TireBarBrushes[3], 1.2)
+    ];
+
+    // Pre-cached 64-entry G-trail alpha brush LUT
+    private static readonly IBrush[] GTrailBrushes = BuildGTrailBrushes();
+    private static IBrush[] BuildGTrailBrushes()
+    {
+        var arr = new IBrush[ForzaShmConstants.GTrailPoints];
+        for (int i = 0; i < arr.Length; i++)
+        {
+            byte a = (byte)(185 * (i + 1) / arr.Length);
+            arr[i] = new SolidColorBrush(Color.FromArgb(a, 0, 217, 245));
+        }
+        return arr;
+    }
+
+    private static readonly IBrush[] PedalBrushes = [GreenBrush, RedBBrush, AmberBrush, CyanBrush];
     private static readonly IPen TrackBluePen = new Pen(BlueABrush, 2.2);
     private static readonly IPen TrackCyanPen = new Pen(CyanBrush, 2.2);
     private static readonly IPen TrackRedPen = new Pen(RedBBrush, 2.2);
@@ -84,6 +129,12 @@ public sealed class ForzaDashboardView : Control
     private static readonly IPen TraceThrPen = new Pen(new SolidColorBrush(Color.FromArgb(145, 36, 230, 133)), 1.2);
     private static readonly IPen AttitudePen = new Pen(CyanBrush, 2.4);
     private static readonly Typeface MonoTypeface = new("JetBrains Mono, Cascadia Mono, DejaVu Sans Mono, Consolas, monospace");
+
+    public void SetStrings(UiStrings strings)
+    {
+        _str = strings;
+        InvalidateVisual();
+    }
 
     public void SetDualPkMode(bool on)
     {
@@ -171,7 +222,6 @@ public sealed class ForzaDashboardView : Control
             _rateStartTs = nowTs;
         }
 
-        // Emit motorsport header readouts at ~4Hz during active streaming only (0Hz when idle).
         if (_lastHeaderEmitTs == 0 || (double)(nowTs - _lastHeaderEmitTs) / Stopwatch.Frequency >= 0.25)
         {
             _lastHeaderEmitTs = nowTs;
@@ -304,8 +354,8 @@ public sealed class ForzaDashboardView : Control
         if (!_hasPrimary)
         {
             ctx.DrawRectangle(CardBg, BorderPen, new Rect(14, 14, w - 28, h - 28), 10, 10);
-            DrawText(ctx, "FORZA TELEMETRY IDLE (0% CPU)", w * 0.5 - 125, h * 0.5 - 22, 15, CyanBrush);
-            DrawText(ctx, "Start UDP (FH6 :5555 / FH5 :5300) or Demo to render at native monitor VSync", w * 0.5 - 245, h * 0.5 + 4, 11.5, TextDim);
+            DrawTextCentered(ctx, _str.ForzaWaitingSignal, w * 0.5, h * 0.5 - 14, 15, CyanBrush);
+            DrawTextCentered(ctx, _str.ForzaWaitingHint, w * 0.5, h * 0.5 + 14, 11.5, TextDim);
             return;
         }
 
@@ -320,30 +370,23 @@ public sealed class ForzaDashboardView : Control
             return;
         }
 
-        // Single-car Homealo 3-column motorsport layout:
-        // Col 0 (26%): G-Force Radar + Dynamics/Timing (0-100, Top Speed, Peak G, Drift, Air, Laps, Alerts)
-        // Col 1 (39%): Main RPM/Speed Arc Gauge + 4-Corner Tires & Wear + Pedals & Steer
-        // Col 2 (35%): Switchable Split (Map+Chart) / Map / Chart / Pro Attitude Lab
         double innerW = w - pad * 2;
         double c0w = Math.Max(175, innerW * 0.26);
         double c1w = Math.Max(220, innerW * 0.39);
         double c2w = Math.Max(160, innerW - c0w - c1w - gap * 2);
 
-        // Col 0: G-Force Radar (top 44%) + Timing & Dynamics (bottom 56%)
         double gH = bodyH * 0.44;
         DrawGMeter(ctx, pad, topY, c0w, gH, in _primary);
         DrawDynamicsCard(ctx, pad, topY + gH + gap, c0w, bodyH - gH - gap, in _primary, _hdr.UseImperial);
 
-        // Col 1: Main Gauge (top 46%) + Tires (middle 34%) + Pedals & Steer (bottom 20%)
         double c1x = pad + c0w + gap;
         double gaugeH = bodyH * 0.45;
         double tireH = bodyH * 0.35;
         double pedalH = bodyH - gaugeH - tireH - gap * 2;
-        DrawGauge(ctx, c1x, topY, c1w, gaugeH, in _primary, _hdr.UseImperial, CyanBrush);
+        DrawGauge(ctx, c1x, topY, c1w, gaugeH, in _primary, _hdr.UseImperial, CyanBrush, RpmCyanPen);
         DrawTires(ctx, c1x, topY + gaugeH + gap, c1w, tireH, in _primary);
         DrawPedalsAndSteer(ctx, c1x, topY + gaugeH + tireH + gap * 2, c1w, pedalH, in _primary);
 
-        // Col 2: Right Panel Mode (Split / Map / Chart / Pro)
         double c2x = c1x + c1w + gap;
         switch (_rightPanelMode)
         {
@@ -376,32 +419,28 @@ public sealed class ForzaDashboardView : Control
         double dz = _primary.PosZ - _secondary.PosZ;
         double spacingM = Math.Sqrt(dx * dx + dy * dy + dz * dz);
 
-        // Top PK Comparison Banner (Red A vs Blue B + Speed Delta + 3D Spacing)
         double bh = 54;
         ctx.DrawRectangle(CardBg, BorderPen, new Rect(x, y, w, bh), 8, 8);
         double ratio = Math.Clamp((delta / 60.0) * 0.5 + 0.5, 0.06, 0.94);
         double bw = w - 24;
         ctx.DrawRectangle(RedBBrush, null, new Rect(x + 12, y + 34, bw * ratio, 10));
         ctx.DrawRectangle(BlueABrush, null, new Rect(x + 12 + bw * ratio, y + 34, bw * (1 - ratio), 10));
-        DrawText(ctx, $"A {_primary.Name} · {sa:0} {unit} (Top {(imp ? _primary.TopSpeedKph * 0.621371f : _primary.TopSpeedKph):0})", x + 12, y + 9, 11.5, RedBBrush);
-        string midInfo = $"Δ {(delta >= 0 ? "+" : "")}{delta:0.0} {unit}  |  GAP {spacingM:0.0} m";
-        DrawText(ctx, midInfo, x + w * 0.5 - 95, y + 9, 11.5, LimeBrush);
-        DrawText(ctx, $"B {_secondary.Name} · {sb:0} {unit}", x + w - 210, y + 9, 11.5, BlueABrush);
+        DrawText(ctx, $"A {_primary.Name} · {sa:0} {unit}", x + 12, y + 9, 11.5, RedBBrush);
+        DrawTextCentered(ctx, $"Δ {(delta >= 0 ? "+" : "")}{delta:0.0} {unit}  |  {spacingM:0.0} m", x + w * 0.5, y + 16, 11.5, LimeBrush);
+        DrawTextRight(ctx, $"B {_secondary.Name} · {sb:0} {unit}", x + w - 12, y + 9, 11.5, BlueABrush);
 
         double y2 = y + bh + gap;
         double remH = h - bh - gap;
         double leftW = w * 0.56;
         double rightW = w - leftW - gap;
 
-        // Left: Side-by-side A/B Gauges + Compact Pedal Bars
         double gaugeH = remH * 0.60;
         double hw = (leftW - gap) * 0.5;
-        DrawGauge(ctx, x, y2, hw, gaugeH, in _primary, imp, RedBBrush);
-        DrawGauge(ctx, x + hw + gap, y2, hw, gaugeH, in _secondary, imp, BlueABrush);
+        DrawGauge(ctx, x, y2, hw, gaugeH, in _primary, imp, RedBBrush, RpmRedPen);
+        DrawGauge(ctx, x + hw + gap, y2, hw, gaugeH, in _secondary, imp, BlueABrush, RpmBluePen);
         DrawPedalsAndSteer(ctx, x, y2 + gaugeH + gap, hw, remH - gaugeH - gap, in _primary);
         DrawPedalsAndSteer(ctx, x + hw + gap, y2 + gaugeH + gap, hw, remH - gaugeH - gap, in _secondary);
 
-        // Right: Unified Dual Red/Blue Track Overlay (top 60%) + Trace (bottom 40%)
         double rx = x + leftW + gap;
         double mapH = remH * 0.60;
         DrawTrack(ctx, rx, y2, rightW, mapH, true);
@@ -423,31 +462,29 @@ public sealed class ForzaDashboardView : Control
         }
     }
 
-    private static void DrawGauge(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d, bool imperial, IBrush accent)
+    private static void DrawGauge(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d, bool imperial, IBrush accent, IPen accentPen)
     {
         ctx.DrawRectangle(CardBg, BorderPen, new Rect(x, y, w, h), 8, 8);
         float rpmNorm = d.MaxRpm > 1 ? Math.Clamp(d.Rpm / d.MaxRpm, 0, 1) : 0;
         double cx = x + w * 0.5, cy = y + h * 0.49;
         double r = Math.Max(28, Math.Min(w * 0.37, h * 0.39));
-        DrawArc(ctx, cx, cy, r, 145, 250, new Pen(LedOffBrush, 9));
-        var arcCol = rpmNorm > 0.88f ? RedBBrush : rpmNorm > 0.72f ? AmberBrush : accent;
-        DrawArc(ctx, cx, cy, r, 145, 250 * rpmNorm, new Pen(arcCol, 9));
+        DrawArc(ctx, cx, cy, r, 145, 250, RpmBgPen);
+        IPen arcPen = rpmNorm > 0.88f ? RpmRedPen : rpmNorm > 0.72f ? RpmAmberPen : accentPen;
+        DrawArc(ctx, cx, cy, r, 145, 250 * rpmNorm, arcPen);
 
         float spd = imperial ? d.SpeedMph : d.SpeedKph;
-        string spdTxt = $"{spd:0}";
-        DrawText(ctx, spdTxt, cx - spdTxt.Length * 9.5, cy - 26, 32, TextHi);
-        DrawText(ctx, imperial ? "mph" : "km/h", cx - 15, cy + 10, 10.5, TextDim);
-        DrawText(ctx, d.GearText, cx - 7, cy + 25, 20, accent);
+        DrawTextCentered(ctx, $"{spd:0}", cx, cy - 10, 32, TextHi);
+        DrawTextCentered(ctx, imperial ? "mph" : "km/h", cx, cy + 16, 10.5, TextDim);
+        DrawTextCentered(ctx, d.GearText, cx, cy + 36, 20, accent);
 
         DrawText(ctx, $"RPM {d.Rpm:0}/{d.MaxRpm:0}", x + 10, y + h - 20, 10, TextDim);
-        string boostTxt = $"{d.BoostBar:0.00} bar";
-        DrawText(ctx, boostTxt, x + w - 68, y + h - 20, 10, CyanBrush);
+        DrawTextRight(ctx, $"{d.BoostBar:0.00} bar", x + w - 10, y + h - 20, 10, CyanBrush);
     }
 
-    private static void DrawDynamicsCard(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d, bool imperial)
+    private void DrawDynamicsCard(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d, bool imperial)
     {
         ctx.DrawRectangle(CardBg, BorderPen, new Rect(x, y, w, h), 8, 8);
-        DrawText(ctx, "TIMING & DYNAMICS", x + 10, y + 7, 10, TextDim);
+        DrawText(ctx, _str.ForzaTimingDynamics, x + 10, y + 7, 10, TextDim);
 
         double rowY = y + 24;
         double step = Math.Max(16, (h - 54) / 7.0);
@@ -459,15 +496,14 @@ public sealed class ForzaDashboardView : Control
             ? $"{d.AccelResultS:0.00}s"
             : (d.AccelPhase == 2 ? "RUN..." : (d.AccelPhase == 1 ? "READY" : "--"));
 
-        DrawKvRow(ctx, x + 10, rowY, w - 20, "TOP SPEED", $"{topSpd:0.0} {unit}", LimeBrush); rowY += step;
+        DrawKvRow(ctx, x + 10, rowY, w - 20, _str.ForzaTopSpeed, $"{topSpd:0.0} {unit}", LimeBrush); rowY += step;
         DrawKvRow(ctx, x + 10, rowY, w - 20, accelLabel, accelVal, CyanBrush); rowY += step;
-        DrawKvRow(ctx, x + 10, rowY, w - 20, "PEAK G", $"{d.PeakG:0.00} G", AmberBrush); rowY += step;
-        DrawKvRow(ctx, x + 10, rowY, w - 20, "DRIFT / PK", $"{Math.Abs(d.DriftDeg):0.0}° / {d.PeakDriftDeg:0.0}°", CyanBrush); rowY += step;
-        DrawKvRow(ctx, x + 10, rowY, w - 20, "AIR CUR/PK", $"{d.AirCurrentS:0.00}s / {d.AirBestS:0.00}s", TextHi); rowY += step;
-        DrawKvRow(ctx, x + 10, rowY, w - 20, "BEST LAP", ForzaDriverSnapshot.FormatLapTime(d.BestLapS), GreenBrush); rowY += step;
-        DrawKvRow(ctx, x + 10, rowY, w - 20, "CUR LAP", ForzaDriverSnapshot.FormatLapTime(d.CurrentLapS), TextHi);
+        DrawKvRow(ctx, x + 10, rowY, w - 20, _str.ForzaPeakG, $"{d.PeakG:0.00} G", AmberBrush); rowY += step;
+        DrawKvRow(ctx, x + 10, rowY, w - 20, _str.ForzaDriftPeak, $"{Math.Abs(d.DriftDeg):0.0}° / {d.PeakDriftDeg:0.0}°", CyanBrush); rowY += step;
+        DrawKvRow(ctx, x + 10, rowY, w - 20, _str.ForzaAirCurPeak, $"{d.AirCurrentS:0.00}s / {d.AirBestS:0.00}s", TextHi); rowY += step;
+        DrawKvRow(ctx, x + 10, rowY, w - 20, _str.ForzaBestLap, ForzaDriverSnapshot.FormatLapTime(d.BestLapS), GreenBrush); rowY += step;
+        DrawKvRow(ctx, x + 10, rowY, w - 20, _str.ForzaCurLap, ForzaDriverSnapshot.FormatLapTime(d.CurrentLapS), TextHi);
 
-        // Bottom Alert Pills (ABS / SPIN / AIR / IMPACT)
         double py = y + h - 22;
         double px = x + 10;
         px += DrawPill(ctx, px, py, "ABS", d.AbsLock, RedBBrush) + 5;
@@ -479,7 +515,7 @@ public sealed class ForzaDashboardView : Control
     private static void DrawKvRow(DrawingContext ctx, double x, double y, double w, string k, string v, IBrush vBrush)
     {
         DrawText(ctx, k, x, y, 9.5, TextDim);
-        DrawText(ctx, v, x + w - v.Length * 6.3, y, 10, vBrush);
+        DrawTextRight(ctx, v, x + w, y, 10, vBrush);
     }
 
     private static double DrawPill(DrawingContext ctx, double x, double y, string label, bool active, IBrush color)
@@ -490,58 +526,58 @@ public sealed class ForzaDashboardView : Control
         return pw;
     }
 
-    private static void DrawTires(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d)
+    private void DrawTires(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d)
     {
         ctx.DrawRectangle(CardBg, BorderPen, new Rect(x, y, w, h), 8, 8);
-        DrawText(ctx, "TIRES (TEMP · SLIP · SUSP · WEAR)", x + 10, y + 6, 9.5, TextDim);
-        string[] lbls = ["FL", "FR", "RL", "RR"];
-        float[] temps = [d.TireTempC0, d.TireTempC1, d.TireTempC2, d.TireTempC3];
-        float[] slips = [d.TireSlip0, d.TireSlip1, d.TireSlip2, d.TireSlip3];
-        float[] susps = [d.TireSusp0, d.TireSusp1, d.TireSusp2, d.TireSusp3];
-        float[] wears = [d.TireWear0, d.TireWear1, d.TireWear2, d.TireWear3];
+        DrawText(ctx, _str.ForzaTiresTitle, x + 10, y + 6, 9.5, TextDim);
         double tw = (w - 28) * 0.5;
         double th = Math.Max(32, (h - 52) * 0.5);
         for (int i = 0; i < 4; i++)
         {
             double tx = x + 10 + (i % 2) * (tw + 8);
             double ty = y + 22 + (i / 2) * (th + 6);
-            var c = TireColor(temps[i]);
-            ctx.DrawRectangle(new SolidColorBrush(Color.FromArgb(46, c.R, c.G, c.B)), new Pen(new SolidColorBrush(c), 1.2), new Rect(tx, ty, tw, th), 6, 6);
-            DrawText(ctx, $"{lbls[i]} {temps[i]:0}°C", tx + 6, ty + 4, 10, TextHi);
-            string sub = d.HasWear ? $"S:{slips[i]:0.00} W:{wears[i] * 100:0}%" : $"Slip {slips[i]:0.00}";
+            string lbl = i switch { 0 => _str.ForzaFl, 1 => _str.ForzaFr, 2 => _str.ForzaRl, _ => _str.ForzaRr };
+            float temp = i switch { 0 => d.TireTempC0, 1 => d.TireTempC1, 2 => d.TireTempC2, _ => d.TireTempC3 };
+            float slip = i switch { 0 => d.TireSlip0, 1 => d.TireSlip1, 2 => d.TireSlip2, _ => d.TireSlip3 };
+            float susp = i switch { 0 => d.TireSusp0, 1 => d.TireSusp1, 2 => d.TireSusp2, _ => d.TireSusp3 };
+            float wear = i switch { 0 => d.TireWear0, 1 => d.TireWear1, 2 => d.TireWear2, _ => d.TireWear3 };
+            int tier = TireTier(temp);
+            ctx.DrawRectangle(TireFills[tier], TirePens[tier], new Rect(tx, ty, tw, th), 6, 6);
+            DrawText(ctx, $"{lbl} {temp:0}°C", tx + 6, ty + 4, 10, TextHi);
+            string sub = d.HasWear ? $"S:{slip:0.00} W:{wear * 100:0}%" : $"S:{slip:0.00}";
             DrawText(ctx, sub, tx + 6, ty + 18, 9, TextDim);
-            double sh = Math.Max(2, (th - 8) * Math.Clamp(susps[i], 0, 1));
-            ctx.DrawRectangle(new SolidColorBrush(c), null, new Rect(tx + tw - 8, ty + th - 4 - sh, 4, sh));
+            double sh = Math.Max(2, (th - 8) * Math.Clamp(susp, 0, 1));
+            ctx.DrawRectangle(TireBarBrushes[tier], null, new Rect(tx + tw - 8, ty + th - 4 - sh, 4, sh));
         }
-        DrawText(ctx, $"{d.PowerHp:0} HP · {d.TorqueNm:0} Nm · Fuel {d.Fuel * 100:0}%", x + 10, y + h - 18, 9.5, CyanBrush);
+        DrawText(ctx, $"{d.PowerHp:0} HP · {d.TorqueNm:0} Nm · {_str.ForzaFuel} {d.Fuel * 100:0}%", x + 10, y + h - 18, 9.5, CyanBrush);
     }
 
     private void DrawGMeter(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d)
     {
         ctx.DrawRectangle(CardBg, BorderPen, new Rect(x, y, w, h), 8, 8);
-        DrawText(ctx, $"G-RADAR ({d.GLat:+0.00;-0.00} / {d.GLong:+0.00;-0.00}G)", x + 10, y + 6, 9.5, TextDim);
+        DrawText(ctx, $"G ({d.GLat:+0.00;-0.00} / {d.GLong:+0.00;-0.00}G)", x + 10, y + 6, 9.5, TextDim);
         double cx = x + w * 0.5, cy = y + h * 0.55;
         double r = Math.Max(20, Math.Min(w * 0.37, h * 0.37));
         ctx.DrawEllipse(SubCardBg, BorderPen, new Point(cx, cy), r, r);
         ctx.DrawEllipse(null, GridPen, new Point(cx, cy), r * 0.5, r * 0.5);
         ctx.DrawLine(GridPen, new Point(cx - r, cy), new Point(cx + r, cy));
         ctx.DrawLine(GridPen, new Point(cx, cy - r), new Point(cx, cy + r));
-        for (int i = 0; i < _gTrailLen; i++)
+        int len = Math.Min(_gTrailLen, GTrailBrushes.Length);
+        for (int i = 0; i < len; i++)
         {
-            byte a = (byte)(185 * (i + 1) / Math.Max(1, _gTrailLen));
+            int lutIdx = Math.Clamp((i + 1) * GTrailBrushes.Length / Math.Max(1, len) - 1, 0, GTrailBrushes.Length - 1);
             double px = cx + Math.Clamp(_gTrail[i].GLat / 2.5f, -1, 1) * r;
             double py = cy - Math.Clamp(_gTrail[i].GLong / 2.5f, -1, 1) * r;
-            ctx.DrawEllipse(new SolidColorBrush(Color.FromArgb(a, 0, 217, 245)), null, new Point(px, py), 2.2, 2.2);
+            ctx.DrawEllipse(GTrailBrushes[lutIdx], null, new Point(px, py), 2.2, 2.2);
         }
         double dx = cx + Math.Clamp(d.GLat / 2.5f, -1, 1) * r;
         double dy = cy - Math.Clamp(d.GLong / 2.5f, -1, 1) * r;
         ctx.DrawEllipse(AmberBrush, null, new Point(dx, dy), 5, 5);
     }
 
-    private static void DrawPedalsAndSteer(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d)
+    private void DrawPedalsAndSteer(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d)
     {
         ctx.DrawRectangle(CardBg, BorderPen, new Rect(x, y, w, h), 8, 8);
-        // Steering bar along top
         double sx = x + 10, sy = y + 8, sw = w - 20, sh = 8;
         ctx.DrawRectangle(LedOffBrush, null, new Rect(sx, sy, sw, sh), 3, 3);
         double mid = sx + sw * 0.5;
@@ -551,28 +587,26 @@ public sealed class ForzaDashboardView : Control
         else
             ctx.DrawRectangle(CyanBrush, null, new Rect(mid + sw * 0.5 * steerFrac, sy, sw * 0.5 * (-steerFrac), sh), 3, 3);
 
-        // 4 Pedal vertical bars
-        float[] vals = [d.Throttle, d.Brake, d.Clutch, d.Handbrake];
-        IBrush[] cols = [GreenBrush, RedBBrush, AmberBrush, CyanBrush];
-        string[] lbls = ["THR", "BRK", "CLU", "HBK"];
         double barTop = sy + sh + 8;
         double bh = Math.Max(14, h - (barTop - y) - 18);
         double bw = Math.Max(14, (w - 44) / 4.0);
         for (int i = 0; i < 4; i++)
         {
+            float val = i switch { 0 => d.Throttle, 1 => d.Brake, 2 => d.Clutch, _ => d.Handbrake };
+            string lbl = i switch { 0 => _str.ForzaThr, 1 => _str.ForzaBrk, 2 => _str.ForzaClu, _ => _str.ForzaHbk };
             double bx = x + 10 + i * (bw + 8);
             ctx.DrawRectangle(LedOffBrush, null, new Rect(bx, barTop, bw, bh), 3, 3);
-            double fh = bh * Math.Clamp(vals[i], 0, 1);
+            double fh = bh * Math.Clamp(val, 0, 1);
             if (fh > 0.5)
-                ctx.DrawRectangle(cols[i], null, new Rect(bx, barTop + bh - fh, bw, fh), 3, 3);
-            DrawText(ctx, lbls[i], bx + Math.Max(0, bw * 0.5 - 10), barTop + bh + 2, 9, TextDim);
+                ctx.DrawRectangle(PedalBrushes[i], null, new Rect(bx, barTop + bh - fh, bw, fh), 3, 3);
+            DrawTextCentered(ctx, lbl, bx + bw * 0.5, barTop + bh + 8, 9, TextDim);
         }
     }
 
     private void DrawTrack(DrawingContext ctx, double x, double y, double w, double h, bool dual)
     {
         ctx.DrawRectangle(CardBg, BorderPen, new Rect(x, y, w, h), 8, 8);
-        DrawText(ctx, dual ? "DUAL PK TRACK OVERLAY (A RED · B BLUE)" : "TRACK TRAJECTORY", x + 10, y + 6, 9.5, TextDim);
+        DrawText(ctx, dual ? _str.ForzaDualTrackTitle : _str.ForzaTrackTitle, x + 10, y + 6, 9.5, TextDim);
         if (!_boundsAValid || _trackALen < 2) return;
         float minX = _minXa, maxX = _maxXa, minZ = _minZa, maxZ = _maxZa;
         if (dual && _boundsBValid)
@@ -599,8 +633,6 @@ public sealed class ForzaDashboardView : Control
         DrawText(ctx, $"SPEED / RPM / THR ({_chartWindowMinutes}m)", x + 10, y + 6, 9.5, TextDim);
         if (_traceLen < 2) return;
 
-        // Slice to requested chart time window (trace is ~10Hz, up to 600 points = 60s in SHM ring;
-        // if window < full ring or fewer points, filter cleanly by TSec).
         float latestT = _trace[_traceLen - 1].TSec;
         float windowSec = _chartWindowMinutes * 60f;
         int startIdx = 0;
@@ -655,10 +687,10 @@ public sealed class ForzaDashboardView : Control
         ctx.DrawGeometry(null, TrackCyanPen, spGeo);
     }
 
-    private static void DrawAttitudeProLab(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d, bool imperial)
+    private void DrawAttitudeProLab(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d, bool imperial)
     {
         ctx.DrawRectangle(CardBg, BorderPen, new Rect(x, y, w, h), 8, 8);
-        DrawText(ctx, "PRO ATTITUDE & CHASSIS LAB", x + 10, y + 6, 9.5, TextDim);
+        DrawText(ctx, _str.ForzaProLabTitle, x + 10, y + 6, 9.5, TextDim);
 
         double cx = x + w * 0.5, cy = y + h * 0.34;
         double r = Math.Max(28, Math.Min(w * 0.34, h * 0.24));
@@ -674,12 +706,12 @@ public sealed class ForzaDashboardView : Control
         double ry = cy + r + 16;
         double step = 18;
         DrawKvRow(ctx, x + 12, ry, w - 24, "PITCH / ROLL", $"{d.PitchDeg:+0.0;-0.0}° / {d.RollDeg:+0.0;-0.0}°", CyanBrush); ry += step;
-        DrawKvRow(ctx, x + 12, ry, w - 24, "YAW HEADING", $"{d.YawDeg:0.0}°", TextHi); ry += step;
-        DrawKvRow(ctx, x + 12, ry, w - 24, "DRIFT ANGLE", $"{d.DriftDeg:+0.0;-0.0}°", AmberBrush); ry += step;
-        DrawKvRow(ctx, x + 12, ry, w - 24, "OVERSTEER BAL", $"{d.Balance:+0.00;-0.00}", LimeBrush); ry += step;
+        DrawKvRow(ctx, x + 12, ry, w - 24, "YAW", $"{d.YawDeg:0.0}°", TextHi); ry += step;
+        DrawKvRow(ctx, x + 12, ry, w - 24, "DRIFT", $"{d.DriftDeg:+0.0;-0.0}°", AmberBrush); ry += step;
+        DrawKvRow(ctx, x + 12, ry, w - 24, "BALANCE", $"{d.Balance:+0.00;-0.00}", LimeBrush); ry += step;
         DrawKvRow(ctx, x + 12, ry, w - 24, "VERT G", $"{d.GVert:+0.00;-0.00} G", TextHi); ry += step;
         string elev = imperial ? $"{d.PosY * 3.28084f:0.0} ft" : $"{d.PosY:0.0} m";
-        DrawKvRow(ctx, x + 12, ry, w - 24, "ALTITUDE Y", elev, TextDim);
+        DrawKvRow(ctx, x + 12, ry, w - 24, "ALTITUDE", elev, TextDim);
     }
 
     private static void DrawArc(DrawingContext ctx, double cx, double cy, double r, double startDeg, double sweepDeg, IPen pen)
@@ -713,12 +745,24 @@ public sealed class ForzaDashboardView : Control
         ctx.DrawGeometry(null, pen, geo);
     }
 
-    private static Color TireColor(float c) => c < 60 ? Color.FromRgb(72, 143, 245) : c < 85 ? Color.FromRgb(46, 204, 158) : c < 105 ? Color.FromRgb(242, 173, 46) : Color.FromRgb(242, 71, 82);
+    private static int TireTier(float c) => c < 60 ? 0 : c < 85 ? 1 : c < 105 ? 2 : 3;
 
     private static void DrawText(DrawingContext ctx, string text, double x, double y, double size, IBrush brush)
     {
         var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, MonoTypeface, size, brush);
         ctx.DrawText(ft, new Point(x, y));
+    }
+
+    private static void DrawTextCentered(DrawingContext ctx, string text, double cx, double cy, double size, IBrush brush)
+    {
+        var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, MonoTypeface, size, brush);
+        ctx.DrawText(ft, new Point(cx - ft.Width * 0.5, cy - ft.Height * 0.5));
+    }
+
+    private static void DrawTextRight(DrawingContext ctx, string text, double rx, double y, double size, IBrush brush)
+    {
+        var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, MonoTypeface, size, brush);
+        ctx.DrawText(ft, new Point(rx - ft.Width, y));
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
