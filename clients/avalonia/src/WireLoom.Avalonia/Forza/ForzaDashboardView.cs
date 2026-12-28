@@ -108,7 +108,7 @@ public sealed class ForzaDashboardView : Control
         if (!string.IsNullOrWhiteSpace(shmPath))
             _shmPath = shmPath;
         _streaming = streaming;
-        if (streaming && IsVisible)
+        if (streaming && IsEffectivelyVisible)
         {
             EnsureFrameLoop();
         }
@@ -121,6 +121,13 @@ public sealed class ForzaDashboardView : Control
             InvalidateVisual();
             EmitHeaderSnapshot();
         }
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (_streaming && IsEffectivelyVisible)
+            EnsureFrameLoop();
     }
 
     private void EnsureFrameLoop()
@@ -136,7 +143,7 @@ public sealed class ForzaDashboardView : Control
 
     private void OnAnimationFrame(TimeSpan _)
     {
-        if (!_streaming || !IsVisible)
+        if (!_streaming || !IsEffectivelyVisible)
         {
             _loopActive = false;
             _vsyncHz = 0;
@@ -260,6 +267,12 @@ public sealed class ForzaDashboardView : Control
             _reader.Open(_shmPath);
         if (!_reader.IsOpen) return false;
         ulong g = _reader.CurrentGeneration();
+        if (g == 0 && !string.IsNullOrEmpty(_shmPath))
+        {
+            _reader.Close();
+            if (!_reader.Open(_shmPath)) return false;
+            g = _reader.CurrentGeneration();
+        }
         if (g == _lastGen && _lastGen != 0) return false;
         _lastGen = g;
         _hdr = _reader.ReadHeader();

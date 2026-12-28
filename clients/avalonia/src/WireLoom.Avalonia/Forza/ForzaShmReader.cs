@@ -204,6 +204,7 @@ public sealed unsafe class ForzaShmReader : IDisposable
     private string _path = string.Empty;
 
     public bool IsOpen => _ptr != null;
+    public string? LastError { get; private set; }
 
     public bool Open(string path)
     {
@@ -211,9 +212,30 @@ public sealed unsafe class ForzaShmReader : IDisposable
         if (_ptr != null && _path == path) return true;
         Close();
         if (!File.Exists(path)) return false;
+        FileStream? fs = null;
         try
         {
-            _mmf = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+            // CRITICAL (Windows): MemoryMappedFile.CreateFromFile(string path, ...) opens with FileShare.None,
+            // which fails with ERROR_SHARING_VIOLATION while wireloomd.exe has forza-telemetry.shm mapped read/write!
+            // Always open an explicit FileStream with FileShare.ReadWrite | FileShare.Delete.
+            fs = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            if (fs.Length < ForzaShmConstants.TotalBytes)
+            {
+                fs.Dispose();
+                return false;
+            }
+            _mmf = MemoryMappedFile.CreateFromFile(
+                fs,
+                mapName: null,
+                capacity: 0,
+                MemoryMappedFileAccess.Read,
+                HandleInheritability.None,
+                leaveOpen: false);
+            fs = null; // Ownership transferred to _mmf
             _acc = _mmf.CreateViewAccessor(0, ForzaShmConstants.TotalBytes, MemoryMappedFileAccess.Read);
             byte* p = null;
             _acc.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
@@ -232,10 +254,13 @@ public sealed unsafe class ForzaShmReader : IDisposable
             }
             _ptr = p;
             _path = path;
+            LastError = null;
             return true;
         }
-        catch
+        catch (Exception ex)
         {
+            fs?.Dispose();
+            LastError = ex.Message;
             Close();
             return false;
         }

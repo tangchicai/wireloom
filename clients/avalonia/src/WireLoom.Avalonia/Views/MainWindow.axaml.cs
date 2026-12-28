@@ -88,8 +88,21 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnForzaShmUpdated(string path, bool streaming) =>
+    private void OnForzaShmUpdated(string path, bool streaming)
+    {
         ForzaDashControl.UpdateState(path, streaming);
+        if (streaming && !ForzaDashControl.IsEffectivelyVisible)
+        {
+            // If ForzaMode just toggled on, re-arm once parent Grid.IsVisible binding propagates.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_boundVm is { ForzaMode: true, ForzaStreaming: true })
+                {
+                    ForzaDashControl.UpdateState(_boundVm.ForzaShmPath, true);
+                }
+            }, DispatcherPriority.Loaded);
+        }
+    }
 
     private void OnForzaDualPkChanged(bool dualPk) =>
         ForzaDashControl.SetDualPkMode(dualPk);

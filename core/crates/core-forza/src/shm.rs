@@ -309,7 +309,13 @@ impl ForzaShmWriter {
             .create(true)
             .truncate(false)
             .open(&path)?;
-        file.set_len(FORZA_SHM_TOTAL_BYTES as u64)?;
+        // On Windows, calling SetEndOfFile (`set_len`) fails with ERROR_USER_MAPPED_FILE (1224)
+        // when a GUI/HUD still has `forza-telemetry.shm` mapped across a daemon restart, even if
+        // the file already has the required size. Only grow it when smaller.
+        let cur_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if cur_len < FORZA_SHM_TOTAL_BYTES as u64 {
+            file.set_len(FORZA_SHM_TOTAL_BYTES as u64)?;
+        }
         let mut mmap = unsafe { MmapMut::map_mut(&file)? };
         mmap.fill(0);
 

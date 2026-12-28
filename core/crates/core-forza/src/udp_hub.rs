@@ -338,6 +338,10 @@ impl UdpListenerGroup {
 
 fn bind_forza_udp_socket(bind_ip: Ipv4Addr, port: u16, nonblocking: bool) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    // On Unix, SO_REUSEADDR eases fast restarts without stealing active UDP ports.
+    // On Windows, SO_REUSEADDR allows silently double-binding an occupied UDP port and losing
+    // unicast packets to the other process, so leave it off on Windows for honest conflict detection.
+    #[cfg(unix)]
     let _ = sock.set_reuse_address(true);
     let _ = sock.set_recv_buffer_size(1024 * 1024);
     sock.bind(&SocketAddrV4::new(bind_ip, port).into())?;
@@ -471,20 +475,21 @@ impl ForzaHub {
     }
 
     pub fn set_udp_enabled(&self, enabled: bool) -> ForzaEdgeState {
-        let changed = {
+        let (changed, needs_rebind) = {
             let mut c = self.inner.ctrl.lock().expect("ctrl lock");
             let prev = c.udp_enabled;
             c.udp_enabled = enabled;
             if enabled {
                 self.inner.wake_cv.notify_one();
             }
-            prev != enabled
+            let missing_ports = enabled && c.active_bound_ports.len() < c.udp_ports.len();
+            (prev != enabled, missing_ports)
         };
-        if changed || (enabled && self.udp_listeners.lock().expect("udp_listeners").is_none()) {
+        if changed || needs_rebind || (enabled && self.udp_listeners.lock().expect("udp_listeners").is_none()) {
             self.sync_udp_listeners();
         }
         let st = self.edge_state();
-        if changed
+        if (changed || needs_rebind)
             && let Some(cb) = self.inner.on_state.lock().expect("on_state").as_ref()
         {
             cb(st.clone());
