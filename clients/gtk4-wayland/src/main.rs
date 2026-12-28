@@ -38,14 +38,15 @@ mod wayland_app {
         VoiceActionRequest, event as ipc_event, request, response,
     };
     use wireloom_ui_common::{
-        ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO, DEFAULT_LEFT_CHANNELS_HEIGHT,
-        DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH, ForzaHudLaunchOptions, LanguagePref,
-        MAX_FORZA_SPLIT_RATIO, MAX_LEFT_CHANNELS_HEIGHT, MAX_LEFT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH,
-        MIN_FORZA_SPLIT_RATIO, MIN_LEFT_CHANNELS_HEIGHT, MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH,
-        MdBlock, OsNotifier, Strings, UI_BUILD_VERSION, UI_GIT_SHA, UiState, format_date_pill,
-        format_full_time, format_short_time, open_file_native, open_url_native, parse_markdown,
-        save_clipboard_image_bytes, spawn_forza_hud_process_with_options,
-        spawn_screen_viewer_process, spans_to_pango,
+        ACCENT_PRESETS, ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO,
+        DEFAULT_LEFT_CHANNELS_HEIGHT, DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH,
+        ForzaHudLaunchOptions, LanguagePref, Locale, MAX_FORZA_SPLIT_RATIO,
+        MAX_LEFT_CHANNELS_HEIGHT, MAX_LEFT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH, MIN_FORZA_SPLIT_RATIO,
+        MIN_LEFT_CHANNELS_HEIGHT, MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH, MdBlock, OsNotifier,
+        Strings, ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, format_date_pill,
+        format_full_time, format_short_time, normalize_accent_hex, open_file_native,
+        open_url_native, parse_markdown, save_clipboard_image_bytes,
+        spawn_forza_hud_process_with_options, spawn_screen_viewer_process, spans_to_pango,
     };
 
     use super::dialogs;
@@ -469,6 +470,35 @@ mod wayland_app {
         }
 
         let ui_state = Rc::new(RefCell::new(UiState::load()));
+        let accent_css = gtk4::CssProvider::new();
+        let apply_accent_css = {
+            let ac = accent_css.clone();
+            move |hex: &str| {
+                let t = ThemeTokens::from_hex(hex);
+                let css_str = format!(
+                    ".wl-nav-active {{ background: {acc}; border-color: {txt}; color: #ffffff; }}\n\
+                     button.suggested-action {{ background: {acc}; color: #ffffff; }}\n\
+                     button.suggested-action:hover {{ background: {hov}; }}\n\
+                     .wl-quote-box {{ border-left-color: {acc}; background: {soft}; }}\n\
+                     .wl-file-card {{ background: #0f1726; border: 1px solid #273549; border-radius: 8px; padding: 8px 10px; }}\n\
+                     entry:focus, textview:focus {{ outline-color: {acc}; border-color: {brd}; }}",
+                    acc = t.accent_css_hex(),
+                    hov = t.hover_css_hex(),
+                    soft = t.soft_bg_css_hex(),
+                    brd = t.border_css_hex(),
+                    txt = t.text_css_hex(),
+                );
+                ac.load_from_string(&css_str);
+            }
+        };
+        apply_accent_css(&ui_state.borrow().accent_color);
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &accent_css,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            );
+        }
         let s0 = Strings::for_pref(ui_state.borrow().language);
 
         // Zero-idle CPU: event-driven async channel consumed directly by GLib's MainContext!
@@ -776,9 +806,8 @@ mod wayland_app {
             .max_content_height(130)
             .child(&composer_view)
             .build();
-        let img_pick_btn = gtk4::Button::from_icon_name("insert-image-symbolic");
+        let img_pick_btn = gtk4::Button::with_label(&format!("+ {}", s0.attach_file));
         img_pick_btn.set_tooltip_text(Some(s0.paste_image_hint));
-        img_pick_btn.add_css_class("flat");
         img_pick_btn.set_valign(gtk4::Align::End);
         let send_btn = gtk4::Button::with_label(s0.send);
         send_btn.add_css_class("suggested-action");
@@ -936,10 +965,60 @@ mod wayland_app {
         shortcuts_note_lbl.set_halign(gtk4::Align::Start);
         shortcuts_note_lbl.set_wrap(true);
 
+        let accent_lbl = gtk4::Label::new(Some(s0.accent_color_header));
+        accent_lbl.set_halign(gtk4::Align::Start);
+        let accent_presets_row = gtk4::FlowBox::new();
+        accent_presets_row.set_selection_mode(gtk4::SelectionMode::None);
+        accent_presets_row.set_max_children_per_line(6);
+        let accent_custom_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let accent_entry = gtk4::Entry::builder()
+            .placeholder_text(s0.accent_custom_placeholder)
+            .text(&ui_state.borrow().accent_color)
+            .width_chars(12)
+            .build();
+        let accent_apply_btn = gtk4::Button::with_label(s0.accent_apply);
+        accent_apply_btn.add_css_class("suggested-action");
+        accent_custom_row.append(&accent_entry);
+        accent_custom_row.append(&accent_apply_btn);
+        for pr in ACCENT_PRESETS {
+            let lbl_txt = if ui_state.borrow().language.resolve() == Locale::ZhHans {
+                format!("● {}", pr.name_zh)
+            } else {
+                format!("● {}", pr.name_en)
+            };
+            let b = gtk4::Button::with_label(&lbl_txt);
+            let hex = pr.hex;
+            let ui_c = ui_state.clone();
+            let ae_c = accent_entry.clone();
+            let ac_fn = apply_accent_css.clone();
+            b.connect_clicked(move |_| {
+                ui_c.borrow_mut().accent_color = hex.to_string();
+                ui_c.borrow().save();
+                ae_c.set_text(hex);
+                ac_fn(hex);
+            });
+            accent_presets_row.insert(&b, -1);
+        }
+        {
+            let ui_c = ui_state.clone();
+            let ae_c = accent_entry.clone();
+            let ac_fn = apply_accent_css.clone();
+            accent_apply_btn.connect_clicked(move |_| {
+                let norm = normalize_accent_hex(ae_c.text().as_str());
+                ui_c.borrow_mut().accent_color = norm.clone();
+                ui_c.borrow().save();
+                ae_c.set_text(&norm);
+                ac_fn(&norm);
+            });
+        }
+
         settings_tab.append(&settings_title);
         settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         settings_tab.append(&name_lbl);
         settings_tab.append(&name_row);
+        settings_tab.append(&accent_lbl);
+        settings_tab.append(&accent_presets_row);
+        settings_tab.append(&accent_custom_row);
         settings_tab.append(&lang_lbl);
         settings_tab.append(&lang_row);
         settings_tab.append(&invite_row);
@@ -1471,6 +1550,10 @@ mod wayland_app {
             let fp = forza_paned.clone();
             let fr = forza_ratio_cell.clone();
             let sup = suppress_paned_notify.clone();
+            let l_box = left_box.clone();
+            let r_box = right_inspector.clone();
+            let lc_cell = left_collapsed_cell.clone();
+            let rc_cell = right_collapsed_cell.clone();
             Rc::new(move |target: ActiveWorkspace| {
                 let prev = aw.get();
                 aw.set(target);
@@ -1485,10 +1568,19 @@ mod wayland_app {
                 }
 
                 let is_forza = target == ActiveWorkspace::Forza;
+                let is_settings = target == ActiveWorkspace::Settings;
                 let chat_visible = matches!(target, ActiveWorkspace::Chat | ActiveWorkspace::Forza);
                 ch_menu_btn.set_visible(chat_visible);
-                tlb.set_visible(!is_forza);
-                trb.set_visible(!is_forza);
+                tlb.set_visible(!is_forza && !is_settings);
+                trb.set_visible(!is_forza && !is_settings);
+                if is_settings {
+                    // Full right-pane Settings workspace (hides Channels/Peers & Inspector)
+                    l_box.set_visible(false);
+                    r_box.set_visible(false);
+                } else if !is_forza {
+                    l_box.set_visible(!lc_cell.get());
+                    r_box.set_visible(!rc_cell.get());
+                }
 
                 if is_forza {
                     if c_box.parent().as_ref() != Some(host_forza.upcast_ref::<gtk4::Widget>()) {
@@ -3059,16 +3151,9 @@ mod wayland_app {
             let il = img_label.clone();
             let ui_st = ui_state.clone();
             img_pick_btn.connect_clicked(move |_| {
-                let filter = gtk4::FileFilter::new();
-                filter.set_name(Some("Images"));
-                for mime in ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"] {
-                    filter.add_mime_type(mime);
-                }
-                let filters = gio::ListStore::new::<gtk4::FileFilter>();
-                filters.append(&filter);
+                let s = Strings::for_pref(ui_st.borrow().language);
                 let dialog = gtk4::FileDialog::builder()
-                    .title("Select Image")
-                    .filters(&filters)
+                    .title(s.pick_file)
                     .build();
                 let p_ref = pend_img.clone();
                 let ib_ref = ib.clone();
@@ -3081,15 +3166,40 @@ mod wayland_app {
                         let fname = path
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .unwrap_or("image")
+                            .unwrap_or("file")
                             .to_string();
                         let s = Strings::for_pref(ui_ref.borrow().language);
-                        il_ref.set_text(&format!("🖼 {}: {fname}", s.image_attached_prefix));
+                        il_ref.set_text(&format!("📎 {}: {fname}", s.file_attached_prefix));
                         ib_ref.set_visible(true);
                         *p_ref.borrow_mut() = Some(path.to_string_lossy().into_owned());
                     }
                 });
             });
+            // Telegram-style Drag & Drop of any file directly onto the chat area
+            let drop_target = gtk4::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
+            let p_drop = pending_image_path.clone();
+            let ib_drop = img_bar.clone();
+            let il_drop = img_label.clone();
+            let ui_drop = ui_state.clone();
+            drop_target.connect_drop(move |_, val, _, _| {
+                if let Ok(file) = val.get::<gio::File>()
+                    && let Some(path) = file.path()
+                    && path.is_file()
+                {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let s = Strings::for_pref(ui_drop.borrow().language);
+                    il_drop.set_text(&format!("📎 {}: {fname}", s.file_attached_prefix));
+                    ib_drop.set_visible(true);
+                    *p_drop.borrow_mut() = Some(path.to_string_lossy().into_owned());
+                    return true;
+                }
+                false
+            });
+            center_box.add_controller(drop_target);
         }
 
         // Files native FileDialog upload + path fallback
@@ -5776,14 +5886,30 @@ mod wayland_app {
                 }
                 box_row.append(&qbox);
             }
-            let is_img = m.attachment_mime.to_ascii_lowercase().starts_with("image/")
-                || m.attachment_filename.to_ascii_lowercase().ends_with(".png")
-                || m.attachment_filename.to_ascii_lowercase().ends_with(".jpg")
-                || m.attachment_filename.to_ascii_lowercase().ends_with(".jpeg")
-                || m.attachment_filename.to_ascii_lowercase().ends_with(".webp")
-                || m.attachment_filename.to_ascii_lowercase().ends_with(".gif");
-            if is_img {
-                if m.attachment_ready && !m.attachment_local_path.is_empty() {
+            let has_attachment = !m.attachment_file_id.is_empty()
+                || !m.attachment_local_path.is_empty()
+                || !m.attachment_filename.is_empty();
+            if has_attachment {
+                let is_img = {
+                    let mime_l = m.attachment_mime.to_ascii_lowercase();
+                    let name_l = m.attachment_filename.to_ascii_lowercase();
+                    (mime_l.starts_with("image/") && mime_l != "image/svg+xml")
+                        || name_l.ends_with(".png")
+                        || name_l.ends_with(".jpg")
+                        || name_l.ends_with(".jpeg")
+                        || name_l.ends_with(".webp")
+                        || name_l.ends_with(".gif")
+                        || name_l.ends_with(".bmp")
+                        || name_l.ends_with(".jxl")
+                        || name_l.ends_with(".heic")
+                        || name_l.ends_with(".heif")
+                        || name_l.ends_with(".avif")
+                };
+                let has_preview = is_img
+                    && m.attachment_ready
+                    && !m.attachment_local_path.is_empty()
+                    && std::path::Path::new(&m.attachment_local_path).is_file();
+                if has_preview {
                     let pic = gtk4::Picture::for_filename(&m.attachment_local_path);
                     pic.set_can_shrink(true);
                     pic.set_content_fit(gtk4::ContentFit::Contain);
@@ -5796,25 +5922,75 @@ mod wayland_app {
                     });
                     pic.add_controller(click);
                     box_row.append(&pic);
-                } else if !m.attachment_file_id.is_empty() {
-                    let irow = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                    let ilbl = gtk4::Label::new(Some(&format!(
-                        "🖼 {} ({})",
-                        m.attachment_filename, s.image_loading
+
+                    let meta_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                    let mlbl = gtk4::Label::new(Some(&format!(
+                        "{} ({})",
+                        m.attachment_filename,
+                        format_bytes(m.attachment_bytes)
                     )));
-                    let fbtn = gtk4::Button::with_label(s.fetch);
-                    let tx = cmd_tx.clone();
-                    let fid = m.attachment_file_id.clone();
-                    let fname = m.attachment_filename.clone();
-                    fbtn.connect_clicked(move |_| {
-                        let _ = tx.send(DaemonCmd::FetchFile {
-                            file_id: fid.clone(),
-                            filename: fname.clone(),
+                    mlbl.add_css_class("dim-label");
+                    meta_row.append(&mlbl);
+                    if !m.attachment_file_id.is_empty() {
+                        let sbtn = gtk4::Button::with_label(s.save_file);
+                        let tx = cmd_tx.clone();
+                        let fid = m.attachment_file_id.clone();
+                        let fname = m.attachment_filename.clone();
+                        sbtn.connect_clicked(move |_| {
+                            let _ = tx.send(DaemonCmd::FetchFile {
+                                file_id: fid.clone(),
+                                filename: fname.clone(),
+                            });
                         });
-                    });
-                    irow.append(&ilbl);
-                    irow.append(&fbtn);
-                    box_row.append(&irow);
+                        meta_row.append(&sbtn);
+                    }
+                    box_row.append(&meta_row);
+                } else {
+                    // Smooth fallback: standard Telegram-style File Attachment Card
+                    let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                    card.add_css_class("wl-file-card");
+                    card.set_halign(gtk4::Align::Start);
+                    let info = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                    let fname = if m.attachment_filename.is_empty() {
+                        "attachment".to_string()
+                    } else {
+                        m.attachment_filename.clone()
+                    };
+                    let name_lbl = gtk4::Label::new(Some(&format!("📎 {fname}")));
+                    name_lbl.set_halign(gtk4::Align::Start);
+                    let mime_tag = if m.attachment_mime.is_empty() {
+                        "file"
+                    } else {
+                        m.attachment_mime.as_str()
+                    };
+                    let extra = if is_img && !m.attachment_ready {
+                        format!(" · {}", s.attachment_downloading)
+                    } else {
+                        String::new()
+                    };
+                    let sub_lbl = gtk4::Label::new(Some(&format!(
+                        "{} · {mime_tag}{extra}",
+                        format_bytes(m.attachment_bytes)
+                    )));
+                    sub_lbl.set_halign(gtk4::Align::Start);
+                    sub_lbl.add_css_class("dim-label");
+                    info.append(&name_lbl);
+                    info.append(&sub_lbl);
+                    card.append(&info);
+                    if !m.attachment_file_id.is_empty() {
+                        let fbtn = gtk4::Button::with_label(s.save_file);
+                        let tx = cmd_tx.clone();
+                        let fid = m.attachment_file_id.clone();
+                        let fname_c = fname.clone();
+                        fbtn.connect_clicked(move |_| {
+                            let _ = tx.send(DaemonCmd::FetchFile {
+                                file_id: fid.clone(),
+                                filename: fname_c.clone(),
+                            });
+                        });
+                        card.append(&fbtn);
+                    }
+                    box_row.append(&card);
                 }
             }
             let mut merged_pango: Vec<String> = Vec::new();

@@ -45,12 +45,14 @@
       </Border>
 
       <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
-        <Button Grid.Column="0" Content="+" FontSize="16" FontWeight="Bold" Width="38" Height="64"
-                ToolTip.Tip="{Binding Str.PasteImageHint}" Click="OnPickImageClicked" />
+        <Button Grid.Column="0" Content="{Binding SendImageLabel}" FontSize="11.5" FontWeight="SemiBold"
+                Padding="10,0" Height="64" Background="#162438" BorderBrush="#2A3F5C" BorderThickness="1"
+                Foreground="#E2E8F0" ToolTip.Tip="{Binding Str.PasteImageHint}" Click="OnPickImageClicked" />
         <TextBox Grid.Column="1" x:Name="ComposerBox" AcceptsReturn="True" TextWrapping="Wrap"
                  MinHeight="64" MaxHeight="110" FontSize="13"
                  Text="{Binding ComposerText}" PlaceholderText="{Binding Str.ComposerPlaceholder}" />
         <Button Grid.Column="2" Content="{Binding SubmitButtonLabel}" Width="74" Height="64"
+                Background="{Binding AccentColor}" Foreground="White" FontWeight="SemiBold"
                 Command="{Binding SendMessageCommand}" />
       </Grid>
     </StackPanel>
@@ -112,19 +114,36 @@
                                  TextTrimming="CharacterEllipsis" />
                     </Button>
 
-                    <Button IsVisible="{Binding ShowInlineImage}" Padding="0" Background="Transparent"
-                            Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).OpenImageCommand}"
-                            CommandParameter="{Binding AttachmentLocalPath}">
-                      <Image Source="{Binding AttachmentBitmap}" MaxWidth="300" MaxHeight="200" Stretch="Uniform" />
-                    </Button>
-
-                    <StackPanel IsVisible="{Binding ShowImageLoading}" Orientation="Horizontal" Spacing="6">
-                      <TextBlock Text="{Binding AttachmentFilename}" Foreground="#94A3B8" FontSize="11" VerticalAlignment="Center" />
-                      <Button Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.Fetch}"
-                              FontSize="10" Padding="6,2"
-                              Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).FetchMessageAttachmentCommand}"
-                              CommandParameter="{Binding}" />
+                    <StackPanel IsVisible="{Binding ShowInlineImage}" Spacing="4">
+                      <Button Padding="0" Background="Transparent"
+                              Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).OpenImageCommand}"
+                              CommandParameter="{Binding AttachmentLocalPath}">
+                        <Image Source="{Binding AttachmentBitmap}" MaxWidth="300" MaxHeight="200" Stretch="Uniform" />
+                      </Button>
+                      <StackPanel Orientation="Horizontal" Spacing="6">
+                        <TextBlock Text="{Binding ImageCaptionText}" Foreground="#94A3B8" FontSize="10.5" VerticalAlignment="Center" />
+                        <Button Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.SaveFile}"
+                                FontSize="10" Padding="6,1"
+                                Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).FetchMessageAttachmentCommand}"
+                                CommandParameter="{Binding}" />
+                      </StackPanel>
                     </StackPanel>
+
+                    <!-- Smooth fallback: standard Telegram-style File Attachment Card -->
+                    <Border IsVisible="{Binding ShowFileCard}" MaxWidth="380" HorizontalAlignment="Left"
+                            Background="#0F1726" BorderBrush="#273549" BorderThickness="1" CornerRadius="8" Padding="10,7">
+                      <DockPanel>
+                        <Button DockPanel.Dock="Right" Margin="10,0,0,0" VerticalAlignment="Center"
+                                Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.SaveFile}"
+                                FontSize="11" Padding="8,3"
+                                Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).FetchMessageAttachmentCommand}"
+                                CommandParameter="{Binding}" />
+                        <StackPanel Spacing="2">
+                          <TextBlock Text="{Binding AttachmentCardTitle}" FontSize="12" Foreground="#E2E8F0" TextTrimming="CharacterEllipsis" />
+                          <TextBlock Text="{Binding AttachmentCardSub}" FontSize="10.5" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                      </DockPanel>
+                    </Border>
 
                     <StackPanel x:Name="MarkdownBodyHost" Spacing="4"
                                 Loaded="OnMarkdownBodyLoaded" DataContextChanged="OnMarkdownBodyDataContextChanged" />
@@ -146,7 +165,7 @@
       <!-- Bottom-Right Unread Jump-to-Bottom Button -->
       <Button IsVisible="{Binding ShowJumpToBottom}" HorizontalAlignment="Right" VerticalAlignment="Bottom"
               Margin="0,0,14,14" Padding="10,6" CornerRadius="16"
-              Background="#2563EB" Foreground="White" FontWeight="Bold"
+              Background="{Binding AccentColor}" Foreground="White" FontWeight="Bold"
               Content="{Binding JumpToBottomLabel}" Command="{Binding JumpToBottomCommand}" />
     </Grid>
   </DockPanel>

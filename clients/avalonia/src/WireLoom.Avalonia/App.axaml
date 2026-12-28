@@ -2,7 +2,44 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="WireLoom.Avalonia.App"
              RequestedThemeVariant="Dark">
+  <Application.Resources>
+    <SolidColorBrush x:Key="WlAccentBrush" Color="#2563EB" />
+    <SolidColorBrush x:Key="TextControlBackground" Color="#0F1726" />
+    <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="#152033" />
+    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="#131D2E" />
+    <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="#0B111C" />
+    <SolidColorBrush x:Key="TextControlForeground" Color="#E2E8F0" />
+    <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#F8FAFC" />
+    <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#F8FAFC" />
+    <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#64748B" />
+    <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="#94A3B8" />
+    <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#94A3B8" />
+    <SolidColorBrush x:Key="TextControlBorderBrush" Color="#263449" />
+    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#3B5374" />
+    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#2563EB" />
+    <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#3B82F6" />
+  </Application.Resources>
   <Application.Styles>
     <FluentTheme />
+    <!-- Keep all TextBox states strictly dark-themed (never flash white on hover/focus/selection) -->
+    <Style Selector="TextBox">
+      <Setter Property="Background" Value="#0F1726" />
+      <Setter Property="Foreground" Value="#E2E8F0" />
+      <Setter Property="CaretBrush" Value="#F8FAFC" />
+      <Setter Property="BorderBrush" Value="#263449" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="6" />
+      <Setter Property="SelectionBrush" Value="{DynamicResource WlAccentBrush}" />
+      <Setter Property="SelectionForegroundBrush" Value="#FFFFFF" />
+    </Style>
+    <Style Selector="TextBox:pointerover /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="#152033" />
+      <Setter Property="BorderBrush" Value="#3B5374" />
+    </Style>
+    <Style Selector="TextBox:focus /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="#131D2E" />
+      <Setter Property="BorderBrush" Value="{DynamicResource WlAccentBrush}" />
+      <Setter Property="BorderThickness" Value="1.5" />
+    </Style>
   </Application.Styles>
 </Application>

@@ -28,6 +28,30 @@ public partial class ChatWorkspaceView : UserControl
 
         AttachTextBoxContextMenu(ComposerBox, isComposer: true);
         AttachTextBoxContextMenu(SearchBox, isComposer: false);
+
+        DragDrop.SetAllowDrop(this, true);
+        AddHandler(DragDrop.DropEvent, OnFileDropped);
+    }
+
+    private void OnFileDropped(object? sender, DragEventArgs e)
+    {
+        if (_boundVm is null) return;
+        try
+        {
+            if (e.DataTransfer.TryGetFiles() is { } items)
+            {
+                foreach (IStorageItem item in items)
+                {
+                    if (item.TryGetLocalPath() is { Length: > 0 } lp && File.Exists(lp))
+                    {
+                        _boundVm.PendingImagePath = lp;
+                        e.Handled = true;
+                        return;
+                    }
+                }
+            }
+        }
+        catch { }
     }
 
     private TopLevel? HostTopLevel => TopLevel.GetTopLevel(this);
@@ -152,20 +176,13 @@ public partial class ChatWorkspaceView : UserControl
             foreach (IStorageItem item in items)
             {
                 string? lp = item.TryGetLocalPath();
-                if (!string.IsNullOrEmpty(lp) && IsImagePath(lp))
+                if (!string.IsNullOrEmpty(lp) && File.Exists(lp))
                 {
                     return lp;
                 }
             }
         }
         return null;
-    }
-
-    private static bool IsImagePath(string path)
-    {
-        if (!File.Exists(path)) return false;
-        string ext = Path.GetExtension(path).ToLowerInvariant();
-        return ext is ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".bmp";
     }
 
     private async void OnPickImageClicked(object? sender, RoutedEventArgs e)
@@ -175,13 +192,14 @@ public partial class ChatWorkspaceView : UserControl
         {
             IReadOnlyList<IStorageFile> files = await sp.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = _boundVm.Str.SendImage,
+                Title = _boundVm.Str.PickFile,
                 AllowMultiple = false,
                 FileTypeFilter =
                 [
+                    FilePickerFileTypes.All,
                     new FilePickerFileType("Images")
                     {
-                        Patterns = ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif", "*.bmp"]
+                        Patterns = ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif", "*.bmp", "*.jxl", "*.heic", "*.heif", "*.avif"]
                     }
                 ]
             });

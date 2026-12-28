@@ -8,8 +8,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\wireloom.ico</ApplicationIcon>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
   </PropertyGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\wireloom.ico" />
+  </ItemGroup>
 
   <!-- When publishing without debug symbols (-p:DebugSymbols=false / -p:DebugType=None),
        also strip native NuGet package PDBs (e.g. libSkiaSharp.pdb / libHarfBuzzSharp.pdb on win-x64)

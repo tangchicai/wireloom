@@ -1,17 +1,19 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod forza_view;
 mod ime_input;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Render, ResizeEdge,
-    ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    WindowOptions, actions, div, img, prelude::*, px, rgb, rgba, size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, ExternalPaths,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
+    Point, Render, ResizeEdge, ScrollHandle, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowControlArea, WindowOptions, actions, div, img, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 use ime_input::{
@@ -31,17 +33,17 @@ use wireloom_proto::ipc::v1::{
     request, response,
 };
 use wireloom_ui_common::{
-    ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO, DEFAULT_LEFT_CHANNELS_HEIGHT,
+    ACCENT_PRESETS, ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO, DEFAULT_LEFT_CHANNELS_HEIGHT,
     DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH, ForzaHudLaunchOptions, LanguagePref,
     MAX_FORZA_SPLIT_RATIO, MAX_LEFT_CHANNELS_HEIGHT, MAX_LEFT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH,
     MIN_FORZA_SPLIT_RATIO, MIN_LEFT_CHANNELS_HEIGHT, MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH,
-    MdBlock, MdSpan, OsNotifier, Strings, UI_BUILD_VERSION, UI_GIT_SHA, UiState, format_date_pill,
-    format_full_time, format_short_time, open_file_native, open_url_native, parse_markdown,
-    pick_any_file, pick_image_file, spawn_forza_hud_process_with_options,
+    MdBlock, MdSpan, OsNotifier, Strings, ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState,
+    format_date_pill, format_full_time, format_short_time, normalize_accent_hex, open_file_native,
+    open_url_native, parse_markdown, pick_any_file, spawn_forza_hud_process_with_options,
     spawn_screen_viewer_process, spans_to_plain,
 };
 
-use forza_view::ForzaPanelMode;
+use forza_view::{ForzaPanelMode, ForzaStageEntity};
 
 actions!(
     wl_app,
@@ -209,6 +211,7 @@ struct MessageView {
     attachment_file_id: Vec<u8>,
     attachment_filename: String,
     attachment_mime: String,
+    attachment_bytes: u64,
     attachment_local_path: String,
     attachment_ready: bool,
     blocks: Vec<GpuiMdBlock>,
@@ -289,6 +292,7 @@ impl MessageView {
             }
             flush_merged(&mut merged_lines, &mut blocks, cx);
         }
+
         Self {
             event_id: m.event_id.clone(),
             short_id,
@@ -306,6 +310,7 @@ impl MessageView {
             attachment_file_id: m.attachment_file_id.clone(),
             attachment_filename: m.attachment_filename.clone(),
             attachment_mime: m.attachment_mime.clone(),
+            attachment_bytes: m.attachment_bytes,
             attachment_local_path: m.attachment_local_path.clone(),
             attachment_ready: m.attachment_ready,
             blocks,
@@ -315,7 +320,7 @@ impl MessageView {
 
     fn is_image(&self) -> bool {
         let m = self.attachment_mime.to_ascii_lowercase();
-        if m.starts_with("image/") {
+        if m.starts_with("image/") && m != "image/svg+xml" {
             return true;
         }
         let n = self.attachment_filename.to_ascii_lowercase();
@@ -325,6 +330,10 @@ impl MessageView {
             || n.ends_with(".webp")
             || n.ends_with(".gif")
             || n.ends_with(".bmp")
+            || n.ends_with(".jxl")
+            || n.ends_with(".heic")
+            || n.ends_with(".heif")
+            || n.ends_with(".avif")
     }
 
     fn selected_text(&self, cx: &App) -> Option<String> {
@@ -592,6 +601,7 @@ struct WireLoomGpuiView {
     peer_mix: HashMap<Vec<u8>, (f32, bool)>,
     forza_game_profile: String,
     forza: forza_view::ForzaGpuiState,
+    forza_stage: Entity<ForzaStageEntity>,
     route_diag_summary: String,
     route_diag_json: String,
     route_has_hijack: bool,
@@ -609,6 +619,7 @@ struct WireLoomGpuiView {
     new_channel_input: Entity<ImeInput>,
     upload_path_input: Entity<ImeInput>,
     display_name_input: Entity<ImeInput>,
+    accent_input: Entity<ImeInput>,
     modal_input: Entity<ImeInput>,
 }
 
@@ -862,6 +873,18 @@ impl WireLoomGpuiView {
         })
         .detach();
 
+        let init_strings = Strings::for_pref(ui_state.language);
+        let forza_stage = cx.new(|_| ForzaStageEntity::new(init_strings));
+        let accent_input = {
+            let acc_init = ui_state.accent_color.clone();
+            let acc_ph = init_strings.accent_custom_placeholder;
+            cx.new(|cx| {
+                let mut i = ImeInput::new(acc_ph, cx);
+                i.set_text(acc_init, window, cx);
+                i
+            })
+        };
+
         Self {
             cmd_tx,
             ui_state,
@@ -917,6 +940,7 @@ impl WireLoomGpuiView {
             peer_mix: HashMap::new(),
             forza_game_profile: "auto".into(),
             forza: forza_view::ForzaGpuiState::default(),
+            forza_stage,
             route_diag_summary: String::new(),
             route_diag_json: String::new(),
             route_has_hijack: false,
@@ -933,6 +957,7 @@ impl WireLoomGpuiView {
             new_channel_input,
             upload_path_input,
             display_name_input,
+            accent_input,
             modal_input,
         }
     }
@@ -1641,6 +1666,7 @@ fn nav_rail_btn(
     glyph: &'static str,
     id: &'static str,
     active: bool,
+    theme: ThemeTokens,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -1650,15 +1676,15 @@ fn nav_rail_btn(
         .w(px(38.0))
         .h(px(38.0))
         .rounded(px(8.0))
-        .bg(if active { rgb(0x1d4ed8) } else { rgb(0x111827) })
+        .bg(if active { rgb(theme.accent_rgb) } else { rgb(0x111827) })
         .border_1()
-        .border_color(if active { rgb(0x60a5fa) } else { rgb(0x1f2b3e) })
+        .border_color(if active { rgb(theme.accent_text_rgb) } else { rgb(0x1f2b3e) })
         .text_size(px(16.0))
         .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
         .cursor_pointer()
         .hover(move |s| {
             if active {
-                s.bg(rgb(0x2563eb))
+                s.bg(rgb(theme.accent_hover_rgb))
             } else {
                 s.bg(rgb(0x1e293b)).text_color(rgb(0xf8fafc))
             }
@@ -1717,14 +1743,25 @@ fn resize_handle(
 
 impl Render for WireLoomGpuiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Adaptive VSync: ONLY animate while Forza workspace is active & streaming (0.0% idle CPU!)
-        if self.workspace == ActiveWorkspace::Forza && self.forza.streaming {
-            let _ = self.forza.on_vsync_frame();
-            window.request_animation_frame();
-        }
-
         let s = self.strings();
+        let theme = ThemeTokens::from_hex(&self.ui_state.accent_color);
         let locale = self.ui_state.language.resolve();
+        // Sync isolated ForzaStageEntity (it drives its own adaptive VSync without re-rendering chat!)
+        let forza_visible = self.workspace == ActiveWorkspace::Forza;
+        self.forza_stage.update(cx, |fz, cx| {
+            fz.sync_from(
+                self.forza.shm_path.as_deref(),
+                self.forza.streaming,
+                self.forza.udp_listening,
+                self.forza.dual_pk_mode,
+                self.forza.panel_mode,
+                self.forza.use_imperial,
+                s,
+                &self.forza_udp_ports,
+                forza_visible,
+                cx,
+            );
+        });
         let vp = window.viewport_size();
         let log_w: f32 = vp.width.into();
         let log_h: f32 = vp.height.into();
@@ -2157,52 +2194,143 @@ impl Render for WireLoomGpuiView {
                             .child(format!("↩ {}: {}", m.reply_to_sender, m.reply_to_preview)),
                     );
                 }
-                if !m.is_deleted && m.is_image() {
-                    if m.attachment_ready && !m.attachment_local_path.is_empty() {
+                if !m.is_deleted
+                    && (!m.attachment_file_id.is_empty()
+                        || !m.attachment_local_path.is_empty()
+                        || !m.attachment_filename.is_empty())
+                {
+                    let has_preview = m.is_image()
+                        && m.attachment_ready
+                        && !m.attachment_local_path.is_empty()
+                        && Path::new(&m.attachment_local_path).is_file();
+                    if has_preview {
                         let open_p = m.attachment_local_path.clone();
+                        let tx_s = self.cmd_tx.clone();
+                        let fid_s = m.attachment_file_id.clone();
+                        let fname_s = m.attachment_filename.clone();
                         body_col = body_col.child(
                             div()
-                                .id(("msg-img", idx))
-                                .cursor_pointer()
-                                .rounded(px(6.0))
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(rgb(0x2b3a52))
-                                .max_w(px(320.0))
-                                .max_h(px(240.0))
-                                .on_click(move |_, _, _| open_file_native(&open_p))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
                                 .child(
-                                    img(PathBuf::from(&m.attachment_local_path))
+                                    div()
+                                        .id(("msg-img", idx))
+                                        .cursor_pointer()
+                                        .rounded(px(6.0))
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(rgb(theme.accent_border_rgb))
                                         .max_w(px(320.0))
                                         .max_h(px(240.0))
-                                        .object_fit(ObjectFit::Contain),
-                                ),
+                                        .on_click(move |_, _, _| open_file_native(&open_p))
+                                        .child(
+                                            img(PathBuf::from(&m.attachment_local_path))
+                                                .max_w(px(320.0))
+                                                .max_h(px(240.0))
+                                                .object_fit(ObjectFit::Contain),
+                                        ),
+                                )
+                                .when(!fid_s.is_empty(), |el| {
+                                    let open_p2 = m.attachment_local_path.clone();
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(0x94a3b8))
+                                                    .child(format!(
+                                                        "{} ({})",
+                                                        m.attachment_filename,
+                                                        format_bytes(m.attachment_bytes)
+                                                    )),
+                                            )
+                                            .child(btn(s.open_image, ("msg-img-open", idx)).on_click(
+                                                move |_, _, _| open_file_native(&open_p2),
+                                            ))
+                                            .child(btn(s.save_file, ("msg-img-save", idx)).on_click(
+                                                move |_, _, _| {
+                                                    let _ = tx_s.send(DaemonCmd::FetchFile {
+                                                        file_id: fid_s.clone(),
+                                                        filename: fname_s.clone(),
+                                                    });
+                                                },
+                                            )),
+                                    )
+                                }),
                         );
-                    } else if !m.attachment_file_id.is_empty() {
+                    } else {
+                        // Smooth fallback: standard Telegram-style File Message Card (for non-image or non-decodable formats)
                         let tx_f = self.cmd_tx.clone();
                         let fid = m.attachment_file_id.clone();
-                        let fname = m.attachment_filename.clone();
+                        let fname = if m.attachment_filename.is_empty() {
+                            "attachment".to_string()
+                        } else {
+                            m.attachment_filename.clone()
+                        };
+                        let mime_tag = if m.attachment_mime.is_empty() {
+                            "file".to_string()
+                        } else {
+                            m.attachment_mime.clone()
+                        };
+                        let size_str = format_bytes(m.attachment_bytes);
+                        let status_suffix = if m.is_image() && !m.attachment_ready {
+                            format!(" · {}", s.attachment_downloading)
+                        } else {
+                            String::new()
+                        };
                         body_col = body_col.child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .justify_between()
+                                .gap(px(8.0))
+                                .max_w(px(380.0))
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(0x0f1726))
+                                .border_1()
+                                .border_color(rgb(0x273549))
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(0x94a3b8))
-                                        .child(format!(
-                                            "🖼 {} ({})",
-                                            m.attachment_filename, s.image_loading
-                                        )),
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(0xe2e8f0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(format!("📎 {fname}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(0x94a3b8))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(format!("{size_str} · {mime_tag}{status_suffix}")),
+                                        ),
                                 )
-                                .child(btn(s.fetch, ("msg-img-f", idx)).on_click(move |_, _, _| {
-                                    let _ = tx_f.send(DaemonCmd::FetchFile {
-                                        file_id: fid.clone(),
-                                        filename: fname.clone(),
-                                    });
-                                })),
+                                .when(!fid.is_empty(), |el| {
+                                    el.child(btn(s.save_file, ("msg-file-save", idx)).on_click(
+                                        move |_, _, _| {
+                                            let _ = tx_f.send(DaemonCmd::FetchFile {
+                                                file_id: fid.clone(),
+                                                filename: fname.clone(),
+                                            });
+                                        },
+                                    ))
+                                }),
                         );
                     }
                 }
@@ -2634,18 +2762,22 @@ impl Render for WireLoomGpuiView {
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(px(7.0))
-                        .bg(rgb(0x162438))
+                        .bg(rgb(theme.accent_soft_bg_rgb))
                         .border_1()
-                        .border_color(rgb(0x2a3f5c))
+                        .border_color(rgb(theme.accent_border_rgb))
                         .text_size(px(11.5))
-                        .text_color(rgb(0x38bdf8))
+                        .text_color(rgb(theme.accent_text_rgb))
                         .cursor_pointer()
-                        .hover(|st| st.bg(rgb(0x1e3a5f)).border_color(rgb(0x38bdf8)))
+                        .hover(move |st| {
+                            st.bg(rgb(theme.accent_rgb))
+                                .border_color(rgb(theme.accent_text_rgb))
+                                .text_color(rgb(0xffffff))
+                        })
                         .on_click(cx.listener(|_v, _, _, cx| {
                             cx.spawn(async move |this, cx| {
                                 let picked = cx
                                     .background_executor()
-                                    .spawn(async move { pick_image_file() })
+                                    .spawn(async move { pick_any_file() })
                                     .await;
                                 if let Some(p) = picked {
                                     let _ = this.update(cx, |view, cx| {
@@ -2656,7 +2788,7 @@ impl Render for WireLoomGpuiView {
                             })
                             .detach();
                         }))
-                        .child(format!("+ {}", s.send_image)),
+                        .child(format!("+ {}", s.attach_file)),
                 )
                 .child(div().flex_1().min_w_0().child(self.composer_input.clone()))
                 .child(
@@ -2667,13 +2799,13 @@ impl Render for WireLoomGpuiView {
                         .px(px(12.0))
                         .py(px(6.0))
                         .rounded(px(7.0))
-                        .bg(rgb(0x2563eb))
+                        .bg(rgb(theme.accent_rgb))
                         .border_1()
-                        .border_color(rgb(0x3b82f6))
+                        .border_color(rgb(theme.accent_border_rgb))
                         .text_size(px(12.0))
                         .text_color(rgb(0xffffff))
                         .cursor_pointer()
-                        .hover(|st| st.bg(rgb(0x1d4ed8)))
+                        .hover(move |st| st.bg(rgb(theme.accent_hover_rgb)))
                         .on_click(cx.listener(|v, _, win, cx| {
                             let trimmed = v.composer_input.read(cx).text().trim().to_string();
                             let img = v.pending_image_path.take().unwrap_or_default();
@@ -2849,15 +2981,15 @@ impl Render for WireLoomGpuiView {
             .border_r_1()
             .border_color(rgb(0x1f2b3e))
             .child(
-                nav_rail_btn("💬", "nav-chat", self.workspace == ActiveWorkspace::Chat)
+                nav_rail_btn("💬", "nav-chat", self.workspace == ActiveWorkspace::Chat, theme)
                     .on_click(cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Chat, cx))),
             )
             .child(
-                nav_rail_btn("🏎", "nav-forza", self.workspace == ActiveWorkspace::Forza)
+                nav_rail_btn("🏎", "nav-forza", self.workspace == ActiveWorkspace::Forza, theme)
                     .on_click(cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Forza, cx))),
             )
             .child(
-                nav_rail_btn("📁", "nav-files", self.workspace == ActiveWorkspace::Files)
+                nav_rail_btn("📁", "nav-files", self.workspace == ActiveWorkspace::Files, theme)
                     .on_click(cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Files, cx))),
             )
             .child(div().flex_1())
@@ -2867,37 +2999,27 @@ impl Render for WireLoomGpuiView {
                     "⚙",
                     "nav-settings",
                     self.workspace == ActiveWorkspace::Settings,
+                    theme,
                 )
                 .on_click(
                     cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Settings, cx)),
                 ),
             );
 
+        // Support drag & drop of any file directly onto the chat area (Telegram-style attachment)
+        let center_chat = center_chat.on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+            if let Some(first) = paths.paths().first()
+                && first.is_file()
+            {
+                v.pending_image_path = Some(first.to_string_lossy().into_owned());
+                cx.notify();
+            }
+        }));
+
         // =========================================================================
-        // 3. WORKSPACE BODY: Daily 3-Pane Resizable OR Forza 2-Pane Resizable!
+        // 3. WORKSPACE BODY: Daily 3-Pane Resizable OR Forza 2-Pane OR Full-Width Settings!
         // =========================================================================
         let workspace_body = if is_forza {
-            let fz_arc = self.forza.frame_arc();
-            let ports_str = self
-                .forza_udp_ports
-                .iter()
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let live_txt = if self.forza.streaming {
-                format!(
-                    "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
-                    s.forza_live,
-                    self.forza.rate.vsync_hz,
-                    self.forza.rate.draw_hz,
-                    self.forza.hdr.udp_hz(),
-                )
-            } else if self.forza.udp_listening {
-                format!("○ {} | UDP {ports_str}", s.forza_idle)
-            } else {
-                format!("○ {}", s.forza_idle)
-            };
-
             let avail_forza_w = (log_w - 52.0 - 22.0).max(880.0);
             let ratio = self
                 .ui_state
@@ -2917,8 +3039,8 @@ impl Render for WireLoomGpuiView {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
+                        .justify_end()
+                        .gap(px(4.0))
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
@@ -2926,132 +3048,99 @@ impl Render for WireLoomGpuiView {
                         .border_1()
                         .border_color(rgb(0x283140))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(11.5))
-                                .text_color(rgb(0xe2e8f0))
-                                .child(self.forza.car_badge()),
+                            btn(
+                                if self.forza.udp_listening {
+                                    s.forza_udp_stop
+                                } else {
+                                    s.forza_udp_start
+                                },
+                                "fz-top-udp",
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let act = if v.forza.udp_listening {
+                                    "stop_udp"
+                                } else {
+                                    "start_udp"
+                                };
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: act.into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: String::new(),
+                                    use_imperial: None,
+                                    recording: None,
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            })),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .flex_shrink_0()
-                                .gap(px(4.0))
-                                .child(
-                                    btn(
-                                        if self.forza.udp_listening {
-                                            s.forza_udp_stop
-                                        } else {
-                                            s.forza_udp_start
-                                        },
-                                        "fz-top-udp",
-                                    )
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        let act = if v.forza.udp_listening {
-                                            "stop_udp"
-                                        } else {
-                                            "start_udp"
-                                        };
-                                        let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
-                                            action: act.into(),
-                                            demo_hz: v.forza.demo_hz,
-                                            game_profile: String::new(),
-                                            use_imperial: None,
-                                            recording: None,
-                                            primary_driver_id: String::new(),
-                                            secondary_driver_id: String::new(),
-                                            car_ordinal: 0,
-                                            custom_name: String::new(),
-                                            channel_id: v.active_channel.clone(),
-                                            udp_ports: vec![],
-                                        });
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    btn(
-                                        if self.forza.dual_pk_mode {
-                                            s.forza_single_view
-                                        } else {
-                                            s.forza_dual_pk_view
-                                        },
-                                        "fz-pk",
-                                    )
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.forza.dual_pk_mode = !v.forza.dual_pk_mode;
-                                        v.forza.rebuild_cached_frame();
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(btn(s.forza_send_report, "fz-report").on_click(cx.listener(
-                                    |v, _, _, cx| {
-                                        let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
-                                            action: "send_report".into(),
-                                            demo_hz: v.forza.demo_hz,
-                                            game_profile: String::new(),
-                                            use_imperial: None,
-                                            recording: None,
-                                            primary_driver_id: String::new(),
-                                            secondary_driver_id: String::new(),
-                                            car_ordinal: 0,
-                                            custom_name: String::new(),
-                                            channel_id: v.active_channel.clone(),
-                                            udp_ports: vec![],
-                                        });
-                                        cx.notify();
-                                    },
-                                )))
-                                .child(btn(s.forza_hud, "fz-hud").on_click(cx.listener(
-                                    |v, _, _, _| {
-                                        spawn_forza_hud_process_with_options(
-                                            &ForzaHudLaunchOptions {
-                                                shm_path: v.forza.shm_path.as_deref(),
-                                                layout: &v.ui_state.forza_hud_layout,
-                                                opacity: v.ui_state.forza_hud_opacity,
-                                                locked: v.ui_state.forza_hud_locked,
-                                            },
-                                        );
-                                    },
-                                )))
-                                .child(
-                                    btn(format!("⇄ {}", s.forza_mirror_chat), "fz-mirror").on_click(
-                                        cx.listener(|v, _, _, cx| {
-                                            v.ui_state.forza_chat_mirrored =
-                                                !v.ui_state.forza_chat_mirrored;
-                                            v.persist_ui_state();
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    btn(format!("{} ▾", s.menu_forza), "trig-fz-menu").on_click(
-                                        cx.listener(|v, _, _, cx| {
-                                            v.context_menu = None;
-                                            v.open_menu = if v.open_menu == Some(OpenMenu::Forza) {
-                                                None
-                                            } else {
-                                                Some(OpenMenu::Forza)
-                                            };
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .whitespace_nowrap()
-                                        .text_color(if self.forza.streaming {
-                                            rgb(0x23e685)
-                                        } else {
-                                            rgb(0x94a3b8)
-                                        })
-                                        .child(live_txt),
-                                ),
+                            btn(
+                                if self.forza.dual_pk_mode {
+                                    s.forza_single_view
+                                } else {
+                                    s.forza_dual_pk_view
+                                },
+                                "fz-pk",
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.forza.dual_pk_mode = !v.forza.dual_pk_mode;
+                                v.forza.rebuild_cached_frame();
+                                cx.notify();
+                            })),
+                        )
+                        .child(btn(s.forza_send_report, "fz-report").on_click(cx.listener(
+                            |v, _, _, cx| {
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: "send_report".into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: String::new(),
+                                    use_imperial: None,
+                                    recording: None,
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            },
+                        )))
+                        .child(btn(s.forza_hud, "fz-hud").on_click(cx.listener(|v, _, _, _| {
+                            spawn_forza_hud_process_with_options(&ForzaHudLaunchOptions {
+                                shm_path: v.forza.shm_path.as_deref(),
+                                layout: &v.ui_state.forza_hud_layout,
+                                opacity: v.ui_state.forza_hud_opacity,
+                                locked: v.ui_state.forza_hud_locked,
+                            });
+                        })))
+                        .child(
+                            btn(format!("⇄ {}", s.forza_mirror_chat), "fz-mirror").on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.ui_state.forza_chat_mirrored =
+                                        !v.ui_state.forza_chat_mirrored;
+                                    v.persist_ui_state();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            btn(format!("{} ▾", s.menu_forza), "trig-fz-menu").on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.context_menu = None;
+                                    v.open_menu = if v.open_menu == Some(OpenMenu::Forza) {
+                                        None
+                                    } else {
+                                        Some(OpenMenu::Forza)
+                                    };
+                                    cx.notify();
+                                }),
+                            ),
                         ),
                 )
                 .child(
@@ -3059,13 +3148,7 @@ impl Render for WireLoomGpuiView {
                         .flex_1()
                         .w_full()
                         .min_h_0()
-                        .rounded(px(6.0))
-                        .overflow_hidden()
-                        .child(forza_view::render_forza_canvas(
-                            fz_arc,
-                            s,
-                            &self.forza_udp_ports,
-                        )),
+                        .child(self.forza_stage.clone()),
                 );
 
             let forza_splitter = div()
@@ -3128,8 +3211,8 @@ impl Render for WireLoomGpuiView {
                 .p(px(6.0))
                 .gap(px(2.0));
 
-            // 1. Left Pane (Channels + Vertical Splitter + Peers; NO bottom 135px cluster block!)
-            if !self.ui_state.left_pane_collapsed {
+            // 1. Left Pane (Channels + Vertical Splitter + Peers; hidden in full-width Settings mode!)
+            if !self.ui_state.left_pane_collapsed && self.workspace != ActiveWorkspace::Settings {
                 let lw = self
                     .ui_state
                     .left_pane_width
@@ -3174,16 +3257,20 @@ impl Render for WireLoomGpuiView {
                                     .px(px(8.0))
                                     .py(px(5.0))
                                     .rounded(px(6.0))
-                                    .bg(if is_active { rgb(0x142845) } else { rgb(0x111827) })
+                                    .bg(if is_active {
+                                        rgb(theme.accent_soft_bg_rgb)
+                                    } else {
+                                        rgb(0x111827)
+                                    })
                                     .border_1()
                                     .border_color(if is_active {
-                                        rgb(0x38bdf8)
+                                        rgb(theme.accent_border_rgb)
                                     } else {
                                         rgb(0x1c2638)
                                     })
                                     .text_size(px(12.0))
                                     .text_color(if is_active {
-                                        rgb(0xe0f2fe)
+                                        rgb(theme.accent_text_rgb)
                                     } else {
                                         rgb(0xb8c5d6)
                                     })
@@ -3605,6 +3692,87 @@ impl Render for WireLoomGpuiView {
                                 )),
                         )
                         .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
+                        .child(div().text_size(px(12.0)).child(s.accent_color_header))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(ACCENT_PRESETS.iter().enumerate().map(|(pi, pr)| {
+                                    let is_cur = self
+                                        .ui_state
+                                        .accent_color
+                                        .eq_ignore_ascii_case(pr.hex);
+                                    let pr_tok = ThemeTokens::from_hex(pr.hex);
+                                    let pr_hex = pr.hex;
+                                    let pr_name = if locale == wireloom_ui_common::Locale::ZhHans {
+                                        pr.name_zh
+                                    } else {
+                                        pr.name_en
+                                    };
+                                    div()
+                                        .id(("accent-preset", pi))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(if is_cur {
+                                            rgb(pr_tok.accent_soft_bg_rgb)
+                                        } else {
+                                            rgb(0x111827)
+                                        })
+                                        .border_1()
+                                        .border_color(if is_cur {
+                                            rgb(pr_tok.accent_rgb)
+                                        } else {
+                                            rgb(0x283140)
+                                        })
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(0xe2e8f0))
+                                        .on_click(cx.listener(move |v, _, window, cx| {
+                                            v.ui_state.accent_color = pr_hex.to_string();
+                                            v.accent_input.update(cx, |i, cx| {
+                                                i.set_text(pr_hex.to_string(), window, cx);
+                                            });
+                                            v.persist_ui_state();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(12.0))
+                                                .h(px(12.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(pr_tok.accent_rgb)),
+                                        )
+                                        .child(pr_name)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().w(px(160.0)).child(self.accent_input.clone()))
+                                .child(btn(s.accent_apply, "btn-apply-accent").on_click(
+                                    cx.listener(|v, _, window, cx| {
+                                        let raw = v.accent_input.read(cx).text().to_string();
+                                        let norm = normalize_accent_hex(&raw);
+                                        v.ui_state.accent_color = norm.clone();
+                                        v.accent_input
+                                            .update(cx, |i, cx| i.set_text(norm, window, cx));
+                                        v.persist_ui_state();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(rgb(0x2d3748)))
                         .child(div().text_size(px(12.0)).child(s.language_label))
                         .child(
                             div()
@@ -3905,8 +4073,8 @@ impl Render for WireLoomGpuiView {
                     .child(center_stage),
             );
 
-            // 3. Right Inspector Drawer (Scrollable! NO duplicate P0 media buttons!)
-            if !self.ui_state.right_pane_collapsed {
+            // 3. Right Inspector Drawer (Scrollable! Hidden in full-width Settings mode!)
+            if !self.ui_state.right_pane_collapsed && self.workspace != ActiveWorkspace::Settings {
                 let rw = self
                     .ui_state
                     .right_pane_width
@@ -5991,10 +6159,10 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(980.0), px(640.0))),
                 app_id: Some("org.wireloom.gpui".into()),
-                #[cfg(target_os = "linux")]
                 window_decorations: Some(gpui::WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
                     title: Some("WireLoom — GPUI 0.3".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 ..Default::default()

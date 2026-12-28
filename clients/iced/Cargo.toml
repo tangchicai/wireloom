@@ -31,3 +31,6 @@ iced = { version = "0.14.0", default-features = false, features = [
     "linux-theme-detection",
     "wayland",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"

@@ -283,6 +283,10 @@ void WireLoomBridge::loadUiState() {
     m_voiceVadThresholdDb = obj.value(QStringLiteral("voice_vad_threshold_db")).toDouble(-45.0);
     const QString preset = obj.value(QStringLiteral("voice_quality_preset")).toString();
     if (!preset.isEmpty()) m_voiceQualityPreset = preset;
+    const QString acc = obj.value(QStringLiteral("accent_color")).toString().trimmed();
+    if (acc.size() == 7 && acc.startsWith(QLatin1Char('#'))) {
+        m_accentColor = acc.toUpper();
+    }
     clampLayout();
 }
 
@@ -303,6 +307,7 @@ void WireLoomBridge::saveUiState() const {
     obj.insert(QStringLiteral("voice_master_volume"), m_voiceMasterVolume);
     obj.insert(QStringLiteral("voice_vad_threshold_db"), m_voiceVadThresholdDb);
     obj.insert(QStringLiteral("voice_quality_preset"), m_voiceQualityPreset);
+    obj.insert(QStringLiteral("accent_color"), m_accentColor);
     m_rawUiStateJson = obj;
 
     const QString path = uiStateFilePath();
@@ -385,6 +390,21 @@ void WireLoomBridge::setForzaHudOpacity(double o) {
 void WireLoomBridge::setForzaHudLocked(bool l) {
     if (m_forzaHudLocked == l) return;
     m_forzaHudLocked = l;
+    saveUiState();
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setAccentColor(const QString& hex) {
+    QString raw = hex.trimmed();
+    if (raw.startsWith(QLatin1Char('#'))) raw = raw.mid(1);
+    QString norm = QStringLiteral("#2563EB");
+    if (raw.size() == 6) {
+        bool ok = false;
+        raw.toUInt(&ok, 16);
+        if (ok) norm = QStringLiteral("#") + raw.toUpper();
+    }
+    if (m_accentColor == norm) return;
+    m_accentColor = norm;
     saveUiState();
     Q_EMIT layoutChanged();
 }
@@ -581,8 +601,14 @@ QVariantMap WireLoomBridge::strings() const {
     put("replyingTo", "Replying to", "正在回复");
     put("cancelReply", "Cancel Reply", "取消回复");
     put("loadOlderMessages", "Load older messages", "加载更早消息");
-    put("sendImage", "Image", "发图片");
-    put("imageAttachedPrefix", "Image attached", "已附加图片");
+    put("sendImage", "Attach", "附件");
+    put("attachFile", "Attach", "附件");
+    put("imageAttachedPrefix", "Attached", "已附加文件");
+    put("accentColorHeader", "Theme Accent Color", "应用主题色");
+    put("accentCustomPlaceholder", "Custom #RRGGBB", "自定义 #RRGGBB");
+    put("accentApply", "Apply", "应用");
+    put("saveFile", "Save", "保存");
+    put("attachmentDownloading", "Syncing attachment...", "正在同步附件...");
     put("imageLoading", "Loading image...", "正在同步图片...");
     put("displayNameLabel", "Display Name", "节点昵称");
     put("displayNamePlaceholder", "Enter new display name...", "输入新的显示名称...");
@@ -1946,15 +1972,29 @@ QVariantMap WireLoomBridge::messageToVariant(const ChatMessage& m) const {
     const QString attMime = QString::fromStdString(m.attachment_mime());
     const QString attName = QString::fromStdString(m.attachment_filename());
     const QString attLower = attName.toLower();
-    const bool isImg = attMime.toLower().startsWith(QStringLiteral("image/"))
+    const bool isImg = (attMime.toLower().startsWith(QStringLiteral("image/"))
+            && attMime.toLower() != QStringLiteral("image/svg+xml"))
         || attLower.endsWith(QStringLiteral(".png"))
         || attLower.endsWith(QStringLiteral(".jpg"))
         || attLower.endsWith(QStringLiteral(".jpeg"))
         || attLower.endsWith(QStringLiteral(".webp"))
-        || attLower.endsWith(QStringLiteral(".gif"));
+        || attLower.endsWith(QStringLiteral(".gif"))
+        || attLower.endsWith(QStringLiteral(".bmp"))
+        || attLower.endsWith(QStringLiteral(".jxl"))
+        || attLower.endsWith(QStringLiteral(".heic"))
+        || attLower.endsWith(QStringLiteral(".heif"))
+        || attLower.endsWith(QStringLiteral(".avif"));
     row.insert(QStringLiteral("isImage"), isImg);
     row.insert(QStringLiteral("attachmentFileIdHex"), toHexFull(m.attachment_file_id()));
     row.insert(QStringLiteral("attachmentFilename"), attName);
+    row.insert(QStringLiteral("attachmentMime"), attMime);
+    const quint64 attBytes = m.attachment_bytes();
+    QString sizeLabel = attBytes >= 1024ULL * 1024ULL
+        ? QStringLiteral("%1 MiB").arg(double(attBytes) / (1024.0 * 1024.0), 0, 'f', 1)
+        : (attBytes >= 1024ULL
+            ? QStringLiteral("%1 KiB").arg(double(attBytes) / 1024.0, 0, 'f', 1)
+            : QStringLiteral("%1 B").arg(attBytes));
+    row.insert(QStringLiteral("attachmentSize"), sizeLabel);
     row.insert(QStringLiteral("attachmentLocalPath"), QString::fromStdString(m.attachment_local_path()));
     row.insert(QStringLiteral("attachmentReady"), m.attachment_ready());
 

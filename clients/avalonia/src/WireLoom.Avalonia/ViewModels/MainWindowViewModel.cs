@@ -114,6 +114,8 @@ public sealed partial class MessageRow : ObservableObject
         string replyToPreview,
         string attachmentFileIdHex,
         string attachmentFilename,
+        string attachmentMime,
+        string attachmentSizeText,
         string attachmentLocalPath,
         bool isImage,
         bool attachmentReady)
@@ -137,6 +139,8 @@ public sealed partial class MessageRow : ObservableObject
         ReplyToPreview = replyToPreview;
         AttachmentFileIdHex = attachmentFileIdHex;
         AttachmentFilename = attachmentFilename;
+        AttachmentMime = attachmentMime;
+        AttachmentSizeText = attachmentSizeText;
         AttachmentLocalPath = attachmentLocalPath;
         IsImage = isImage;
         AttachmentReady = attachmentReady;
@@ -177,12 +181,18 @@ public sealed partial class MessageRow : ObservableObject
     public string ReplyQuoteText => $"↩ {ReplyToSender}: {ReplyToPreview}";
     public string AttachmentFileIdHex { get; }
     public string AttachmentFilename { get; }
+    public string AttachmentMime { get; }
+    public string AttachmentSizeText { get; }
     public string AttachmentLocalPath { get; }
     public bool IsImage { get; }
     public bool AttachmentReady { get; }
     public Bitmap? AttachmentBitmap { get; }
     public bool ShowInlineImage => AttachmentBitmap is not null;
+    public bool ShowFileCard => !IsDeleted && !ShowInlineImage && (!string.IsNullOrEmpty(AttachmentFileIdHex) || !string.IsNullOrEmpty(AttachmentFilename));
     public bool ShowImageLoading => !IsDeleted && IsImage && !AttachmentReady && !string.IsNullOrEmpty(AttachmentFileIdHex);
+    public string AttachmentCardTitle => $"📎 {(string.IsNullOrEmpty(AttachmentFilename) ? "attachment" : AttachmentFilename)}";
+    public string AttachmentCardSub => $"{AttachmentSizeText} · {(string.IsNullOrEmpty(AttachmentMime) ? "file" : AttachmentMime)}";
+    public string ImageCaptionText => $"{AttachmentFilename} ({AttachmentSizeText})";
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CardBackground))]
@@ -294,6 +304,40 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public bool IsSettingsWorkspace => ActiveWorkspace == "settings";
     public bool IsDailyWorkspace => !IsForzaWorkspace;
     public bool ForzaMode => IsForzaWorkspace;
+    public string NavChatBg => IsChatWorkspace ? AccentColor : "#111827";
+    public string NavForzaBg => IsForzaWorkspace ? AccentColor : "#111827";
+    public string NavFilesBg => IsFilesWorkspace ? AccentColor : "#111827";
+    public string NavSettingsBg => IsSettingsWorkspace ? AccentColor : "#111827";
+
+    [ObservableProperty]
+    private string _accentColor = "#2563EB";
+
+    [ObservableProperty]
+    private string _accentColorInput = "#2563EB";
+
+    partial void OnAccentColorChanged(string value)
+    {
+        OnPropertyChanged(nameof(NavChatBg));
+        OnPropertyChanged(nameof(NavForzaBg));
+        OnPropertyChanged(nameof(NavFilesBg));
+        OnPropertyChanged(nameof(NavSettingsBg));
+        AccentColorChanged?.Invoke(value);
+    }
+
+    public event Action<string>? AccentColorChanged;
+
+    [RelayCommand]
+    private void SetAccentColor(string hex)
+    {
+        string norm = UiStateModel.NormalizeAccentHex(hex);
+        AccentColor = norm;
+        AccentColorInput = norm;
+        _uiState.AccentColor = norm;
+        UiStateStore.Save(_uiState);
+    }
+
+    [RelayCommand]
+    private void ApplyCustomAccentColor() => SetAccentColor(AccentColorInput);
 
     partial void OnActiveWorkspaceChanged(string value)
     {
@@ -303,6 +347,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(IsSettingsWorkspace));
         OnPropertyChanged(nameof(IsDailyWorkspace));
         OnPropertyChanged(nameof(ForzaMode));
+        OnPropertyChanged(nameof(NavChatBg));
+        OnPropertyChanged(nameof(NavForzaBg));
+        OnPropertyChanged(nameof(NavFilesBg));
+        OnPropertyChanged(nameof(NavSettingsBg));
         WorkspaceChanged?.Invoke(value);
     }
 
@@ -348,9 +396,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public bool IsReplying => !string.IsNullOrEmpty(ReplyEventIdHex);
     public string ReplyBanner => IsReplying ? $"↩ {Str.ReplyingTo} {ReplySender}: {ReplyPreview}" : string.Empty;
     public bool HasPendingImage => !string.IsNullOrEmpty(PendingImagePath);
-    public string PendingImageBanner => HasPendingImage ? $"🖼 {Str.ImageAttachedPrefix}: {Path.GetFileName(PendingImagePath)}" : string.Empty;
+    public string PendingImageBanner => HasPendingImage ? $"📎 {Str.ImageAttachedPrefix}: {Path.GetFileName(PendingImagePath)}" : string.Empty;
     public string LoadOlderLabel => $"↑ {Str.LoadOlderMessages}";
-    public string SendImageLabel => $"+ {Str.SendImage}";
+    public string SendImageLabel => $"+ {Str.AttachFile}";
     public bool CanDeleteChannel => !string.Equals(ActiveChannel, "general", StringComparison.OrdinalIgnoreCase);
     public bool HasLastInvite => !string.IsNullOrEmpty(LastInviteOutput);
     public string ActiveChannelTitle => $"#{ActiveChannel}";
@@ -561,6 +609,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         _forzaChatMirrored = _uiState.ForzaChatMirrored;
         _voiceMasterVolume = _uiState.VoiceMasterVolume;
         _voiceVadThresholdDb = _uiState.VoiceVadThresholdDb;
+        _accentColor = UiStateModel.NormalizeAccentHex(_uiState.AccentColor);
+        _accentColorInput = _accentColor;
         _voiceQualityPreset = _uiState.VoiceQualityPreset;
         _forzaHudLayout = _uiState.ForzaHudLayout;
         _forzaHudOpacity = _uiState.ForzaHudOpacity;
@@ -2349,14 +2399,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string attMime = m.AttachmentMime ?? string.Empty;
         string attName = m.AttachmentFilename ?? string.Empty;
         string attLower = attName.ToLowerInvariant();
-        bool isImg = attMime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+        bool isImg = (attMime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
+                && !attMime.Equals("image/svg+xml", StringComparison.OrdinalIgnoreCase))
             || attLower.EndsWith(".png") || attLower.EndsWith(".jpg") || attLower.EndsWith(".jpeg")
-            || attLower.EndsWith(".webp") || attLower.EndsWith(".gif") || attLower.EndsWith(".bmp");
-        if (!string.IsNullOrEmpty(attFileIdHex) && !isImg)
-        {
-            string fshort = attFileIdHex.Length >= 8 ? attFileIdHex[..8] : attFileIdHex;
-            tag = string.IsNullOrEmpty(tag) ? $"[file:{fshort}]" : $"{tag} [file:{fshort}]";
-        }
+            || attLower.EndsWith(".webp") || attLower.EndsWith(".gif") || attLower.EndsWith(".bmp")
+            || attLower.EndsWith(".jxl") || attLower.EndsWith(".heic") || attLower.EndsWith(".heif")
+            || attLower.EndsWith(".avif");
+        string attSize = FormatBytes(m.AttachmentBytes);
         string shortTs = UiStrings.FormatShortTime(m.HlcPhysicalMs);
         string fullTs = UiStrings.FormatFullTime(m.HlcPhysicalMs);
         string dateLabel = UiStrings.FormatDatePill(m.HlcPhysicalMs, Str.Locale);
@@ -2365,7 +2414,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             hex, shortId, m.ChannelId, m.SenderName, body, firstCode, tag,
             m.HlcPhysicalMs, m.HlcLogical, shortTs, fullTs, dateLabel, m.IsDeleted, m.IsSelf,
             replyToHex, m.ReplyToSender ?? string.Empty, m.ReplyToPreview ?? string.Empty,
-            attFileIdHex, attName, m.AttachmentLocalPath ?? string.Empty, isImg, m.AttachmentReady)
+            attFileIdHex, attName, attMime, attSize, m.AttachmentLocalPath ?? string.Empty, isImg, m.AttachmentReady)
         {
             ShowFullTimestamp = _expandedTimestamps.Contains(hex)
         };

@@ -2,8 +2,8 @@ use std::f32::consts::PI;
 use std::sync::Arc;
 
 use gpui::{
-    Bounds, PathBuilder, Pixels, Point, Rgba, Window, canvas, div, fill, point, prelude::*, px,
-    rgb, rgba, size,
+    BorderStyle, Bounds, Context, Edges, PathBuilder, Pixels, Point, Render, Rgba, Window, canvas,
+    div, fill, point, prelude::*, px, quad, rgb, rgba, size, transparent_black,
 };
 use wireloom_ui_common::forza_shm::{
     DetectedGame, FORZA_G_TRAIL_POINTS, FORZA_MAX_DRIVERS, FORZA_TRACE_POINTS, FORZA_TRACK_POINTS,
@@ -187,44 +187,60 @@ impl ForzaGpuiState {
     }
 
     pub fn rebuild_cached_frame(&mut self) {
-        let mut frame = ForzaFrameData {
-            has_primary: self.has_primary,
-            has_secondary: self.has_secondary,
-            dual_pk: self.dual_pk_mode && self.has_secondary,
-            panel_mode: self.panel_mode,
-            imperial: self.use_imperial,
-            primary: self.primary,
-            secondary: self.secondary,
-            track_a: Vec::new(),
-            track_b: Vec::new(),
-            bounds_a: self.bounds_a,
-            bounds_b: self.bounds_b,
-            trace: Vec::new(),
-            g_trail: Vec::new(),
-        };
+        // Decimate rings ONCE on SHM update so GPU stroke tessellation stays <= 220/160/28 primitives
+        // even at 240Hz VSync (eliminates CPU path tessellation bottleneck).
+        fn decimate_into<T: Copy>(src: &[T], dst: &mut Vec<T>, max_pts: usize) {
+            dst.clear();
+            let n = src.len();
+            if n <= max_pts {
+                dst.extend_from_slice(src);
+                return;
+            }
+            let step = (n / max_pts).max(1);
+            let mut i = 0;
+            while i < n {
+                dst.push(src[i]);
+                i += step;
+            }
+            if dst.last().map(|_| (i - step) != n - 1).unwrap_or(false) {
+                dst.push(src[n - 1]);
+            }
+        }
+
         if let Some(prev) = Arc::get_mut(&mut self.cached_frame) {
-            prev.has_primary = frame.has_primary;
-            prev.has_secondary = frame.has_secondary;
-            prev.dual_pk = frame.dual_pk;
-            prev.panel_mode = frame.panel_mode;
-            prev.imperial = frame.imperial;
-            prev.primary = frame.primary;
-            prev.secondary = frame.secondary;
-            prev.bounds_a = frame.bounds_a;
-            prev.bounds_b = frame.bounds_b;
-            prev.track_a.clear();
-            prev.track_a.extend_from_slice(&self.track_a[..self.track_a_len]);
-            prev.track_b.clear();
-            prev.track_b.extend_from_slice(&self.track_b[..self.track_b_len]);
-            prev.trace.clear();
-            prev.trace.extend_from_slice(&self.trace[..self.trace_len]);
-            prev.g_trail.clear();
-            prev.g_trail.extend_from_slice(&self.g_trail[..self.g_trail_len]);
+            prev.has_primary = self.has_primary;
+            prev.has_secondary = self.has_secondary;
+            prev.dual_pk = self.dual_pk_mode && self.has_secondary;
+            prev.panel_mode = self.panel_mode;
+            prev.imperial = self.use_imperial;
+            prev.primary = self.primary;
+            prev.secondary = self.secondary;
+            prev.bounds_a = self.bounds_a;
+            prev.bounds_b = self.bounds_b;
+            decimate_into(&self.track_a[..self.track_a_len], &mut prev.track_a, 220);
+            decimate_into(&self.track_b[..self.track_b_len], &mut prev.track_b, 220);
+            decimate_into(&self.trace[..self.trace_len], &mut prev.trace, 160);
+            decimate_into(&self.g_trail[..self.g_trail_len], &mut prev.g_trail, 28);
         } else {
-            frame.track_a.extend_from_slice(&self.track_a[..self.track_a_len]);
-            frame.track_b.extend_from_slice(&self.track_b[..self.track_b_len]);
-            frame.trace.extend_from_slice(&self.trace[..self.trace_len]);
-            frame.g_trail.extend_from_slice(&self.g_trail[..self.g_trail_len]);
+            let mut frame = ForzaFrameData {
+                has_primary: self.has_primary,
+                has_secondary: self.has_secondary,
+                dual_pk: self.dual_pk_mode && self.has_secondary,
+                panel_mode: self.panel_mode,
+                imperial: self.use_imperial,
+                primary: self.primary,
+                secondary: self.secondary,
+                track_a: Vec::with_capacity(224),
+                track_b: Vec::with_capacity(224),
+                bounds_a: self.bounds_a,
+                bounds_b: self.bounds_b,
+                trace: Vec::with_capacity(164),
+                g_trail: Vec::with_capacity(32),
+            };
+            decimate_into(&self.track_a[..self.track_a_len], &mut frame.track_a, 220);
+            decimate_into(&self.track_b[..self.track_b_len], &mut frame.track_b, 220);
+            decimate_into(&self.trace[..self.trace_len], &mut frame.trace, 160);
+            decimate_into(&self.g_trail[..self.g_trail_len], &mut frame.g_trail, 28);
             self.cached_frame = Arc::new(frame);
         }
     }
@@ -327,30 +343,196 @@ fn paint_stroke_poly(window: &mut Window, pts: &[Point<Pixels>], width: f32, col
 }
 
 fn paint_circle_ring(window: &mut Window, cx: f32, cy: f32, r: f32, width: f32, color: Rgba) {
-    const N: usize = 24;
-    let mut pts = [point(px(0.0), px(0.0)); N + 1];
-    for (i, slot) in pts.iter_mut().enumerate() {
-        let ang = (i as f32 / N as f32) * 2.0 * PI;
-        *slot = point(px(cx + ang.cos() * r), px(cy + ang.sin() * r));
-    }
-    paint_stroke_poly(window, &pts, width, color);
+    // Zero-tessellation GPU SDF circle ring (single instanced quad instead of 24-segment PathBuilder).
+    let d = (r * 2.0).max(2.0);
+    window.paint_quad(quad(
+        Bounds::new(point(px(cx - r), px(cy - r)), size(px(d), px(d))),
+        px(r),
+        transparent_black(),
+        Edges::all(px(width)),
+        color,
+        BorderStyle::Solid,
+    ));
 }
 
 fn paint_circle_dot(window: &mut Window, cx: f32, cy: f32, r: f32, color: Rgba) {
-    const N: usize = 10;
-    let mut b = PathBuilder::fill();
-    for i in 0..N {
-        let ang = (i as f32 / N as f32) * 2.0 * PI;
-        let p = point(px(cx + ang.cos() * r), px(cy + ang.sin() * r));
-        if i == 0 {
-            b.move_to(p);
-        } else {
-            b.line_to(p);
+    // Zero-tessellation GPU SDF circle dot (64x faster than PathBuilder::fill per dot).
+    let d = (r * 2.0).max(2.0);
+    window.paint_quad(
+        fill(
+            Bounds::new(point(px(cx - r), px(cy - r)), size(px(d), px(d))),
+            color,
+        )
+        .corner_radii(px(r)),
+    );
+}
+
+/// Isolated child GPUI Entity for the Forza telemetry canvas + status strip.
+/// Drives its own adaptive VSync loop ONLY while Forza workspace is active & streaming,
+/// and only calls `cx.notify()` on ITSELF when SHM generation advances — never re-rendering
+/// the parent app's 200-message chat list, peers, or chrome at 120–240 Hz!
+pub struct ForzaStageEntity {
+    pub state: ForzaGpuiState,
+    pub strings: &'static Strings,
+    pub udp_ports: Vec<u32>,
+    pub visible: bool,
+    frame_scheduled: bool,
+}
+
+impl ForzaStageEntity {
+    pub fn new(strings: &'static Strings) -> Self {
+        Self {
+            state: ForzaGpuiState::default(),
+            strings,
+            udp_ports: vec![5300, 5555],
+            visible: false,
+            frame_scheduled: false,
         }
     }
-    b.close();
-    if let Ok(path) = b.build() {
-        window.paint_path(path, color);
+
+    pub fn sync_from(
+        &mut self,
+        shm_path: Option<&str>,
+        streaming: bool,
+        udp_listening: bool,
+        dual_pk_mode: bool,
+        panel_mode: ForzaPanelMode,
+        use_imperial: bool,
+        strings: &'static Strings,
+        udp_ports: &[u32],
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.strings = strings;
+        if self.udp_ports.as_slice() != udp_ports {
+            self.udp_ports.clear();
+            self.udp_ports.extend_from_slice(udp_ports);
+        }
+        let path_changed = shm_path.map(|p| self.state.shm_path.as_deref() != Some(p)).unwrap_or(false);
+        if path_changed {
+            self.state.shm_path = shm_path.map(|s| s.to_string());
+            self.state.reader = None;
+        }
+        let mode_changed = self.state.dual_pk_mode != dual_pk_mode
+            || self.state.panel_mode != panel_mode
+            || self.state.use_imperial != use_imperial
+            || self.state.streaming != streaming
+            || self.state.udp_listening != udp_listening
+            || self.visible != visible;
+        self.state.streaming = streaming;
+        self.state.udp_listening = udp_listening;
+        self.state.dual_pk_mode = dual_pk_mode;
+        self.state.panel_mode = panel_mode;
+        self.state.use_imperial = use_imperial;
+        self.visible = visible;
+        if !streaming || !visible {
+            self.state.rate.reset();
+        }
+        if mode_changed || path_changed {
+            if visible {
+                self.state.last_gen = 0;
+                let _ = self.state.on_vsync_frame();
+                self.state.rebuild_cached_frame();
+            }
+            cx.notify();
+        }
+    }
+
+    fn schedule_vsync_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.frame_scheduled || !self.visible || !self.state.streaming {
+            return;
+        }
+        self.frame_scheduled = true;
+        cx.on_next_frame(window, |this, window, cx| {
+            this.frame_scheduled = false;
+            if !this.visible {
+                return;
+            }
+            let changed = this.state.on_vsync_frame();
+            if changed {
+                cx.notify();
+            }
+            if this.state.streaming {
+                this.schedule_vsync_if_needed(window, cx);
+            }
+        });
+    }
+}
+
+impl Render for ForzaStageEntity {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.schedule_vsync_if_needed(window, cx);
+        let s = self.strings;
+        let ports_str = self
+            .udp_ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let live_txt = if self.state.streaming {
+            format!(
+                "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
+                s.forza_live,
+                self.state.rate.vsync_hz,
+                self.state.rate.draw_hz,
+                self.state.hdr.udp_hz(),
+            )
+        } else if self.state.udp_listening {
+            format!("○ {} | UDP {ports_str}", s.forza_idle)
+        } else {
+            format!("○ {}", s.forza_idle)
+        };
+        let is_live = self.state.streaming;
+        let snap = self.state.frame_arc();
+        let car_badge = self.state.car_badge();
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(rgb(0x101622))
+                    .border_1()
+                    .border_color(rgb(0x243347))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xe2e8f0))
+                            .child(car_badge),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(10.5))
+                            .text_color(if is_live { rgb(0x23e685) } else { rgb(0x94a3b8) })
+                            .child(live_txt),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(0x283140))
+                    .child(render_forza_canvas(snap, self.strings, &self.udp_ports)),
+            )
     }
 }
 

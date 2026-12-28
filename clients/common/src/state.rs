@@ -71,6 +71,8 @@ pub struct UiState {
     pub forza_hud_opacity: f32,
     #[serde(default)]
     pub forza_hud_locked: bool,
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
     /// Preserves unknown fields written by other GUI heads (Qt6 / Avalonia / future versions).
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -94,6 +96,7 @@ impl Default for UiState {
             forza_hud_layout: default_forza_hud_layout(),
             forza_hud_opacity: DEFAULT_FORZA_HUD_OPACITY,
             forza_hud_locked: false,
+            accent_color: default_accent_color(),
             extra: HashMap::new(),
         }
     }
@@ -125,6 +128,9 @@ fn default_forza_hud_layout() -> String {
 }
 fn default_forza_hud_opacity() -> f32 {
     DEFAULT_FORZA_HUD_OPACITY
+}
+fn default_accent_color() -> String {
+    crate::theme::DEFAULT_ACCENT_HEX.to_string()
 }
 
 impl UiState {
@@ -211,6 +217,7 @@ impl UiState {
         if self.voice_quality_preset.trim().is_empty() {
             self.voice_quality_preset = default_voice_preset();
         }
+        self.accent_color = crate::theme::normalize_accent_hex(&self.accent_color);
     }
 
     /// Resets sidebar widths, collapse states, and Forza split ratio to schema defaults.

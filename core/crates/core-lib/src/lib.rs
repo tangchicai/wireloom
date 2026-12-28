@@ -1453,16 +1453,36 @@ impl WireLoomCore {
         }
         let ext = image_extension_for(&msg.attachment_mime, &msg.attachment_filename);
         let hex = wireloom_crypto::encode_hex(&fid);
-        let dest = self.image_cache_dir.join(format!("{hex}.{ext}"));
-        if dest.is_file() {
-            return dest.to_string_lossy().into_owned();
+        let raw_dest = self.image_cache_dir.join(format!("{hex}.{ext}"));
+        if !raw_dest.is_file() {
+            if std::fs::create_dir_all(&self.image_cache_dir).is_err()
+                || self.chunks.export_file(&fid, &raw_dest).is_err()
+            {
+                return String::new();
+            }
         }
-        if std::fs::create_dir_all(&self.image_cache_dir).is_ok()
-            && self.chunks.export_file(&fid, &dest).is_ok()
-        {
-            return dest.to_string_lossy().into_owned();
+        // Inspect actual magic header so mislabeled/corrupt files never produce broken image thumbnails.
+        let detected = detect_attachment_mime(&raw_dest);
+        match detected {
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" => {
+                raw_dest.to_string_lossy().into_owned()
+            }
+            "image/jxl" | "image/heic" | "image/heif" | "image/avif" => {
+                let preview_dest = self.image_cache_dir.join(format!("{hex}.preview.png"));
+                if preview_dest.is_file()
+                    && std::fs::metadata(&preview_dest).map(|m| m.len() > 8).unwrap_or(false)
+                {
+                    return preview_dest.to_string_lossy().into_owned();
+                }
+                if transcode_modern_image_to_png(&raw_dest, &preview_dest, detected) {
+                    preview_dest.to_string_lossy().into_owned()
+                } else {
+                    // Smooth fallback: return empty path so all GUIs render a standard File Message Card.
+                    String::new()
+                }
+            }
+            _ => String::new(),
         }
-        String::new()
     }
 
     pub async fn send_message(
@@ -1472,19 +1492,21 @@ impl WireLoomCore {
         let mut att = parse_opt_32(&req.attachment_file_id)?;
         let reply_to = parse_opt_32(&req.reply_to_event_id)?;
 
-        // Convenience atomic flow: if `local_image_path` is provided, chunk & register via Mini ChunkStore first.
-        let img_path_str = req.local_image_path.trim().to_string();
-        if att.is_none() && !img_path_str.is_empty() {
-            let p = PathBuf::from(&img_path_str);
+        // Unified Telegram-style attachment flow: `local_image_path` accepts ANY file (image or generic file).
+        // Core detects real MIME via magic header + extension, chunks the untouched original via Mini ChunkStore,
+        // and generates an auto-preview if it is a decodable image (including JXL/HEIC).
+        let att_path_str = req.local_image_path.trim().to_string();
+        if att.is_none() && !att_path_str.is_empty() {
+            let p = PathBuf::from(&att_path_str);
             if !p.is_file() {
                 return Err(CoreError::InvalidArgument(format!(
-                    "image file not found: {img_path_str}"
+                    "attachment file not found: {att_path_str}"
                 )));
             }
-            let mime = detect_image_mime(&p).to_string();
+            let mime = detect_attachment_mime(&p).to_string();
             let put_resp = self
                 .put_file(ipc::PutFileRequest {
-                    local_path: img_path_str,
+                    local_path: att_path_str,
                     channel_id: req.channel_id.clone(),
                     mime_type: mime,
                 })
@@ -2434,7 +2456,8 @@ fn channel_to_proto(ch: &StoredChannel) -> ipc::ChannelInfo {
 }
 
 fn is_image_attachment(mime: &str, filename: &str) -> bool {
-    if mime.trim().to_ascii_lowercase().starts_with("image/") {
+    let m = mime.trim().to_ascii_lowercase();
+    if m.starts_with("image/") && m != "image/svg+xml" {
         return true;
     }
     let lower = filename.trim().to_ascii_lowercase();
@@ -2444,9 +2467,79 @@ fn is_image_attachment(mime: &str, filename: &str) -> bool {
         || lower.ends_with(".webp")
         || lower.ends_with(".gif")
         || lower.ends_with(".bmp")
+        || lower.ends_with(".jxl")
+        || lower.ends_with(".heic")
+        || lower.ends_with(".heif")
+        || lower.ends_with(".avif")
 }
 
-fn detect_image_mime(path: &Path) -> &'static str {
+fn detect_mime_from_header(buf: &[u8]) -> Option<&'static str> {
+    if buf.len() >= 8 && buf[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if buf.len() >= 3 && buf[0..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("image/jpeg");
+    }
+    if buf.len() >= 6 && (&buf[0..6] == b"GIF87a" || &buf[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if buf.len() >= 2 && &buf[0..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    // JPEG XL: naked codestream (FF 0A) or ISOBMFF container (00 00 00 0C 4A 58 4C 20 0D 0A 87 0A)
+    if (buf.len() >= 2 && buf[0] == 0xFF && buf[1] == 0x0A)
+        || (buf.len() >= 12
+            && buf[0..12] == [0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
+    {
+        return Some("image/jxl");
+    }
+    // ISO BMFF ftyp box: HEIC / HEIF / AVIF / MP4
+    if buf.len() >= 12 && &buf[4..8] == b"ftyp" {
+        let brand = &buf[8..12];
+        if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs" | b"mif1" | b"msf1"
+        ) {
+            return Some("image/heic");
+        }
+        if matches!(brand, b"avif" | b"avis") {
+            return Some("image/avif");
+        }
+        if matches!(brand, b"isom" | b"mp41" | b"mp42" | b"M4V " | b"qt  ") {
+            return Some("video/mp4");
+        }
+    }
+    if buf.len() >= 5 && &buf[0..5] == b"%PDF-" {
+        return Some("application/pdf");
+    }
+    if buf.len() >= 4 && &buf[0..4] == b"PK\x03\x04" {
+        return Some("application/zip");
+    }
+    if buf.len() >= 4 && &buf[0..4] == b"fLaC" {
+        return Some("audio/flac");
+    }
+    if buf.len() >= 4 && &buf[0..4] == b"OggS" {
+        return Some("audio/ogg");
+    }
+    if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    None
+}
+
+fn detect_attachment_mime(path: &Path) -> &'static str {
+    if let Ok(mut f) = std::fs::File::open(path) {
+        use std::io::Read;
+        let mut head = [0u8; 32];
+        if let Ok(n) = f.read(&mut head)
+            && let Some(m) = detect_mime_from_header(&head[..n])
+        {
+            return m;
+        }
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -2458,12 +2551,178 @@ fn detect_image_mime(path: &Path) -> &'static str {
         "webp" => "image/webp",
         "gif" => "image/gif",
         "bmp" => "image/bmp",
-        _ => "image/png",
+        "jxl" => "image/jxl",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "avif" => "image/avif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "tar" => "application/x-tar",
+        "gz" | "tgz" => "application/gzip",
+        "zst" => "application/zstd",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "txt" | "md" | "log" | "csv" | "rs" | "cs" | "cpp" | "h" | "py" | "js" | "ts" => "text/plain",
+        "json" => "application/json",
+        _ => "application/octet-stream",
     }
+}
+
+fn transcode_modern_image_to_png(src: &Path, dst: &Path, mime: &str) -> bool {
+    let tmp = dst.with_extension("tmp.png");
+    let _ = std::fs::remove_file(&tmp);
+
+    let ok_png = |p: &Path| -> bool {
+        if let Ok(mut f) = std::fs::File::open(p) {
+            use std::io::Read;
+            let mut h = [0u8; 8];
+            if f.read_exact(&mut h).is_ok()
+                && h == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let try_cmd = |program: &str, args: &[&std::ffi::OsStr]| -> bool {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.status().map(|s| s.success()).unwrap_or(false) && ok_png(&tmp)
+    };
+
+    let s = src.as_os_str();
+    let t = tmp.as_os_str();
+    let converted = if mime == "image/jxl" {
+        try_cmd("djxl", &[s, t])
+            || try_cmd("magick", &[s, t])
+            || try_cmd(
+                "ffmpeg",
+                &[
+                    std::ffi::OsStr::new("-y"),
+                    std::ffi::OsStr::new("-loglevel"),
+                    std::ffi::OsStr::new("error"),
+                    std::ffi::OsStr::new("-i"),
+                    s,
+                    std::ffi::OsStr::new("-frames:v"),
+                    std::ffi::OsStr::new("1"),
+                    t,
+                ],
+            )
+    } else {
+        #[cfg(target_os = "macos")]
+        let mac_ok = try_cmd(
+            "sips",
+            &[
+                std::ffi::OsStr::new("-s"),
+                std::ffi::OsStr::new("format"),
+                std::ffi::OsStr::new("png"),
+                s,
+                std::ffi::OsStr::new("--out"),
+                t,
+            ],
+        );
+        #[cfg(not(target_os = "macos"))]
+        let mac_ok = false;
+
+        let cli_ok = mac_ok
+            || try_cmd(
+                "heif-convert",
+                &[std::ffi::OsStr::new("-q"), std::ffi::OsStr::new("90"), s, t],
+            )
+            || try_cmd("magick", &[s, t])
+            || try_cmd(
+                "ffmpeg",
+                &[
+                    std::ffi::OsStr::new("-y"),
+                    std::ffi::OsStr::new("-loglevel"),
+                    std::ffi::OsStr::new("error"),
+                    std::ffi::OsStr::new("-i"),
+                    s,
+                    std::ffi::OsStr::new("-frames:v"),
+                    std::ffi::OsStr::new("1"),
+                    t,
+                ],
+            );
+
+        #[cfg(windows)]
+        let final_ok = cli_ok || transcode_via_windows_wic(src, &tmp);
+        #[cfg(not(windows))]
+        let final_ok = cli_ok;
+
+        final_ok
+    };
+
+    if converted && std::fs::rename(&tmp, dst).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
+#[cfg(windows)]
+fn transcode_via_windows_wic(src: &Path, dst: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let src_s = src.to_string_lossy().replace('\'', "''");
+    let dst_s = dst.to_string_lossy().replace('\'', "''");
+    // Uses native Windows Imaging Component (supports Windows HEIF / AVIF / WebP codecs when installed).
+    let ps = format!(
+        "Add-Type -AssemblyName PresentationCore; \
+         $uri = New-Object Uri('{src_s}'); \
+         $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create($uri, [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad); \
+         $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder; \
+         $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($dec.Frames[0])); \
+         $fs = [IO.File]::Create('{dst_s}'); \
+         try {{ $enc.Save($fs) }} finally {{ $fs.Dispose() }}"
+    );
+    for shell in ["pwsh.exe", "powershell.exe"] {
+        let ok = std::process::Command::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok && dst.is_file() {
+            return true;
+        }
+    }
+    false
 }
 
 fn image_extension_for(mime: &str, filename: &str) -> &'static str {
     let m = mime.trim().to_ascii_lowercase();
+    if m.contains("jxl") {
+        return "jxl";
+    }
+    if m.contains("heic") {
+        return "heic";
+    }
+    if m.contains("heif") {
+        return "heif";
+    }
+    if m.contains("avif") {
+        return "avif";
+    }
     if m.contains("jpeg") || m.contains("jpg") {
         return "jpg";
     }
@@ -2480,7 +2739,15 @@ fn image_extension_for(mime: &str, filename: &str) -> &'static str {
         return "png";
     }
     let lower = filename.trim().to_ascii_lowercase();
-    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+    if lower.ends_with(".jxl") {
+        "jxl"
+    } else if lower.ends_with(".heic") {
+        "heic"
+    } else if lower.ends_with(".heif") {
+        "heif"
+    } else if lower.ends_with(".avif") {
+        "avif"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "jpg"
     } else if lower.ends_with(".webp") {
         "webp"
@@ -3566,5 +3833,31 @@ mod tests {
 
         core_a.shutdown().await;
         core_b.shutdown().await;
+    }
+
+    #[test]
+    fn detects_magic_headers_including_jxl_heic_and_falls_back_cleanly() {
+        assert_eq!(
+            detect_mime_from_header(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            Some("image/png")
+        );
+        assert_eq!(detect_mime_from_header(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(detect_mime_from_header(&[0xFF, 0x0A, 0x00, 0x00]), Some("image/jxl"));
+        assert_eq!(
+            detect_mime_from_header(&[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A]),
+            Some("image/jxl")
+        );
+        assert_eq!(
+            detect_mime_from_header(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00"),
+            Some("image/heic")
+        );
+        assert_eq!(
+            detect_mime_from_header(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00"),
+            Some("image/heic")
+        );
+        assert_eq!(detect_mime_from_header(b"%PDF-1.7\n"), Some("application/pdf"));
+        assert!(is_image_attachment("image/jxl", "photo.jxl"));
+        assert!(is_image_attachment("image/heic", "photo.heic"));
+        assert!(!is_image_attachment("application/pdf", "report.pdf"));
     }
 }

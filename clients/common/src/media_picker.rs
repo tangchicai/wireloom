@@ -48,14 +48,16 @@ pub fn pick_image_file() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let script = concat!(
             "Add-Type -AssemblyName System.Windows.Forms;",
             "$d = New-Object System.Windows.Forms.OpenFileDialog;",
-            "$d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp';",
+            "$d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.jxl;*.heic;*.heif;*.avif|All Files|*.*';",
             "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
         );
         if let Ok(out) = Command::new("powershell")
             .args(["-NoProfile", "-STA", "-Command", script])
+            .creation_flags(0x0800_0000)
             .output()
             && out.status.success()
         {
@@ -107,6 +109,7 @@ pub fn pick_any_file() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let script = concat!(
             "Add-Type -AssemblyName System.Windows.Forms;",
             "$d = New-Object System.Windows.Forms.OpenFileDialog;",
@@ -115,6 +118,7 @@ pub fn pick_any_file() -> Option<String> {
         );
         if let Ok(out) = Command::new("powershell")
             .args(["-NoProfile", "-STA", "-Command", script])
+            .creation_flags(0x0800_0000)
             .output()
             && out.status.success()
         {
@@ -274,6 +278,21 @@ pub fn save_clipboard_image_bytes(bytes: &[u8], ext: &str) -> Option<String> {
 
 /// If clipboard text is a local image path or `file://` URI pointing to an existing image file, returns that path.
 pub fn extract_image_path_from_text(text: &str) -> Option<String> {
+    let candidate = extract_file_path_from_text(text)?;
+    let p = Path::new(&candidate);
+    let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "jxl" | "heic" | "heif" | "avif"
+    ) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// If clipboard text is ANY existing local file path or `file://` URI, returns that local path.
+pub fn extract_file_path_from_text(text: &str) -> Option<String> {
     let first_line = text.lines().next()?.trim().trim_matches('"').trim_matches('\'');
     if first_line.is_empty() {
         return None;
@@ -284,19 +303,11 @@ pub fn extract_image_path_from_text(text: &str) -> Option<String> {
         first_line.to_string()
     };
     let p = Path::new(&candidate);
-    if !p.is_file() {
-        return None;
-    }
-    let ext = p.extension()?.to_str()?.to_ascii_lowercase();
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
-        Some(candidate)
-    } else {
-        None
-    }
+    if p.is_file() { Some(candidate) } else { None }
 }
 
-/// Checks if the system clipboard currently holds an image (Wayland `wl-paste` / X11 `xclip` / Windows Forms)
-/// and writes it to a temporary file in WireLoom's cache directory.
+/// Checks if the system clipboard currently holds an image or file URI (Wayland `wl-paste` / Windows Forms)
+/// and returns a local file path ready to attach via Core.
 pub fn read_clipboard_image_to_file() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -310,6 +321,10 @@ pub fn read_clipboard_image_to_file() -> Option<String> {
                 Some(("image/jpeg", "jpg"))
             } else if types.lines().any(|l| l.trim() == "image/webp") {
                 Some(("image/webp", "webp"))
+            } else if types.lines().any(|l| l.trim() == "image/jxl") {
+                Some(("image/jxl", "jxl"))
+            } else if types.lines().any(|l| l.trim() == "image/heic") {
+                Some(("image/heic", "heic"))
             } else if types.lines().any(|l| l.trim() == "image/bmp") {
                 Some(("image/bmp", "bmp"))
             } else {
@@ -331,7 +346,7 @@ pub fn read_clipboard_image_to_file() -> Option<String> {
                 && uri_out.status.success()
             {
                 let text = String::from_utf8_lossy(&uri_out.stdout);
-                if let Some(p) = extract_image_path_from_text(&text) {
+                if let Some(p) = extract_file_path_from_text(&text) {
                     return Some(p);
                 }
             }
@@ -341,6 +356,7 @@ pub fn read_clipboard_image_to_file() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let dir = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("wireloom")
@@ -357,17 +373,28 @@ pub fn read_clipboard_image_to_file() -> Option<String> {
              if ([System.Windows.Forms.Clipboard]::ContainsImage()) {{ \
                $img = [System.Windows.Forms.Clipboard]::GetImage(); \
                $img.Save('{dest_str}', [System.Drawing.Imaging.ImageFormat]::Png); \
-               Write-Output 'OK' \
+               Write-Output 'IMG' \
+             }} elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {{ \
+               $f = [System.Windows.Forms.Clipboard]::GetFileDropList(); \
+               if ($f.Count -gt 0) {{ Write-Output ('FILE:' + $f[0]) }} \
              }}"
         );
         if let Ok(out) = Command::new("powershell")
             .args(["-NoProfile", "-STA", "-Command", &script])
+            .creation_flags(0x0800_0000)
             .output()
             && out.status.success()
-            && String::from_utf8_lossy(&out.stdout).trim() == "OK"
-            && dest.is_file()
         {
-            return Some(dest.to_string_lossy().into_owned());
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s == "IMG" && dest.is_file() {
+                return Some(dest.to_string_lossy().into_owned());
+            }
+            if let Some(fp) = s.strip_prefix("FILE:") {
+                let fp = fp.trim();
+                if Path::new(fp).is_file() {
+                    return Some(fp.to_string());
+                }
+            }
         }
         None
     }
@@ -388,10 +415,16 @@ pub fn open_file_native(path: &str) {
     {
         let _ = Command::new("xdg-open").arg(trimmed).spawn();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(trimmed).spawn();
+    }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let _ = Command::new("cmd")
             .args(["/C", "start", "", trimmed])
+            .creation_flags(0x0800_0000)
             .spawn();
     }
 }

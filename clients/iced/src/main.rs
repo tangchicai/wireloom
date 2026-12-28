@@ -1,8 +1,10 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod forza_view;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -31,10 +33,11 @@ use wireloom_proto::ipc::v1::{
     request, response,
 };
 use wireloom_ui_common::{
-    ChannelScrollState, ForzaHudLaunchOptions, LanguagePref, MdBlock, MdSpan, OsNotifier, Strings,
-    UI_BUILD_VERSION, UI_GIT_SHA, UiState, extract_image_path_from_text, format_date_pill,
-    format_full_time, format_short_time, open_file_native, open_url_native, parse_markdown,
-    pick_any_file, pick_image_file, read_clipboard_image_to_file,
+    ACCENT_PRESETS, APP_ICON_DIM, APP_ICON_PNG_64, APP_ICON_RGBA_64, ChannelScrollState,
+    ForzaHudLaunchOptions, LanguagePref, Locale, MdBlock, MdSpan, OsNotifier, Strings,
+    ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, extract_file_path_from_text,
+    format_date_pill, format_full_time, format_short_time, normalize_accent_hex, open_file_native,
+    open_url_native, parse_markdown, pick_any_file, read_clipboard_image_to_file,
     spawn_forza_hud_process_with_options, spawn_screen_viewer_process, spans_to_plain,
 };
 
@@ -59,6 +62,8 @@ fn main() -> iced::Result {
     let mut win_settings = window::Settings {
         size: Size::new(1360.0, 880.0),
         min_size: Some(Size::new(980.0, 640.0)),
+        decorations: false,
+        icon: window::icon::from_rgba(APP_ICON_RGBA_64.to_vec(), APP_ICON_DIM, APP_ICON_DIM).ok(),
         ..window::Settings::default()
     };
     #[cfg(target_os = "linux")]
@@ -318,6 +323,7 @@ struct MessageView {
     attachment_short: String,
     attachment_filename: String,
     attachment_mime: String,
+    attachment_bytes: u64,
     attachment_local_path: String,
     attachment_ready: bool,
     reply_to_event_id: Vec<u8>,
@@ -368,6 +374,7 @@ impl MessageView {
             attachment_short,
             attachment_filename: m.attachment_filename.clone(),
             attachment_mime: m.attachment_mime.clone(),
+            attachment_bytes: m.attachment_bytes,
             attachment_local_path: m.attachment_local_path.clone(),
             attachment_ready: m.attachment_ready,
             reply_to_event_id: m.reply_to_event_id.clone(),
@@ -380,7 +387,7 @@ impl MessageView {
 
     fn is_image(&self) -> bool {
         let m = self.attachment_mime.to_ascii_lowercase();
-        if m.starts_with("image/") {
+        if m.starts_with("image/") && m != "image/svg+xml" {
             return true;
         }
         let n = self.attachment_filename.to_ascii_lowercase();
@@ -390,6 +397,10 @@ impl MessageView {
             || n.ends_with(".webp")
             || n.ends_with(".gif")
             || n.ends_with(".bmp")
+            || n.ends_with(".jxl")
+            || n.ends_with(".heic")
+            || n.ends_with(".heif")
+            || n.ends_with(".avif")
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -776,6 +787,15 @@ enum Message {
         clear: bool,
     },
     SetLanguage(LanguagePref),
+    SetAccentColor(String),
+    AccentInputChanged(String),
+    ApplyAccentInput,
+    WindowDrag,
+    WindowMinimize,
+    WindowToggleMaximize,
+    WindowClose,
+    WindowResize(window::Direction),
+    CursorTracked(Point),
     UploadPathChanged(String),
     UploadFile,
     FetchFile {
@@ -840,6 +860,10 @@ struct App {
     workspace: ActiveWorkspace,
     open_menu: Option<OpenMenu>,
     context_menu: Option<ContextMenuTarget>,
+    last_cursor: Point,
+    menu_anchor: Point,
+    last_titlebar_click: Option<Instant>,
+    accent_input: String,
     danger_dialog: Option<DangerAction>,
     prompt_dialog: Option<PromptKind>,
     prompt_input: String,
@@ -1010,6 +1034,7 @@ impl App {
         let ui_state_vol_init = ui_state.voice_master_volume;
         let ui_state_vad_init = ui_state.voice_vad_threshold_db;
         let ui_state_preset_init = ui_state.voice_quality_preset.clone();
+        let ui_state_accent_init = ui_state.accent_color.clone();
         let app = Self {
             socket_path,
             conn_epoch: 1,
@@ -1024,6 +1049,10 @@ impl App {
             workspace: ActiveWorkspace::Chat,
             open_menu: None,
             context_menu: None,
+            last_cursor: Point::new(400.0, 48.0),
+            menu_anchor: Point::new(400.0, 48.0),
+            last_titlebar_click: None,
+            accent_input: ui_state_accent_init,
             danger_dialog: None,
             prompt_dialog: None,
             prompt_input: String::new(),
@@ -1573,6 +1602,7 @@ impl App {
             }
             Message::ToggleMenu(m) => {
                 self.context_menu = None;
+                self.menu_anchor = self.last_cursor;
                 self.open_menu = if self.open_menu == Some(m) { None } else { Some(m) };
             }
             Message::CloseOverlays => {
@@ -1820,7 +1850,7 @@ impl App {
                     (None, false, false)
                 };
                 if let text_editor::Action::Edit(text_editor::Edit::Paste(ref clip)) = action
-                    && let Some(img_path) = extract_image_path_from_text(clip)
+                    && let Some(img_path) = extract_file_path_from_text(clip)
                 {
                     self.pending_image_path = Some(img_path);
                     return Task::none();
@@ -1936,7 +1966,7 @@ impl App {
             Message::CancelReply => self.reply_target = None,
             Message::PickImage => {
                 self.context_menu = None;
-                return Task::perform(tokio::task::spawn_blocking(pick_image_file), |res| {
+                return Task::perform(tokio::task::spawn_blocking(pick_any_file), |res| {
                     Message::ImagePicked(res.ok().flatten())
                 });
             }
@@ -2021,6 +2051,7 @@ impl App {
             Message::JumpToMessage(target_eid) => return self.jump_to_message_task(&target_eid),
             Message::OpenContextMenu(target) => {
                 self.open_menu = None;
+                self.menu_anchor = self.last_cursor;
                 self.context_menu = Some(target);
             }
             Message::CopyText(text_val, is_code) => {
@@ -2098,8 +2129,8 @@ impl App {
                 {
                     match target {
                         ContextMenuTarget::Composer => {
-                            if let Some(img_path) = extract_image_path_from_text(&clip) {
-                                self.pending_image_path = Some(img_path);
+                            if let Some(att_path) = extract_file_path_from_text(&clip) {
+                                self.pending_image_path = Some(att_path);
                             } else {
                                 let prev = self.composer_content.text();
                                 self.composer_content.perform(text_editor::Action::Edit(
@@ -2144,6 +2175,48 @@ impl App {
                 self.ui_state.save();
                 self.recompute_sticky_date();
                 self.action_banner = self.strings().settings_saved.to_string();
+            }
+            Message::SetAccentColor(hex) => {
+                let norm = normalize_accent_hex(&hex);
+                self.ui_state.accent_color = norm.clone();
+                self.accent_input = norm;
+                self.ui_state.save();
+            }
+            Message::AccentInputChanged(v) => self.accent_input = v,
+            Message::ApplyAccentInput => {
+                let norm = normalize_accent_hex(&self.accent_input);
+                self.ui_state.accent_color = norm.clone();
+                self.accent_input = norm;
+                self.ui_state.save();
+            }
+            Message::WindowDrag => {
+                let now = Instant::now();
+                let is_dbl = self
+                    .last_titlebar_click
+                    .map(|t| now.duration_since(t).as_millis() < 350)
+                    .unwrap_or(false);
+                self.last_titlebar_click = Some(now);
+                if is_dbl {
+                    return window::latest().and_then(window::toggle_maximize);
+                }
+                return window::latest().and_then(window::drag);
+            }
+            Message::WindowMinimize => {
+                return window::latest().and_then(|id| window::minimize(id, true));
+            }
+            Message::WindowToggleMaximize => {
+                return window::latest().and_then(window::toggle_maximize);
+            }
+            Message::WindowClose => {
+                self.save_current_channel_scroll();
+                self.ui_state.save();
+                return window::latest().and_then(window::close);
+            }
+            Message::WindowResize(dir) => {
+                return window::latest().and_then(move |id| window::drag_resize(id, dir));
+            }
+            Message::CursorTracked(pos) => {
+                self.last_cursor = pos;
             }
             Message::UploadPathChanged(p) => self.upload_path_input = p,
             Message::UploadFile => {
@@ -2497,6 +2570,11 @@ impl App {
                 IcedEvent::Window(window::Event::Unfocused) => {
                     self.window_focused = false;
                 }
+                IcedEvent::Window(window::Event::FileDropped(path)) => {
+                    if path.is_file() {
+                        self.pending_image_path = Some(path.to_string_lossy().into_owned());
+                    }
+                }
                 IcedEvent::Window(window::Event::CloseRequested) => {
                     self.save_current_channel_scroll();
                     self.ui_state.save();
@@ -2555,11 +2633,15 @@ impl App {
         // Zero-idle: only listen for window lifecycle, IME, and global shortcut key-presses.
         // Mouse moves are NEVER subscribed while idle!
         subs.push(iced::event::listen_with(|ev, _status, _id| match ev {
+            IcedEvent::Mouse(mouse::Event::CursorMoved { position }) => {
+                Some(Message::CursorTracked(position))
+            }
             IcedEvent::Window(
                 window::Event::Resized(_)
                 | window::Event::Rescaled(_)
                 | window::Event::Focused
                 | window::Event::Unfocused
+                | window::Event::FileDropped(_)
                 | window::Event::CloseRequested,
             )
             | IcedEvent::InputMethod(_) => Some(Message::RuntimeEvent(ev)),
@@ -2594,38 +2676,75 @@ impl App {
         Subscription::batch(subs)
     }
 
+    fn accent_color(&self) -> Color {
+        let tok = ThemeTokens::from_hex(&self.ui_state.accent_color);
+        Color::from_rgb8(tok.r, tok.g, tok.b)
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let s = self.strings();
 
-        // Zone 1: Fixed 52px Left Navigation Rail (always visible in Daily & Forza)
-        let nav_rail = self.view_nav_rail(s);
-
-        // Zone 2: Single-row 44px Top Header Bar
+        // GPUI-aligned 5-zone layout skeleton:
+        // [Full-width Custom CSD Top Bar]
+        // [52px Nav Rail | Workspace Body]
+        // [Full-width Bottom Status & Media Bar]
         let top_bar = self.view_top_bar(s);
-
-        // Main Workspace Body
+        let nav_rail = self.view_nav_rail(s);
         let main_area: Element<'_, Message> = if self.workspace == ActiveWorkspace::Forza {
             self.view_forza_workspace(s)
         } else {
             self.view_daily_workspace(s)
         };
-
-        // Zone 2b: Single-row 42px Bottom Media Bar (unique P0 toggles)
         let bottom_bar = self.view_bottom_bar(s);
 
-        let right_shell = column![top_bar, rule::horizontal(1), main_area, rule::horizontal(1), bottom_bar]
+        let middle = row![nav_rail, rule::vertical(1), main_area]
             .spacing(0)
             .width(Fill)
             .height(Fill);
 
-        let base: Element<'_, Message> = row![nav_rail, rule::vertical(1), right_shell]
-            .spacing(0)
-            .width(Fill)
-            .height(Fill)
-            .into();
+        let base: Element<'_, Message> = column![
+            top_bar,
+            rule::horizontal(1),
+            middle,
+            rule::horizontal(1),
+            bottom_bar,
+        ]
+        .spacing(0)
+        .width(Fill)
+        .height(Fill)
+        .into();
 
-        // Top-level overlays (secondary menus, context menus, prompt modal, danger confirm modal)
-        let mut layers: Vec<Element<'_, Message>> = vec![base];
+        // Subtle outer edge resize handles for frameless CSD window
+        let resize_overlay = column![
+            row![
+                mouse_area(container(iced::widget::space::horizontal()).width(Length::Fixed(6.0)).height(Length::Fixed(4.0)))
+                    .interaction(mouse::Interaction::ResizingDiagonallyDown)
+                    .on_press(Message::WindowResize(window::Direction::NorthWest)),
+                mouse_area(container(iced::widget::space::horizontal()).width(Fill).height(Length::Fixed(4.0)))
+                    .interaction(mouse::Interaction::ResizingVertically)
+                    .on_press(Message::WindowResize(window::Direction::North)),
+                mouse_area(container(iced::widget::space::horizontal()).width(Length::Fixed(6.0)).height(Length::Fixed(4.0)))
+                    .interaction(mouse::Interaction::ResizingDiagonallyUp)
+                    .on_press(Message::WindowResize(window::Direction::NorthEast)),
+            ],
+            iced::widget::space::vertical(),
+            row![
+                mouse_area(container(iced::widget::space::horizontal()).width(Length::Fixed(6.0)).height(Length::Fixed(4.0)))
+                    .interaction(mouse::Interaction::ResizingDiagonallyUp)
+                    .on_press(Message::WindowResize(window::Direction::SouthWest)),
+                mouse_area(container(iced::widget::space::horizontal()).width(Fill).height(Length::Fixed(4.0)))
+                    .interaction(mouse::Interaction::ResizingVertically)
+                    .on_press(Message::WindowResize(window::Direction::South)),
+                mouse_area(container(iced::widget::space::horizontal()).width(Length::Fixed(6.0)).height(Length::Fixed(4.0)))
+                    .interaction(mouse::Interaction::ResizingDiagonallyDown)
+                    .on_press(Message::WindowResize(window::Direction::SouthEast)),
+            ],
+        ]
+        .width(Fill)
+        .height(Fill);
+
+        // Top-level overlays (anchored menus, context menus, prompt modal, danger confirm modal)
+        let mut layers: Vec<Element<'_, Message>> = vec![base, resize_overlay.into()];
         if let Some(menu) = self.open_menu {
             layers.push(self.view_menu_overlay(menu, s));
         }
@@ -2643,6 +2762,7 @@ impl App {
     }
 
     fn view_nav_rail<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let accent = self.accent_color();
         let nav_btn = |icon: &'static str, lbl: &'static str, ws: ActiveWorkspace| {
             let active = self.workspace == ws;
             button(
@@ -2655,7 +2775,7 @@ impl App {
             )
             .width(Length::Fixed(44.0))
             .padding([6, 2])
-            .style(pill_btn(active, Color::from_rgb(0.22, 0.74, 0.97)))
+            .style(pill_btn(active, accent))
             .on_press(Message::SwitchWorkspace(ws))
         };
 
@@ -2700,45 +2820,77 @@ impl App {
             truncate_chars(&self.node_summary, 58)
         };
 
+        let accent = self.accent_color();
         let left_toggle_active = !self.ui_state.left_pane_collapsed;
         let right_toggle_active = !self.ui_state.right_pane_collapsed;
 
-        container(
+        let drag_region = mouse_area(
             row![
-                text(conn_txt).size(12).color(conn_col),
+                iced_image(iced_image::Handle::from_bytes(APP_ICON_PNG_64))
+                    .width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0)),
+                text("WireLoom — iced 0.14")
+                    .size(12.5)
+                    .color(Color::from_rgb(0.92, 0.96, 1.0)),
+                text(conn_txt).size(11.5).color(conn_col),
                 text(node_txt)
                     .size(11)
-                    .color(Color::from_rgb(0.72, 0.80, 0.90)),
+                    .color(Color::from_rgb(0.68, 0.77, 0.88)),
                 iced::widget::space::horizontal(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Fill),
+        )
+        .on_press(Message::WindowDrag);
+
+        let win_controls = row![
+            button(text("─").size(12))
+                .padding([4, 9])
+                .style(iced_ghost_btn(false))
+                .on_press(Message::WindowMinimize),
+            button(text("□").size(12))
+                .padding([4, 9])
+                .style(iced_ghost_btn(false))
+                .on_press(Message::WindowToggleMaximize),
+            button(text("✕").size(12))
+                .padding([4, 9])
+                .style(iced_ghost_btn(true))
+                .on_press(Message::WindowClose),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center);
+
+        container(
+            row![
+                drag_region,
                 button(text(format!("{} ▾", s.menu_channel)).size(11))
                     .padding([4, 8])
                     .style(pill_btn(
                         self.open_menu == Some(OpenMenu::Channel),
-                        Color::from_rgb(0.22, 0.74, 0.97),
+                        accent,
                     ))
                     .on_press(Message::ToggleMenu(OpenMenu::Channel)),
                 button(text(format!("{} ▾", s.menu_cluster)).size(11))
                     .padding([4, 8])
                     .style(pill_btn(
                         self.open_menu == Some(OpenMenu::Cluster),
-                        Color::from_rgb(0.22, 0.74, 0.97),
+                        accent,
                     ))
                     .on_press(Message::ToggleMenu(OpenMenu::Cluster)),
                 button(text("◧").size(12))
                     .padding([4, 7])
-                    .style(pill_btn(left_toggle_active, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .style(pill_btn(left_toggle_active, accent))
                     .on_press(Message::ToggleLeftPane),
                 button(text("◨").size(12))
                     .padding([4, 7])
-                    .style(pill_btn(right_toggle_active, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .style(pill_btn(right_toggle_active, accent))
                     .on_press(Message::ToggleRightPane),
-                button(text(format!("{} ⋯", s.menu_more)).size(11))
+                button(text("⋯").size(12))
                     .padding([4, 8])
-                    .style(pill_btn(
-                        self.open_menu == Some(OpenMenu::More),
-                        Color::from_rgb(0.22, 0.74, 0.97),
-                    ))
+                    .style(pill_btn(self.open_menu == Some(OpenMenu::More), accent))
                     .on_press(Message::ToggleMenu(OpenMenu::More)),
+                win_controls,
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -2871,6 +3023,13 @@ impl App {
     }
 
     fn view_daily_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        if self.workspace == ActiveWorkspace::Settings {
+            // Full right-pane Settings workspace (occupies entire area right of the 52px nav rail)
+            return container(self.view_settings_workspace(s))
+                .width(Fill)
+                .height(Fill)
+                .into();
+        }
         let mut r = row![].spacing(0).width(Fill).height(Fill);
         if !self.ui_state.left_pane_collapsed {
             r = r.push(self.view_left_sidebar(s));
@@ -2891,6 +3050,7 @@ impl App {
     }
 
     fn view_left_sidebar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let accent = self.accent_color();
         let mut ch_list = column![].spacing(3);
         for ch in &self.channels {
             let active = ch.id == self.active_channel;
@@ -2898,7 +3058,7 @@ impl App {
                 button(text(format!("# {}", ch.name)).size(12))
                     .width(Fill)
                     .padding([5, 8])
-                    .style(pill_btn(active, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .style(pill_btn(active, accent))
                     .on_press(Message::SelectChannel(ch.id.clone())),
             );
         }
@@ -3290,39 +3450,93 @@ impl App {
                     card_col = card_col.push(lr);
                 }
 
-                if !msg.attachment_file_id.is_empty() {
-                    if msg.is_image()
+                if !msg.attachment_file_id.is_empty() || !msg.attachment_filename.is_empty() {
+                    let has_preview = msg.is_image()
                         && msg.attachment_ready
                         && !msg.attachment_local_path.is_empty()
-                    {
+                        && Path::new(&msg.attachment_local_path).is_file();
+                    if has_preview {
                         let p = msg.attachment_local_path.clone();
                         card_col = card_col.push(
                             column![
                                 iced_image(iced_image::Handle::from_path(&p))
                                     .width(Length::Shrink)
                                     .height(Length::Fixed(180.0)),
-                                button(text(format!("🖼 {} ({})", s.open_image, msg.attachment_filename)).size(10.5))
-                                    .padding([2, 6])
-                                    .style(iced_ghost_btn(false))
-                                    .on_press(Message::OpenImage(p)),
+                                row![
+                                    text(format!(
+                                        "{} ({})",
+                                        msg.attachment_filename,
+                                        format_bytes(msg.attachment_bytes)
+                                    ))
+                                    .size(10.5)
+                                    .color(Color::from_rgb(0.62, 0.72, 0.84)),
+                                    button(text(s.open_image).size(10.5))
+                                        .padding([2, 6])
+                                        .style(iced_ghost_btn(false))
+                                        .on_press(Message::OpenImage(p)),
+                                    button(text(s.save_file).size(10.5))
+                                        .padding([2, 6])
+                                        .style(iced_ghost_btn(false))
+                                        .on_press(Message::FetchFile {
+                                            file_id: msg.attachment_file_id.clone(),
+                                            filename: msg.attachment_filename.clone(),
+                                        }),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
                             ]
                             .spacing(4),
                         );
                     } else {
-                        let lbl = if msg.is_image() && !msg.attachment_ready {
-                            format!("🖼 {} ({})", s.image_loading, msg.attachment_filename)
+                        // Smooth fallback: standard Telegram-style File Attachment Card
+                        let mime_tag = if msg.attachment_mime.is_empty() {
+                            "file"
                         } else {
-                            format!("📎 {} [{}]", msg.attachment_filename, msg.attachment_short)
+                            msg.attachment_mime.as_str()
                         };
-                        card_col = card_col.push(
-                            button(text(lbl).size(11))
-                                .padding([3, 7])
-                                .style(iced_ghost_btn(false))
-                                .on_press(Message::FetchFile {
-                                    file_id: msg.attachment_file_id.clone(),
-                                    filename: msg.attachment_filename.clone(),
-                                }),
-                        );
+                        let extra = if msg.is_image() && !msg.attachment_ready {
+                            format!(" · {}", s.attachment_downloading)
+                        } else {
+                            String::new()
+                        };
+                        let file_card = container(
+                            row![
+                                column![
+                                    text(format!("📎 {}", msg.attachment_filename))
+                                        .size(12)
+                                        .color(Color::from_rgb(0.92, 0.96, 1.0)),
+                                    text(format!(
+                                        "{} · {mime_tag}{extra}",
+                                        format_bytes(msg.attachment_bytes)
+                                    ))
+                                    .size(10.5)
+                                    .color(Color::from_rgb(0.58, 0.68, 0.80)),
+                                ]
+                                .spacing(2),
+                                iced::widget::space::horizontal(),
+                                button(text(s.save_file).size(11))
+                                    .padding([4, 10])
+                                    .style(pill_btn(false, self.accent_color()))
+                                    .on_press(Message::FetchFile {
+                                        file_id: msg.attachment_file_id.clone(),
+                                        filename: msg.attachment_filename.clone(),
+                                    }),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        )
+                        .max_width(380.0)
+                        .padding([7, 10])
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb(0.06, 0.09, 0.15))),
+                            border: Border {
+                                color: Color::from_rgb(0.16, 0.22, 0.32),
+                                width: 1.0,
+                                radius: 8.0.into(),
+                            },
+                            ..Default::default()
+                        });
+                        card_col = card_col.push(file_card);
                     }
                 }
             }
@@ -3443,8 +3657,8 @@ impl App {
             composer_col = composer_col.push(
                 row![
                     text(format!(
-                        "🖼 {}: {}",
-                        s.image_attached_prefix,
+                        "📎 {}: {}",
+                        s.file_attached_prefix,
                         truncate_chars(img_path, 48)
                     ))
                     .size(11)
@@ -3497,21 +3711,19 @@ impl App {
                 text_editor::Binding::from_key_press(kp)
             });
 
+        let accent = self.accent_color();
+        // GPUI-aligned composer bar: [+ Attach] [Multiline Editor] [Send]
         let composer_row = row![
+            button(text(format!("+ {}", s.attach_file)).size(11.5))
+                .padding([8, 10])
+                .style(pill_btn(false, accent))
+                .on_press(Message::PickImage),
             mouse_area(editor).on_right_press(Message::OpenContextMenu(ContextMenuTarget::Composer)),
-            column![
-                button(text(if self.editing_target.is_some() { s.save } else { s.send }).size(12))
-                    .width(Length::Fixed(72.0))
-                    .padding([8, 6])
-                    .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
-                    .on_press(Message::SubmitChat),
-                button(text(format!("🖼 {}", s.send_image)).size(11))
-                    .width(Length::Fixed(72.0))
-                    .padding([5, 4])
-                    .style(pill_btn(false, Color::from_rgb(0.22, 0.74, 0.97)))
-                    .on_press(Message::PickImage),
-            ]
-            .spacing(4),
+            button(text(if self.editing_target.is_some() { s.save } else { s.send }).size(12))
+                .width(Length::Fixed(68.0))
+                .padding([8, 10])
+                .style(pill_btn(true, accent))
+                .on_press(Message::SubmitChat),
         ]
         .spacing(6)
         .align_y(Alignment::End);
@@ -3738,6 +3950,39 @@ impl App {
             );
         }
 
+        let accent = self.accent_color();
+        let locale = self.ui_state.language.resolve();
+        let mut accent_presets_row = row![].spacing(6).align_y(Alignment::Center);
+        for pr in ACCENT_PRESETS {
+            let tok = ThemeTokens::from_hex(pr.hex);
+            let col = Color::from_rgb8(tok.r, tok.g, tok.b);
+            let active = self.ui_state.accent_color.eq_ignore_ascii_case(pr.hex);
+            let lbl = if locale == Locale::ZhHans {
+                format!("● {}", pr.name_zh)
+            } else {
+                format!("● {}", pr.name_en)
+            };
+            accent_presets_row = accent_presets_row.push(
+                button(text(lbl).size(11))
+                    .padding([5, 9])
+                    .style(pill_btn(active, col))
+                    .on_press(Message::SetAccentColor(pr.hex.to_string())),
+            );
+        }
+        let accent_custom_row = row![
+            text_input(s.accent_custom_placeholder, &self.accent_input)
+                .on_input(Message::AccentInputChanged)
+                .on_submit(Message::ApplyAccentInput)
+                .width(Length::Fixed(150.0))
+                .size(12),
+            button(text(s.accent_apply).size(11.5))
+                .padding([5, 10])
+                .style(pill_btn(true, accent))
+                .on_press(Message::ApplyAccentInput),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
         let core_ver = self.connected_version.as_deref().unwrap_or(s.offline);
         let content = column![
             text(s.settings_header).size(16).color(Color::from_rgb(0.92, 0.97, 1.0)),
@@ -3750,6 +3995,10 @@ impl App {
                     .on_press(Message::SaveDisplayName),
             ]
             .spacing(6),
+            rule::horizontal(1),
+            text(s.accent_color_header).size(12.5),
+            accent_presets_row,
+            accent_custom_row,
             rule::horizontal(1),
             text(s.language_label).size(12.5),
             lang_row,
@@ -4490,32 +4739,41 @@ impl App {
                 ..Default::default()
             });
 
-        let (align_x, align_y, pad_top, pad_bottom) = match menu {
-            OpenMenu::Voice | OpenMenu::Screen => (
-                iced::alignment::Horizontal::Left,
-                iced::alignment::Vertical::Bottom,
-                0.0,
-                48.0,
-            ),
-            _ => (
-                iced::alignment::Horizontal::Right,
-                iced::alignment::Vertical::Top,
-                48.0,
-                0.0,
-            ),
+        let win_w = self.logical_size.width.max(400.0);
+        let menu_w = 264.0_f32;
+        let anchor_x = self.menu_anchor.x;
+        let anchor_y = self.menu_anchor.y;
+
+        let (align_y, pad_top, pad_bottom, pad_left) = match menu {
+            OpenMenu::Voice | OpenMenu::Screen => {
+                // Anchor directly above the clicked bottom-bar trigger button
+                let left = (anchor_x - 36.0).clamp(10.0, (win_w - menu_w - 10.0).max(10.0));
+                (iced::alignment::Vertical::Bottom, 0.0, 46.0, left)
+            }
+            OpenMenu::Forza => {
+                // Anchor directly below the Forza controls trigger button
+                let left = (anchor_x - menu_w * 0.65).clamp(10.0, (win_w - menu_w - 10.0).max(10.0));
+                let top = (anchor_y + 10.0).clamp(48.0, (self.logical_size.height - 260.0).max(48.0));
+                (iced::alignment::Vertical::Top, top, 0.0, left)
+            }
+            _ => {
+                // Anchor directly below the clicked top-bar trigger button (Channel / Cluster / More)
+                let left = (anchor_x - menu_w * 0.72).clamp(10.0, (win_w - menu_w - 10.0).max(10.0));
+                (iced::alignment::Vertical::Top, 46.0, 0.0, left)
+            }
         };
 
         let backdrop = mouse_area(
             container(panel)
                 .width(Fill)
                 .height(Fill)
-                .align_x(align_x)
+                .align_x(iced::alignment::Horizontal::Left)
                 .align_y(align_y)
                 .padding(iced::Padding {
                     top: pad_top,
-                    right: 16.0,
+                    right: 0.0,
                     bottom: pad_bottom,
-                    left: 64.0,
+                    left: pad_left,
                 }),
         )
         .on_press(Message::CloseOverlays);
@@ -4749,15 +5007,24 @@ impl App {
             ..Default::default()
         });
 
+        let win_w = self.logical_size.width.max(400.0);
+        let win_h = self.logical_size.height.max(320.0);
+        let ctx_w = 246.0_f32;
+        let ctx_h = 260.0_f32;
+        let left = self.menu_anchor.x.clamp(8.0, (win_w - ctx_w - 8.0).max(8.0));
+        let top = self.menu_anchor.y.clamp(8.0, (win_h - ctx_h - 8.0).max(8.0));
+
         mouse_area(
             container(panel)
                 .width(Fill)
                 .height(Fill)
-                .center_x(Fill)
-                .center_y(Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.32))),
-                    ..Default::default()
+                .align_x(iced::alignment::Horizontal::Left)
+                .align_y(iced::alignment::Vertical::Top)
+                .padding(iced::Padding {
+                    top,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left,
                 }),
         )
         .on_press(Message::CloseOverlays)

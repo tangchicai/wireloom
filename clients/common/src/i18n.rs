@@ -401,6 +401,15 @@ pub struct Strings {
     pub forza_demo_badge: &'static str,
     pub forza_ready: &'static str,
     pub forza_running: &'static str,
+    // Theme Accent Color & Unified Attachments
+    pub accent_color_header: &'static str,
+    pub accent_custom_placeholder: &'static str,
+    pub accent_apply: &'static str,
+    pub attach_file: &'static str,
+    pub file_attached_prefix: &'static str,
+    pub save_file: &'static str,
+    pub open_file: &'static str,
+    pub attachment_downloading: &'static str,
 }
 
 pub const EN_US: Strings = Strings {
@@ -676,6 +685,14 @@ pub const EN_US: Strings = Strings {
     forza_demo_badge: "DEMO",
     forza_ready: "READY",
     forza_running: "RUN…",
+    accent_color_header: "Theme Accent Color",
+    accent_custom_placeholder: "Custom #RRGGBB",
+    accent_apply: "Apply",
+    attach_file: "Attach",
+    file_attached_prefix: "Attached",
+    save_file: "Save",
+    open_file: "Open",
+    attachment_downloading: "Syncing attachment...",
 };
 
 pub const ZH_HANS: Strings = Strings {
@@ -951,6 +968,14 @@ pub const ZH_HANS: Strings = Strings {
     forza_demo_badge: "演示",
     forza_ready: "就绪",
     forza_running: "计时中…",
+    accent_color_header: "应用主题色",
+    accent_custom_placeholder: "自定义 #RRGGBB",
+    accent_apply: "应用",
+    attach_file: "附件",
+    file_attached_prefix: "已附加文件",
+    save_file: "保存",
+    open_file: "打开",
+    attachment_downloading: "正在同步附件...",
 };
 
 impl Strings {

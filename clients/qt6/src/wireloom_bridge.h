@@ -81,6 +81,7 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(QString forzaHudLayout READ forzaHudLayout WRITE setForzaHudLayout NOTIFY layoutChanged)
     Q_PROPERTY(double forzaHudOpacity READ forzaHudOpacity WRITE setForzaHudOpacity NOTIFY layoutChanged)
     Q_PROPERTY(bool forzaHudLocked READ forzaHudLocked WRITE setForzaHudLocked NOTIFY layoutChanged)
+    Q_PROPERTY(QString accentColor READ accentColor WRITE setAccentColor NOTIFY layoutChanged)
 
 public:
     explicit WireLoomBridge(const QString& socketPath, QObject* parent = nullptr);
@@ -156,6 +157,8 @@ public:
     void setForzaHudOpacity(double o);
     bool forzaHudLocked() const { return m_forzaHudLocked; }
     void setForzaHudLocked(bool l);
+    QString accentColor() const { return m_accentColor; }
+    void setAccentColor(const QString& hex);
 
     Q_INVOKABLE void saveLayoutState() const;
     Q_INVOKABLE void resetLayout();
@@ -258,6 +261,7 @@ private:
     QString m_forzaHudLayout = QStringLiteral("standard");
     double m_forzaHudOpacity = 0.85;
     bool m_forzaHudLocked = false;
+    QString m_accentColor = QStringLiteral("#2563EB");
 
     QString m_connectedVersion;
     QString m_offlineReason;

@@ -19,6 +19,12 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        if (OperatingSystem.IsLinux())
+        {
+            // Pure Wayland frameless CSD (Windows/macOS keep BorderOnly native shadow/resize without titlebar)
+            WindowDecorations = global::Avalonia.Controls.WindowDecorations.None;
+            LinuxResizeGrips.IsVisible = true;
+        }
 
         Opened += (_, _) =>
         {
@@ -107,6 +113,7 @@ public partial class MainWindow : Window
             _boundVm.WorkspaceChanged -= OnWorkspaceChanged;
             _boundVm.LayoutStateChanged -= ApplyLayoutFromVm;
             _boundVm.LanguageChanged -= OnLanguageChanged;
+            _boundVm.AccentColorChanged -= ApplyAccentBrushResource;
         }
 
         _boundVm = DataContext as MainWindowViewModel;
@@ -121,11 +128,51 @@ public partial class MainWindow : Window
             _boundVm.WorkspaceChanged += OnWorkspaceChanged;
             _boundVm.LayoutStateChanged += ApplyLayoutFromVm;
             _boundVm.LanguageChanged += OnLanguageChanged;
+            _boundVm.AccentColorChanged += ApplyAccentBrushResource;
             _boundVm.SetWindowActive(IsActive);
             ForzaDashControl.SetStrings(_boundVm.Str);
+            ApplyAccentBrushResource(_boundVm.AccentColor);
             ApplyLayoutFromVm();
             ReparentChatWorkspace();
         }
+    }
+
+    private static void ApplyAccentBrushResource(string hex)
+    {
+        if (Application.Current is null) return;
+        if (global::Avalonia.Media.Color.TryParse(hex, out var col))
+        {
+            var brush = new global::Avalonia.Media.SolidColorBrush(col);
+            Application.Current.Resources["WlAccentBrush"] = brush;
+            Application.Current.Resources["TextControlBorderBrushFocused"] = brush;
+            Application.Current.Resources["TextControlSelectionHighlightColor"] = brush;
+        }
+    }
+
+    private void OnTitleBarPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed && e.Source is Border or Grid or TextBlock)
+        {
+            BeginMoveDrag(e);
+        }
+    }
+
+    private void OnTitleBarDoubleTapped(object? sender, TappedEventArgs e)
+    {
+        if (e.Source is Border or Grid or TextBlock)
+        {
+            ToggleMaximize();
+        }
+    }
+
+    private void OnMinimizeClicked(object? sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+    private void OnMaximizeRestoreClicked(object? sender, RoutedEventArgs e) => ToggleMaximize();
+    private void OnCloseClicked(object? sender, RoutedEventArgs e) => Close();
+
+    private void ToggleMaximize()
+    {
+        WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+        MaxRestoreBtn.Content = WindowState == WindowState.Maximized ? "❐" : "□";
     }
 
     private void OnLanguageChanged()
@@ -134,7 +181,11 @@ public partial class MainWindow : Window
             ForzaDashControl.SetStrings(_boundVm.Str);
     }
 
-    private void OnWorkspaceChanged(string _) => ReparentChatWorkspace();
+    private void OnWorkspaceChanged(string _)
+    {
+        ApplyLayoutFromVm();
+        ReparentChatWorkspace();
+    }
 
     private void ReparentChatWorkspace()
     {
@@ -162,7 +213,7 @@ public partial class MainWindow : Window
         var fCol0 = ForzaGrid.ColumnDefinitions[0];
         var fCol2 = ForzaGrid.ColumnDefinitions[2];
 
-        bool hideLeft = _boundVm.LeftPaneCollapsed;
+        bool hideLeft = _boundVm.LeftPaneCollapsed || _boundVm.IsSettingsWorkspace;
         LeftSidebarPane.IsVisible = !hideLeft;
         DailyLeftSplitter.IsVisible = !hideLeft;
         leftCol.MinWidth = hideLeft ? 0 : 200;
@@ -172,7 +223,7 @@ public partial class MainWindow : Window
 
         chRow.Height = new GridLength(_boundVm.LeftChannelsHeight);
 
-        bool hideRight = _boundVm.RightPaneCollapsed;
+        bool hideRight = _boundVm.RightPaneCollapsed || _boundVm.IsSettingsWorkspace;
         RightInspectorPane.IsVisible = !hideRight;
         DailyRightSplitter.IsVisible = !hideRight;
         rightCol.MinWidth = hideRight ? 0 : 280;
@@ -484,5 +535,19 @@ public partial class MainWindow : Window
             menu.Items.Add(clr);
         };
         return menu;
+    }
+
+    private void OnResizeGripPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed || WindowState == WindowState.Maximized)
+        {
+            return;
+        }
+
+        if (sender is Control c && c.Tag is string tag && Enum.TryParse<WindowEdge>(tag, out var edge))
+        {
+            BeginResizeDrag(edge, e);
+            e.Handled = true;
+        }
     }
 }

@@ -70,6 +70,9 @@ public sealed class UiStateModel
     [JsonPropertyName("forza_hud_locked")]
     public bool ForzaHudLocked { get; set; }
 
+    [JsonPropertyName("accent_color")]
+    public string AccentColor { get; set; } = "#2563EB";
+
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
 
@@ -86,6 +89,16 @@ public sealed class UiStateModel
             ForzaHudLayout = "standard";
         if (string.IsNullOrWhiteSpace(VoiceQualityPreset))
             VoiceQualityPreset = "voip_32k";
+        AccentColor = NormalizeAccentHex(AccentColor);
+    }
+
+    public static string NormalizeAccentHex(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return "#2563EB";
+        string raw = input.Trim().TrimStart('#');
+        if (raw.Length == 6 && uint.TryParse(raw, System.Globalization.NumberStyles.HexNumber, null, out _))
+            return "#" + raw.ToUpperInvariant();
+        return "#2563EB";
     }
 
     public void ResetLayout()

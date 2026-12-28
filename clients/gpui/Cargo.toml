@@ -21,3 +21,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 wireloom-ui-common = { path = "../common", features = ["dbus-notify"] }
 gpui_platform = { version = "0.3.0", features = ["wayland"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
