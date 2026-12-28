@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use wireloom_crypto::{
     ClusterSecret, CryptoError, NodeId, NodeIdentity, now_unix_ms, verify_peer_card,
 };
-use wireloom_proto::wire::v1::{PexPeerCard, WireNodeRole};
+use wireloom_proto::wire::v1::{OpKind, OpPayload, PexPeerCard, WireNodeRole, op_payload};
 
 pub use chunks_meta::{FileStatusSummary, StoredChunkRef, StoredFileManifest};
 pub use oplog::{OpLogApplyReport, StoredChannel, StoredMessage};
@@ -21,6 +22,7 @@ const SCHEMA_VERSION_M2: i64 = 2;
 const SCHEMA_VERSION_M3: i64 = 3;
 const SCHEMA_VERSION_M4: i64 = 4;
 const SCHEMA_VERSION_M5: i64 = 5;
+const SCHEMA_VERSION_M6: i64 = 6;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -367,6 +369,76 @@ impl CoreStore {
             conn.execute(
                 "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
                 params![SCHEMA_VERSION_M5, now_unix_ms() as i64],
+            )?;
+        }
+
+        if current_version < SCHEMA_VERSION_M6 {
+            // Replay OpLog entries that an older wireloom-core (e.g. <= 0.1.0-5) persisted into `oplog`
+            // and watermarked before knowing about `OpDeleteFile` (op_kind=7) or `reply_to_event_id`.
+            let delete_file_ops: Vec<(i64, Vec<u8>)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT hlc_physical_ms, payload FROM oplog WHERE op_kind = ?1",
+                )?;
+                stmt.query_map(params![OpKind::DeleteFile as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?
+                .filter_map(Result::ok)
+                .collect()
+            };
+            for (hlc_ms, raw) in delete_file_ops {
+                if let Ok(payload) = OpPayload::decode(raw.as_slice())
+                    && let Some(op_payload::Body::DeleteFile(df)) = payload.body
+                    && df.file_id.len() == 32
+                {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO deleted_files (file_id, deleted_hlc_ms) VALUES (?1, ?2)",
+                        params![df.file_id.as_slice(), hlc_ms],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM file_chunks WHERE file_id = ?1",
+                        params![df.file_id.as_slice()],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM file_manifests WHERE file_id = ?1",
+                        params![df.file_id.as_slice()],
+                    )?;
+                }
+            }
+
+            let reply_backfill_ops: Vec<(Vec<u8>, Vec<u8>)> = {
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT o.event_id, o.payload
+                    FROM oplog o
+                    JOIN messages m ON m.event_id = o.event_id
+                    WHERE o.op_kind = ?1 AND m.reply_to_event_id IS NULL
+                    "#,
+                )?;
+                stmt.query_map(params![OpKind::SendMessage as i64], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?
+                .filter_map(Result::ok)
+                .collect()
+            };
+            for (eid, raw) in reply_backfill_ops {
+                if let Ok(payload) = OpPayload::decode(raw.as_slice())
+                    && let Some(op_payload::Body::SendMessage(sm)) = payload.body
+                    && sm.reply_to_event_id.len() == 32
+                {
+                    conn.execute(
+                        "UPDATE message_bases SET reply_to_event_id = ?1 WHERE event_id = ?2 AND reply_to_event_id IS NULL",
+                        params![sm.reply_to_event_id.as_slice(), eid.as_slice()],
+                    )?;
+                    conn.execute(
+                        "UPDATE messages SET reply_to_event_id = ?1 WHERE event_id = ?2 AND reply_to_event_id IS NULL",
+                        params![sm.reply_to_event_id.as_slice(), eid.as_slice()],
+                    )?;
+                }
+            }
+
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_M6, now_unix_ms() as i64],
             )?;
         }
 
@@ -1241,5 +1313,62 @@ mod tests {
         let (_, upd) = store.upsert_verified_peer_card(&card).unwrap();
         assert_eq!(upd, PeerUpsertOutcome::Updated);
         assert!(store.get_peer(&remote_id.node_id()).unwrap().is_some());
+    }
+
+    #[test]
+    fn schema_m6_replays_unapplied_delete_file_oplog_entries() {
+        use wireloom_proto::wire::v1::{ChunkDescriptor, OpRegisterFileManifest};
+
+        let store = CoreStore::open_in_memory().unwrap();
+        store
+            .load_or_init_local_state("surface", WireNodeRole::Full, 1)
+            .unwrap();
+
+        let fid = [0x42u8; 32];
+        let chunk_hash = [0x11u8; 32];
+        store
+            .append_register_file_manifest(OpRegisterFileManifest {
+                file_id: fid.to_vec(),
+                filename: "stale.png".into(),
+                mime_type: "image/png".into(),
+                total_bytes: 1024,
+                chunk_size: 1024,
+                channel_id: "general".into(),
+                chunks: vec![ChunkDescriptor {
+                    chunk_index: 0,
+                    chunk_hash: chunk_hash.to_vec(),
+                    chunk_len: 1024,
+                }],
+            })
+            .unwrap();
+        let del_entry = store.append_delete_file(fid).unwrap();
+        assert!(store.get_file_manifest(&fid).unwrap().is_none());
+
+        // Simulate legacy 0.1.0-5 DB state: oplog contains OpDeleteFile (op_kind=7),
+        // but deleted_files is empty and file_manifests still has the zombie entry at schema v5.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM deleted_files", []).unwrap();
+            conn.execute(
+                r#"
+                INSERT INTO file_manifests (
+                    file_id, filename, mime_type, total_bytes, chunk_size, chunk_count,
+                    channel_id, created_hlc_ms, origin_node_id
+                ) VALUES (?1, 'stale.png', 'image/png', 1024, 1024, 1, 'general', 1000, ?2)
+                "#,
+                params![fid.as_slice(), del_entry.origin_node_id.as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM schema_migrations WHERE version >= ?1",
+                params![SCHEMA_VERSION_M6],
+            )
+            .unwrap();
+        }
+        assert!(store.get_file_manifest(&fid).unwrap().is_some());
+
+        // Re-running migration M6 replays OpDeleteFile from oplog and purges zombie file_manifests.
+        store.configure_and_migrate().unwrap();
+        assert!(store.get_file_manifest(&fid).unwrap().is_none());
     }
 }

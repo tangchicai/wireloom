@@ -13,7 +13,7 @@ pkgname=(
   wireloom-ui-avalonia
 )
 pkgver=0.1.0
-pkgrel=12
+pkgrel=13
 pkgdesc='Private WireGuard-mesh IM, low-latency Opus voice, 50Mbps screen share, and Local-First ChunkStore (x86-64-v3)'
 arch=('x86_64' 'x86_64_v3')
 url='https://github.com/tangchicai/wireloom'
@@ -148,7 +148,7 @@ package_wireloom-core() {
 
 package_wireloom-viewer() {
   pkgdesc='WireLoom standalone pure-Wayland 50Mbps screen share viewer (x86-64-v3)'
-  depends=('wireloom-core' 'glibc' 'gcc-libs' 'wayland' 'vulkan-icd-loader' 'libglvnd')
+  depends=("wireloom-core=${pkgver}-${pkgrel}" 'glibc' 'gcc-libs' 'wayland' 'vulkan-icd-loader' 'libglvnd')
   optdepends=(
     'vulkan-intel: Intel GPU hardware presenter'
     'vulkan-radeon: AMD GPU hardware presenter'
@@ -164,7 +164,7 @@ package_wireloom-viewer() {
 
 package_wireloom-ui-iced() {
   pkgdesc='WireLoom cross-platform pure-Rust thin GUI head using iced 0.14 (x86-64-v3)'
-  depends=('wireloom-core' 'glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'fontconfig' 'wl-clipboard')
+  depends=("wireloom-core=${pkgver}-${pkgrel}" 'glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'fontconfig' 'wl-clipboard')
   optdepends=(
     'wireloom-viewer: standalone 50Mbps screen share viewer'
   )
@@ -178,7 +178,7 @@ package_wireloom-ui-iced() {
 
 package_wireloom-ui-gtk4() {
   pkgdesc='WireLoom native GNOME Wayland thin GUI head using GTK 4 + libadwaita (x86-64-v3)'
-  depends=('wireloom-core' 'glibc' 'gcc-libs' 'gtk4' 'libadwaita' 'wayland')
+  depends=("wireloom-core=${pkgver}-${pkgrel}" 'glibc' 'gcc-libs' 'gtk4' 'libadwaita' 'wayland')
   optdepends=(
     'wireloom-viewer: standalone 50Mbps screen share viewer'
   )
@@ -192,7 +192,7 @@ package_wireloom-ui-gtk4() {
 
 package_wireloom-ui-gpui() {
   pkgdesc='WireLoom GPUI 0.3 Wayland thin GUI head with CSD and EntityInputHandler (x86-64-v3)'
-  depends=('wireloom-core' 'glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'fontconfig')
+  depends=("wireloom-core=${pkgver}-${pkgrel}" 'glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'fontconfig')
   optdepends=(
     'wireloom-viewer: standalone 50Mbps screen share viewer'
   )
@@ -206,7 +206,7 @@ package_wireloom-ui-gpui() {
 
 package_wireloom-ui-qt6() {
   pkgdesc='WireLoom Qt 6 QML Wayland thin GUI head (x86-64-v3)'
-  depends=('wireloom-core' 'glibc' 'gcc-libs' 'qt6-base' 'qt6-declarative' 'qt6-wayland' 'protobuf')
+  depends=("wireloom-core=${pkgver}-${pkgrel}" 'glibc' 'gcc-libs' 'qt6-base' 'qt6-declarative' 'qt6-wayland' 'protobuf')
   optdepends=(
     'wireloom-viewer: standalone 50Mbps screen share viewer'
   )
@@ -220,7 +220,7 @@ package_wireloom-ui-qt6() {
 
 package_wireloom-ui-avalonia() {
   pkgdesc='WireLoom cross-platform Avalonia 12 (.NET 11 framework-dependent) thin GUI head (x86-64-v3)'
-  depends=('wireloom-core' 'dotnet-runtime' 'glibc' 'gcc-libs' 'fontconfig')
+  depends=("wireloom-core=${pkgver}-${pkgrel}" 'dotnet-runtime' 'glibc' 'gcc-libs' 'fontconfig')
   optdepends=(
     'wireloom-viewer: standalone 50Mbps screen share viewer'
   )
