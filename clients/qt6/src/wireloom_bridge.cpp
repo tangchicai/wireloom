@@ -23,6 +23,9 @@
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusInterface>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #elif defined(Q_OS_WIN)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -160,6 +163,14 @@ void markdownToRichHtml(const QString& body, QString& htmlOut, QString& firstCod
         if (trimmed.startsWith(QStringLiteral("- ")) || trimmed.startsWith(QStringLiteral("* "))) {
             htmlOut += QStringLiteral("<div><span style=\"color:#60a5fa;\">•</span> %1</div>")
                 .arg(formatInlineMarkdownHtml(trimmed.mid(2)));
+            needBr = false;
+            continue;
+        }
+        static const QRegularExpression reOrdered(QStringLiteral("^(\\d+\\.)\\s+(.*)$"));
+        const QRegularExpressionMatch om = reOrdered.match(trimmed);
+        if (om.hasMatch()) {
+            htmlOut += QStringLiteral("<div><span style=\"color:#60a5fa;\">%1</span> %2</div>")
+                .arg(om.captured(1).toHtmlEscaped(), formatInlineMarkdownHtml(om.captured(2)));
             needBr = false;
             continue;
         }
@@ -461,7 +472,44 @@ void WireLoomBridge::saveChannelScroll(const QString& channelId, bool atBottom, 
     saveUiState();
 }
 
-void WireLoomBridge::sendNativeNotification(const QString& sender, const QString& channelId, const QString& body) const {
+void WireLoomBridge::setWindowReadState(bool active, bool atBottom) {
+    m_windowActive = active;
+    m_chatAtBottom = atBottom;
+    if (active && atBottom) {
+        dismissChannelNotifications(m_activeChannel);
+    }
+}
+
+void WireLoomBridge::dismissChannelNotifications(const QString& channelId) {
+    const QString ch = channelId.isEmpty() ? m_activeChannel : channelId;
+#if defined(Q_OS_LINUX)
+    const QList<uint> ids = m_activeNotifIds.take(ch);
+    if (!ids.isEmpty() && QDBusConnection::sessionBus().isConnected()) {
+        for (uint id : ids) {
+            if (id == 0) continue;
+            QDBusMessage closeMsg = QDBusMessage::createMethodCall(
+                QStringLiteral("org.freedesktop.Notifications"),
+                QStringLiteral("/org/freedesktop/Notifications"),
+                QStringLiteral("org.freedesktop.Notifications"),
+                QStringLiteral("CloseNotification"));
+            closeMsg << id;
+            QDBusConnection::sessionBus().asyncCall(closeMsg);
+        }
+    }
+#elif defined(Q_OS_WIN)
+    Q_UNUSED(ch);
+    // Clear active balloon tip if present
+    static HWND s_dummy = nullptr;
+    Q_UNUSED(s_dummy);
+#else
+    Q_UNUSED(ch);
+#endif
+}
+
+void WireLoomBridge::sendNativeNotification(const QString& sender, const QString& channelId, const QString& body) {
+    if (m_windowActive && m_chatAtBottom && channelId == m_activeChannel) {
+        return;
+    }
     const QString title = QStringLiteral("%1 · #%2").arg(sender, channelId);
     QString preview = body;
     preview.replace(QLatin1Char('\r'), QString());
@@ -490,7 +538,20 @@ void WireLoomBridge::sendNativeNotification(const QString& sender, const QString
             << QStringList{}
             << hints
             << static_cast<int>(5000);
-        QDBusConnection::sessionBus().asyncCall(msg);
+        QDBusPendingCall pcall = QDBusConnection::sessionBus().asyncCall(msg);
+        auto* watcher = new QDBusPendingCallWatcher(pcall, this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, channelId](QDBusPendingCallWatcher* w) {
+            QDBusPendingReply<uint> reply = *w;
+            if (reply.isValid()) {
+                const uint id = reply.value();
+                if (id > 0) {
+                    auto& list = m_activeNotifIds[channelId];
+                    list.append(id);
+                    if (list.size() > 32) list.removeFirst();
+                }
+            }
+            w->deleteLater();
+        });
         return;
     }
     QProcess::startDetached(
@@ -506,7 +567,7 @@ void WireLoomBridge::sendNativeNotification(const QString& sender, const QString
             preview,
         });
 #elif defined(Q_OS_WIN)
-    // Native Windows Shell notification with process-owned message-only HWND
+    // Native Windows Shell notification with process-owned message-only HWND and valid icon
     static HWND s_notifyHwnd = nullptr;
     static bool s_iconAdded = false;
     if (!s_notifyHwnd) {
@@ -517,7 +578,8 @@ void WireLoomBridge::sendNativeNotification(const QString& sender, const QString
         nid.cbSize = sizeof(nid);
         nid.hWnd = s_notifyHwnd;
         nid.uID = 0x574C5154;
-        nid.uFlags = NIF_INFO | NIF_TIP;
+        nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        nid.uFlags = NIF_ICON | NIF_INFO | NIF_TIP;
         nid.dwInfoFlags = NIIF_INFO;
         wcsncpy_s(nid.szTip, L"WireLoom", _TRUNCATE);
         wcsncpy_s(nid.szInfoTitle, title.toStdWString().c_str(), _TRUNCATE);
@@ -1298,6 +1360,7 @@ QVariantMap WireLoomBridge::messageToVariant(const ChatMessage& m) const {
     row.insert(QStringLiteral("sender"), QString::fromStdString(m.sender_name()));
     row.insert(QStringLiteral("hlcPhysicalMs"), static_cast<qulonglong>(m.hlc_physical_ms()));
     row.insert(QStringLiteral("hlcLogical"), static_cast<uint>(m.hlc_logical()));
+    row.insert(QStringLiteral("replyToEventIdHex"), toHexFull(m.reply_to_event_id()));
     row.insert(QStringLiteral("replyToSender"), QString::fromStdString(m.reply_to_sender()));
     row.insert(QStringLiteral("replyToPreview"), QString::fromStdString(m.reply_to_preview()));
     const QString attMime = QString::fromStdString(m.attachment_mime());

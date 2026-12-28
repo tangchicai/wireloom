@@ -89,6 +89,8 @@ public static class MarkdownRenderer
         return result;
     }
 
+    private static readonly Regex OrderedListRegex = new(@"^(\d+\.)\s+(.*)$", RegexOptions.Compiled);
+
     public static List<MdBlock> Parse(string input)
     {
         List<MdBlock> blocks = [];
@@ -145,7 +147,15 @@ public static class MarkdownRenderer
 
             if (trimmed.StartsWith("- ", StringComparison.Ordinal) || trimmed.StartsWith("* ", StringComparison.Ordinal))
             {
-                blocks.Add(new MdBlock(MdBlockKind.ListItem, trimmed[2..]));
+                blocks.Add(new MdBlock(MdBlockKind.ListItem, trimmed[2..], "•"));
+                i++;
+                continue;
+            }
+
+            Match ordMatch = OrderedListRegex.Match(trimmed);
+            if (ordMatch.Success)
+            {
+                blocks.Add(new MdBlock(MdBlockKind.ListItem, ordMatch.Groups[2].Value, ordMatch.Groups[1].Value));
                 i++;
                 continue;
             }
@@ -160,7 +170,8 @@ public static class MarkdownRenderer
                     || ct.StartsWith("> ", StringComparison.Ordinal)
                     || ct == ">"
                     || ct.StartsWith("- ", StringComparison.Ordinal)
-                    || ct.StartsWith("* ", StringComparison.Ordinal)))
+                    || ct.StartsWith("* ", StringComparison.Ordinal)
+                    || OrderedListRegex.IsMatch(ct)))
                 {
                     break;
                 }
@@ -214,12 +225,44 @@ public static class MarkdownRenderer
             return;
         }
 
+        // Merge consecutive Paragraph + ListItem blocks into ONE SelectableTextBlock so
+        // formatted lists can be drag-selected cleanly as a single continuous selection.
+        List<MdBlock> pendingFlow = [];
+        void FlushPendingFlow()
+        {
+            if (pendingFlow.Count == 0) return;
+            var tb = new SelectableTextBlock
+            {
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 14,
+                Foreground = TextBrush,
+                ContextMenu = sharedContextMenu
+            };
+            if (tb.Inlines is not null)
+            {
+                for (int idx = 0; idx < pendingFlow.Count; idx++)
+                {
+                    if (idx > 0) tb.Inlines.Add(new LineBreak());
+                    MdBlock b = pendingFlow[idx];
+                    if (b.Kind == MdBlockKind.ListItem)
+                    {
+                        string bullet = string.IsNullOrEmpty(b.Language) ? "•" : b.Language;
+                        tb.Inlines.Add(new Run($"{bullet} ") { Foreground = QuoteBorderBrush });
+                    }
+                    AppendInlines(tb.Inlines, b.Text, TextBrush);
+                }
+            }
+            host.Children.Add(tb);
+            pendingFlow.Clear();
+        }
+
         foreach (MdBlock block in blocks)
         {
             switch (block.Kind)
             {
                 case MdBlockKind.CodeBlock:
                 {
+                    FlushPendingFlow();
                     var headerDock = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
                     var copyBtn = new Button
                     {
@@ -269,6 +312,7 @@ public static class MarkdownRenderer
 
                 case MdBlockKind.Quote:
                 {
+                    FlushPendingFlow();
                     var tb = CreateInlineSelectable(block.Text, QuoteTextBrush, sharedContextMenu);
                     host.Children.Add(new Border
                     {
@@ -282,28 +326,14 @@ public static class MarkdownRenderer
                 }
 
                 case MdBlockKind.ListItem:
-                {
-                    var row = new DockPanel { Margin = new Thickness(6, 1, 0, 1) };
-                    var bullet = new TextBlock
-                    {
-                        Text = "• ",
-                        FontSize = 14,
-                        Foreground = QuoteBorderBrush
-                    };
-                    DockPanel.SetDock(bullet, Dock.Left);
-                    row.Children.Add(bullet);
-                    row.Children.Add(CreateInlineSelectable(block.Text, TextBrush, sharedContextMenu));
-                    host.Children.Add(row);
-                    break;
-                }
-
                 default:
                 {
-                    host.Children.Add(CreateInlineSelectable(block.Text, TextBrush, sharedContextMenu));
+                    pendingFlow.Add(block);
                     break;
                 }
             }
         }
+        FlushPendingFlow();
 
         List<(string Label, string Url)> links = ExtractLinks(body);
         if (links.Count > 0)

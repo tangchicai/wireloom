@@ -3,18 +3,18 @@ mod ime_input;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, KeyBinding, MouseButton,
     ObjectFit, Render, ResizeEdge, ScrollHandle, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, div, img, prelude::*, px, rgb, size,
+    WindowBounds, WindowControlArea, WindowOptions, div, img, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 use ime_input::{
     Backspace, Copy, Cut, Delete, Down, End, Home, ImeInput, ImeInputEvent, Left, Newline, Paste,
-    Redo, Right, SelectAll, SelectLeft, SelectRight, Submit, Undo, Up,
+    Redo, Right, SelectAll, SelectEnd, SelectHome, SelectLeft, SelectRight, Submit, Undo, Up,
 };
 use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
@@ -104,6 +104,7 @@ struct MessageView {
     is_edited: bool,
     is_deleted: bool,
     is_self: bool,
+    reply_to_event_id: Vec<u8>,
     reply_to_sender: String,
     reply_to_preview: String,
     attachment_file_id: Vec<u8>,
@@ -137,9 +138,27 @@ impl MessageView {
             }
         };
         if !body.is_empty() {
+            // Merge consecutive Paragraph + ListItem blocks into a single selectable ImeInput
+            // so users can drag-select across an entire formatted list seamlessly.
+            let mut merged_lines: Vec<String> = Vec::new();
+            let flush_merged = |merged: &mut Vec<String>,
+                                blocks: &mut Vec<GpuiMdBlock>,
+                                cx: &mut Context<WireLoomGpuiView>| {
+                if !merged.is_empty() {
+                    let combined = merged.join("\n");
+                    merged.clear();
+                    let ent = cx.new(|cx| ImeInput::new_readonly(combined, false, cx));
+                    blocks.push(GpuiMdBlock::Text {
+                        entity: ent,
+                        is_quote: false,
+                        bullet: None,
+                    });
+                }
+            };
             for blk in parse_markdown(&body) {
                 match blk {
                     MdBlock::CodeBlock { lang, code } => {
+                        flush_merged(&mut merged_lines, &mut blocks, cx);
                         let c = code.clone();
                         let ent = cx.new(|cx| ImeInput::new_readonly(c, true, cx));
                         blocks.push(GpuiMdBlock::Code {
@@ -149,6 +168,7 @@ impl MessageView {
                         });
                     }
                     MdBlock::Quote(spans) => {
+                        flush_merged(&mut merged_lines, &mut blocks, cx);
                         collect_links(&spans);
                         let txt = spans_to_plain(&spans);
                         let ent = cx.new(|cx| ImeInput::new_readonly(txt, false, cx));
@@ -161,25 +181,16 @@ impl MessageView {
                     MdBlock::ListItem { bullet, spans } => {
                         collect_links(&spans);
                         let txt = spans_to_plain(&spans);
-                        let ent = cx.new(|cx| ImeInput::new_readonly(txt, false, cx));
-                        blocks.push(GpuiMdBlock::Text {
-                            entity: ent,
-                            is_quote: false,
-                            bullet: Some(bullet),
-                        });
+                        merged_lines.push(format!("{bullet} {txt}"));
                     }
                     MdBlock::Paragraph(spans) => {
                         collect_links(&spans);
                         let txt = spans_to_plain(&spans);
-                        let ent = cx.new(|cx| ImeInput::new_readonly(txt, false, cx));
-                        blocks.push(GpuiMdBlock::Text {
-                            entity: ent,
-                            is_quote: false,
-                            bullet: None,
-                        });
+                        merged_lines.push(txt);
                     }
                 }
             }
+            flush_merged(&mut merged_lines, &mut blocks, cx);
         }
         Self {
             event_id: m.event_id.clone(),
@@ -192,6 +203,7 @@ impl MessageView {
             is_edited: m.is_edited,
             is_deleted: m.is_deleted,
             is_self: m.is_self,
+            reply_to_event_id: m.reply_to_event_id.clone(),
             reply_to_sender: m.reply_to_sender.clone(),
             reply_to_preview: m.reply_to_preview.clone(),
             attachment_file_id: m.attachment_file_id.clone(),
@@ -413,6 +425,11 @@ struct WireLoomGpuiView {
     chat_at_bottom: bool,
     chat_needs_initial_scroll: bool,
     unread_below: u32,
+    highlighted_event_id: Option<(Vec<u8>, Instant)>,
+    pending_jump_event_id: Option<Vec<u8>>,
+    last_win_size: (f32, f32),
+    last_chat_vp_h: f32,
+    was_window_active: bool,
     context_menu: Option<ContextMenuTarget>,
     files: Vec<FileView>,
     adapters: Vec<AdapterView>,
@@ -655,6 +672,11 @@ impl WireLoomGpuiView {
             chat_at_bottom: true,
             chat_needs_initial_scroll: true,
             unread_below: 0,
+            highlighted_event_id: None,
+            pending_jump_event_id: None,
+            last_win_size: (0.0, 0.0),
+            last_chat_vp_h: 0.0,
+            was_window_active: true,
             context_menu: None,
             files: Vec::new(),
             adapters: Vec::new(),
@@ -729,7 +751,35 @@ impl WireLoomGpuiView {
         }
         self.chat_at_bottom = true;
         self.unread_below = 0;
+        self.notifier.dismiss_channel(&self.active_channel);
         self.chat_scroll_handle.scroll_to_bottom();
+    }
+
+    fn jump_to_message(&mut self, target_id: &[u8], cx: &mut Context<Self>) {
+        if target_id.is_empty() {
+            return;
+        }
+        if let Some(idx) = self.messages.iter().position(|m| m.event_id == target_id) {
+            let item_offset = usize::from(self.has_older_messages);
+            self.chat_at_bottom = false;
+            self.chat_scroll_handle.scroll_to_item(idx + item_offset);
+            self.highlighted_event_id = Some((target_id.to_vec(), Instant::now()));
+            self.pending_jump_event_id = None;
+            cx.notify();
+            return;
+        }
+        if self.has_older_messages
+            && let Some(oldest) = self.messages.first()
+        {
+            self.pending_jump_event_id = Some(target_id.to_vec());
+            let _ = self.cmd_tx.send(DaemonCmd::LoadOlderMessages {
+                channel_id: self.active_channel.clone(),
+                before_hlc_physical_ms: oldest.hlc_physical_ms,
+                before_hlc_logical: oldest.hlc_logical,
+                before_event_id: oldest.event_id.clone(),
+            });
+            cx.notify();
+        }
     }
 
     fn set_language(&mut self, pref: LanguagePref, cx: &mut Context<Self>) {
@@ -814,11 +864,30 @@ impl WireLoomGpuiView {
                     older_views.append(&mut self.messages);
                     self.messages = older_views;
                     self.has_older_messages = has_more;
+                    if let Some(pending) = self.pending_jump_event_id.clone() {
+                        if let Some(idx) = self.messages.iter().position(|m| m.event_id == pending) {
+                            let item_offset = usize::from(self.has_older_messages);
+                            self.chat_at_bottom = false;
+                            self.chat_scroll_handle.scroll_to_item(idx + item_offset);
+                            self.highlighted_event_id = Some((pending, Instant::now()));
+                            self.pending_jump_event_id = None;
+                        } else if !has_more {
+                            self.pending_jump_event_id = None;
+                        }
+                    }
                 }
             }
             DaemonUpdate::ChatReceived(raw_msg) => {
                 let already_seen = self.messages.iter().any(|x| x.event_id == raw_msg.event_id);
-                if !raw_msg.is_self && !raw_msg.is_deleted && !raw_msg.is_edited && !already_seen {
+                let actively_reading_channel = self.was_window_active
+                    && raw_msg.channel_id == self.active_channel
+                    && self.chat_at_bottom;
+                if !raw_msg.is_self
+                    && !raw_msg.is_deleted
+                    && !raw_msg.is_edited
+                    && !already_seen
+                    && !actively_reading_channel
+                {
                     let notify_body = if raw_msg.body_text.trim().is_empty()
                         && !raw_msg.attachment_filename.is_empty()
                     {
@@ -1108,10 +1177,42 @@ impl Render for WireLoomGpuiView {
         let controls = window.window_controls();
         let show_resize_handles = is_csd && !is_maximized;
 
-        let (at_bottom_now, _) = self.compute_scroll_metrics();
+        let is_active = window.is_window_active();
+        if is_active && !self.was_window_active && self.chat_at_bottom {
+            self.notifier.dismiss_channel(&self.active_channel);
+        }
+        self.was_window_active = is_active;
+
+        // Preserve bottom scroll pinning when window is maximized/resized!
+        let chat_vp_h: f32 = self.chat_scroll_handle.bounds().size.height.into();
+        let size_changed = (log_w - self.last_win_size.0).abs() > 1.5
+            || (log_h - self.last_win_size.1).abs() > 1.5
+            || (chat_vp_h - self.last_chat_vp_h).abs() > 1.5;
+        if size_changed {
+            self.last_win_size = (log_w, log_h);
+            self.last_chat_vp_h = chat_vp_h;
+            if self.chat_at_bottom {
+                self.chat_scroll_handle.scroll_to_bottom();
+            }
+        }
+
+        let (at_bottom_now, _) = if size_changed && self.chat_at_bottom {
+            (true, 1.0)
+        } else {
+            self.compute_scroll_metrics()
+        };
+        let became_at_bottom = at_bottom_now && !self.chat_at_bottom;
         self.chat_at_bottom = at_bottom_now;
         if at_bottom_now {
             self.unread_below = 0;
+            if became_at_bottom && is_active {
+                self.notifier.dismiss_channel(&self.active_channel);
+            }
+        }
+        if let Some((_, ts)) = &self.highlighted_event_id
+            && ts.elapsed() > Duration::from_secs(3)
+        {
+            self.highlighted_event_id = None;
         }
         let sticky_date = if !at_bottom_now && !self.messages.is_empty() {
             let top_ix = self
@@ -1727,7 +1828,7 @@ impl Render for WireLoomGpuiView {
             .size_full()
             .overflow_y_scroll()
             .gap(px(10.0))
-            .pr(px(4.0))
+            .pr(px(12.0))
             .when(self.has_older_messages, |el| {
                 el.child(
                     div().flex().justify_center().child(
@@ -1868,8 +1969,11 @@ impl Render for WireLoomGpuiView {
 
                 let mut body_col = div().flex().flex_col().w_full().min_w_0().gap(px(5.0)).pl(px(30.0));
                 if !m.is_deleted && !m.reply_to_preview.is_empty() {
+                    let target_eid = m.reply_to_event_id.clone();
+                    let can_jump = !target_eid.is_empty();
                     body_col = body_col.child(
                         div()
+                            .id(("msg-reply-q", idx))
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(4.0))
@@ -1878,6 +1982,13 @@ impl Render for WireLoomGpuiView {
                             .border_color(rgb(0x38bdf8))
                             .text_size(px(11.0))
                             .text_color(rgb(0x93c5fd))
+                            .when(can_jump, |el| {
+                                el.cursor_pointer()
+                                    .hover(|st| st.bg(rgb(0x1b3050)))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.jump_to_message(&target_eid, cx);
+                                    }))
+                            })
                             .child(format!("↩ {}: {}", m.reply_to_sender, m.reply_to_preview)),
                     );
                 }
@@ -2067,6 +2178,10 @@ impl Render for WireLoomGpuiView {
                     }
                 }
 
+                let is_highlighted = self
+                    .highlighted_event_id
+                    .as_ref()
+                    .is_some_and(|(eid, _)| *eid == m.event_id);
                 div()
                     .id(("msg-row", idx))
                     .flex()
@@ -2077,9 +2192,21 @@ impl Render for WireLoomGpuiView {
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(10.0))
-                    .bg(if m.is_self { rgb(0x0f213a) } else { rgb(0x121a29) })
+                    .bg(if is_highlighted {
+                        rgb(0x163459)
+                    } else if m.is_self {
+                        rgb(0x0f213a)
+                    } else {
+                        rgb(0x121a29)
+                    })
                     .border_1()
-                    .border_color(if m.is_self { rgb(0x1e3d66) } else { rgb(0x1e2b3f) })
+                    .border_color(if is_highlighted {
+                        rgb(0x38bdf8)
+                    } else if m.is_self {
+                        rgb(0x1e3d66)
+                    } else {
+                        rgb(0x1e2b3f)
+                    })
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |v, _, _, cx| {
@@ -2098,6 +2225,40 @@ impl Render for WireLoomGpuiView {
             .w_full()
             .child(chat_scroll_list);
 
+        // Visible vertical scrollbar for chat message list
+        {
+            let max_y: f32 = self.chat_scroll_handle.max_offset().y.into();
+            let vp_h: f32 = self.chat_scroll_handle.bounds().size.height.into();
+            let off_y: f32 = self.chat_scroll_handle.offset().y.into();
+            if max_y > 2.0 && vp_h > 20.0 {
+                let track_h = (vp_h - 8.0).max(20.0);
+                let total_h = vp_h + max_y;
+                let thumb_h = ((vp_h / total_h) * track_h).clamp(26.0, track_h);
+                let frac = ((-off_y).clamp(0.0, max_y) / max_y).clamp(0.0, 1.0);
+                let thumb_top = frac * (track_h - thumb_h);
+                chat_viewport = chat_viewport.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(2.0))
+                        .bottom(px(4.0))
+                        .w(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgba(0x1e293b88))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(thumb_top))
+                                .left_0()
+                                .right_0()
+                                .h(px(thumb_h))
+                                .rounded(px(3.0))
+                                .bg(rgba(0x64748bcc)),
+                        ),
+                );
+            }
+        }
+
         if !sticky_date.is_empty() {
             chat_viewport = chat_viewport.child(
                 div()
@@ -2109,6 +2270,7 @@ impl Render for WireLoomGpuiView {
                     .justify_center()
                     .child(
                         div()
+                            .occlude()
                             .px(px(12.0))
                             .py(px(4.0))
                             .rounded(px(14.0))
@@ -2132,8 +2294,9 @@ impl Render for WireLoomGpuiView {
             chat_viewport = chat_viewport.child(
                 div()
                     .id("chat-jump-fab")
+                    .occlude()
                     .absolute()
-                    .right(px(14.0))
+                    .right(px(16.0))
                     .bottom(px(14.0))
                     .px(px(12.0))
                     .py(px(6.0))
@@ -2148,9 +2311,14 @@ impl Render for WireLoomGpuiView {
                     .text_size(px(13.0))
                     .text_color(rgb(0xffffff))
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(|v, _, _, cx| {
+                        cx.stop_propagation();
                         v.chat_at_bottom = true;
                         v.unread_below = 0;
+                        v.notifier.dismiss_channel(&v.active_channel);
                         v.chat_scroll_handle.scroll_to_bottom();
                         cx.notify();
                     }))
@@ -2589,6 +2757,7 @@ impl Render for WireLoomGpuiView {
                                         local_image_path: img,
                                     });
                                 }
+                                v.notifier.dismiss_channel(&v.active_channel);
                                 v.composer_input.update(cx, |i, cx| i.clear(win, cx));
                                 cx.notify();
                             }
@@ -3366,6 +3535,8 @@ fn main() {
             KeyBinding::new("cmd-shift-z", Redo, Some("WlInput")),
             KeyBinding::new("home", Home, Some("WlInput")),
             KeyBinding::new("end", End, Some("WlInput")),
+            KeyBinding::new("shift-home", SelectHome, Some("WlInput")),
+            KeyBinding::new("shift-end", SelectEnd, Some("WlInput")),
             KeyBinding::new("shift-enter", Newline, Some("WlInput")),
             KeyBinding::new("enter", Submit, Some("WlInput")),
         ]);

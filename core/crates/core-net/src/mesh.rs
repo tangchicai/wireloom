@@ -1073,6 +1073,12 @@ async fn handle_inbound_connection(
         ));
     }
 
+    if shared.store.is_peer_removed(&peer_id).unwrap_or(false) {
+        let _ = write_wire_frame(&mut send, &reject_ack("peer removed locally")).await;
+        conn.close(4u32.into(), b"peer_removed");
+        return Err(MeshError::AuthFailed("peer removed locally".into()));
+    }
+
     let server_mac =
         cluster_secret.compute_auth_mac("server", &exporter, &peer_id, &shared.local_node_id);
     let self_card = local_state.build_signed_card();
@@ -1614,7 +1620,9 @@ async fn ingest_peer_card(
             }
             Ok(true)
         }
-        PeerUpsertOutcome::Unchanged | PeerUpsertOutcome::RejectedStale => Ok(false),
+        PeerUpsertOutcome::Unchanged
+        | PeerUpsertOutcome::RejectedStale
+        | PeerUpsertOutcome::RejectedRemoved => Ok(false),
     }
 }
 

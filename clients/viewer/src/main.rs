@@ -656,8 +656,9 @@ struct ViewerApp {
     cmd_tx: tokio_mpsc::UnboundedSender<IpcCommand>,
     explicit_shm: Option<PathBuf>,
     passive: bool,
-    window: Option<Arc<Window>>,
+    // Drop GPU/wgpu surface strictly BEFORE the Wayland Window to avoid EGL wl_display UAF SIGSEGV.
     gpu: Option<GpuPresenter>,
+    window: Option<Arc<Window>>,
     shm_reader: Option<FrameRingReader>,
     opened_shm_path: Option<PathBuf>,
     frame_buf: Vec<u8>,
@@ -893,6 +894,12 @@ impl ApplicationHandler for ViewerApp {
             }
             _ => {}
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Release EGL/wgpu surface while Wayland display connection is still valid.
+        self.gpu = None;
+        self.window = None;
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

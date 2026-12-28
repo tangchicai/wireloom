@@ -24,8 +24,41 @@ ApplicationWindow {
     property int unreadBelow: 0
     property bool needsChannelScrollRestore: true
     property string lastSavedChannel: "general"
+    property bool pinnedToBottom: true
+    property string highlightedEventId: ""
+    property string pendingJumpEventId: ""
     property bool forzaMode: false
     property bool forzaControlsOpen: false
+
+    Timer {
+        id: highlightClearTimer
+        interval: 2500
+        repeat: false
+        onTriggered: root.highlightedEventId = ""
+    }
+
+    function jumpToMessage(targetHex) {
+        if (!targetHex || targetHex.length === 0) return
+        var msgs = wireloom.messages
+        for (var i = 0; i < msgs.length; i++) {
+            if (msgs[i].eventIdHex === targetHex) {
+                root.pinnedToBottom = false
+                root.pendingJumpEventId = ""
+                chatList.positionViewAtIndex(i, ListView.Center)
+                root.highlightedEventId = targetHex
+                highlightClearTimer.restart()
+                return
+            }
+        }
+        if (wireloom.hasMoreMessages) {
+            root.pendingJumpEventId = targetHex
+            wireloom.loadOlderMessages()
+        }
+    }
+
+    onActiveChanged: {
+        wireloom.setWindowReadState(root.active, root.pinnedToBottom)
+    }
 
     function isTimestampExpanded(id) {
         return !!expandedTimestamps[id]
@@ -48,11 +81,15 @@ ApplicationWindow {
         var sc = wireloom.getChannelScroll(wireloom.activeChannel)
         var maxScroll = Math.max(0, chatList.contentHeight - chatList.height)
         if (sc.hasSaved && !sc.atBottom && maxScroll > 2) {
+            root.pinnedToBottom = false
             chatList.contentY = sc.fraction * maxScroll
         } else {
+            root.pinnedToBottom = true
             chatList.positionViewAtEnd()
             root.unreadBelow = 0
+            wireloom.dismissChannelNotifications(wireloom.activeChannel)
         }
+        wireloom.setWindowReadState(root.active, root.pinnedToBottom)
     }
 
     onClosing: {
@@ -61,17 +98,40 @@ ApplicationWindow {
 
     Connections {
         target: wireloom
+        function onMessagesChanged() {
+            if (root.pendingJumpEventId.length > 0) {
+                var target = root.pendingJumpEventId
+                var msgs = wireloom.messages
+                for (var i = 0; i < msgs.length; i++) {
+                    if (msgs[i].eventIdHex === target) {
+                        root.pendingJumpEventId = ""
+                        root.pinnedToBottom = false
+                        Qt.callLater(function() {
+                            chatList.positionViewAtIndex(i, ListView.Center)
+                            root.highlightedEventId = target
+                            highlightClearTimer.restart()
+                        })
+                        return
+                    }
+                }
+                if (!wireloom.hasMoreMessages) {
+                    root.pendingJumpEventId = ""
+                }
+            }
+        }
         function onMessagesReset() {
             if (root.needsChannelScrollRestore) {
                 root.needsChannelScrollRestore = false
                 Qt.callLater(root.restoreScrollPosition)
-            } else if (chatList.atYEnd) {
+            } else if (root.pinnedToBottom) {
                 Qt.callLater(function() { chatList.positionViewAtEnd() })
             }
         }
         function onChatMessageArrived(isSelf) {
-            if (chatList.atYEnd || isSelf) {
+            if (root.pinnedToBottom || isSelf) {
+                root.pinnedToBottom = true
                 root.unreadBelow = 0
+                if (root.active) wireloom.dismissChannelNotifications(wireloom.activeChannel)
                 Qt.callLater(function() { chatList.positionViewAtEnd() })
             } else {
                 root.unreadBelow = root.unreadBelow + 1
@@ -162,7 +222,7 @@ ApplicationWindow {
                                 text: "# " + modelData.name
                                 color: isActiveCh ? "#e0f2fe" : "#b8c5d6"
                                 font.bold: isActiveCh
-                                font.pixelSize: 12.5
+                                font.pixelSize: 13
                                 elide: Text.ElideRight
                             }
                             MouseArea {
@@ -236,7 +296,7 @@ ApplicationWindow {
                                     spacing: 6
                                     Label { text: modelData.online ? "●" : "○"; color: modelData.online ? "#22c55e" : "#64748b" }
                                     Label { text: modelData.name; color: "#f8fafc"; font.bold: true; Layout.fillWidth: true; elide: Text.ElideRight }
-                                    Label { text: modelData.role; color: "#93c5fd"; font.pixelSize: 10.5 }
+                                    Label { text: modelData.role; color: "#93c5fd"; font.pixelSize: 11 }
                                     Button {
                                         visible: !modelData.isSelf
                                         flat: true
@@ -453,8 +513,34 @@ ApplicationWindow {
                                 }
                             }
 
+                            onContentYChanged: {
+                                if (moving || flicking) {
+                                    var maxS = Math.max(0, contentHeight - height)
+                                    root.pinnedToBottom = (maxS <= 2 || atYEnd || contentY >= maxS - 18)
+                                    wireloom.setWindowReadState(root.active, root.pinnedToBottom)
+                                }
+                            }
+                            onMovementEnded: {
+                                var maxS = Math.max(0, contentHeight - height)
+                                root.pinnedToBottom = (maxS <= 2 || atYEnd || contentY >= maxS - 18)
+                                wireloom.setWindowReadState(root.active, root.pinnedToBottom)
+                            }
+                            onHeightChanged: {
+                                if (root.pinnedToBottom) {
+                                    Qt.callLater(function() { chatList.positionViewAtEnd() })
+                                }
+                            }
+                            onContentHeightChanged: {
+                                if (root.pinnedToBottom) {
+                                    Qt.callLater(function() { chatList.positionViewAtEnd() })
+                                }
+                            }
                             onAtYEndChanged: {
-                                if (atYEnd) root.unreadBelow = 0
+                                if (atYEnd) {
+                                    root.unreadBelow = 0
+                                    root.pinnedToBottom = true
+                                    if (root.active) wireloom.dismissChannelNotifications(wireloom.activeChannel)
+                                }
                             }
 
                             readonly property string topVisibleDate: {
@@ -470,9 +556,10 @@ ApplicationWindow {
                                 width: ListView.view.width - 12
                                 implicitHeight: msgDelegate.implicitHeight + 18
                                 radius: 10
-                                color: modelData.canMutate ? "#0f213a" : "#121a29"
-                                border.color: modelData.canMutate ? "#1e3d66" : "#1e2b3f"
-                                border.width: 1
+                                readonly property bool isHighlighted: root.highlightedEventId.length > 0 && modelData.eventIdHex === root.highlightedEventId
+                                color: isHighlighted ? "#163459" : (modelData.canMutate ? "#0f213a" : "#121a29")
+                                border.color: isHighlighted ? "#38bdf8" : (modelData.canMutate ? "#1e3d66" : "#1e2b3f")
+                                border.width: isHighlighted ? 2 : 1
 
                                 ColumnLayout {
                                     id: msgDelegate
@@ -516,7 +603,7 @@ ApplicationWindow {
                                         visible: !modelData.isDeleted
                                         flat: true
                                         text: wireloom.tr.reply
-                                        font.pixelSize: 10.5
+                                        font.pixelSize: 11
                                         onClicked: {
                                             root.editingEventId = ""
                                             root.replyEventId = modelData.eventIdHex
@@ -528,14 +615,14 @@ ApplicationWindow {
                                         visible: modelData.firstCode && modelData.firstCode.length > 0
                                         flat: true
                                         text: wireloom.tr.menuCopyCode
-                                        font.pixelSize: 10.5
+                                        font.pixelSize: 11
                                         onClicked: wireloom.copyToClipboard(modelData.firstCode, true)
                                     }
                                     Button {
                                         visible: modelData.canMutate
                                         flat: true
                                         text: wireloom.tr.edit
-                                        font.pixelSize: 10.5
+                                        font.pixelSize: 11
                                         onClicked: {
                                             root.editingEventId = modelData.eventIdHex
                                             root.editingShortId = modelData.shortId
@@ -546,7 +633,7 @@ ApplicationWindow {
                                         visible: modelData.canMutate
                                         flat: true
                                         text: wireloom.tr.delete
-                                        font.pixelSize: 10.5
+                                        font.pixelSize: 11
                                         onClicked: wireloom.deleteMessage(modelData.eventIdHex)
                                     }
                                 }
@@ -556,7 +643,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     implicitHeight: replyQText.implicitHeight + 8
                                     radius: 4
-                                    color: "#132035"
+                                    color: replyQMouse.containsMouse ? "#1b3050" : "#132035"
                                     border.color: "#38bdf8"
                                     border.width: 1
                                     Label {
@@ -567,6 +654,13 @@ ApplicationWindow {
                                         color: "#93c5fd"
                                         font.pixelSize: 11
                                         elide: Text.ElideRight
+                                    }
+                                    MouseArea {
+                                        id: replyQMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: modelData.replyToEventIdHex && modelData.replyToEventIdHex.length > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                        onClicked: root.jumpToMessage(modelData.replyToEventIdHex)
                                     }
                                 }
 
@@ -701,7 +795,10 @@ ApplicationWindow {
                             palette.buttonText: "#ffffff"
                             onClicked: {
                                 root.unreadBelow = 0
+                                root.pinnedToBottom = true
                                 chatList.positionViewAtEnd()
+                                wireloom.dismissChannelNotifications(wireloom.activeChannel)
+                                wireloom.setWindowReadState(root.active, true)
                             }
                         }
                     }

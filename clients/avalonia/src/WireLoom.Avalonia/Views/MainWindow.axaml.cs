@@ -22,7 +22,16 @@ public partial class MainWindow : Window
 
         Opened += (_, _) => UpdateDiagnostics();
         ScalingChanged += (_, _) => UpdateDiagnostics();
-        SizeChanged += (_, _) => UpdateDiagnostics();
+        SizeChanged += (_, _) =>
+        {
+            UpdateDiagnostics();
+            if (_boundVm is { IsAtBottom: true })
+            {
+                OnScrollToBottomRequested();
+            }
+        };
+        Activated += (_, _) => _boundVm?.SetWindowActive(true);
+        Deactivated += (_, _) => _boundVm?.SetWindowActive(false);
         Closing += (_, _) => _boundVm?.PersistCurrentScrollState();
         DataContextChanged += OnWindowDataContextChanged;
 
@@ -53,6 +62,7 @@ public partial class MainWindow : Window
         {
             _boundVm.RestoreChannelScrollRequested -= OnRestoreChannelScroll;
             _boundVm.ScrollToBottomRequested -= OnScrollToBottomRequested;
+            _boundVm.ScrollToMessageRequested -= OnScrollToMessageRequested;
             _boundVm.LanguageChanged -= OnLanguageChanged;
             _boundVm.ForzaShmUpdated -= OnForzaShmUpdated;
             _boundVm.ForzaDualPkChanged -= OnForzaDualPkChanged;
@@ -64,10 +74,12 @@ public partial class MainWindow : Window
         {
             _boundVm.RestoreChannelScrollRequested += OnRestoreChannelScroll;
             _boundVm.ScrollToBottomRequested += OnScrollToBottomRequested;
+            _boundVm.ScrollToMessageRequested += OnScrollToMessageRequested;
             _boundVm.LanguageChanged += OnLanguageChanged;
             _boundVm.ForzaShmUpdated += OnForzaShmUpdated;
             _boundVm.ForzaDualPkChanged += OnForzaDualPkChanged;
             _boundVm.CaptureCurrentScrollState = CaptureScrollState;
+            _boundVm.SetWindowActive(IsActive);
         }
     }
 
@@ -391,6 +403,25 @@ public partial class MainWindow : Window
     private void OnChatScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
         if (_programmaticScroll) return;
+        // Preserve bottom scroll pinning when window is maximized/resized or extent grows while at bottom!
+        if (_boundVm is { IsAtBottom: true }
+            && (Math.Abs(e.ViewportDelta.Y) > 0.5 || Math.Abs(e.ExtentDelta.Y) > 0.5))
+        {
+            double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
+            if (Math.Abs(ChatScrollViewer.Offset.Y - maxY) > 1.5)
+            {
+                _programmaticScroll = true;
+                try
+                {
+                    ChatScrollViewer.Offset = new Vector(ChatScrollViewer.Offset.X, maxY);
+                }
+                finally
+                {
+                    _programmaticScroll = false;
+                }
+                return;
+            }
+        }
         UpdateScrollTelemetryNow();
     }
 
@@ -485,6 +516,37 @@ public partial class MainWindow : Window
                 ChatScrollViewer.UpdateLayout();
                 double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
                 ChatScrollViewer.Offset = new Vector(0, maxY);
+            }
+            finally
+            {
+                _programmaticScroll = false;
+                UpdateScrollTelemetryNow();
+            }
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void OnScrollToMessageRequested(string targetEventIdHex)
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            _programmaticScroll = true;
+            try
+            {
+                ChatScrollViewer.UpdateLayout();
+                foreach (Visual v in MessagesItemsControl.GetVisualDescendants())
+                {
+                    if (v is Border b && b.DataContext is MessageRow row && row.EventIdHex == targetEventIdHex)
+                    {
+                        Point? pos = b.TranslatePoint(new Point(0, 0), ChatScrollViewer);
+                        if (pos is { } p)
+                        {
+                            double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
+                            double targetY = Math.Clamp(ChatScrollViewer.Offset.Y + p.Y - ChatScrollViewer.Viewport.Height * 0.35, 0.0, maxY);
+                            ChatScrollViewer.Offset = new Vector(0, targetY);
+                        }
+                        break;
+                    }
+                }
             }
             finally
             {

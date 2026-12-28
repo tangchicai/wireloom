@@ -9,6 +9,7 @@ mod forza_view;
 #[cfg(target_os = "linux")]
 mod wayland_app {
     use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::rc::Rc;
     use std::time::Duration;
@@ -133,6 +134,63 @@ mod wayland_app {
             border-radius: 10px;
             padding: 6px;
         }
+        .wl-msg-highlight {
+            background-color: #163459;
+            border: 2px solid #38bdf8;
+        }
+        .wl-reply-jump:hover {
+            background-color: rgba(56, 189, 248, 0.22);
+        }
+        .wl-fz-card {
+            background-color: #101622;
+            border: 1px solid #243347;
+            border-radius: 8px;
+            padding: 8px;
+        }
+        .wl-fz-mono {
+            font-family: monospace;
+            font-size: 11px;
+        }
+        .wl-fz-speed {
+            font-size: 32px;
+            font-weight: 800;
+            color: #f2faff;
+        }
+        .wl-fz-gear {
+            font-size: 28px;
+            font-weight: 800;
+            background-color: #182336;
+            border: 1px solid #2c405c;
+            border-radius: 8px;
+            padding: 4px 10px;
+        }
+        .wl-fz-cyan { color: #00d9f5; }
+        .wl-fz-amber { color: #ffb824; }
+        .wl-fz-blue { color: #389eff; }
+        .wl-fz-red { color: #ff4c5c; }
+        .wl-fz-green { color: #23e685; }
+        .wl-fz-dim { color: #8fa8c7; }
+        .wl-fz-tire {
+            border-radius: 6px;
+            padding: 4px 6px;
+            border: 1px solid #2c405c;
+        }
+        .wl-fz-tire-cold { background-color: rgba(72, 143, 245, 0.22); border-color: #488ff5; }
+        .wl-fz-tire-opt  { background-color: rgba(46, 204, 158, 0.22); border-color: #2ecc9e; }
+        .wl-fz-tire-warm { background-color: rgba(242, 173, 46, 0.22); border-color: #f2ad2e; }
+        .wl-fz-tire-hot  { background-color: rgba(242, 71, 82, 0.24);  border-color: #f24752; }
+        .wl-fz-rpm trough, .wl-fz-pedal trough, .wl-fz-mini-bar trough {
+            min-height: 7px;
+            background-color: #1b2333;
+            border-radius: 4px;
+        }
+        .wl-fz-rpm progress { background-color: #00d9f5; border-radius: 4px; }
+        .wl-fz-pedal-t progress { background-color: #23e685; border-radius: 4px; }
+        .wl-fz-pedal-b progress { background-color: #ff4c5c; border-radius: 4px; }
+        .wl-fz-pedal-c progress { background-color: #ffb824; border-radius: 4px; }
+        .wl-fz-pedal-h progress { background-color: #00d9f5; border-radius: 4px; }
+        .wl-fz-mini-bar trough { min-height: 4px; }
+        .wl-fz-mini-bar progress { background-color: #38bdf8; border-radius: 2px; }
         .wl-composer {
             background-color: #0b1019;
             color: #f1f5f9;
@@ -343,19 +401,27 @@ mod wayland_app {
         let voice_active_cell = Rc::new(Cell::new(false));
         let voice_muted_cell = Rc::new(Cell::new(false));
         let screen_sharing_cell = Rc::new(Cell::new(false));
+        let os_notifier = OsNotifier::new("org.wireloom.ui.gtk4");
+        let msg_rows: Rc<RefCell<HashMap<Vec<u8>, gtk4::Box>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let pending_jump_event_id: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
+        let highlighted_row: Rc<RefCell<Option<gtk4::Box>>> = Rc::new(RefCell::new(None));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("WireLoom — GTK 4 + libadwaita (Wayland)")
-            .default_width(1340)
-            .default_height(860)
+            .default_width(1160)
+            .default_height(720)
             .build();
 
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         let header = adw::HeaderBar::new();
         let forza_mode_btn = gtk4::Button::with_label(&format!("🏎 {}", s0.nav_forza));
+        let toggle_right_btn = gtk4::ToggleButton::with_label("◧");
+        toggle_right_btn.set_active(true);
         let reconnect_btn = gtk4::Button::with_label(s0.reconnect);
         let refresh_btn = gtk4::Button::with_label(s0.refresh);
+        header.pack_end(&toggle_right_btn);
         header.pack_end(&refresh_btn);
         header.pack_end(&reconnect_btn);
         header.pack_end(&forza_mode_btn);
@@ -364,29 +430,31 @@ mod wayland_app {
         let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         content_box.set_margin_top(6);
         content_box.set_margin_bottom(8);
-        content_box.set_margin_start(10);
-        content_box.set_margin_end(10);
+        content_box.set_margin_start(8);
+        content_box.set_margin_end(8);
         content_box.set_vexpand(true);
 
         // Top status strip
         let conn_label = gtk4::Label::new(Some(s0.connecting_daemon));
         conn_label.set_halign(gtk4::Align::Start);
+        conn_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         let node_label = gtk4::Label::new(Some(s0.not_connected));
         node_label.set_halign(gtk4::Align::Start);
         node_label.set_hexpand(true);
-        let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        node_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         top_row.append(&conn_label);
         top_row.append(&node_label);
         content_box.append(&top_row);
         content_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
-        // Main 3-column layout
-        let main_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        // Main 3-column layout (compact min widths so 1080x720 Surface Go displays cleanly without clipping)
+        let main_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         main_row.set_vexpand(true);
 
         // LEFT: Channels + Peers + Cluster Invites
         let left_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        left_box.set_width_request(280);
+        left_box.set_width_request(210);
 
         let ch_header = gtk4::Label::new(Some(s0.channels));
         ch_header.set_halign(gtk4::Align::Start);
@@ -464,11 +532,12 @@ mod wayland_app {
         let chat_title = gtk4::Label::new(Some(&format!("#general — {}", s0.chat_header_suffix)));
         chat_title.set_halign(gtk4::Align::Start);
         chat_title.set_hexpand(true);
+        chat_title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         let del_ch_btn = gtk4::Button::with_label(s0.delete_channel_btn);
         del_ch_btn.set_visible(false);
         let search_entry = gtk4::Entry::builder()
             .placeholder_text(s0.search_placeholder)
-            .width_chars(22)
+            .width_chars(14)
             .build();
         let search_btn = gtk4::Button::with_label(s0.search);
         search_row.append(&chat_title);
@@ -584,7 +653,7 @@ mod wayland_app {
 
         // RIGHT: 4-Tab Utility Stack (Files / Media / Network / Settings)
         let right_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        right_box.set_width_request(355);
+        right_box.set_width_request(275);
 
         let right_stack = gtk4::Stack::new();
         right_stack.set_vexpand(true);
@@ -841,18 +910,8 @@ mod wayland_app {
         forza_ctrl_row.append(&fz_reset_btn);
         forza_panel.append(&forza_ctrl_row);
 
-        let forza_area = gtk4::DrawingArea::new();
-        forza_area.set_hexpand(true);
-        forza_area.set_vexpand(true);
-        forza_area.set_content_width(640);
-        forza_area.set_content_height(360);
-        let ui_st_for_draw = ui_state.clone();
-        forza_view::attach_draw_func(
-            &forza_area,
-            forza_state.clone(),
-            Rc::new(move || Strings::for_pref(ui_st_for_draw.borrow().language)),
-        );
-        forza_panel.append(&forza_area);
+        let forza_dash = forza_view::ForzaGtkDashboard::new(forza_state.clone(), s0);
+        forza_panel.append(&forza_dash.root);
 
         main_row.append(&forza_panel);
         main_row.append(&left_box);
@@ -864,6 +923,19 @@ mod wayland_app {
         main_row.append(&right_box);
         content_box.append(&main_row);
 
+        {
+            let rb = right_box.clone();
+            let sr = sep_right.clone();
+            let fm = forza_mode.clone();
+            toggle_right_btn.connect_toggled(move |btn| {
+                if !fm.get() {
+                    let show = btn.is_active();
+                    rb.set_visible(show);
+                    sr.set_visible(show);
+                }
+            });
+        }
+
         // Forza control signal wiring
         {
             let fm = forza_mode.clone();
@@ -872,12 +944,13 @@ mod wayland_app {
             let sl = sep_left.clone();
             let rb = right_box.clone();
             let sr = sep_right.clone();
+            let trb = toggle_right_btn.clone();
             let btn = forza_mode_btn.clone();
             let ui_st = ui_state.clone();
             let tx = cmd_tx.clone();
             let ch = active_channel.clone();
             let fs = forza_state.clone();
-            let fa = forza_area.clone();
+            let fd = forza_dash.clone();
             let fb = forza_badge_lbl.clone();
             let fc = forza_car_lbl.clone();
             let main_r = main_row.clone();
@@ -888,8 +961,9 @@ mod wayland_app {
                 fp.set_visible(on);
                 lb.set_visible(!on);
                 sl.set_visible(!on);
-                rb.set_visible(!on);
-                sr.set_visible(!on);
+                let show_right = !on && trb.is_active();
+                rb.set_visible(show_right);
+                sr.set_visible(show_right);
                 let s = Strings::for_pref(ui_st.borrow().language);
                 btn.set_label(&if on { format!("● {}", s.nav_forza) } else { format!("🏎 {}", s.nav_forza) });
                 if on {
@@ -905,9 +979,10 @@ mod wayland_app {
                         recording: None,
                         channel_id: ch.borrow().clone(),
                     });
+                    fd.refresh(&fs.borrow(), s);
                     if fs.borrow().streaming {
                         let u2 = ui_st.clone();
-                        forza_view::ensure_tick_running(&fa, &fs, &fb, &fc, move || Strings::for_pref(u2.borrow().language));
+                        fd.ensure_tick_running(&fs, &fb, &fc, move || Strings::for_pref(u2.borrow().language));
                     }
                 }
             });
@@ -918,7 +993,7 @@ mod wayland_app {
         }
         {
             let fs = forza_state.clone();
-            let fa = forza_area.clone();
+            let fd = forza_dash.clone();
             let pk = forza_pk_btn.clone();
             let ui_st = ui_state.clone();
             forza_pk_btn.connect_clicked(move |_| {
@@ -926,7 +1001,7 @@ mod wayland_app {
                 g.dual_pk_mode = !g.dual_pk_mode;
                 let s = Strings::for_pref(ui_st.borrow().language);
                 pk.set_label(if g.dual_pk_mode { s.forza_single_view } else { s.forza_dual_pk_view });
-                fa.queue_draw();
+                fd.refresh(&g, s);
             });
         }
         {
@@ -1068,6 +1143,10 @@ mod wayland_app {
         };
 
         // Helper: update top-center sticky date pill based on vadjustment position
+        let last_vadj_page = Rc::new(Cell::new(0.0f64));
+        let last_vadj_upper = Rc::new(Cell::new(0.0f64));
+        let re_pinning_bottom = Rc::new(Cell::new(false));
+
         let update_sticky_date = {
             let adj = msg_scroll.vadjustment();
             let ts_vec = msg_timestamps.clone();
@@ -1077,12 +1156,36 @@ mod wayland_app {
             let unread = unread_below.clone();
             let ui_st = ui_state.clone();
             let upd_fab = update_jump_fab.clone();
+            let win_ref = window.clone();
+            let notif = os_notifier.clone();
+            let ch_ref = active_channel.clone();
+            let repin = re_pinning_bottom.clone();
+            let lp = last_vadj_page.clone();
+            let lu = last_vadj_upper.clone();
             Rc::new(move || {
+                if repin.get() {
+                    return;
+                }
                 let upper = adj.upper();
                 let page = adj.page_size();
                 let val = adj.value();
+                // If viewport height / content upper changed while we were pinned to bottom (e.g. window maximize),
+                // re-pin to bottom instead of letting maximize scroll the chat upward!
+                let geom_changed = (page - lp.get()).abs() > 1.5 || (upper - lu.get()).abs() > 1.5;
+                lp.set(page);
+                lu.set(upper);
                 let max_scroll = (upper - page).max(0.0);
+                if geom_changed && at_bot.get() && (val - max_scroll).abs() > 1.5 {
+                    repin.set(true);
+                    adj.set_value(max_scroll);
+                    repin.set(false);
+                    unread.set(0);
+                    lbl.set_visible(false);
+                    upd_fab();
+                    return;
+                }
                 let is_bot = max_scroll <= 2.0 || val >= max_scroll - 16.0;
+                let became_bot = is_bot && !at_bot.get();
                 at_bot.set(is_bot);
                 let f = if max_scroll <= 2.0 {
                     1.0
@@ -1093,6 +1196,9 @@ mod wayland_app {
                 if is_bot {
                     unread.set(0);
                     lbl.set_visible(false);
+                    if became_bot && win_ref.is_active() {
+                        notif.dismiss_channel(&ch_ref.borrow());
+                    }
                 } else {
                     let list = ts_vec.borrow();
                     if list.is_empty() {
@@ -1114,6 +1220,51 @@ mod wayland_app {
             let f = update_sticky_date.clone();
             msg_scroll.vadjustment().connect_value_changed(move |_| f());
         }
+        {
+            let adj_c = msg_scroll.vadjustment();
+            let at_bot = chat_at_bottom.clone();
+            let repin = re_pinning_bottom.clone();
+            let lp = last_vadj_page.clone();
+            let lu = last_vadj_upper.clone();
+            let pin_if_bottom = move |adj: &gtk4::Adjustment| {
+                lp.set(adj.page_size());
+                lu.set(adj.upper());
+                if at_bot.get() {
+                    let max_v = (adj.upper() - adj.page_size()).max(0.0);
+                    if (adj.value() - max_v).abs() > 1.5 {
+                        repin.set(true);
+                        adj.set_value(max_v);
+                        repin.set(false);
+                    }
+                    let adj2 = adj.clone();
+                    let at_bot2 = at_bot.clone();
+                    let repin2 = repin.clone();
+                    glib::idle_add_local_once(move || {
+                        if at_bot2.get() {
+                            let mv = (adj2.upper() - adj2.page_size()).max(0.0);
+                            repin2.set(true);
+                            adj2.set_value(mv);
+                            repin2.set(false);
+                        }
+                    });
+                }
+            };
+            let pin_a = pin_if_bottom.clone();
+            adj_c.connect_changed(move |adj| pin_a(adj));
+            adj_c.connect_notify_local(Some("page-size"), move |adj, _| pin_if_bottom(adj));
+        }
+
+        // Dismiss OS notifications when user focuses the window while viewing the channel at bottom
+        {
+            let notif = os_notifier.clone();
+            let ch_ref = active_channel.clone();
+            let at_bot = chat_at_bottom.clone();
+            window.connect_is_active_notify(move |win| {
+                if win.is_active() && at_bot.get() {
+                    notif.dismiss_channel(&ch_ref.borrow());
+                }
+            });
+        }
 
         // Jump-to-bottom FAB click
         {
@@ -1121,14 +1272,54 @@ mod wayland_app {
             let at_bot = chat_at_bottom.clone();
             let unread = unread_below.clone();
             let upd = update_sticky_date.clone();
+            let notif = os_notifier.clone();
+            let ch_ref = active_channel.clone();
             jump_fab.connect_clicked(move |_| {
                 at_bot.set(true);
                 unread.set(0);
                 let max_val = (adj.upper() - adj.page_size()).max(0.0);
                 adj.set_value(max_val);
+                notif.dismiss_channel(&ch_ref.borrow());
                 upd();
             });
         }
+
+        // Helper: scroll to and briefly highlight a message row by event_id (for clicking reply quotes)
+        let scroll_to_event_id: Rc<dyn Fn(&[u8]) -> bool> = {
+            let rows_map = msg_rows.clone();
+            let ml = msg_list.clone();
+            let ms = msg_scroll.clone();
+            let at_bot = chat_at_bottom.clone();
+            let hl_slot = highlighted_row.clone();
+            Rc::new(move |target_eid: &[u8]| {
+                let target_box = rows_map.borrow().get(target_eid).cloned();
+                let Some(row_box) = target_box else {
+                    return false;
+                };
+                if let Some(prev) = hl_slot.borrow_mut().take() {
+                    prev.remove_css_class("wl-msg-highlight");
+                }
+                row_box.add_css_class("wl-msg-highlight");
+                *hl_slot.borrow_mut() = Some(row_box.clone());
+                at_bot.set(false);
+                if let Some(bounds) = row_box.compute_bounds(&ml) {
+                    let adj = ms.vadjustment();
+                    let target_y = (bounds.y() as f64 - adj.page_size() * 0.35)
+                        .clamp(0.0, (adj.upper() - adj.page_size()).max(0.0));
+                    adj.set_value(target_y);
+                }
+                let rb_clear = row_box.clone();
+                let hl_clear = hl_slot.clone();
+                glib::timeout_add_local_once(Duration::from_millis(2500), move || {
+                    rb_clear.remove_css_class("wl-msg-highlight");
+                    let mut slot = hl_clear.borrow_mut();
+                    if slot.as_ref().is_some_and(|b| b == &rb_clear) {
+                        *slot = None;
+                    }
+                });
+                true
+            })
+        };
 
         // Helper: save current channel scroll state (ONLY called on channel switch or window close)
         let save_scroll_now = {
@@ -1363,6 +1554,7 @@ mod wayland_app {
             let sb = send_btn.clone();
             let cv = composer_view.clone();
             let ui_st = ui_state.clone();
+            let notif = os_notifier.clone();
             Rc::new(move || {
                 let buf = cv.buffer();
                 let (start, end) = buf.bounds();
@@ -1387,8 +1579,10 @@ mod wayland_app {
                         .map(|(eid, _, _)| eid)
                         .unwrap_or_default();
                     rb.set_visible(false);
+                    let active_ch = ch.borrow().clone();
+                    notif.dismiss_channel(&active_ch);
                     let _ = tx.send(DaemonCmd::SendMessage {
-                        channel_id: ch.borrow().clone(),
+                        channel_id: active_ch,
                         body: txt,
                         reply_to_event_id: reply_id,
                         local_image_path: img,
@@ -1798,9 +1992,37 @@ mod wayland_app {
 
         // ZERO-IDLE EVENT-DRIVEN DAEMON RECEIVER ON GLIB MAIN CONTEXT (0 wakeups/sec when idle!)
         let _app_clone = app.clone();
-        let os_notifier = OsNotifier::new("org.wireloom.ui.gtk4");
+        let win_for_ui = window.clone();
         let loaded_messages: Rc<RefCell<Vec<ipc::ChatMessage>>> = Rc::new(RefCell::new(Vec::new()));
         let has_older_messages = Rc::new(Cell::new(false));
+        let jump_to_reply: Rc<dyn Fn(Vec<u8>)> = {
+            let scroll_fn = scroll_to_event_id.clone();
+            let pending_j = pending_jump_event_id.clone();
+            let has_older = has_older_messages.clone();
+            let loaded = loaded_messages.clone();
+            let tx = cmd_tx.clone();
+            let ch = active_channel.clone();
+            Rc::new(move |target_eid: Vec<u8>| {
+                if target_eid.is_empty() {
+                    return;
+                }
+                if scroll_fn(&target_eid) {
+                    *pending_j.borrow_mut() = None;
+                    return;
+                }
+                if has_older.get()
+                    && let Some(oldest) = loaded.borrow().first().cloned()
+                {
+                    *pending_j.borrow_mut() = Some(target_eid);
+                    let _ = tx.send(DaemonCmd::LoadOlderMessages {
+                        channel_id: ch.borrow().clone(),
+                        before_hlc_physical_ms: oldest.hlc_physical_ms,
+                        before_hlc_logical: oldest.hlc_logical,
+                        before_event_id: oldest.event_id,
+                    });
+                }
+            })
+        };
         let local_display_name_seen: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
         let cmd_for_ui = cmd_tx.clone();
         let ch_for_ui = active_channel.clone();
@@ -1869,11 +2091,13 @@ mod wayland_app {
                             let save_fn = save_scroll_now.clone();
                             let needs_scroll = chat_needs_initial_scroll.clone();
                             let unread_c = unread_below.clone();
+                            let notif_c = os_notifier.clone();
                             b.connect_clicked(move |_| {
                                 save_fn();
                                 *ch_ref.borrow_mut() = cid.clone();
                                 needs_scroll.set(true);
                                 unread_c.set(0);
+                                notif_c.dismiss_channel(&cid);
                                 let s = Strings::for_pref(ui_st.borrow().language);
                                 ct.set_text(&format!("#{cid} — {}", s.chat_header_suffix));
                                 dbtn.set_visible(cid != "general");
@@ -1943,6 +2167,8 @@ mod wayland_app {
                             has_older_messages.get(),
                             &cur_ch,
                             &msg_timestamps,
+                            &msg_rows,
+                            &jump_to_reply,
                             s,
                             &cmd_for_ui,
                             &edit_tgt_ui,
@@ -2087,6 +2313,8 @@ mod wayland_app {
                                 has_more,
                                 &channel_id,
                                 &msg_timestamps,
+                                &msg_rows,
+                                &jump_to_reply,
                                 s,
                                 &cmd_for_ui,
                                 &edit_tgt_ui,
@@ -2099,6 +2327,15 @@ mod wayland_app {
                                 &comp_ui,
                                 &banner_ui,
                             );
+                            if let Some(pending_eid) = pending_jump_event_id.borrow().clone() {
+                                let sf = scroll_to_event_id.clone();
+                                let pj = pending_jump_event_id.clone();
+                                glib::idle_add_local_once(move || {
+                                    if sf(&pending_eid) || !has_more {
+                                        *pj.borrow_mut() = None;
+                                    }
+                                });
+                            }
                         }
                     }
                     DaemonUpdate::ChatReceived(m) => {
@@ -2107,7 +2344,10 @@ mod wayland_app {
                             .borrow()
                             .iter()
                             .any(|x| x.event_id == m.event_id);
-                        if !m.is_self && !m.is_deleted && !m.is_edited && !already_seen {
+                        let actively_reading = win_for_ui.is_active()
+                            && chat_at_bottom.get()
+                            && m.channel_id == *ch_for_ui.borrow();
+                        if !m.is_self && !m.is_deleted && !m.is_edited && !already_seen && !actively_reading {
                             let notify_body = if m.body_text.trim().is_empty() && !m.attachment_filename.is_empty() {
                                 format!("[Image] {}", m.attachment_filename)
                             } else {
@@ -2135,6 +2375,8 @@ mod wayland_app {
                                     has_older_messages.get(),
                                     &cur_ch,
                                     &msg_timestamps,
+                                    &msg_rows,
+                                    &jump_to_reply,
                                     s,
                                     &cmd_for_ui,
                                     &edit_tgt_ui,
@@ -2152,6 +2394,8 @@ mod wayland_app {
                                 append_msg_row(
                                     &msg_list,
                                     &m,
+                                    &msg_rows,
+                                    &jump_to_reply,
                                     s,
                                     &cmd_for_ui,
                                     &edit_tgt_ui,
@@ -2226,11 +2470,10 @@ mod wayland_app {
                         fz_demo_btn.set_label(if demo_active && !demo_dual { s.forza_demo_stop } else { s.forza_demo_single });
                         fz_dual_btn.set_label(if demo_active && demo_dual { s.forza_demo_stop } else { s.forza_demo_dual });
                         fz_unit_btn.set_label(if use_imperial { s.forza_units_imperial } else { s.forza_units_metric });
-                        forza_area.queue_draw();
+                        forza_dash.refresh(&forza_state.borrow(), s);
                         if active && forza_mode.get() {
                             let u2 = ui_state.clone();
-                            forza_view::ensure_tick_running(
-                                &forza_area,
+                            forza_dash.ensure_tick_running(
                                 &forza_state,
                                 &forza_badge_lbl,
                                 &forza_car_lbl,
@@ -2292,6 +2535,8 @@ mod wayland_app {
         has_more: bool,
         cur_ch: &str,
         msg_timestamps: &Rc<RefCell<Vec<u64>>>,
+        msg_rows: &Rc<RefCell<HashMap<Vec<u8>, gtk4::Box>>>,
+        jump_to_reply: &Rc<dyn Fn(Vec<u8>)>,
         s: &'static Strings,
         cmd_tx: &tokio_mpsc::UnboundedSender<DaemonCmd>,
         edit_tgt: &EditTarget,
@@ -2306,6 +2551,7 @@ mod wayland_app {
     ) {
         clear_listbox(msg_list);
         msg_timestamps.borrow_mut().clear();
+        msg_rows.borrow_mut().clear();
         if has_more
             && let Some(oldest) = messages.first()
         {
@@ -2331,6 +2577,8 @@ mod wayland_app {
             append_msg_row(
                 msg_list,
                 m,
+                msg_rows,
+                jump_to_reply,
                 s,
                 cmd_tx,
                 edit_tgt,
@@ -2350,6 +2598,8 @@ mod wayland_app {
     fn append_msg_row(
         msg_list: &gtk4::ListBox,
         m: &ipc::ChatMessage,
+        msg_rows: &Rc<RefCell<HashMap<Vec<u8>, gtk4::Box>>>,
+        jump_to_reply: &Rc<dyn Fn(Vec<u8>)>,
         s: &'static Strings,
         cmd_tx: &tokio_mpsc::UnboundedSender<DaemonCmd>,
         edit_tgt: &EditTarget,
@@ -2527,13 +2777,26 @@ mod wayland_app {
             if !m.reply_to_preview.is_empty() {
                 let qbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
                 qbox.add_css_class("wl-quote-box");
+                qbox.add_css_class("wl-reply-jump");
                 let qlbl = gtk4::Label::new(Some(&format!(
                     "↩ {}: {}",
                     m.reply_to_sender, m.reply_to_preview
                 )));
                 qlbl.set_halign(gtk4::Align::Start);
+                qlbl.set_hexpand(true);
+                qlbl.set_xalign(0.0);
                 qlbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 qbox.append(&qlbl);
+                if !m.reply_to_event_id.is_empty() {
+                    qbox.set_cursor_from_name(Some("pointer"));
+                    let click = gtk4::GestureClick::new();
+                    let target_eid = m.reply_to_event_id.clone();
+                    let jfn = jump_to_reply.clone();
+                    click.connect_released(move |_, _, _, _| {
+                        jfn(target_eid.clone());
+                    });
+                    qbox.add_controller(click);
+                }
                 box_row.append(&qbox);
             }
             let is_img = m.attachment_mime.to_ascii_lowercase().starts_with("image/")
@@ -2577,9 +2840,34 @@ mod wayland_app {
                     box_row.append(&irow);
                 }
             }
+            // Merge consecutive Paragraph + ListItem blocks into ONE selectable Pango Label with
+            // hexpand + xalign=0 so list items render cleanly AND drag-select together as a whole!
+            let mut merged_pango: Vec<String> = Vec::new();
+            let flush_merged_pango = |lines: &mut Vec<String>, parent: &gtk4::Box| {
+                if lines.is_empty() {
+                    return;
+                }
+                let markup = lines.join("\n");
+                lines.clear();
+                let lbl = gtk4::Label::new(None);
+                lbl.set_markup(&markup);
+                lbl.set_halign(gtk4::Align::Fill);
+                lbl.set_hexpand(true);
+                lbl.set_xalign(0.0);
+                lbl.set_wrap(true);
+                lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                lbl.set_selectable(true);
+                lbl.connect_activate_link(|_, uri| {
+                    open_url_native(uri);
+                    glib::Propagation::Stop
+                });
+                parent.append(&lbl);
+            };
+
             for blk in parse_markdown(&m.body_text) {
                 match blk {
                     MdBlock::CodeBlock { lang, code } => {
+                        flush_merged_pango(&mut merged_pango, &box_row);
                         let code_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
                         code_box.add_css_class("wl-code-box");
                         let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -2615,12 +2903,16 @@ mod wayland_app {
                         box_row.append(&code_box);
                     }
                     MdBlock::Quote(spans) => {
+                        flush_merged_pango(&mut merged_pango, &box_row);
                         let qbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
                         qbox.add_css_class("wl-quote-box");
                         let lbl = gtk4::Label::new(None);
                         lbl.set_markup(&spans_to_pango(&spans));
-                        lbl.set_halign(gtk4::Align::Start);
+                        lbl.set_halign(gtk4::Align::Fill);
+                        lbl.set_hexpand(true);
+                        lbl.set_xalign(0.0);
                         lbl.set_wrap(true);
+                        lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
                         lbl.set_selectable(true);
                         lbl.connect_activate_link(|_, uri| {
                             open_url_native(uri);
@@ -2630,38 +2922,21 @@ mod wayland_app {
                         box_row.append(&qbox);
                     }
                     MdBlock::ListItem { bullet, spans } => {
-                        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                        let bl = gtk4::Label::new(Some(&bullet));
-                        bl.set_valign(gtk4::Align::Start);
-                        let lbl = gtk4::Label::new(None);
-                        lbl.set_markup(&spans_to_pango(&spans));
-                        lbl.set_halign(gtk4::Align::Start);
-                        lbl.set_wrap(true);
-                        lbl.set_selectable(true);
-                        lbl.connect_activate_link(|_, uri| {
-                            open_url_native(uri);
-                            glib::Propagation::Stop
-                        });
-                        row.append(&bl);
-                        row.append(&lbl);
-                        box_row.append(&row);
+                        merged_pango.push(format!(
+                            "<span foreground=\"#60a5fa\">{}</span> {}",
+                            glib::markup_escape_text(&bullet),
+                            spans_to_pango(&spans)
+                        ));
                     }
                     MdBlock::Paragraph(spans) => {
-                        let lbl = gtk4::Label::new(None);
-                        lbl.set_markup(&spans_to_pango(&spans));
-                        lbl.set_halign(gtk4::Align::Start);
-                        lbl.set_wrap(true);
-                        lbl.set_selectable(true);
-                        lbl.connect_activate_link(|_, uri| {
-                            open_url_native(uri);
-                            glib::Propagation::Stop
-                        });
-                        box_row.append(&lbl);
+                        merged_pango.push(spans_to_pango(&spans));
                     }
                 }
             }
+            flush_merged_pango(&mut merged_pango, &box_row);
         }
 
+        msg_rows.borrow_mut().insert(m.event_id.clone(), box_row.clone());
         msg_list.append(&box_row);
     }
 

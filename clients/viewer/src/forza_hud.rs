@@ -431,8 +431,9 @@ fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
 struct ForzaHudApp {
     shm_path: PathBuf,
     reader: Option<ForzaShmReader>,
-    window: Option<Arc<Window>>,
+    // Drop GPU/wgpu surface strictly BEFORE the Wayland Window to avoid EGL wl_display UAF SIGSEGV.
     gpu: Option<HudGpu>,
+    window: Option<Arc<Window>>,
     slot_scratch: ForzaDriverSlot,
     last_gen: u64,
     was_streaming: bool,
@@ -592,6 +593,12 @@ impl ApplicationHandler for ForzaHudApp {
             }
             _ => {}
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Release EGL/wgpu surface while Wayland display connection is still alive.
+        self.gpu = None;
+        self.window = None;
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

@@ -20,6 +20,7 @@ const SCHEMA_VERSION_M1: i64 = 1;
 const SCHEMA_VERSION_M2: i64 = 2;
 const SCHEMA_VERSION_M3: i64 = 3;
 const SCHEMA_VERSION_M4: i64 = 4;
+const SCHEMA_VERSION_M5: i64 = 5;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -102,6 +103,7 @@ pub enum PeerUpsertOutcome {
     Updated,
     Unchanged,
     RejectedStale,
+    RejectedRemoved,
 }
 
 #[derive(Clone)]
@@ -353,6 +355,21 @@ impl CoreStore {
             )?;
         }
 
+        if current_version < SCHEMA_VERSION_M5 {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS removed_peers (
+                    node_id       BLOB PRIMARY KEY,
+                    removed_at_ms INTEGER NOT NULL
+                );
+                "#,
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_M5, now_unix_ms() as i64],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -579,12 +596,25 @@ impl CoreStore {
     }
 
     /// Validates Ed25519 signature and monotonic `endpoint_seq` before persisting a peer card.
+    /// Rejects peers previously removed locally (`removed_peers` tombstone) so PEX gossip or
+    /// reconnect handshakes cannot resurrect deleted peers.
     pub fn upsert_verified_peer_card(
         &self,
         card: &PexPeerCard,
     ) -> Result<(NodeId, PeerUpsertOutcome), StoreError> {
         let node_id = verify_peer_card(card)?;
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+
+        let removed_exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM removed_peers WHERE node_id = ?1",
+                params![node_id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if removed_exists.is_some() {
+            return Ok((node_id, PeerUpsertOutcome::RejectedRemoved));
+        }
 
         let existing: Option<(i64, Vec<u8>)> = conn
             .query_row(
@@ -657,6 +687,7 @@ impl CoreStore {
     }
 
     /// Manually registers a peer before first handshake (unsigned bootstrap seed with seq=0).
+    /// Explicit manual addition / invite join clears any prior local removal tombstone.
     pub fn upsert_manual_seed_peer(
         &self,
         node_id: NodeId,
@@ -667,6 +698,10 @@ impl CoreStore {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let endpoints_json = serde_json::to_string(&endpoints)?;
         let now = now_unix_ms();
+        conn.execute(
+            "DELETE FROM removed_peers WHERE node_id = ?1",
+            params![node_id.as_bytes().as_slice()],
+        )?;
         conn.execute(
             r#"
             INSERT INTO peers (
@@ -718,6 +753,18 @@ impl CoreStore {
         }
     }
 
+    pub fn is_peer_removed(&self, node_id: &NodeId) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let hit: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM removed_peers WHERE node_id = ?1",
+                params![node_id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
     pub fn remove_peer(&self, node_id: &NodeId) -> Result<bool, StoreError> {
         let local_id = self.load_local_state()?.identity.node_id();
         if *node_id == local_id {
@@ -734,6 +781,10 @@ impl CoreStore {
         tx.execute(
             "DELETE FROM chunk_holders WHERE node_id = ?1",
             params![node_id.as_bytes().as_slice()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO removed_peers (node_id, removed_at_ms) VALUES (?1, ?2)",
+            params![node_id.as_bytes().as_slice(), now_unix_ms() as i64],
         )?;
         tx.commit()?;
         Ok(affected > 0)
@@ -1138,5 +1189,57 @@ mod tests {
         store.append_delete_message(m1.event_id).unwrap();
         let hits_after_del = store.list_messages("general", 50, "投屏").unwrap();
         assert!(hits_after_del.is_empty());
+    }
+
+    #[test]
+    fn removed_peer_tombstone_blocks_pex_resurrection_until_manual_readd() {
+        let store = CoreStore::open_in_memory().unwrap();
+        store
+            .load_or_init_local_state("local", WireNodeRole::Full, 1)
+            .unwrap();
+
+        let remote_id = NodeIdentity::generate();
+        let mut card = PexPeerCard {
+            node_id: remote_id.node_id().to_vec(),
+            display_name: "remote-pc".into(),
+            role: WireNodeRole::Full as i32,
+            endpoint_seq: 1,
+            endpoints: vec!["10.0.0.2:41900".into()],
+            capabilities_bits: 1,
+            updated_at_ms: now_unix_ms(),
+            signature: vec![],
+        };
+        remote_id.sign_peer_card(&mut card);
+
+        let (_, ins) = store.upsert_verified_peer_card(&card).unwrap();
+        assert_eq!(ins, PeerUpsertOutcome::Inserted);
+        assert!(store.get_peer(&remote_id.node_id()).unwrap().is_some());
+
+        // Remove peer -> tombstone recorded
+        assert!(store.remove_peer(&remote_id.node_id()).unwrap());
+        assert!(store.is_peer_removed(&remote_id.node_id()).unwrap());
+        assert!(store.get_peer(&remote_id.node_id()).unwrap().is_none());
+
+        // Newer PEX gossip card MUST NOT resurrect the removed peer
+        card.endpoint_seq = 2;
+        card.signature.clear();
+        remote_id.sign_peer_card(&mut card);
+        let (_, rej) = store.upsert_verified_peer_card(&card).unwrap();
+        assert_eq!(rej, PeerUpsertOutcome::RejectedRemoved);
+        assert!(store.get_peer(&remote_id.node_id()).unwrap().is_none());
+
+        // Explicit manual re-add clears the tombstone and accepts future signed updates
+        store
+            .upsert_manual_seed_peer(
+                remote_id.node_id(),
+                "remote-pc",
+                WireNodeRole::Full,
+                vec!["10.0.0.2:41900".into()],
+            )
+            .unwrap();
+        assert!(!store.is_peer_removed(&remote_id.node_id()).unwrap());
+        let (_, upd) = store.upsert_verified_peer_card(&card).unwrap();
+        assert_eq!(upd, PeerUpsertOutcome::Updated);
+        assert!(store.get_peer(&remote_id.node_id()).unwrap().is_some());
     }
 }

@@ -1,9 +1,10 @@
 mod forza_view;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use iced::advanced::text::highlighter::{Format, Highlighter};
@@ -240,6 +241,7 @@ enum RenderedBlock {
         content: text_editor::Content,
         is_quote: bool,
         bullet: Option<String>,
+        has_inline_md: bool,
     },
     Code {
         lang: String,
@@ -265,6 +267,7 @@ struct MessageView {
     attachment_mime: String,
     attachment_local_path: String,
     attachment_ready: bool,
+    reply_to_event_id: Vec<u8>,
     reply_to_sender: String,
     reply_to_preview: String,
     blocks: Vec<RenderedBlock>,
@@ -272,6 +275,17 @@ struct MessageView {
 }
 
 impl MessageView {
+    fn matches_proto(&self, m: &ipc::ChatMessage) -> bool {
+        let next_body = if m.is_deleted { "" } else { m.body_text.as_str() };
+        self.event_id == m.event_id
+            && self.sender == m.sender_name
+            && self.body == next_body
+            && self.is_edited == m.is_edited
+            && self.is_deleted == m.is_deleted
+            && self.attachment_ready == m.attachment_ready
+            && self.attachment_local_path == m.attachment_local_path
+    }
+
     fn from_proto(m: &ipc::ChatMessage) -> Self {
         let hex = encode_hex(&m.event_id);
         let short_id: String = hex.chars().take(12).collect();
@@ -303,6 +317,7 @@ impl MessageView {
             attachment_mime: m.attachment_mime.clone(),
             attachment_local_path: m.attachment_local_path.clone(),
             attachment_ready: m.attachment_ready,
+            reply_to_event_id: m.reply_to_event_id.clone(),
             reply_to_sender: m.reply_to_sender.clone(),
             reply_to_preview: m.reply_to_preview.clone(),
             blocks,
@@ -347,6 +362,14 @@ impl MessageView {
     }
 }
 
+fn text_has_inline_md(s: &str) -> bool {
+    s.contains('`')
+        || s.contains('*')
+        || s.contains("~~")
+        || s.contains("http://")
+        || s.contains("https://")
+}
+
 fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String)>) {
     if body.is_empty() {
         return (Vec::new(), Vec::new());
@@ -364,9 +387,28 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
             }
         }
     };
+    // Merge consecutive Paragraph + ListItem blocks into ONE selectable text_editor block:
+    // 1) allows drag-selecting across entire formatted lists cleanly,
+    // 2) drastically cuts cosmic-text text_editor count (fixes Surface Go CPU freeze!).
+    let mut merged_lines: Vec<String> = Vec::new();
+    let flush_merged = |lines: &mut Vec<String>, out: &mut Vec<RenderedBlock>| {
+        if lines.is_empty() {
+            return;
+        }
+        let combined = lines.join("\n");
+        lines.clear();
+        let has_inline_md = text_has_inline_md(&combined);
+        out.push(RenderedBlock::Text {
+            content: text_editor::Content::with_text(&combined),
+            is_quote: false,
+            bullet: None,
+            has_inline_md,
+        });
+    };
     for blk in parsed {
         match blk {
             MdBlock::CodeBlock { lang, code } => {
+                flush_merged(&mut merged_lines, &mut out);
                 let content = text_editor::Content::with_text(&code);
                 out.push(RenderedBlock::Code {
                     lang,
@@ -375,39 +417,36 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
                 });
             }
             MdBlock::Quote(spans) => {
+                flush_merged(&mut merged_lines, &mut out);
                 collect_links(&spans);
                 let plain = spans_to_plain(&spans);
+                let has_inline_md = text_has_inline_md(&plain);
                 out.push(RenderedBlock::Text {
                     content: text_editor::Content::with_text(&plain),
                     is_quote: true,
                     bullet: None,
+                    has_inline_md,
                 });
             }
             MdBlock::ListItem { bullet, spans } => {
                 collect_links(&spans);
                 let plain = spans_to_plain(&spans);
-                out.push(RenderedBlock::Text {
-                    content: text_editor::Content::with_text(&plain),
-                    is_quote: false,
-                    bullet: Some(bullet),
-                });
+                merged_lines.push(format!("{bullet} {plain}"));
             }
             MdBlock::Paragraph(spans) => {
                 collect_links(&spans);
                 let plain = spans_to_plain(&spans);
-                out.push(RenderedBlock::Text {
-                    content: text_editor::Content::with_text(&plain),
-                    is_quote: false,
-                    bullet: None,
-                });
+                merged_lines.push(plain);
             }
         }
     }
+    flush_merged(&mut merged_lines, &mut out);
     if out.is_empty() {
         out.push(RenderedBlock::Text {
             content: text_editor::Content::with_text(body),
             is_quote: false,
             bullet: None,
+            has_inline_md: text_has_inline_md(body),
         });
     }
     (out, links)
@@ -627,6 +666,7 @@ enum Message {
     ToggleTimestamp(Vec<u8>),
     ChatScrolled(scrollable::Viewport),
     JumpToBottom,
+    JumpToMessage(Vec<u8>),
     OpenContextMenu(ContextMenuTarget),
     CloseContextMenu,
     CopyText(String, bool),
@@ -702,6 +742,10 @@ struct App {
     chat_at_bottom: bool,
     chat_scroll_fraction: f32,
     chat_needs_initial_scroll: bool,
+    last_chat_vp_h: f32,
+    window_focused: bool,
+    highlighted_event_id: Option<(Vec<u8>, Instant)>,
+    pending_jump_event_id: Option<Vec<u8>>,
     unread_below: u32,
     sticky_date_label: String,
     context_menu: Option<ContextMenuTarget>,
@@ -835,6 +879,10 @@ impl App {
             chat_at_bottom: true,
             chat_scroll_fraction: 1.0,
             chat_needs_initial_scroll: true,
+            last_chat_vp_h: 0.0,
+            window_focused: true,
+            highlighted_event_id: None,
+            pending_jump_event_id: None,
             unread_below: 0,
             sticky_date_label: String::new(),
             context_menu: None,
@@ -931,7 +979,39 @@ impl App {
         self.chat_scroll_fraction = 1.0;
         self.unread_below = 0;
         self.sticky_date_label.clear();
+        self.notifier.dismiss_channel(&self.active_channel);
         operation::snap_to_end(self.chat_scroll_id.clone())
+    }
+
+    fn jump_to_message_task(&mut self, target_eid: &[u8]) -> Task<Message> {
+        if target_eid.is_empty() {
+            return Task::none();
+        }
+        if let Some(idx) = self.messages.iter().position(|m| m.event_id == target_eid) {
+            let max_idx = self.messages.len().saturating_sub(1).max(1);
+            let frac = ((idx as f32) / (max_idx as f32)).clamp(0.0, 1.0);
+            self.chat_at_bottom = frac >= 0.985;
+            self.chat_scroll_fraction = frac;
+            self.highlighted_event_id = Some((target_eid.to_vec(), Instant::now()));
+            self.pending_jump_event_id = None;
+            self.recompute_sticky_date();
+            return operation::snap_to(
+                self.chat_scroll_id.clone(),
+                scrollable::RelativeOffset { x: 0.0, y: frac },
+            );
+        }
+        if self.has_older_messages
+            && let Some(oldest) = self.messages.first()
+        {
+            self.pending_jump_event_id = Some(target_eid.to_vec());
+            self.send_cmd(DaemonCmd::LoadOlderMessages {
+                channel_id: self.active_channel.clone(),
+                before_hlc_physical_ms: oldest.hlc_physical_ms,
+                before_hlc_logical: oldest.hlc_logical,
+                before_event_id: oldest.event_id.clone(),
+            });
+        }
+        Task::none()
     }
 
     fn recompute_sticky_date(&mut self) {
@@ -985,7 +1065,24 @@ impl App {
                         self.channels = channels;
                     }
                     self.peers = peers;
-                    self.messages = messages.iter().map(MessageView::from_proto).collect();
+                    // Reuse unchanged MessageViews so peer/presence refreshes never destroy & rebuild
+                    // 200+ cosmic-text text_editor widgets (fixes Surface Go CPU freeze!).
+                    let mut existing_map: HashMap<Vec<u8>, MessageView> = self
+                        .messages
+                        .drain(..)
+                        .map(|mv| (mv.event_id.clone(), mv))
+                        .collect();
+                    let mut next_msgs = Vec::with_capacity(messages.len());
+                    for m in &messages {
+                        if let Some(prev) = existing_map.remove(&m.event_id)
+                            && prev.matches_proto(m)
+                        {
+                            next_msgs.push(prev);
+                        } else {
+                            next_msgs.push(MessageView::from_proto(m));
+                        }
+                    }
+                    self.messages = next_msgs;
                     self.has_older_messages = has_more_messages;
                     self.files = files;
                     self.adapters = adapters;
@@ -1015,12 +1112,22 @@ impl App {
                         older_views.append(&mut self.messages);
                         self.messages = older_views;
                         self.has_older_messages = has_more;
+                        if let Some(pending) = self.pending_jump_event_id.clone() {
+                            if self.messages.iter().any(|m| m.event_id == pending) {
+                                return self.jump_to_message_task(&pending);
+                            } else if !has_more {
+                                self.pending_jump_event_id = None;
+                            }
+                        }
                     }
                 }
                 DaemonUpdate::ChatReceived(raw_msg) => {
                     let is_remote_new = !raw_msg.is_self && !raw_msg.is_deleted && !raw_msg.is_edited;
                     let already_seen = self.messages.iter().any(|x| x.event_id == raw_msg.event_id);
-                    if is_remote_new && !already_seen {
+                    let actively_reading = self.window_focused
+                        && self.chat_at_bottom
+                        && raw_msg.channel_id == self.active_channel;
+                    if is_remote_new && !already_seen && !actively_reading {
                         let notify_body = if raw_msg.body_text.trim().is_empty() && !raw_msg.attachment_filename.is_empty() {
                             format!("[Image] {}", raw_msg.attachment_filename)
                         } else {
@@ -1156,6 +1263,7 @@ impl App {
                     self.context_menu = None;
                     self.unread_below = 0;
                     self.chat_needs_initial_scroll = true;
+                    self.notifier.dismiss_channel(&self.active_channel);
                     self.refresh_now(false);
                 }
             }
@@ -1300,6 +1408,7 @@ impl App {
                         .take()
                         .map(|(eid, _, _)| eid)
                         .unwrap_or_default();
+                    self.notifier.dismiss_channel(&self.active_channel);
                     self.send_cmd(DaemonCmd::SendMessage {
                         channel_id: self.active_channel.clone(),
                         body: trimmed,
@@ -1394,13 +1503,26 @@ impl App {
                 }
             }
             Message::ChatScrolled(vp) => {
+                let vp_h = vp.bounds().height;
+                let vp_changed = (vp_h - self.last_chat_vp_h).abs() > 1.5;
+                self.last_chat_vp_h = vp_h;
+                if vp_changed && self.chat_at_bottom {
+                    self.chat_scroll_fraction = 1.0;
+                    self.unread_below = 0;
+                    self.sticky_date_label.clear();
+                    return operation::snap_to_end(self.chat_scroll_id.clone());
+                }
                 let rel_y = vp.relative_offset().y.clamp(0.0, 1.0);
-                let fits = vp.content_bounds().height <= vp.bounds().height + 2.0;
+                let fits = vp.content_bounds().height <= vp_h + 2.0;
                 self.chat_scroll_fraction = if fits { 1.0 } else { rel_y };
+                let was_at_bottom = self.chat_at_bottom;
                 self.chat_at_bottom = fits || rel_y >= 0.985;
                 if self.chat_at_bottom {
                     self.unread_below = 0;
                     self.sticky_date_label.clear();
+                    if !was_at_bottom && self.window_focused {
+                        self.notifier.dismiss_channel(&self.active_channel);
+                    }
                 } else {
                     self.recompute_sticky_date();
                 }
@@ -1410,7 +1532,11 @@ impl App {
                 self.chat_scroll_fraction = 1.0;
                 self.unread_below = 0;
                 self.sticky_date_label.clear();
+                self.notifier.dismiss_channel(&self.active_channel);
                 return operation::snap_to_end(self.chat_scroll_id.clone());
+            }
+            Message::JumpToMessage(target_eid) => {
+                return self.jump_to_message_task(&target_eid);
             }
             Message::OpenContextMenu(target) => {
                 self.context_menu = Some(target);
@@ -1710,8 +1836,22 @@ impl App {
                 self.send_cmd(DaemonCmd::SelectBindAdapter(target));
             }
             Message::RuntimeEvent(ev) => match ev {
-                IcedEvent::Window(window::Event::Resized(sz)) => self.logical_size = sz,
+                IcedEvent::Window(window::Event::Resized(sz)) => {
+                    self.logical_size = sz;
+                    if self.chat_at_bottom {
+                        return operation::snap_to_end(self.chat_scroll_id.clone());
+                    }
+                }
                 IcedEvent::Window(window::Event::Rescaled(scale)) => self.scale_factor = scale,
+                IcedEvent::Window(window::Event::Focused) => {
+                    self.window_focused = true;
+                    if self.chat_at_bottom {
+                        self.notifier.dismiss_channel(&self.active_channel);
+                    }
+                }
+                IcedEvent::Window(window::Event::Unfocused) => {
+                    self.window_focused = false;
+                }
                 IcedEvent::Window(window::Event::CloseRequested) => {
                     self.save_current_channel_scroll();
                 }
@@ -1735,7 +1875,19 @@ impl App {
             daemon_worker_stream,
         )
         .map(Message::Daemon);
-        let runtime_sub = iced::event::listen().map(Message::RuntimeEvent);
+        // Strictly filter to Window lifecycle & IME events so mouse moves/hovers/redraws NEVER
+        // trigger full view() rebuilds of 200+ text_editor widgets (eliminates Surface Go CPU freeze!).
+        let runtime_sub = iced::event::listen_with(|ev, _status, _id| match ev {
+            IcedEvent::Window(
+                window::Event::Resized(_)
+                | window::Event::Rescaled(_)
+                | window::Event::Focused
+                | window::Event::Unfocused
+                | window::Event::CloseRequested,
+            )
+            | IcedEvent::InputMethod(_) => Some(Message::RuntimeEvent(ev)),
+            _ => None,
+        });
         // Zero-idle VSync: subscribe to native Wayland/DWM display frames ONLY while Forza is actively streaming.
         if self.forza_mode && self.forza.streaming {
             Subscription::batch([
@@ -2085,22 +2237,47 @@ impl App {
 
             let mut msg_col = column![header].spacing(4);
             if !m.is_deleted && !m.reply_to_preview.is_empty() {
-                let reply_banner = container(
-                    text(format!("↩ {}: {}", m.reply_to_sender, m.reply_to_preview))
-                        .size(11)
-                        .color(Color::from_rgb(0.66, 0.78, 0.92)),
-                )
-                .padding([3, 8])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.08, 0.12, 0.18))),
-                    border: Border {
-                        color: Color::from_rgb(0.22, 0.54, 0.88),
-                        width: 1.0,
-                        radius: 4.0.into(),
-                    },
-                    ..Default::default()
-                });
-                msg_col = msg_col.push(reply_banner);
+                let target_eid = m.reply_to_event_id.clone();
+                let reply_text = text(format!("↩ {}: {}", m.reply_to_sender, m.reply_to_preview))
+                    .size(11)
+                    .color(Color::from_rgb(0.66, 0.78, 0.92));
+                if !target_eid.is_empty() {
+                    let reply_btn = button(reply_text)
+                        .width(Fill)
+                        .padding([3, 8])
+                        .style(|_, status| {
+                            let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                            button::Style {
+                                background: Some(Background::Color(if hov {
+                                    Color::from_rgb(0.11, 0.19, 0.31)
+                                } else {
+                                    Color::from_rgb(0.08, 0.12, 0.18)
+                                })),
+                                text_color: Color::from_rgb(0.66, 0.78, 0.92),
+                                border: Border {
+                                    color: Color::from_rgb(0.22, 0.54, 0.88),
+                                    width: 1.0,
+                                    radius: 4.0.into(),
+                                },
+                                ..Default::default()
+                            }
+                        })
+                        .on_press(Message::JumpToMessage(target_eid));
+                    msg_col = msg_col.push(reply_btn);
+                } else {
+                    let reply_banner = container(reply_text)
+                        .padding([3, 8])
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb(0.08, 0.12, 0.18))),
+                            border: Border {
+                                color: Color::from_rgb(0.22, 0.54, 0.88),
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..Default::default()
+                        });
+                    msg_col = msg_col.push(reply_banner);
+                }
             }
             if !m.is_deleted && m.is_image() {
                 if m.attachment_ready && !m.attachment_local_path.is_empty() {
@@ -2210,12 +2387,12 @@ impl App {
                             content,
                             is_quote,
                             bullet,
+                            has_inline_md,
                         } => {
-                            let ed = text_editor(content)
+                            let ed_base = text_editor(content)
                                 .size(14)
                                 .height(Length::Shrink)
                                 .padding(0)
-                                .highlight_with::<InlineMdHighlighter>((), format_md_token)
                                 .on_action(move |action| Message::MessageBlockAction {
                                     msg_idx,
                                     block_idx,
@@ -2228,6 +2405,13 @@ impl App {
                                     st.value = Color::from_rgb(0.90, 0.93, 0.97);
                                     st
                                 });
+                            let ed: Element<'_, Message> = if *has_inline_md {
+                                ed_base
+                                    .highlight_with::<InlineMdHighlighter>((), format_md_token)
+                                    .into()
+                            } else {
+                                ed_base.into()
+                            };
 
                             if *is_quote {
                                 let qbox = container(
@@ -2290,22 +2474,30 @@ impl App {
                 }
             }
 
+            let is_highlighted = self
+                .highlighted_event_id
+                .as_ref()
+                .is_some_and(|(eid, ts)| *eid == m.event_id && ts.elapsed() < Duration::from_secs(3));
             let msg_card = container(msg_col)
                 .width(Fill)
                 .padding([9, 12])
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(if is_self_msg {
+                    background: Some(Background::Color(if is_highlighted {
+                        Color::from_rgb(0.09, 0.20, 0.35)
+                    } else if is_self_msg {
                         Color::from_rgb(0.06, 0.13, 0.23)
                     } else {
                         Color::from_rgb(0.07, 0.10, 0.16)
                     })),
                     border: Border {
-                        color: if is_self_msg {
+                        color: if is_highlighted {
+                            Color::from_rgb(0.22, 0.74, 0.97)
+                        } else if is_self_msg {
                             Color::from_rgb(0.12, 0.24, 0.40)
                         } else {
                             Color::from_rgb(0.12, 0.17, 0.25)
                         },
-                        width: 1.0,
+                        width: if is_highlighted { 2.0 } else { 1.0 },
                         radius: 10.0.into(),
                     },
                     ..Default::default()

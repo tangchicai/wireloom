@@ -275,9 +275,13 @@
                             <TextBlock Text="{Binding TagText}" FontSize="11" Foreground="#FBBF24" VerticalAlignment="Center" />
                           </StackPanel>
                         </DockPanel>
-                        <Border IsVisible="{Binding HasReplyQuote}" Padding="8,3" CornerRadius="4" Background="#132035" BorderBrush="#38BDF8" BorderThickness="2,0,0,0">
+                        <Button IsVisible="{Binding HasReplyQuote}" Padding="8,3" CornerRadius="4"
+                                Background="#132035" BorderBrush="#38BDF8" BorderThickness="2,0,0,0"
+                                HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Cursor="Hand"
+                                Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).JumpToReplyCommand}"
+                                CommandParameter="{Binding ReplyToEventIdHex}">
                           <TextBlock Text="{Binding ReplyQuoteText}" FontSize="11" Foreground="#93C5FD" TextTrimming="CharacterEllipsis" />
-                        </Border>
+                        </Button>
                         <Button IsVisible="{Binding ShowInlineImage}" Padding="2" Background="#0B0F17" BorderBrush="#2B3A52" BorderThickness="1" HorizontalAlignment="Left" Cursor="Hand"
                                 Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).OpenImageCommand}"
                                 CommandParameter="{Binding AttachmentLocalPath}">

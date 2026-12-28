@@ -1,29 +1,41 @@
+use std::collections::HashMap;
 use std::sync::mpsc;
 
-/// Native-only OS notification dispatcher.
+/// Native-only OS notification dispatcher with per-channel read-dismissal tracking.
 /// - Linux Wayland (`dbus-notify` feature): calls `org.freedesktop.Notifications.Notify` directly
-///   over a persistent Session D-Bus connection via `zbus`, with native `notify-send` / `gdbus`
-///   fallback to the same Freedesktop daemon if D-Bus initialization ever fails.
-/// - Windows: registers the app's AUMID in HKCU and dispatches native WinRT `ToastNotificationManager` toasts.
+///   over a persistent Session D-Bus connection via `zbus`, records returned `u32` notification IDs
+///   per channel, and closes them via `CloseNotification(id)` when the user reads messages.
+/// - Windows: registers the app's AUMID in HKCU, dispatches native WinRT `ToastNotificationManager`
+///   toasts tagged by channel `Group`, and clears them via `History.RemoveGroup(channel)` when read.
 /// - Strictly NEVER spawns custom popup windows or plays audio manually outside the OS API.
 /// - Uses a single lazy blocking worker thread (0 wakeups/sec when idle).
 #[derive(Clone)]
 pub struct OsNotifier {
-    tx: mpsc::Sender<NotifyItem>,
+    tx: mpsc::Sender<NotifyCmd>,
     desktop_entry: String,
 }
 
-struct NotifyItem {
-    app_name: String,
-    desktop_entry: String,
-    title: String,
-    body: String,
+enum NotifyCmd {
+    Show {
+        app_name: String,
+        desktop_entry: String,
+        channel_id: String,
+        title: String,
+        body: String,
+    },
+    DismissChannel {
+        desktop_entry: String,
+        channel_id: String,
+    },
+    DismissAll {
+        desktop_entry: String,
+    },
 }
 
 impl OsNotifier {
     pub fn new(desktop_entry: impl Into<String>) -> Self {
         let desktop = desktop_entry.into();
-        let (tx, rx) = mpsc::channel::<NotifyItem>();
+        let (tx, rx) = mpsc::channel::<NotifyCmd>();
         let _ = std::thread::Builder::new()
             .name("wl-os-notify".into())
             .spawn(move || {
@@ -34,36 +46,110 @@ impl OsNotifier {
                 }
                 #[cfg(all(unix, feature = "dbus-notify"))]
                 let mut dbus_conn: Option<zbus::blocking::Connection> = None;
+                #[cfg(unix)]
+                let mut active_ids: HashMap<String, Vec<u32>> = HashMap::new();
 
                 // Blocks on OS futex/condvar with 0 wakeups/sec while idle.
-                while let Ok(item) = rx.recv() {
-                    #[cfg(all(unix, feature = "dbus-notify"))]
-                    {
-                        dispatch_native_notification_dbus(
-                            &mut dbus_conn,
-                            &item.app_name,
-                            &item.desktop_entry,
-                            &item.title,
-                            &item.body,
-                        );
-                    }
-                    #[cfg(all(unix, not(feature = "dbus-notify")))]
-                    {
-                        dispatch_native_notification_cli(
-                            &item.app_name,
-                            &item.desktop_entry,
-                            &item.title,
-                            &item.body,
-                        );
-                    }
-                    #[cfg(windows)]
-                    {
-                        dispatch_native_notification_windows(
-                            &item.app_name,
-                            &item.desktop_entry,
-                            &item.title,
-                            &item.body,
-                        );
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        NotifyCmd::Show {
+                            app_name,
+                            desktop_entry,
+                            channel_id,
+                            title,
+                            body,
+                        } => {
+                            #[cfg(all(unix, feature = "dbus-notify"))]
+                            {
+                                if let Some(id) = dispatch_native_notification_dbus(
+                                    &mut dbus_conn,
+                                    &app_name,
+                                    &desktop_entry,
+                                    &title,
+                                    &body,
+                                ) && id > 0
+                                {
+                                    let list = active_ids.entry(channel_id).or_default();
+                                    list.push(id);
+                                    if list.len() > 32 {
+                                        list.drain(0..list.len() - 32);
+                                    }
+                                }
+                            }
+                            #[cfg(all(unix, not(feature = "dbus-notify")))]
+                            {
+                                if let Some(id) = dispatch_native_notification_cli(
+                                    &app_name,
+                                    &desktop_entry,
+                                    &title,
+                                    &body,
+                                ) && id > 0
+                                {
+                                    let list = active_ids.entry(channel_id).or_default();
+                                    list.push(id);
+                                    if list.len() > 32 {
+                                        list.drain(0..list.len() - 32);
+                                    }
+                                }
+                            }
+                            #[cfg(windows)]
+                            {
+                                dispatch_native_notification_windows(
+                                    &app_name,
+                                    &desktop_entry,
+                                    &channel_id,
+                                    &title,
+                                    &body,
+                                );
+                            }
+                        }
+                        NotifyCmd::DismissChannel {
+                            desktop_entry,
+                            channel_id,
+                        } => {
+                            #[cfg(all(unix, feature = "dbus-notify"))]
+                            {
+                                let _ = &desktop_entry;
+                                if let Some(ids) = active_ids.remove(&channel_id) {
+                                    close_notifications_dbus(&mut dbus_conn, &ids);
+                                }
+                            }
+                            #[cfg(all(unix, not(feature = "dbus-notify")))]
+                            {
+                                let _ = &desktop_entry;
+                                if let Some(ids) = active_ids.remove(&channel_id) {
+                                    close_notifications_cli(&ids);
+                                }
+                            }
+                            #[cfg(windows)]
+                            {
+                                dismiss_notifications_windows(&desktop_entry, Some(&channel_id));
+                            }
+                        }
+                        NotifyCmd::DismissAll { desktop_entry } => {
+                            #[cfg(all(unix, feature = "dbus-notify"))]
+                            {
+                                let _ = &desktop_entry;
+                                let all: Vec<u32> =
+                                    active_ids.drain().flat_map(|(_, v)| v).collect();
+                                if !all.is_empty() {
+                                    close_notifications_dbus(&mut dbus_conn, &all);
+                                }
+                            }
+                            #[cfg(all(unix, not(feature = "dbus-notify")))]
+                            {
+                                let _ = &desktop_entry;
+                                let all: Vec<u32> =
+                                    active_ids.drain().flat_map(|(_, v)| v).collect();
+                                if !all.is_empty() {
+                                    close_notifications_cli(&all);
+                                }
+                            }
+                            #[cfg(windows)]
+                            {
+                                dismiss_notifications_windows(&desktop_entry, None);
+                            }
+                        }
                     }
                 }
             });
@@ -79,11 +165,30 @@ impl OsNotifier {
             preview = "[Image]".to_string();
         }
         let title = format!("{sender} · #{channel_id}");
-        let _ = self.tx.send(NotifyItem {
+        let _ = self.tx.send(NotifyCmd::Show {
             app_name: "WireLoom".to_string(),
             desktop_entry: self.desktop_entry.clone(),
+            channel_id: channel_id.to_string(),
             title,
             body: preview,
+        });
+    }
+
+    /// Withdraws all active OS notifications previously emitted for `channel_id` once the user reads it.
+    pub fn dismiss_channel(&self, channel_id: &str) {
+        if channel_id.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(NotifyCmd::DismissChannel {
+            desktop_entry: self.desktop_entry.clone(),
+            channel_id: channel_id.to_string(),
+        });
+    }
+
+    /// Withdraws all active OS notifications emitted by this WireLoom client.
+    pub fn dismiss_all(&self) {
+        let _ = self.tx.send(NotifyCmd::DismissAll {
+            desktop_entry: self.desktop_entry.clone(),
         });
     }
 }
@@ -112,7 +217,7 @@ fn dispatch_native_notification_dbus(
     desktop_entry: &str,
     title: &str,
     body: &str,
-) {
+) -> Option<u32> {
     use std::collections::HashMap;
     use zbus::zvariant::Value;
 
@@ -141,23 +246,88 @@ fn dispatch_native_notification_dbus(
                 5000i32,      // expire_timeout ms
             ),
         );
-        if res.is_ok() {
-            return;
+        if let Ok(reply) = res {
+            let id: u32 = reply.body().deserialize().unwrap_or(0);
+            return Some(id);
         }
         // Connection might have closed; drop cached handle so next attempt reconnects.
         *cached_conn = None;
     }
 
     // Native Freedesktop fallback via notify-send / gdbus if zbus session connection failed.
-    dispatch_native_notification_cli(app_name, desktop_entry, title, body);
+    dispatch_native_notification_cli(app_name, desktop_entry, title, body)
+}
+
+#[cfg(all(unix, feature = "dbus-notify"))]
+fn close_notifications_dbus(
+    cached_conn: &mut Option<zbus::blocking::Connection>,
+    ids: &[u32],
+) {
+    if ids.is_empty() {
+        return;
+    }
+    if cached_conn.is_none() {
+        *cached_conn = zbus::blocking::Connection::session().ok();
+    }
+    if let Some(conn) = cached_conn.as_ref() {
+        let mut ok = true;
+        for &id in ids {
+            if conn
+                .call_method(
+                    Some("org.freedesktop.Notifications"),
+                    "/org/freedesktop/Notifications",
+                    Some("org.freedesktop.Notifications"),
+                    "CloseNotification",
+                    &(id,),
+                )
+                .is_err()
+            {
+                ok = false;
+            }
+        }
+        if ok {
+            return;
+        }
+        *cached_conn = None;
+    }
+    close_notifications_cli(ids);
 }
 
 #[cfg(unix)]
-fn dispatch_native_notification_cli(app_name: &str, desktop_entry: &str, title: &str, body: &str) {
+fn close_notifications_cli(ids: &[u32]) {
+    use std::process::{Command, Stdio};
+    for &id in ids {
+        let _ = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.CloseNotification",
+                &format!("uint32 {id}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(unix)]
+fn dispatch_native_notification_cli(
+    app_name: &str,
+    desktop_entry: &str,
+    title: &str,
+    body: &str,
+) -> Option<u32> {
     use std::process::{Command, Stdio};
 
-    let status = Command::new("notify-send")
+    if let Ok(out) = Command::new("notify-send")
         .args([
+            "--print-id",
             &format!("--app-name={app_name}"),
             "--icon=wireloom",
             "--category=im.received",
@@ -168,11 +338,15 @@ fn dispatch_native_notification_cli(app_name: &str, desktop_entry: &str, title: 
             body,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
-    if matches!(status, Ok(s) if s.success()) {
-        return;
+        .output()
+        && out.status.success()
+    {
+        let id = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(0);
+        return Some(id);
     }
 
     fn gv_quote(s: &str) -> String {
@@ -193,7 +367,7 @@ fn dispatch_native_notification_cli(app_name: &str, desktop_entry: &str, title: 
         "@a{{sv}} {{'category': <'im.received'>, 'desktop-entry': <{}>, 'urgency': <byte 1>}}",
         gv_quote(desktop_entry)
     );
-    let _ = Command::new("gdbus")
+    if let Ok(out) = Command::new("gdbus")
         .args([
             "call",
             "--session",
@@ -213,9 +387,15 @@ fn dispatch_native_notification_cli(app_name: &str, desktop_entry: &str, title: 
             "int32 5000",
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout);
+        let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u32>().ok();
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -225,15 +405,40 @@ fn ensure_windows_aumid_registered(app_id: &str) {
     REG.call_once(|| {
         let key_path = format!("HKCU\\Software\\Classes\\AppUserModelId\\{app_id}");
         let _ = std::process::Command::new("reg")
-            .args(["add", &key_path, "/v", "DisplayName", "/t", "REG_SZ", "/d", "WireLoom", "/f"])
+            .args([
+                "add",
+                &key_path,
+                "/v",
+                "DisplayName",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "WireLoom",
+                "/f",
+            ])
             .status();
     });
+}
+
+#[cfg(windows)]
+fn sanitize_win_group(channel_id: &str) -> String {
+    let g: String = channel_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if g.is_empty() {
+        "general".to_string()
+    } else {
+        g
+    }
 }
 
 #[cfg(windows)]
 fn dispatch_native_notification_windows(
     _app_name: &str,
     desktop_entry: &str,
+    channel_id: &str,
     title: &str,
     body: &str,
 ) {
@@ -272,8 +477,28 @@ fn dispatch_native_notification_windows(
     let Ok(toast) = ToastNotification::CreateToastNotification(&doc) else {
         return;
     };
+    let _ = toast.SetGroup(&HSTRING::from(sanitize_win_group(channel_id)));
     let app_id = HSTRING::from(desktop_entry);
     if let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(&app_id) {
         let _ = notifier.Show(&toast);
+    }
+}
+
+#[cfg(windows)]
+fn dismiss_notifications_windows(desktop_entry: &str, channel_id: Option<&str>) {
+    use windows::UI::Notifications::ToastNotificationManager;
+    use windows::core::HSTRING;
+
+    let app_id = HSTRING::from(desktop_entry);
+    if let Ok(history) = ToastNotificationManager::History() {
+        match channel_id {
+            Some(ch) => {
+                let grp = HSTRING::from(sanitize_win_group(ch));
+                let _ = history.RemoveGroupWithId(&grp, &app_id);
+            }
+            None => {
+                let _ = history.ClearWithId(&app_id);
+            }
+        }
     }
 }

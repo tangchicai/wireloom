@@ -34,6 +34,7 @@ public sealed partial class MessageRow : ObservableObject
         string dateLabel,
         bool isDeleted,
         bool isSelf,
+        string replyToEventIdHex,
         string replyToSender,
         string replyToPreview,
         string attachmentFileIdHex,
@@ -56,6 +57,7 @@ public sealed partial class MessageRow : ObservableObject
         DateLabel = dateLabel;
         IsDeleted = isDeleted;
         IsSelf = isSelf;
+        ReplyToEventIdHex = replyToEventIdHex;
         ReplyToSender = replyToSender;
         ReplyToPreview = replyToPreview;
         AttachmentFileIdHex = attachmentFileIdHex;
@@ -89,10 +91,11 @@ public sealed partial class MessageRow : ObservableObject
     public string SenderInitial => string.IsNullOrWhiteSpace(Sender)
         ? "?"
         : Sender.Trim()[..1].ToUpperInvariant();
-    public string CardBackground => IsSelf ? "#0F213A" : "#121A29";
-    public string CardBorder => IsSelf ? "#1E3D66" : "#1E2B3F";
+    public string CardBackground => IsHighlighted ? "#163459" : (IsSelf ? "#0F213A" : "#121A29");
+    public string CardBorder => IsHighlighted ? "#38BDF8" : (IsSelf ? "#1E3D66" : "#1E2B3F");
     public string AvatarBackground => IsSelf ? "#0369A1" : "#243247";
     public string SenderBrush => IsSelf ? "#7DD3FC" : "#60A5FA";
+    public string ReplyToEventIdHex { get; }
     public string ReplyToSender { get; }
     public string ReplyToPreview { get; }
     public bool HasReplyQuote => !IsDeleted && !string.IsNullOrEmpty(ReplyToPreview);
@@ -105,6 +108,11 @@ public sealed partial class MessageRow : ObservableObject
     public Bitmap? AttachmentBitmap { get; }
     public bool ShowInlineImage => AttachmentBitmap is not null;
     public bool ShowImageLoading => !IsDeleted && IsImage && !AttachmentReady && !string.IsNullOrEmpty(AttachmentFileIdHex);
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CardBackground))]
+    [NotifyPropertyChangedFor(nameof(CardBorder))]
+    private bool _isHighlighted;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(DisplayTimestamp))]
@@ -168,6 +176,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _stickyDateText = string.Empty;
 
     public event Action<string, ChannelScrollState?>? RestoreChannelScrollRequested;
+    public event Action<string>? ScrollToMessageRequested;
+    private string _pendingJumpEventIdHex = string.Empty;
+    private bool _isWindowActive = true;
+
+    public void SetWindowActive(bool active)
+    {
+        _isWindowActive = active;
+        if (active && IsAtBottom)
+        {
+            NativeNotifier.DismissChannel(ActiveChannel);
+        }
+    }
     public event Action? ScrollToBottomRequested;
     public event Action? LanguageChanged;
     public Func<ChannelScrollState>? CaptureCurrentScrollState { get; set; }
@@ -491,11 +511,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     public void UpdateScrollTelemetry(bool atBottom, string topVisibleDateLabel)
     {
+        bool becameAtBottom = atBottom && !IsAtBottom;
         IsAtBottom = atBottom;
         if (atBottom)
         {
             if (UnreadBelowCount != 0) UnreadBelowCount = 0;
             if (!string.IsNullOrEmpty(StickyDateText)) StickyDateText = string.Empty;
+            if (becameAtBottom && _isWindowActive)
+            {
+                NativeNotifier.DismissChannel(ActiveChannel);
+            }
         }
         else if (!string.IsNullOrEmpty(topVisibleDateLabel))
         {
@@ -521,7 +546,42 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         UnreadBelowCount = 0;
         IsAtBottom = true;
         StickyDateText = string.Empty;
+        NativeNotifier.DismissChannel(ActiveChannel);
         ScrollToBottomRequested?.Invoke();
+    }
+
+    [RelayCommand]
+    private async Task JumpToReplyAsync(string? targetEventIdHex)
+    {
+        if (string.IsNullOrEmpty(targetEventIdHex)) return;
+        MessageRow? found = Messages.FirstOrDefault(m => m.EventIdHex == targetEventIdHex);
+        if (found is not null)
+        {
+            _pendingJumpEventIdHex = string.Empty;
+            HighlightAndScrollTo(found);
+            return;
+        }
+        if (HasMoreMessages)
+        {
+            _pendingJumpEventIdHex = targetEventIdHex;
+            await LoadOlderMessagesAsync();
+        }
+    }
+
+    private void HighlightAndScrollTo(MessageRow row)
+    {
+        foreach (MessageRow m in Messages)
+        {
+            if (m.IsHighlighted) m.IsHighlighted = false;
+        }
+        row.IsHighlighted = true;
+        IsAtBottom = false;
+        ScrollToMessageRequested?.Invoke(row.EventIdHex);
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(2500).ConfigureAwait(false);
+            Dispatcher.UIThread.Post(() => row.IsHighlighted = false);
+        });
     }
 
     [RelayCommand]
@@ -789,6 +849,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             if (restoreScroll)
             {
                 _uiState.ChannelScroll.TryGetValue(ActiveChannel, out ChannelScrollState? saved);
+                if (saved is null || saved.AtBottom)
+                {
+                    NativeNotifier.DismissChannel(ActiveChannel);
+                }
                 RestoreChannelScrollRequested?.Invoke(ActiveChannel, saved);
             }
             else if (IsAtBottom)
@@ -825,6 +889,19 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 if (existing.Add(row.EventIdHex))
                 {
                     Messages.Insert(insertIdx++, row);
+                }
+            }
+            if (!string.IsNullOrEmpty(_pendingJumpEventIdHex))
+            {
+                MessageRow? target = Messages.FirstOrDefault(x => x.EventIdHex == _pendingJumpEventIdHex);
+                if (target is not null)
+                {
+                    _pendingJumpEventIdHex = string.Empty;
+                    HighlightAndScrollTo(target);
+                }
+                else if (!HasMoreMessages)
+                {
+                    _pendingJumpEventIdHex = string.Empty;
                 }
             }
         }
@@ -907,6 +984,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string text = (ComposerText ?? string.Empty).TrimEnd('\r', '\n');
         string imgPath = PendingImagePath?.Trim() ?? string.Empty;
         if (string.IsNullOrWhiteSpace(text) && string.IsNullOrEmpty(imgPath)) return;
+        NativeNotifier.DismissChannel(ActiveChannel);
 
         try
         {
@@ -1307,12 +1385,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 case Event.PayloadOneofCase.ChatMessageReceived when ev.ChatMessageReceived.Message is { } msg:
                     string msgHex = Convert.ToHexString(msg.EventId.Span).ToLowerInvariant();
                     bool alreadyExists = Messages.Any(x => x.EventIdHex == msgHex);
-                    if (!msg.IsSelf && !msg.IsDeleted && !msg.IsEdited && !alreadyExists)
+                    bool activelyReading = _isWindowActive && IsAtBottom && msg.ChannelId == ActiveChannel;
+                    if (!msg.IsSelf && !msg.IsDeleted && !msg.IsEdited && !alreadyExists && !activelyReading)
                     {
                         string notifyBody = string.IsNullOrWhiteSpace(msg.BodyText) && !string.IsNullOrEmpty(msg.AttachmentFilename)
                             ? $"[Image] {msg.AttachmentFilename}"
                             : msg.BodyText;
                         NativeNotifier.Notify(
+                            msg.ChannelId,
                             $"{msg.SenderName} · #{msg.ChannelId}",
                             notifyBody);
                     }
@@ -1432,10 +1512,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string shortTs = UiStrings.FormatShortTime(m.HlcPhysicalMs);
         string fullTs = UiStrings.FormatFullTime(m.HlcPhysicalMs);
         string dateLabel = UiStrings.FormatDatePill(m.HlcPhysicalMs, Str.Locale);
+        string replyToHex = m.ReplyToEventId.IsEmpty ? string.Empty : Convert.ToHexString(m.ReplyToEventId.Span).ToLowerInvariant();
         var row = new MessageRow(
             hex, shortId, m.ChannelId, m.SenderName, body, firstCode, tag,
             m.HlcPhysicalMs, m.HlcLogical, shortTs, fullTs, dateLabel, m.IsDeleted, m.IsSelf,
-            m.ReplyToSender ?? string.Empty, m.ReplyToPreview ?? string.Empty,
+            replyToHex, m.ReplyToSender ?? string.Empty, m.ReplyToPreview ?? string.Empty,
             attFileIdHex, attName, m.AttachmentLocalPath ?? string.Empty, isImg, m.AttachmentReady)
         {
             ShowFullTimestamp = _expandedTimestamps.Contains(hex)

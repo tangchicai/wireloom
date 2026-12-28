@@ -50,6 +50,12 @@ public sealed class ForzaDashboardView : Control
     private static readonly IBrush LedOffBrush = new SolidColorBrush(Color.FromRgb(28, 36, 51));
     private static readonly IBrush TextHi = new SolidColorBrush(Color.FromRgb(242, 250, 255));
     private static readonly IBrush TextDim = new SolidColorBrush(Color.FromRgb(143, 168, 199));
+    private static readonly IPen TrackBluePen = new Pen(BlueABrush, 2.0);
+    private static readonly IPen TrackCyanPen = new Pen(CyanBrush, 2.0);
+    private static readonly IPen TrackRedPen = new Pen(RedBBrush, 2.0);
+    private static readonly IPen TraceRpmPen = new Pen(new SolidColorBrush(Color.FromArgb(170, 255, 184, 36)), 1.5);
+    private static readonly IPen AttitudePen = new Pen(CyanBrush, 2.2);
+    private static readonly Typeface MonoTypeface = new("JetBrains Mono, Cascadia Mono, DejaVu Sans Mono, Consolas, monospace");
 
     public void SetDualPkMode(bool on)
     {
@@ -317,11 +323,11 @@ public sealed class ForzaDashboardView : Control
         double sx = Math.Max(10, maxX - minX), sz = Math.Max(10, maxZ - minZ);
         double sc = Math.Min((w - 28) / sx, (h - 24) / sz);
         Point Map(float px, float pz) => new(x + w * 0.5 + (px - (minX + maxX) * 0.5) * sc, y + h * 0.5 + (pz - (minZ + maxZ) * 0.5) * sc);
-        DrawPoly(ctx, _trackA, _trackALen, Map, new Pen(dual ? BlueABrush : CyanBrush, 2.0));
+        DrawPoly(ctx, _trackA, _trackALen, Map, dual ? TrackBluePen : TrackCyanPen);
         ctx.DrawEllipse(dual ? BlueABrush : GreenBrush, null, Map(_primary.PosX, _primary.PosZ), 4.5, 4.5);
         if (dual && _hasSecondary && _trackBLen >= 2)
         {
-            DrawPoly(ctx, _trackB, _trackBLen, Map, new Pen(RedBBrush, 2.0));
+            DrawPoly(ctx, _trackB, _trackBLen, Map, TrackRedPen);
             ctx.DrawEllipse(RedBBrush, null, Map(_secondary.PosX, _secondary.PosZ), 4.5, 4.5);
         }
     }
@@ -347,8 +353,8 @@ public sealed class ForzaDashboardView : Control
                 else { sc.LineTo(new Point(px, sy)); rc.LineTo(new Point(px, ry)); }
             }
         }
-        ctx.DrawGeometry(null, new Pen(new SolidColorBrush(Color.FromArgb(170, 255, 184, 36)), 1.5), rpmGeo);
-        ctx.DrawGeometry(null, new Pen(CyanBrush, 2.0), spGeo);
+        ctx.DrawGeometry(null, TraceRpmPen, rpmGeo);
+        ctx.DrawGeometry(null, TrackCyanPen, spGeo);
     }
 
     private static void DrawAttitude(DrawingContext ctx, double x, double y, double w, double h, in ForzaDriverSnapshot d)
@@ -358,7 +364,7 @@ public sealed class ForzaDashboardView : Control
         ctx.DrawEllipse(null, BorderPen, new Point(cx, cy), r, r);
         double roll = d.RollDeg * Math.PI / 180.0;
         double po = Math.Clamp(d.PitchDeg / 30.0f, -1, 1) * r * 0.6;
-        ctx.DrawLine(new Pen(CyanBrush, 2.2),
+        ctx.DrawLine(AttitudePen,
             new Point(cx - Math.Cos(roll) * r * 0.9, cy + po - Math.Sin(roll) * r * 0.9),
             new Point(cx + Math.Cos(roll) * r * 0.9, cy + po + Math.Sin(roll) * r * 0.9));
     }
@@ -398,7 +404,7 @@ public sealed class ForzaDashboardView : Control
 
     private static void DrawText(DrawingContext ctx, string text, double x, double y, double size, IBrush brush)
     {
-        var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Typeface.Default, size, brush);
+        var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, MonoTypeface, size, brush);
         ctx.DrawText(ft, new Point(x, y));
     }
 

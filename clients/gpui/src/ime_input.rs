@@ -5,9 +5,9 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element,
     ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, ImageFormat, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla, point,
-    prelude::*, px, relative, rgb, rgba, size,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ScrollHandle, SharedString,
+    Style, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, hsla,
+    point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use wireloom_ui_common::{extract_image_path_from_text, save_clipboard_image_bytes};
@@ -26,6 +26,8 @@ actions!(
         SelectAll,
         Home,
         End,
+        SelectHome,
+        SelectEnd,
         Paste,
         Cut,
         Copy,
@@ -84,6 +86,8 @@ pub struct ImeInput {
     last_paras: Vec<WrappedParaLayout>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
+    scroll_handle: ScrollHandle,
+    scroll_to_caret: bool,
     is_selecting: bool,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
@@ -132,6 +136,8 @@ impl ImeInput {
             last_paras: Vec::new(),
             last_bounds: None,
             last_line_height: px(20.0),
+            scroll_handle: ScrollHandle::new(),
+            scroll_to_caret: false,
             is_selecting: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -451,12 +457,66 @@ impl ImeInput {
         self.select_all_text(window, cx);
     }
 
+    fn line_edge_offset(&self, cursor: usize, to_end: bool) -> usize {
+        let cur = cursor.min(self.content.len());
+        if let Some(para) = self
+            .last_paras
+            .iter()
+            .find(|p| cur >= p.byte_range.start && cur <= p.byte_range.end)
+        {
+            let local = cur - para.byte_range.start;
+            let rows = wrapped_visual_rows(&para.wrapped);
+            let total = rows.len();
+            for (idx, (row_range, _, _)) in rows.into_iter().enumerate() {
+                let is_last = idx + 1 == total;
+                let in_row = if is_last {
+                    local >= row_range.start && local <= row_range.end
+                } else {
+                    local >= row_range.start && local < row_range.end
+                };
+                if in_row {
+                    let target_local = if to_end { row_range.end } else { row_range.start };
+                    return (para.byte_range.start + target_local).min(para.byte_range.end);
+                }
+            }
+            return if to_end {
+                para.byte_range.end
+            } else {
+                para.byte_range.start
+            };
+        }
+        // Fallback before first layout: current logical `\n`-delimited line
+        if to_end {
+            self.content[cur..]
+                .find('\n')
+                .map(|rel| cur + rel)
+                .unwrap_or(self.content.len())
+        } else {
+            self.content[..cur]
+                .rfind('\n')
+                .map(|idx| idx + 1)
+                .unwrap_or(0)
+        }
+    }
+
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, window, cx);
+        let target = self.line_edge_offset(self.cursor_offset(), false);
+        self.move_to(target, window, cx);
     }
 
     fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.content.len(), window, cx);
+        let target = self.line_edge_offset(self.cursor_offset(), true);
+        self.move_to(target, window, cx);
+    }
+
+    fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.line_edge_offset(self.cursor_offset(), false);
+        self.select_to(target, window, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.line_edge_offset(self.cursor_offset(), true);
+        self.select_to(target, window, cx);
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,6 +615,7 @@ impl ImeInput {
         let off = offset.min(self.content.len());
         self.selected_range = off..off;
         self.selection_reversed = false;
+        self.scroll_to_caret = true;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -695,6 +756,7 @@ impl ImeInput {
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range = None;
+        self.scroll_to_caret = true;
         if !new_text.is_empty() {
             cx.emit(ImeInputEvent::Commit(new_text.to_string()));
         }
@@ -1037,9 +1099,10 @@ impl Element for ImeTextElement {
                     }
                 }
 
+                // Measure full content height so the outer overflow_y_scroll container clips & scrolls
+                // cleanly without long text ever overflowing past the composer box.
                 let min_lines = if multiline && !read_only { 2 } else { 1 };
-                let max_lines = if read_only { 200 } else { 8 };
-                let visible_lines = total_rows.max(min_lines).min(max_lines);
+                let visible_lines = total_rows.max(min_lines);
                 size(width, lh * (visible_lines as f32))
             },
         );
@@ -1261,6 +1324,30 @@ impl Element for ImeTextElement {
             input.last_paras = paras_saved;
             input.last_bounds = Some(bounds);
             input.last_line_height = lh;
+            if input.multiline && !input.read_only && input.scroll_to_caret {
+                input.scroll_to_caret = false;
+                let cursor = input.cursor_offset();
+                if let Some(pos) = input.visual_position_for_offset(cursor) {
+                    let vp_h: f32 = input.scroll_handle.bounds().size.height.into();
+                    let max_y: f32 = input.scroll_handle.max_offset().y.into();
+                    if vp_h > 4.0 && max_y > 0.5 {
+                        let cur_scroll: f32 = (-f32::from(input.scroll_handle.offset().y)).clamp(0.0, max_y);
+                        let caret_top: f32 = pos.y.into();
+                        let caret_bot: f32 = caret_top + f32::from(lh);
+                        let mut next_scroll = cur_scroll;
+                        if caret_top < cur_scroll {
+                            next_scroll = caret_top;
+                        } else if caret_bot > cur_scroll + vp_h {
+                            next_scroll = (caret_bot - vp_h).min(max_y);
+                        }
+                        if (next_scroll - cur_scroll).abs() > 0.5 {
+                            input
+                                .scroll_handle
+                                .set_offset(point(px(0.0), px(-next_scroll.clamp(0.0, max_y))));
+                        }
+                    }
+                }
+            }
         });
     }
 }
@@ -1286,6 +1373,8 @@ impl Render for ImeInput {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
@@ -1331,6 +1420,54 @@ impl Render for ImeInput {
                 .text_size(px(13.0))
                 .line_height(px(20.0))
                 .text_color(rgb(0xe6edf6));
+        }
+
+        if self.multiline && !self.read_only {
+            let max_y: f32 = self.scroll_handle.max_offset().y.into();
+            let vp_h: f32 = self.scroll_handle.bounds().size.height.into();
+            let off_y: f32 = self.scroll_handle.offset().y.into();
+            let show_sb = max_y > 1.0 && vp_h > 10.0;
+            let scroll_inner = div()
+                .id("ime-multiline-scroll")
+                .track_scroll(&self.scroll_handle)
+                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                .w_full()
+                .min_w_0()
+                .min_h(px(40.0))
+                .max_h(px(136.0))
+                .overflow_y_scroll()
+                .when(show_sb, |el| el.pr(px(10.0)))
+                .child(ImeTextElement { input: cx.entity() });
+
+            let mut scroll_wrap = div().relative().w_full().min_w_0().child(scroll_inner);
+            if show_sb {
+                let track_h = (vp_h - 4.0).max(12.0);
+                let total_h = vp_h + max_y;
+                let thumb_h = ((vp_h / total_h) * track_h).clamp(18.0, track_h);
+                let frac = ((-off_y).clamp(0.0, max_y) / max_y).clamp(0.0, 1.0);
+                let thumb_top = 2.0 + frac * (track_h - thumb_h);
+                scroll_wrap = scroll_wrap.child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .right(px(1.0))
+                        .bottom(px(2.0))
+                        .w(px(5.0))
+                        .rounded(px(3.0))
+                        .bg(rgba(0x1e293b99))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(thumb_top - 2.0))
+                                .left_0()
+                                .right_0()
+                                .h(px(thumb_h))
+                                .rounded(px(3.0))
+                                .bg(rgba(0x64748bcc)),
+                        ),
+                );
+            }
+            return container.overflow_hidden().child(scroll_wrap);
         }
 
         container.child(ImeTextElement { input: cx.entity() })

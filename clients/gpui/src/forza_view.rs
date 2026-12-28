@@ -315,14 +315,13 @@ pub fn render_forza_canvas(snap: ForzaPaintSnapshot) -> impl IntoElement {
                         px(oy + h * 0.5 + (z - midz) * sc),
                     )
                 };
-                let step_a = (s.track_a.len() / 220).max(1);
-                let pts_a: Vec<_> = s.track_a.iter().step_by(step_a).map(|p| map_p(p.x, p.z)).collect();
+                // Draw full track polyline without stride-skipping to avoid ring-shift parity jitter.
+                let pts_a: Vec<_> = s.track_a.iter().map(|p| map_p(p.x, p.z)).collect();
                 paint_stroke_poly(window, &pts_a, 2.0, if s.dual_pk { rgb(0x389eff) } else { rgb(0x00d9f5) });
                 let ca = map_p(s.primary.curr.pos_x, s.primary.curr.pos_z);
                 paint_circle_dot(window, ca.x.into(), ca.y.into(), 4.5, rgb(0x23e685));
                 if s.dual_pk && s.track_b.len() >= 2 {
-                    let step_b = (s.track_b.len() / 220).max(1);
-                    let pts_b: Vec<_> = s.track_b.iter().step_by(step_b).map(|p| map_p(p.x, p.z)).collect();
+                    let pts_b: Vec<_> = s.track_b.iter().map(|p| map_p(p.x, p.z)).collect();
                     paint_stroke_poly(window, &pts_b, 2.0, rgb(0xff4c5c));
                     let cb = map_p(s.secondary.curr.pos_x, s.secondary.curr.pos_z);
                     paint_circle_dot(window, cb.x.into(), cb.y.into(), 4.5, rgb(0xff4c5c));
@@ -333,11 +332,11 @@ pub fn render_forza_canvas(snap: ForzaPaintSnapshot) -> impl IntoElement {
                 let max_spd = if s.imperial { 240.0 } else { 380.0 };
                 let tx = ox + map_w + 14.0;
                 let tw_i = (tr_w - 12.0).max(10.0);
-                let step = (s.trace.len() / 180).max(1);
                 let denom = (s.trace.len() - 1) as f32;
-                let mut spd_pts = Vec::with_capacity(200);
-                let mut rpm_pts = Vec::with_capacity(200);
-                for (i, p) in s.trace.iter().enumerate().step_by(step) {
+                let mut spd_pts = Vec::with_capacity(s.trace.len());
+                let mut rpm_pts = Vec::with_capacity(s.trace.len());
+                // Render every point in the ring buffer (no `step_by` stride aliasing on ring shift).
+                for (i, p) in s.trace.iter().enumerate() {
                     let px_t = tx + tw_i * (i as f32 / denom);
                     let sv = if s.imperial { p.speed_kph * 0.621_371 } else { p.speed_kph };
                     spd_pts.push(point(px(px_t), px(oy + 8.0 + (h - 16.0) * (1.0 - (sv / max_spd).clamp(0.0, 1.0)))));
@@ -710,17 +709,39 @@ pub fn render_forza_canvas(snap: ForzaPaintSnapshot) -> impl IntoElement {
             .child(dynamics_card)
     };
 
-    let info_line = format!(
-        "{spd_a:.0} {unit}  |  G{}  |  RPM {:.0}/{:.0}  |  {:.0} HP  {:.2} bar  |  T {:.0}%  B {:.0}%  |  Top {top_a:.0}  |  Peak {:.2}G",
-        f.gear_str(),
-        f.rpm,
-        f.max_rpm,
-        f.power_hp,
-        f.boost_bar,
-        f.throttle * 100.0,
-        f.brake * 100.0,
-        snap.primary.peak_g,
-    );
+    // Fixed-width monospace telemetry cells prevent horizontal text jitter as digits change.
+    let info_cell = |width_px: f32, color: u32, text: String| {
+        div()
+            .w(px(width_px))
+            .flex_shrink_0()
+            .font_family("monospace")
+            .text_size(px(11.0))
+            .text_color(rgb(color))
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .child(text)
+    };
+    let info_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .bg(rgb(0x101622))
+        .border_1()
+        .border_color(rgb(0x243347))
+        .overflow_hidden()
+        .child(info_cell(84.0, 0x00d9f5, format!("{spd_a:3.0} {unit}")))
+        .child(info_cell(38.0, 0x23e685, format!("G {:>2}", f.gear_str())))
+        .child(info_cell(124.0, 0xe2e8f0, format!("RPM {:5.0}/{:5.0}", f.rpm, f.max_rpm)))
+        .child(info_cell(70.0, 0x93c5fd, format!("{:4.0} HP", f.power_hp)))
+        .child(info_cell(82.0, 0x93c5fd, format!("{:+.2} bar", f.boost_bar)))
+        .child(info_cell(58.0, 0x23e685, format!("T {:3.0}%", f.throttle * 100.0)))
+        .child(info_cell(58.0, 0xff4c5c, format!("B {:3.0}%", f.brake * 100.0)))
+        .child(info_cell(76.0, 0xffb824, format!("Top {:3.0}", top_a)))
+        .child(info_cell(88.0, 0xffb824, format!("Peak {:.2}G", snap.primary.peak_g)));
 
     div()
         .flex()
@@ -738,18 +759,5 @@ pub fn render_forza_canvas(snap: ForzaPaintSnapshot) -> impl IntoElement {
                 .min_h(px(120.0))
                 .child(bottom_canvas),
         )
-        .child(
-            div()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .bg(rgb(0x101622))
-                .border_1()
-                .border_color(rgb(0x243347))
-                .text_size(px(11.0))
-                .text_color(rgb(0x00d9f5))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .child(info_line),
-        )
+        .child(info_bar)
 }

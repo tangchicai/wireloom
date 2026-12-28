@@ -121,6 +121,8 @@ public:
     Q_INVOKABLE void removePeer(const QString& nodeIdHex);
     Q_INVOKABLE QVariantMap getChannelScroll(const QString& channelId) const;
     Q_INVOKABLE void saveChannelScroll(const QString& channelId, bool atBottom, double fraction);
+    Q_INVOKABLE void dismissChannelNotifications(const QString& channelId);
+    Q_INVOKABLE void setWindowReadState(bool active, bool atBottom);
 
 Q_SIGNALS:
     void stateChanged();
@@ -143,7 +145,7 @@ private Q_SLOTS:
 private:
     void loadUiState();
     void saveUiState() const;
-    void sendNativeNotification(const QString& sender, const QString& channelId, const QString& body) const;
+    void sendNativeNotification(const QString& sender, const QString& channelId, const QString& body);
     void sendRequest(const wireloom::ipc::v1::Request& req);
     void handleResponse(const wireloom::ipc::v1::Response& resp);
     void handleEvent(const wireloom::ipc::v1::Event& ev);
@@ -190,4 +192,7 @@ private:
     QString m_routeDiagSummary;
     QString m_routeDiagJson;
     bool m_routeHasHijack = false;
+    bool m_windowActive = true;
+    bool m_chatAtBottom = true;
+    QHash<QString, QList<uint>> m_activeNotifIds;
 };
