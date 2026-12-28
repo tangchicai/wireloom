@@ -28,7 +28,7 @@ sudo pacman -Syu wireloom-core wireloom-viewer wireloom-ui-avalonia
   ```powershell
   irm http://10.240.0.2:8088/releases/uninstall-windows.ps1 | iex
   ```
-- Installs into `%LOCALAPPDATA%\WireLoom\` (`WireLoom.Avalonia.exe`, `wireloomd.exe`, `wireloom-cli.exe`, `wireloom-viewer.exe`) and Start Menu `WireLoom` shortcuts (GUI + `pwsh` updater). No `PATH` edits, no Startup items, no wrapper scripts.
+- Installs into `%LOCALAPPDATA%\Programs\WireLoom\` (`WireLoom.Avalonia.exe`, `wireloomd.exe`, `wireloom-cli.exe`, `wireloom-viewer.exe`) and Start Menu `WireLoom` shortcuts (GUI + `pwsh` updater), strictly isolated from user data & Ed25519 keys in `%LOCALAPPDATA%\wireloom\`. No `PATH` edits, no Startup items, no wrapper scripts.
 
 ---
 

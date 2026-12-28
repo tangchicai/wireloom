@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # WireLoom macOS Uninstaller
-# Completely undoes every modification made by install-macos.sh (including any legacy artifacts).
+# Completely undoes every modification made by install-macos.sh (including any legacy artifacts),
+# while strictly preserving user database & Ed25519 identity in ~/Library/Application Support/wireloom
+# unless --purge-data is explicitly passed.
 #
 # Usage:
 #   curl -fsSL http://10.240.0.2:8088/releases/uninstall-macos.sh | bash
@@ -18,7 +20,7 @@ done
 
 APP_BUNDLE="${HOME}/Applications/WireLoom.app"
 LEGACY_LAUNCH_AGENT="${HOME}/Library/LaunchAgents/org.wireloom.wireloomd.plist"
-LEGACY_APP_SUPPORT="${HOME}/Library/Application Support/WireLoom"
+DATA_APP_SUPPORT="${HOME}/Library/Application Support/wireloom"
 LEGACY_BIN_DIR="${HOME}/.local/bin"
 
 echo "==> Stopping running WireLoom processes..."
@@ -36,9 +38,16 @@ if [[ -d "${APP_BUNDLE}" ]]; then
   echo "  Removed: ${APP_BUNDLE}"
 fi
 
-if [[ -d "${LEGACY_APP_SUPPORT}" ]]; then
-  rm -rf "${LEGACY_APP_SUPPORT}"
-  echo "  Removed legacy directory: ${LEGACY_APP_SUPPORT}"
+# Note: macOS APFS is case-insensitive by default, so "Application Support/WireLoom" == "Application Support/wireloom"
+# (which holds wireloom.db & Ed25519 keys). Only remove legacy binary subdirs without touching user data!
+if [[ "${PURGE_DATA}" != "1" && -d "${DATA_APP_SUPPORT}" ]]; then
+  for legacy_sub in bin app; do
+    if [[ -d "${DATA_APP_SUPPORT}/${legacy_sub}" ]]; then
+      rm -rf "${DATA_APP_SUPPORT}/${legacy_sub}"
+      echo "  Removed legacy program dir: ${DATA_APP_SUPPORT}/${legacy_sub}"
+    fi
+  done
+  rm -f "${DATA_APP_SUPPORT}/version.txt" 2>/dev/null || true
 fi
 
 for shim in wireloom wireloom-update wireloom-cli; do
@@ -50,7 +59,7 @@ done
 
 if [[ "${PURGE_DATA}" == "1" ]]; then
   for data_dir in \
-    "${HOME}/Library/Application Support/wireloom" \
+    "${DATA_APP_SUPPORT}" \
     "${HOME}/.config/wireloom" \
     "${HOME}/.local/share/wireloom"
   do
@@ -63,3 +72,6 @@ fi
 
 echo ""
 echo "WireLoom has been completely uninstalled."
+if [[ "${PURGE_DATA}" != "1" ]]; then
+  echo "User data & identity preserved in: ${DATA_APP_SUPPORT}"
+fi

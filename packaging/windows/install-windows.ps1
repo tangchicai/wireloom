@@ -8,7 +8,8 @@
 #   irm http://10.240.0.2:8088/releases/uninstall-windows.ps1 | iex
 #
 # Non-invasive design:
-# - Installs strictly into %LOCALAPPDATA%\WireLoom\ and Start Menu\Programs\WireLoom.
+# - Installs strictly into %LOCALAPPDATA%\Programs\WireLoom\ and Start Menu\Programs\WireLoom.
+#   (Strictly isolated from wireloomd's user data & Ed25519 identity in %LOCALAPPDATA%\wireloom\!)
 # - Does NOT modify PATH, registry, shell profiles, or Startup items.
 # - Does NOT install wrapper scripts or auto-spawn wireloomd (user starts wireloomd.exe directly, matching Linux).
 
@@ -21,7 +22,9 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$InstallRoot = Join-Path $env:LOCALAPPDATA "WireLoom"
+$ProgramsRoot = Join-Path $env:LOCALAPPDATA "Programs"
+$InstallRoot = Join-Path $ProgramsRoot "WireLoom"
+$LegacyMixedDir = Join-Path $env:LOCALAPPDATA "wireloom"
 $VersionFile = Join-Path $InstallRoot "version.txt"
 $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\WireLoom"
 $ManifestUrl = "$RepoBase/win-x64/manifest.json"
@@ -35,7 +38,7 @@ $ArchiveUrl = "$RepoBase/win-x64/$ArchiveName"
 
 $CurrentVersion = if (Test-Path $VersionFile) { (Get-Content $VersionFile -Raw).Trim() } else { "" }
 if (-not $Force -and $CurrentVersion -eq $TargetVersion -and (Test-Path (Join-Path $InstallRoot "WireLoom.Avalonia.exe"))) {
-    Write-Host "==> WireLoom $TargetVersion is already up to date." -ForegroundColor Green
+    Write-Host "==> WireLoom $TargetVersion is already up to date in $InstallRoot." -ForegroundColor Green
     return
 }
 
@@ -56,16 +59,38 @@ try {
 
     Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
 
-    # Stop running WireLoom binaries cleanly before replacing files (user DB/config untouched)
+    # Stop running WireLoom binaries cleanly before replacing program files (user DB & identity in %LOCALAPPDATA%\wireloom untouched)
     Get-Process -Name "WireLoom.Avalonia", "wireloomd", "wireloom-viewer" -ErrorAction SilentlyContinue |
         Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
 
+    New-Item -ItemType Directory -Force -Path $ProgramsRoot | Out-Null
     if (Test-Path $InstallRoot) {
         Remove-Item -Recurse -Force $InstallRoot
     }
     Move-Item -Path $ExtractDir -Destination $InstallRoot
     Set-Content -Path $VersionFile -Value $TargetVersion -NoNewline
+
+    # One-time safe cleanup of legacy program binaries if an older installer placed them inside %LOCALAPPDATA%\wireloom
+    # STRICTLY preserves wireloom.db*, chunks/, ui-state.json, and all user data!
+    if ((Test-Path (Join-Path $LegacyMixedDir "WireLoom.Avalonia.exe")) -or (Test-Path (Join-Path $LegacyMixedDir "version.txt"))) {
+        Write-Host "==> Migrating away from legacy %LOCALAPPDATA%\WireLoom (preserving all user data & keys)..." -ForegroundColor Cyan
+        $LegacyPatterns = @(
+            "WireLoom.Avalonia.exe", "WireLoom.Avalonia.dll", "WireLoom.Avalonia.deps.json",
+            "WireLoom.Avalonia.runtimeconfig.json", "wireloomd.exe", "wireloom-cli.exe",
+            "wireloom-viewer.exe", "version.txt", "*.dll", "*.deps.json", "*.runtimeconfig.json"
+        )
+        foreach ($pat in $LegacyPatterns) {
+            Get-ChildItem -Path $LegacyMixedDir -Filter $pat -File -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+        foreach ($sub in @("bin", "runtimes")) {
+            $subPath = Join-Path $LegacyMixedDir $sub
+            if (Test-Path $subPath) {
+                Remove-Item -Recurse -Force $subPath -ErrorAction SilentlyContinue
+            }
+        }
+    }
 } finally {
     if (Test-Path $TmpDir) {
         Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
@@ -91,6 +116,7 @@ $UpdShortcut.Save()
 
 Write-Host ""
 Write-Host "WireLoom $TargetVersion installed to $InstallRoot" -ForegroundColor Green
+Write-Host "  Data   : $LegacyMixedDir (preserved across all updates)"
 Write-Host "  GUI    : $InstallRoot\WireLoom.Avalonia.exe (or Start Menu -> WireLoom)"
 Write-Host "  Daemon : $InstallRoot\wireloomd.exe (start manually when needed)"
 Write-Host "  Update : irm $RepoBase/install-windows.ps1 | iex"
