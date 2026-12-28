@@ -1,78 +1,51 @@
-# WireLoom Multi-Platform Deployment & Auto-Update Guide (Arch / Windows x64 / macOS M-Series)
+# WireLoom Multi-Platform Deployment & Update Guide (Arch / Windows x64 / macOS M-Series)
 
-All platforms share the same private WireGuard Caddy distribution server at `http://10.240.0.2:8088`, and all Avalonia 12 clients ship strictly as lean **.NET 11 framework-dependent** packages (zero bundled .NET runtime, zero unused cross-OS native libraries).
+All platforms share the private WireGuard Caddy server (`http://10.240.0.2:8088`), ship strictly as **.NET 11 framework-dependent** RID-specific builds (`-r linux-x64` / `-r win-x64` / `-r osx-arm64`, `--no-self-contained`, `-p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true`), and follow the exact same non-invasive model:
+- No launcher/wrapper scripts
+- No auto-start entries (`Startup` / `LaunchAgents`) or shell profile (`~/.zshrc` / `PATH`) mutations
+- `wireloomd` is started by the user directly on every platform
+- Every installer has a matching uninstaller that completely reverses all installation changes
 
 ---
 
 ## 1. Arch Linux (`pacman` GPG-Signed Repo)
 
-- **Tier `v3`** (Ryzen / Intel Haswell+): `[wireloom-v3]`
-- **Tier `v2`** (Legacy Surface / Nehalem–Ivy Bridge, strict zero-AVX): `[wireloom-v2]`
-
-Install or upgrade everything including the lean framework-dependent Avalonia client:
+`wireloom-ui-avalonia` publishes natively with `-r linux-x64 --no-self-contained -p:DebugType=None -p:DebugSymbols=false` and symlinks `/usr/bin/wireloom-ui-avalonia -> /usr/lib/wireloom-avalonia/WireLoom.Avalonia`.
 
 ```bash
 sudo pacman -Syu wireloom-core wireloom-viewer wireloom-ui-avalonia
-# Optional additional thin GUI heads:
-# sudo pacman -S wireloom-ui-iced wireloom-ui-gtk4 wireloom-ui-gpui wireloom-ui-qt6
 ```
 
 ---
 
-## 2. Windows x86-64 Desktop (7800X3D, .NET 11 Runtime Installed)
+## 2. Windows x86-64 Desktop (7800X3D, `pwsh` + `.NET 11` Runtime)
 
-### First-Time Install (1 PowerShell Command)
-
-```powershell
-irm http://10.240.0.2:8088/releases/install-windows.ps1 | iex
-```
-
-What this does automatically:
-- Verifies `.NET 11` runtime (`Microsoft.NETCore.App 11.x`)
-- Downloads the lean `win-x64` framework-dependent bundle (`wireloomd.exe` + `wireloom-cli.exe` + Avalonia 12 UI) and verifies SHA256 against `manifest.json`
-- Installs into `%LOCALAPPDATA%\WireLoom\` (user DB/config in `%APPDATA%\wireloom` is never overwritten)
-- Creates Start Menu shortcuts (**WireLoom** and **Update WireLoom**) with silent windowless launch (no black console window)
-- Registers `wireloomd.exe` for zero-idle logon auto-start and adds `wireloom`, `wireloom-update`, and `wireloom-cli` to User `PATH`
-
-### Future Updates (1 Command or Start Menu Click)
-
-```powershell
-wireloom-update
-```
-Or click **Start Menu → WireLoom → Update WireLoom**.
+- **Install or Update (`pwsh`)**:
+  ```powershell
+  irm http://10.240.0.2:8088/releases/install-windows.ps1 | iex
+  ```
+- **Uninstall (completely reverses installation)**:
+  ```powershell
+  irm http://10.240.0.2:8088/releases/uninstall-windows.ps1 | iex
+  ```
+- Installs into `%LOCALAPPDATA%\WireLoom\` (`WireLoom.Avalonia.exe`, `wireloomd.exe`, `wireloom-cli.exe`, `wireloom-viewer.exe`) and Start Menu `WireLoom` shortcuts (GUI + `pwsh` updater). No `PATH` edits, no Startup items, no wrapper scripts.
 
 ---
 
-## 3. macOS Apple Silicon (M3 MacBook, .NET 11 Runtime Installed)
+## 3. macOS Apple Silicon (M3 MacBook, `.NET 11` Runtime)
 
-### First-Time Install (1 Terminal Command)
-
-```bash
-curl -fsSL http://10.240.0.2:8088/releases/install-macos.sh | bash
-```
-
-What this does automatically:
-- Verifies Apple Silicon (`arm64`) and `.NET 11` runtime (`Microsoft.NETCore.App 11.x`)
-- Downloads the lean `osx-arm64` framework-dependent bundle (`runtimes/osx` only) and verifies SHA256 against `manifest.json`
-- Wraps it into a native **`~/Applications/WireLoom.app`** (launchable from Spotlight / Launchpad)
-- Installs `~/.local/bin/wireloom-update` and `~/.local/bin/wireloom`
-- Installs `~/Library/LaunchAgents/org.wireloom.wireloomd.plist` for zero-idle background `wireloomd`
-
-### Building Native macOS `arm64` Core (`wireloomd` + `wireloom-cli`) Once
-
-Because Apple's macOS SDK cannot be cross-compiled legally on Linux without macOS toolchain headers, build `wireloomd` once natively on the M3 MacBook (takes ~45s):
-
-```bash
-git clone https://github.com/tangchicai/wireloom.git
-cd wireloom
-./packaging/macos/build-macos-core.sh
-# Optional: upload the arm64 core binaries to the private Caddy host so future `wireloom-update` includes them too:
-# ./packaging/macos/build-macos-core.sh --upload root@10.240.0.2
-```
-
-### Future Updates (1 Command)
-
-```bash
-wireloom-update
-```
-(`wireloom-update` automatically preserves your locally built `wireloomd` if the remote release is UI-only, or upgrades both UI and daemon seamlessly once uploaded.)
+- **Install or Update**:
+  ```bash
+  curl -fsSL http://10.240.0.2:8088/releases/install-macos.sh | bash
+  ```
+- **Uninstall (completely reverses installation)**:
+  ```bash
+  curl -fsSL http://10.240.0.2:8088/releases/uninstall-macos.sh | bash
+  ```
+- Installs strictly as one self-contained `~/Applications/WireLoom.app` using the native `arm64` apphost executable (`Contents/MacOS/WireLoom.Avalonia`). Does not modify `~/.zshrc`, `PATH`, or `LaunchAgents`.
+- Build native `arm64` `wireloomd` + `wireloom-cli` once on Apple Silicon:
+  ```bash
+  ./packaging/macos/build-macos-core.sh
+  # Optional upload to private Caddy host so future updates bundle wireloomd too:
+  # ./packaging/macos/build-macos-core.sh --upload root@10.240.0.2
+  ```

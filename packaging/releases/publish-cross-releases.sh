@@ -1,17 +1,9 @@
 #!/usr/bin/env bash
 # WireLoom Cross-Platform Framework-Dependent (.NET 11) Release Publisher
 #
-# Publishes lean framework-dependent Avalonia 12 bundles + manifests + one-command installers
-# for Windows x64 (`win-x64`) and macOS Apple Silicon (`osx-arm64`) into `/srv/wireloom-repo/releases`
-# (served over private WireGuard Caddy at http://10.240.0.2:8088/releases/).
-#
-# Usage:
-#   ./packaging/releases/publish-cross-releases.sh \
-#     --out /srv/wireloom-repo/releases \
-#     --version 0.1.0-10 \
-#     [--win-core-dir /path/to/win/release] \
-#     [--macos-core-dir /srv/wireloom-repo/releases/osx-arm64/core] \
-#     [--nuget-dir /root/.nuget/packages]
+# Uses native RID-specific `dotnet publish -r <rid> --no-self-contained -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true`
+# (zero manual runtime/pdb pruning) to publish clean bundles + manifests + non-invasive install/uninstall scripts
+# for Windows x64 (`win-x64`) and macOS Apple Silicon (`osx-arm64`).
 
 set -euo pipefail
 
@@ -52,29 +44,25 @@ if [[ -d "${NUGET_DIR}" ]]; then
   DOTNET_RESTORE_EXTRA+=(--source "${NUGET_DIR}")
 fi
 
-PUB_ALL="${WORK_DIR}/avalonia-all"
-echo "==> Publishing Avalonia 12 (.NET 11 framework-dependent) for cross-platform staging..."
-dotnet restore "${REPO_ROOT}/clients/avalonia/src/WireLoom.Avalonia/WireLoom.Avalonia.csproj" "${DOTNET_RESTORE_EXTRA[@]}"
-dotnet publish "${REPO_ROOT}/clients/avalonia/src/WireLoom.Avalonia/WireLoom.Avalonia.csproj" \
-  -c Release --no-restore --no-self-contained -o "${PUB_ALL}"
+CSPROJ="${REPO_ROOT}/clients/avalonia/src/WireLoom.Avalonia/WireLoom.Avalonia.csproj"
 
 mkdir -p "${OUT_DIR}/win-x64" "${OUT_DIR}/osx-arm64"
 cp -f "${REPO_ROOT}/packaging/windows/install-windows.ps1" "${OUT_DIR}/install-windows.ps1"
+cp -f "${REPO_ROOT}/packaging/windows/uninstall-windows.ps1" "${OUT_DIR}/uninstall-windows.ps1"
 cp -f "${REPO_ROOT}/packaging/macos/install-macos.sh" "${OUT_DIR}/install-macos.sh"
-chmod 755 "${OUT_DIR}/install-macos.sh"
+cp -f "${REPO_ROOT}/packaging/macos/uninstall-macos.sh" "${OUT_DIR}/uninstall-macos.sh"
+chmod 755 "${OUT_DIR}/install-macos.sh" "${OUT_DIR}/uninstall-macos.sh"
 
 NOW_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # ------------------------------------------------------------------------------
-# 1. Windows x64 (`win-x64`) lean framework-dependent bundle
+# 1. Windows x64 (`win-x64`) native RID framework-dependent publish
 # ------------------------------------------------------------------------------
 WIN_STAGE="${WORK_DIR}/win-x64"
-mkdir -p "${WIN_STAGE}"
-cp -a "${PUB_ALL}/." "${WIN_STAGE}/"
-if [[ -d "${WIN_STAGE}/runtimes" ]]; then
-  find "${WIN_STAGE}/runtimes" -mindepth 1 -maxdepth 1 ! -name 'win-x64' -exec rm -rf {} +
-fi
-rm -f "${WIN_STAGE}/"*.pdb "${WIN_STAGE}/WireLoom.Avalonia"
+echo "==> Publishing Avalonia 12 for win-x64 (.NET 11 framework-dependent, apphost, no PDB)..."
+dotnet restore "${CSPROJ}" -r win-x64 "${DOTNET_RESTORE_EXTRA[@]}"
+dotnet publish "${CSPROJ}" -c Release -r win-x64 --no-restore --no-self-contained \
+  -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true -o "${WIN_STAGE}"
 
 WIN_HAS_CORE="false"
 if [[ -n "${WIN_CORE_DIR}" && -d "${WIN_CORE_DIR}" ]]; then
@@ -115,15 +103,13 @@ cat > "${OUT_DIR}/win-x64/manifest.json" <<EOF
 EOF
 
 # ------------------------------------------------------------------------------
-# 2. macOS Apple Silicon (`osx-arm64`) lean framework-dependent bundle
+# 2. macOS Apple Silicon (`osx-arm64`) native RID framework-dependent publish
 # ------------------------------------------------------------------------------
 MAC_STAGE="${WORK_DIR}/osx-arm64"
-mkdir -p "${MAC_STAGE}"
-cp -a "${PUB_ALL}/." "${MAC_STAGE}/"
-if [[ -d "${MAC_STAGE}/runtimes" ]]; then
-  find "${MAC_STAGE}/runtimes" -mindepth 1 -maxdepth 1 ! -name 'osx' -exec rm -rf {} +
-fi
-rm -f "${MAC_STAGE}/"*.pdb "${MAC_STAGE}/WireLoom.Avalonia"
+echo "==> Publishing Avalonia 12 for osx-arm64 (.NET 11 framework-dependent, apphost, no PDB)..."
+dotnet restore "${CSPROJ}" -r osx-arm64 "${DOTNET_RESTORE_EXTRA[@]}"
+dotnet publish "${CSPROJ}" -c Release -r osx-arm64 --no-restore --no-self-contained \
+  -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true -o "${MAC_STAGE}"
 
 MAC_HAS_CORE="false"
 if [[ -z "${MACOS_CORE_DIR}" && -d "${OUT_DIR}/osx-arm64/core" ]]; then

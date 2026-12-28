@@ -13,7 +13,7 @@ pkgname=(
   wireloom-ui-avalonia
 )
 pkgver=0.1.0
-pkgrel=10
+pkgrel=11
 pkgdesc='Private WireGuard-mesh IM, low-latency Opus voice, 50Mbps screen share, and Local-First ChunkStore (x86-64-v3)'
 arch=('x86_64' 'x86_64_v3')
 url='https://github.com/tangchicai/wireloom'
@@ -93,9 +93,12 @@ build() {
   export XDG_RUNTIME_DIR="${srcdir}/.xdg-runtime"
   mkdir -p "${DOTNET_CLI_HOME}" "${XDG_RUNTIME_DIR}"
   chmod 700 "${XDG_RUNTIME_DIR}"
-  dotnet restore clients/avalonia/src/WireLoom.Avalonia/WireLoom.Avalonia.csproj "${dotnet_extra[@]}"
+  dotnet restore clients/avalonia/src/WireLoom.Avalonia/WireLoom.Avalonia.csproj \
+    -r linux-x64 "${dotnet_extra[@]}"
   dotnet publish clients/avalonia/src/WireLoom.Avalonia/WireLoom.Avalonia.csproj \
-    -c Release --no-restore --no-self-contained -o clients/avalonia/publish-pkg
+    -c Release -r linux-x64 --no-restore --no-self-contained \
+    -p:DebugType=None -p:DebugSymbols=false -p:UseAppHost=true \
+    -o clients/avalonia/publish-pkg
 }
 
 check() {
@@ -225,18 +228,10 @@ package_wireloom-ui-avalonia() {
   cd "${srcdir}/wireloom-${pkgver}"
   install -dm755 "${pkgdir}/usr/lib/wireloom-avalonia"
   cp -a clients/avalonia/publish-pkg/. "${pkgdir}/usr/lib/wireloom-avalonia/"
-  # Strict Linux x64 framework-dependent hygiene: prune non-linux-x64 native runtimes & PDBs
-  if [[ -d "${pkgdir}/usr/lib/wireloom-avalonia/runtimes" ]]; then
-    find "${pkgdir}/usr/lib/wireloom-avalonia/runtimes" -mindepth 1 -maxdepth 1 ! -name 'linux-x64' -exec rm -rf {} +
-  fi
-  rm -f "${pkgdir}/usr/lib/wireloom-avalonia/"*.pdb "${pkgdir}/usr/lib/wireloom-avalonia/WireLoom.Avalonia"
+  chmod 755 "${pkgdir}/usr/lib/wireloom-avalonia/WireLoom.Avalonia"
 
   install -dm755 "${pkgdir}/usr/bin"
-  cat > "${pkgdir}/usr/bin/wireloom-ui-avalonia" <<'EOF'
-#!/usr/bin/env bash
-exec dotnet /usr/lib/wireloom-avalonia/WireLoom.Avalonia.dll "$@"
-EOF
-  chmod 755 "${pkgdir}/usr/bin/wireloom-ui-avalonia"
+  ln -s /usr/lib/wireloom-avalonia/WireLoom.Avalonia "${pkgdir}/usr/bin/wireloom-ui-avalonia"
 
   install -Dm644 packaging/linux/desktop/org.wireloom.ui.avalonia.desktop \
     "${pkgdir}/usr/share/applications/org.wireloom.ui.avalonia.desktop"
