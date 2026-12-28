@@ -465,8 +465,8 @@ ApplicationWindow {
                     RowLayout {
                         anchors.fill: parent
                         spacing: 8
-                        Label { text: "WireLoom — Qt 6"; color: "#f1f5f9"; font.bold: true; font.pixelSize: 12.5 }
-                        Label { text: wireloom.connectionStatus; color: wireloom.accentColor; font.bold: true; font.pixelSize: 11.5 }
+                        Label { text: "WireLoom — Qt 6"; color: "#f1f5f9"; font.bold: true; font.pixelSize: 13 }
+                        Label { text: wireloom.connectionStatus; color: wireloom.accentColor; font.bold: true; font.pixelSize: 12 }
                         Label { text: wireloom.nodeSummary; color: "#cbd5e1"; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
                     }
                 }
@@ -1657,7 +1657,7 @@ ApplicationWindow {
                                 }
                                 RowLayout {
                                     spacing: 6
-                                    Label { text: modelData.attachmentFilename + " (" + modelData.attachmentSize + ")"; color: "#94a3b8"; font.pixelSize: 10.5 }
+                                    Label { text: modelData.attachmentFilename + " (" + modelData.attachmentSize + ")"; color: "#94a3b8"; font.pixelSize: 11 }
                                     Button {
                                         visible: modelData.attachmentFileIdHex.length > 0
                                         text: wireloom.tr.saveFile
@@ -1694,7 +1694,7 @@ ApplicationWindow {
                                             text: modelData.attachmentSize
                                                 + " · " + (modelData.attachmentMime.length > 0 ? modelData.attachmentMime : "file")
                                                 + (modelData.isImage && !modelData.attachmentReady ? (" · " + wireloom.tr.attachmentDownloading) : "")
-                                            color: "#94a3b8"; font.pixelSize: 10.5; elide: Text.ElideRight; Layout.fillWidth: true
+                                            color: "#94a3b8"; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true
                                         }
                                     }
                                     Button {
@@ -1781,7 +1781,7 @@ ApplicationWindow {
                 spacing: 6
                 Button {
                     text: "+ " + wireloom.tr.attachFile
-                    font.pixelSize: 11.5; font.bold: true
+                    font.pixelSize: 12; font.bold: true
                     Layout.fillHeight: true
                     ToolTip.visible: hovered; ToolTip.text: wireloom.tr.pasteImageHint
                     onClicked: imagePickerDialog.open()
