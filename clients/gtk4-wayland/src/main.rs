@@ -336,7 +336,12 @@ mod wayland_app {
             mtu: u32,
             zero_copy: bool,
         },
-        Telemetry(Option<String>),
+        Telemetry {
+            text: Option<String>,
+            voice_active: bool,
+            screen_sharing: bool,
+            screen_watching: bool,
+        },
         Banner(String),
         InviteGenerated(String),
     }
@@ -2516,8 +2521,23 @@ mod wayland_app {
                         ));
                         apply_language_labels();
                     }
-                    DaemonUpdate::Telemetry(t) => {
-                        telemetry_lbl.set_text(t.as_deref().unwrap_or(s.telemetry_idle));
+                    DaemonUpdate::Telemetry {
+                        text,
+                        voice_active,
+                        screen_sharing,
+                        screen_watching,
+                    } => {
+                        let media_changed = voice_active_cell.get() != voice_active
+                            || screen_sharing_cell.get() != screen_sharing;
+                        voice_active_cell.set(voice_active);
+                        screen_sharing_cell.set(screen_sharing);
+                        if !screen_sharing && !screen_watching {
+                            screen_state_lbl.set_text(s.screen_idle);
+                        }
+                        if media_changed {
+                            apply_language_labels();
+                        }
+                        telemetry_lbl.set_text(text.as_deref().unwrap_or(s.telemetry_idle));
                     }
                     DaemonUpdate::Banner(b) => banner_ui.set_text(&b),
                     DaemonUpdate::InviteGenerated(inv) => invite_out.set_text(&inv),
@@ -3383,10 +3403,12 @@ mod wayland_app {
                                 )));
                             }
                             Some(ipc_event::Payload::MediaTelemetry(t)) => {
-                                if t.video_bitrate_kbps == 0 && t.video_fps == 0.0 && t.voice_level_db <= -89.5 && t.rtt_ms == 0 {
-                                    let _ = upd_tx.send(DaemonUpdate::Telemetry(None));
+                                let text = if !t.voice_active && !t.screen_sharing && !t.screen_watching
+                                    && t.video_bitrate_kbps == 0 && t.video_fps <= 0.01 && t.voice_level_db <= -89.5
+                                {
+                                    None
                                 } else {
-                                    let _ = upd_tx.send(DaemonUpdate::Telemetry(Some(format!(
+                                    Some(format!(
                                         "{:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | {:.1} Mbps@{:.0}fps | FEC {:.1}% | ZC {}",
                                         t.voice_level_db,
                                         t.rtt_ms,
@@ -3396,8 +3418,14 @@ mod wayland_app {
                                         t.video_fps,
                                         t.fec_overhead_percent,
                                         if t.zero_copy_active { "ON" } else { "OFF" }
-                                    ))));
-                                }
+                                    ))
+                                };
+                                let _ = upd_tx.send(DaemonUpdate::Telemetry {
+                                    text,
+                                    voice_active: t.voice_active,
+                                    screen_sharing: t.screen_sharing,
+                                    screen_watching: t.screen_watching,
+                                });
                             }
                             Some(ipc_event::Payload::ForzaStateChanged(fz)) => {
                                 let _ = upd_tx.send(DaemonUpdate::ForzaState {

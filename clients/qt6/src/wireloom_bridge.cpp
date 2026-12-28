@@ -1328,7 +1328,14 @@ void WireLoomBridge::handleEvent(const Event& ev) {
     }
     case Event::kMediaTelemetry: {
         const auto& t = ev.media_telemetry();
-        if (t.video_bitrate_kbps() == 0 && t.video_fps() == 0.0f && t.voice_level_db() <= -89.5f && t.rtt_ms() == 0) {
+        const bool mediaChanged = (m_voiceActive != t.voice_active())
+            || (m_screenSharing != t.screen_sharing())
+            || (m_screenWatching != t.screen_watching());
+        m_voiceActive = t.voice_active();
+        m_screenSharing = t.screen_sharing();
+        m_screenWatching = t.screen_watching();
+        if (!t.voice_active() && !t.screen_sharing() && !t.screen_watching()
+            && t.video_bitrate_kbps() == 0 && t.video_fps() <= 0.01f && t.voice_level_db() <= -89.5f) {
             m_telemetrySummary.clear();
         } else {
             m_telemetrySummary = QStringLiteral(
@@ -1341,6 +1348,9 @@ void WireLoomBridge::handleEvent(const Event& ev) {
                 .arg(t.video_fps(), 0, 'f', 0)
                 .arg(t.fec_overhead_percent(), 0, 'f', 1)
                 .arg(t.zero_copy_active() ? QStringLiteral("ON") : QStringLiteral("OFF"));
+        }
+        if (mediaChanged) {
+            Q_EMIT mediaStateChanged();
         }
         Q_EMIT stateChanged();
         break;

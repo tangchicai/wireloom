@@ -73,19 +73,45 @@
           </Border>
         </DockPanel>
 
-        <!-- Permanent right chat mirror in Forza Mode (read-only quick stream + reply) -->
+        <!-- Permanent right chat mirror in Forza Mode -->
         <Border Grid.Column="1" Padding="8" CornerRadius="6" Background="#161B22" BorderBrush="#30363D" BorderThickness="1">
           <DockPanel>
             <TextBlock DockPanel.Dock="Top" Text="{Binding ActiveChannelTitle}" FontWeight="SemiBold" Margin="0,0,0,6" />
-            <DockPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
-              <Button DockPanel.Dock="Right" Content="{Binding Str.Send}" Command="{Binding SendMessageCommand}" Margin="6,0,0,0" />
-              <TextBox Text="{Binding ComposerText}" PlaceholderText="{Binding Str.ComposerPlaceholder}" AcceptsReturn="True" MaxHeight="80" />
-            </DockPanel>
-            <ListBox ItemsSource="{Binding Messages}">
+            <StackPanel DockPanel.Dock="Bottom" Spacing="4" Margin="0,6,0,0">
+              <DockPanel IsVisible="{Binding IsReplying}">
+                <Button DockPanel.Dock="Right" Content="{Binding Str.CancelReply}" FontSize="10" Command="{Binding CancelReplyCommand}" />
+                <TextBlock Text="{Binding ReplyBanner}" Foreground="#38BDF8" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+              </DockPanel>
+              <DockPanel IsVisible="{Binding HasPendingImage}">
+                <Button DockPanel.Dock="Right" Content="✕" FontSize="10" Command="{Binding ClearPendingImageCommand}" />
+                <TextBlock Text="{Binding PendingImageBanner}" Foreground="#86EFAC" FontSize="11" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+              </DockPanel>
+              <DockPanel>
+                <Button DockPanel.Dock="Left" Content="+" FontSize="15" FontWeight="Bold" Width="34" Margin="0,0,6,0"
+                        CornerRadius="6" Background="#162438" BorderBrush="#2A3F5C" Foreground="#38BDF8"
+                        ToolTip.Tip="{Binding Str.PasteImageHint}"
+                        Click="OnPickImageClicked" VerticalAlignment="Stretch" />
+                <Button DockPanel.Dock="Right" Content="{Binding SubmitButtonLabel}"
+                        CornerRadius="6" Background="#2563EB" Foreground="#FFFFFF" FontWeight="SemiBold"
+                        Command="{Binding SendMessageCommand}" Margin="6,0,0,0" VerticalAlignment="Stretch" />
+                <TextBox x:Name="ForzaComposerBox"
+                         Text="{Binding ComposerText}"
+                         PlaceholderText="{Binding Str.ComposerPlaceholder}"
+                         AcceptsReturn="True"
+                         TextWrapping="Wrap"
+                         IsUndoEnabled="True"
+                         MinHeight="38"
+                         MaxHeight="100" />
+              </DockPanel>
+            </StackPanel>
+            <ListBox x:Name="ForzaChatList" ItemsSource="{Binding Messages}">
               <ListBox.ItemTemplate>
                 <DataTemplate x:DataType="vm:MessageRow">
                   <StackPanel Spacing="2" Margin="0,2">
-                    <TextBlock Text="{Binding Sender}" FontSize="11" Foreground="#60A5FA" FontWeight="SemiBold" />
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <TextBlock Text="{Binding Sender}" FontSize="11" Foreground="#60A5FA" FontWeight="SemiBold" />
+                      <TextBlock Text="{Binding DisplayTimestamp}" FontSize="10" Foreground="#94A3B8" VerticalAlignment="Center" />
+                    </StackPanel>
                     <TextBlock Text="{Binding Body}" FontSize="12" TextWrapping="Wrap" />
                   </StackPanel>
                 </DataTemplate>

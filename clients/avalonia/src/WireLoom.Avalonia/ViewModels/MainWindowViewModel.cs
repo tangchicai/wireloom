@@ -168,6 +168,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private bool _voiceActive;
     [ObservableProperty] private bool _voiceMuted;
     [ObservableProperty] private bool _screenSharing;
+    [ObservableProperty] private bool _screenWatching;
     [ObservableProperty] private string _screenInfo = string.Empty;
     [ObservableProperty] private uint _shareBitrateMbps = 50;
     [ObservableProperty] private uint _shareFps = 60;
@@ -339,6 +340,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (ForzaMode)
         {
             await SendForzaActionAsync("get_state|120");
+            ScrollToBottomRequested?.Invoke();
         }
         else
         {
@@ -473,7 +475,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         {
             TelemetrySummary = Str.TelemetryIdle;
         }
-        if (!ScreenSharing && (ScreenInfo == UiStrings.EnUs.ScreenIdle || ScreenInfo == UiStrings.ZhHans.ScreenIdle))
+        if (!ScreenSharing && !ScreenWatching && (ScreenInfo == UiStrings.EnUs.ScreenIdle || ScreenInfo == UiStrings.ZhHans.ScreenIdle))
         {
             ScreenInfo = Str.ScreenIdle;
         }
@@ -1321,19 +1323,42 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (resp.Ok && resp.ScreenShareAction is { } sa)
         {
             ScreenSharing = sa.Sharing;
+            ScreenWatching = sa.Watching;
             if (action == "watch")
             {
                 TrySpawnViewer(_socketPath);
             }
-            string mode = sa.Sharing ? Str.ScreenSharing : sa.Watching ? Str.ScreenWatching : Str.ScreenIdle;
-            string zc = sa.ZeroCopyActive ? "ON" : "OFF";
-            ScreenInfo = $"{mode} | {sa.Codec} | MTU {sa.NegotiatedMtu} | ZC:{zc}";
-            ActionBanner = $"{mode} | {ShareBitrateMbps}Mbps@{ShareFps}fps | MTU {sa.NegotiatedMtu}";
+            if (sa.Sharing || sa.Watching)
+            {
+                string mode = sa.Sharing ? Str.ScreenSharing : Str.ScreenWatching;
+                string zc = sa.ZeroCopyActive ? "ON" : "OFF";
+                ScreenInfo = $"{mode} | {sa.Codec} | MTU {sa.NegotiatedMtu} | ZC:{zc}";
+                ActionBanner = $"{mode} | {ShareBitrateMbps}Mbps@{ShareFps}fps | MTU {sa.NegotiatedMtu}";
+            }
+            else
+            {
+                ScreenInfo = Str.ScreenIdle;
+                if (IsScreenStatusBanner(ActionBanner))
+                {
+                    ActionBanner = string.Empty;
+                }
+            }
         }
         else
         {
             ActionBanner = $"{resp.Error?.Code}: {resp.Error?.Message}";
         }
+    }
+
+    private static bool IsScreenStatusBanner(string? banner)
+    {
+        if (string.IsNullOrEmpty(banner)) return false;
+        return banner.StartsWith(UiStrings.EnUs.ScreenWatching, StringComparison.Ordinal)
+            || banner.StartsWith(UiStrings.ZhHans.ScreenWatching, StringComparison.Ordinal)
+            || banner.StartsWith(UiStrings.EnUs.ScreenSharing, StringComparison.Ordinal)
+            || banner.StartsWith(UiStrings.ZhHans.ScreenSharing, StringComparison.Ordinal)
+            || banner.StartsWith(UiStrings.EnUs.ScreenIdle, StringComparison.Ordinal)
+            || banner.StartsWith(UiStrings.ZhHans.ScreenIdle, StringComparison.Ordinal);
     }
 
     private static bool TrySpawnViewer(string socketPath)
@@ -1426,7 +1451,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.UseImperial, fz.ShmPath, fz.UdpPorts);
                     break;
                 case Event.PayloadOneofCase.MediaTelemetry when ev.MediaTelemetry is { } t:
-                    if (t.VoiceLevelDb <= -119.0f && t.VideoBitrateKbps == 0 && t.VideoFps <= 0.01f && !VoiceActive && !ScreenSharing)
+                    bool wasWatching = ScreenWatching;
+                    bool wasSharing = ScreenSharing;
+                    VoiceActive = t.VoiceActive;
+                    ScreenSharing = t.ScreenSharing;
+                    ScreenWatching = t.ScreenWatching;
+                    if (!t.ScreenSharing && !t.ScreenWatching)
+                    {
+                        ScreenInfo = Str.ScreenIdle;
+                        if (wasWatching || wasSharing || IsScreenStatusBanner(ActionBanner))
+                        {
+                            ActionBanner = string.Empty;
+                        }
+                    }
+                    bool mediaIdle = !t.VoiceActive && !t.ScreenSharing && !t.ScreenWatching
+                        && t.VideoBitrateKbps == 0 && t.VideoFps <= 0.01f && t.VoiceLevelDb <= -89.5f;
+                    if (mediaIdle)
                     {
                         TelemetrySummary = Str.TelemetryIdle;
                     }

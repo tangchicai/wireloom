@@ -573,6 +573,9 @@ impl WireLoomCore {
                     deafened: v.deafened,
                     transmitting: v.transmitting,
                     tx_bitrate_kbps: v.tx_bitrate_kbps,
+                    voice_active: v.active,
+                    screen_sharing: vid.sharing,
+                    screen_watching: vid.watching,
                 }));
             }
         });
@@ -3007,6 +3010,27 @@ mod tests {
             .await
             .unwrap();
         assert!(!stop_b.watching);
+
+        // Verify stop_watch emits an idle MediaTelemetryEvent with screen_watching=false so GUIs clear watching status.
+        let mut saw_stop_idle = false;
+        let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < idle_deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), events_b.recv()).await
+                && let Some(event::Payload::MediaTelemetry(t)) = ev.payload
+                && !t.screen_watching
+                && !t.screen_sharing
+                && !t.voice_active
+                && t.video_bitrate_kbps == 0
+                && t.video_fps <= 0.01
+            {
+                saw_stop_idle = true;
+                break;
+            }
+        }
+        assert!(
+            saw_stop_idle,
+            "stop_watch must emit an idle MediaTelemetryEvent with screen_watching=false"
+        );
 
         core_a.shutdown().await;
         core_b.shutdown().await;

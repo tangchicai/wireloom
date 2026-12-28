@@ -937,9 +937,9 @@ fn spawn_ipc_background(
     passive: bool,
     hud: Arc<Mutex<LiveHudState>>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<IpcCommand>,
-) {
+) -> std::thread::JoinHandle<()> {
     let (ready_tx, ready_rx) = std_mpsc::channel::<()>();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("wl-viewer-ipc".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1032,17 +1032,21 @@ fn spawn_ipc_background(
                                 }
                                 Some(IpcCommand::StopAndExit) | None => {
                                     if !passive {
-                                        let _ = client.request(Request {
-                                            payload: Some(request::Payload::ScreenShareAction(
-                                                ScreenShareActionRequest {
-                                                    action: "stop_watch".into(),
-                                                    target_node_id: vec![],
-                                                    target_bitrate_mbps: 0,
-                                                    target_fps: 0,
-                                                    mtu_override: 0,
-                                                },
-                                            )),
-                                        }).await;
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(800),
+                                            client.request(Request {
+                                                payload: Some(request::Payload::ScreenShareAction(
+                                                    ScreenShareActionRequest {
+                                                        action: "stop_watch".into(),
+                                                        target_node_id: vec![],
+                                                        target_bitrate_mbps: 0,
+                                                        target_fps: 0,
+                                                        mtu_override: 0,
+                                                    },
+                                                )),
+                                            }),
+                                        )
+                                        .await;
                                     }
                                     break;
                                 }
@@ -1072,6 +1076,7 @@ fn spawn_ipc_background(
         })
         .expect("spawn viewer ipc thread");
     let _ = ready_rx.recv();
+    handle
 }
 
 fn decode_hex_opt(s: &str) -> Option<Vec<u8>> {
@@ -1114,12 +1119,13 @@ fn main() {
     }));
     let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
 
-    spawn_ipc_background(socket_path, args.peer, args.passive, hud.clone(), cmd_rx);
+    let ipc_handle =
+        spawn_ipc_background(socket_path, args.peer, args.passive, hud.clone(), cmd_rx);
 
     let event_loop = EventLoop::new().expect("create Wayland/native event loop");
     let mut app = ViewerApp {
         hud,
-        cmd_tx,
+        cmd_tx: cmd_tx.clone(),
         explicit_shm: args.shm,
         passive: args.passive,
         window: None,
@@ -1139,4 +1145,8 @@ fn main() {
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("wireloom-viewer exited with error: {e}");
     }
+    let _ = cmd_tx.send(IpcCommand::StopAndExit);
+    drop(cmd_tx);
+    drop(app);
+    let _ = ipc_handle.join();
 }

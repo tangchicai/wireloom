@@ -534,7 +534,12 @@ enum DaemonUpdate {
         mtu: u32,
         zero_copy: bool,
     },
-    Telemetry(Option<String>),
+    Telemetry {
+        text: Option<String>,
+        voice_active: bool,
+        screen_sharing: bool,
+        screen_watching: bool,
+    },
     Banner(String),
     InviteGenerated(String),
 }
@@ -1238,7 +1243,17 @@ impl App {
                     self.screen_mtu = mtu;
                     self.screen_zero_copy = zero_copy;
                 }
-                DaemonUpdate::Telemetry(t) => self.telemetry_summary = t,
+                DaemonUpdate::Telemetry {
+                    text,
+                    voice_active,
+                    screen_sharing,
+                    screen_watching,
+                } => {
+                    self.telemetry_summary = text;
+                    self.voice_active = voice_active;
+                    self.screen_sharing = screen_sharing;
+                    self.screen_watching = screen_watching;
+                }
                 DaemonUpdate::Banner(b) => self.action_banner = b,
                 DaemonUpdate::InviteGenerated(inv) => {
                     self.last_invite = inv;
@@ -3872,10 +3887,12 @@ fn daemon_worker_stream(
                                 ))).await;
                             }
                             Some(ipc_event::Payload::MediaTelemetry(t)) => {
-                                if t.video_bitrate_kbps == 0 && t.video_fps == 0.0 && t.voice_level_db <= -89.5 && t.rtt_ms == 0 {
-                                    let _ = output.send(DaemonUpdate::Telemetry(None)).await;
+                                let text = if !t.voice_active && !t.screen_sharing && !t.screen_watching
+                                    && t.video_bitrate_kbps == 0 && t.video_fps <= 0.01 && t.voice_level_db <= -89.5
+                                {
+                                    None
                                 } else {
-                                    let s = format!(
+                                    Some(format!(
                                         "{:.1} dBFS | RTT {}ms | MTU {} | Loss {:.2}% | {:.1} Mbps@{:.0}fps | FEC {:.1}% | ZC {}",
                                         t.voice_level_db,
                                         t.rtt_ms,
@@ -3885,9 +3902,14 @@ fn daemon_worker_stream(
                                         t.video_fps,
                                         t.fec_overhead_percent,
                                         if t.zero_copy_active { "ON" } else { "OFF" }
-                                    );
-                                    let _ = output.send(DaemonUpdate::Telemetry(Some(s))).await;
-                                }
+                                    ))
+                                };
+                                let _ = output.send(DaemonUpdate::Telemetry {
+                                    text,
+                                    voice_active: t.voice_active,
+                                    screen_sharing: t.screen_sharing,
+                                    screen_watching: t.screen_watching,
+                                }).await;
                             }
                             Some(ipc_event::Payload::ForzaStateChanged(fz)) => {
                                 let _ = output.send(DaemonUpdate::ForzaState {

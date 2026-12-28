@@ -54,4 +54,7 @@ message MediaTelemetryEvent {
   bool deafened = 9;
   bool transmitting = 10;
   float tx_bitrate_kbps = 11;
+  bool voice_active = 12;
+  bool screen_sharing = 13;
+  bool screen_watching = 14;
 }

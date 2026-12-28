@@ -35,8 +35,9 @@ public partial class MainWindow : Window
         Closing += (_, _) => _boundVm?.PersistCurrentScrollState();
         DataContextChanged += OnWindowDataContextChanged;
 
-        // Tunnel KeyDown on composer: Enter sends ONLY when Shift is not pressed.
+        // Tunnel KeyDown on both chat composers: Enter sends ONLY when Shift is not pressed.
         ComposerBox.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
+        ForzaComposerBox.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
 
         ChatScrollViewer.ScrollChanged += OnChatScrollChanged;
         ForzaDashControl.BadgesUpdated += (live, car) => Dispatcher.UIThread.Post(() =>
@@ -49,6 +50,7 @@ public partial class MainWindow : Window
         });
 
         AttachTextBoxContextMenu(ComposerBox, readOnly: false);
+        AttachTextBoxContextMenu(ForzaComposerBox, readOnly: false);
         AttachTextBoxContextMenu(SearchBox, readOnly: false);
         AttachTextBoxContextMenu(NewChannelBox, readOnly: false);
         AttachTextBoxContextMenu(InviteInputBox, readOnly: false);
@@ -103,12 +105,18 @@ public partial class MainWindow : Window
     private void OnComposerKeyDown(object? sender, KeyEventArgs e)
     {
         if (_boundVm is null) return;
+        TextBox targetBox = sender as TextBox ?? ComposerBox;
 
         if (e.Key == Key.Enter && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
         {
-            if ((ComposerBox.Text is { Length: > 0 }) || _boundVm.HasPendingImage)
+            string currentText = targetBox.Text ?? string.Empty;
+            if (currentText.Length > 0 || _boundVm.HasPendingImage)
             {
                 e.Handled = true;
+                if (!string.Equals(_boundVm.ComposerText, currentText, StringComparison.Ordinal))
+                {
+                    _boundVm.ComposerText = currentText;
+                }
                 _ = _boundVm.SendMessageCommand.ExecuteAsync(null);
             }
             return;
@@ -116,11 +124,11 @@ public partial class MainWindow : Window
 
         if (e.Key == Key.V && (e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta)))
         {
-            _ = TryPasteImageFromClipboardAsync(fallbackToTextBox: false);
+            _ = TryPasteImageFromClipboardAsync(targetBox, fallbackToTextBox: false);
         }
     }
 
-    private async Task TryPasteImageFromClipboardAsync(bool fallbackToTextBox)
+    private async Task TryPasteImageFromClipboardAsync(TextBox targetBox, bool fallbackToTextBox)
     {
         if (_boundVm is null) return;
         try
@@ -139,7 +147,7 @@ public partial class MainWindow : Window
 
         if (fallbackToTextBox)
         {
-            ComposerBox.Paste();
+            targetBox.Paste();
         }
     }
 
@@ -248,9 +256,9 @@ public partial class MainWindow : Window
                 var paste = new MenuItem { Header = s.MenuPaste };
                 paste.Click += (_, _) =>
                 {
-                    if (ReferenceEquals(box, ComposerBox))
+                    if (ReferenceEquals(box, ComposerBox) || ReferenceEquals(box, ForzaComposerBox))
                     {
-                        _ = TryPasteImageFromClipboardAsync(fallbackToTextBox: true);
+                        _ = TryPasteImageFromClipboardAsync(box, fallbackToTextBox: true);
                     }
                     else
                     {
@@ -516,6 +524,10 @@ public partial class MainWindow : Window
                 ChatScrollViewer.UpdateLayout();
                 double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
                 ChatScrollViewer.Offset = new Vector(0, maxY);
+                if (_boundVm is { ForzaMode: true, Messages.Count: > 0 })
+                {
+                    ForzaChatList.ScrollIntoView(_boundVm.Messages[^1]);
+                }
             }
             finally
             {
