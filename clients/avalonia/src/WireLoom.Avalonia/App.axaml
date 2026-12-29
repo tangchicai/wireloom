@@ -16,7 +16,7 @@
     <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#94A3B8" />
     <SolidColorBrush x:Key="TextControlBorderBrush" Color="#263449" />
     <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#3B5374" />
-    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#2563EB" />
+    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#64748B" />
     <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#3B82F6" />
   </Application.Resources>
   <Application.Styles>
@@ -78,8 +78,8 @@
     </Style>
     <Style Selector="TextBox:focus /template/ Border#PART_BorderElement">
       <Setter Property="Background" Value="#131D2E" />
-      <Setter Property="BorderBrush" Value="{DynamicResource WlAccentBrush}" />
-      <Setter Property="BorderThickness" Value="1.5" />
+      <Setter Property="BorderBrush" Value="#64748B" />
+      <Setter Property="BorderThickness" Value="1.2" />
     </Style>
   </Application.Styles>
 </Application>

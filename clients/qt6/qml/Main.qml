@@ -70,11 +70,8 @@ ApplicationWindow {
     }
 
     function persistSplitSizes() {
-        if (!wireloom.leftPaneCollapsed && leftPane.width >= 200) {
+        if (!wireloom.leftPaneCollapsed && leftPane.width >= 150) {
             wireloom.leftPaneWidth = leftPane.width
-        }
-        if (channelsBox.height >= 90) {
-            wireloom.leftChannelsHeight = channelsBox.height
         }
         if (!wireloom.rightPaneCollapsed && rightInspector.width >= 280) {
             wireloom.rightPaneWidth = rightInspector.width
@@ -249,14 +246,14 @@ ApplicationWindow {
         }
     }
 
-    // Generic text prompt dialog
+    // Generic text prompt dialog (neutral dark Cancel + theme-accent Create/Confirm, Enter/Esc)
     Dialog {
         id: promptDialog
         modal: true
         anchors.centerIn: parent
         width: 420
         title: root.promptTitle
-        standardButtons: Dialog.Ok | Dialog.Cancel
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         onAccepted: {
             var v = promptInput.text.trim()
             if (root.promptKind === "create_channel" && v.length > 0) {
@@ -277,11 +274,32 @@ ApplicationWindow {
                 wireloom.forzaSetUdpPorts(v)
             }
         }
-        TextField {
-            id: promptInput
+        ColumnLayout {
             width: parent.width
-            placeholderText: root.promptPlaceholder
-            onAccepted: promptDialog.accept()
+            spacing: 12
+            TextField {
+                id: promptInput
+                Layout.fillWidth: true
+                placeholderText: root.promptPlaceholder
+                onAccepted: promptDialog.accept()
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: wireloom.tr.cancel
+                    palette.button: "#1e293b"
+                    palette.buttonText: "#e2e8f0"
+                    onClicked: promptDialog.reject()
+                }
+                Button {
+                    text: root.promptKind === "create_channel" ? wireloom.tr.createBtn : wireloom.tr.confirmAction
+                    palette.button: wireloom.accentColor
+                    palette.buttonText: "#ffffff"
+                    onClicked: promptDialog.accept()
+                }
+            }
         }
     }
 
@@ -434,12 +452,12 @@ ApplicationWindow {
         anchors.fill: parent
         spacing: 0
 
-        // Zone 1: Single-row 44px Custom CSD Title & Header Bar
+        // Zone 1: Single-row 40px Custom CSD Title & Header Bar
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 44
-            Layout.minimumHeight: 44
-            Layout.maximumHeight: 44
+            Layout.preferredHeight: 40
+            Layout.minimumHeight: 40
+            Layout.maximumHeight: 40
             color: "#101624"
             border.color: "#1e293b"
             border.width: 1
@@ -468,8 +486,8 @@ ApplicationWindow {
                         anchors.fill: parent
                         spacing: 8
                         Label { text: "WireLoom — Qt 6"; color: "#f1f5f9"; font.bold: true; font.pixelSize: 13 }
-                        Label { text: wireloom.connectionStatus; color: wireloom.accentColor; font.bold: true; font.pixelSize: 12 }
-                        Label { text: wireloom.nodeSummary; color: "#cbd5e1"; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
+                        Label { text: wireloom.connectionStatus; color: wireloom.connectionStatusColor; font.bold: true; font.pixelSize: 12 }
+                        Label { text: wireloom.nodeSummary; color: "#94a3b8"; font.pixelSize: 11; Layout.fillWidth: true; elide: Text.ElideRight }
                     }
                 }
 
@@ -479,7 +497,7 @@ ApplicationWindow {
                     onClicked: channelMenu.popup()
                     Menu {
                         id: channelMenu
-                        MenuItem { text: "+ " + wireloom.tr.newChannelPlaceholder; onTriggered: root.openPrompt("create_channel", wireloom.tr.channels, wireloom.tr.newChannelPlaceholder, "") }
+                        MenuItem { text: "+ " + wireloom.tr.newChannelPlaceholder; onTriggered: root.openPrompt("create_channel", wireloom.tr.createChannelTitle, wireloom.tr.newChannelPlaceholder, "") }
                         MenuItem { text: wireloom.tr.loadOlderMessages; onTriggered: wireloom.loadOlderMessages() }
                         MenuItem { text: wireloom.tr.refresh; onTriggered: wireloom.refreshAll(searchField.text, false) }
                         MenuSeparator { visible: wireloom.activeChannel !== "general" }
@@ -585,11 +603,11 @@ ApplicationWindow {
             Layout.fillHeight: true
             spacing: 0
 
-            // Zone 2: Fixed 52px Left Navigation Rail
+            // Zone 2: Fixed 56px Left Navigation Rail (5-6px horizontal breathing room)
             Rectangle {
-                Layout.preferredWidth: 52
-                Layout.minimumWidth: 52
-                Layout.maximumWidth: 52
+                Layout.preferredWidth: 56
+                Layout.minimumWidth: 56
+                Layout.maximumWidth: 56
                 Layout.fillHeight: true
                 color: "#0b101b"
                 border.color: "#1e293b"
@@ -597,14 +615,17 @@ ApplicationWindow {
 
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 4
+                    anchors.leftMargin: 5
+                    anchors.rightMargin: 6
+                    anchors.topMargin: 10
+                    anchors.bottomMargin: 10
                     spacing: 8
 
                     Repeater {
                         model: [
-                            { ws: 0, icon: "💬", lbl: wireloom.tr.navChat },
-                            { ws: 1, icon: "🏎", lbl: wireloom.tr.navForza },
-                            { ws: 2, icon: "📁", lbl: wireloom.tr.navFiles }
+                            { ws: 0, icon: "💬", lbl: wireloom.tr.navChat, iconPx: 15 },
+                            { ws: 1, icon: "🏎", lbl: wireloom.tr.navForza, iconPx: 17 },
+                            { ws: 2, icon: "📁", lbl: wireloom.tr.navFiles, iconPx: 15 }
                         ]
                         Button {
                             Layout.fillWidth: true
@@ -614,7 +635,7 @@ ApplicationWindow {
                             onClicked: root.switchWorkspace(modelData.ws)
                             contentItem: ColumnLayout {
                                 spacing: 1
-                                Label { text: modelData.icon; font.pixelSize: 15; Layout.alignment: Qt.AlignHCenter }
+                                Label { text: modelData.icon; font.pixelSize: modelData.iconPx; Layout.alignment: Qt.AlignHCenter }
                                 Label { text: modelData.lbl; font.pixelSize: 9; color: root.activeWorkspace === modelData.ws ? "#ffffff" : "#94a3b8"; Layout.alignment: Qt.AlignHCenter; elide: Text.ElideRight }
                             }
                         }
@@ -658,7 +679,7 @@ ApplicationWindow {
                         }
                     }
 
-                    // Left Sidebar (hidden automatically in full-width Files & Settings workspaces!)
+                    // Left Sidebar: Top Filter + `+` Modal, Auto-Sizing Channels (40% cap) + Peers (>=60%)
                     Rectangle {
                         id: leftPane
                         visible: !wireloom.leftPaneCollapsed && root.activeWorkspace !== 2 && root.activeWorkspace !== 3
@@ -669,174 +690,218 @@ ApplicationWindow {
                         color: "#0f1420"
                         border.color: "#1e293b"
 
-                        SplitView {
+                        property var filteredChannels: {
+                            var needle = sidebarFilterField.text.trim().toLowerCase()
+                            var list = wireloom.channels || []
+                            if (needle.length === 0) return list
+                            var out = []
+                            for (var i = 0; i < list.length; i++) {
+                                var c = list[i]
+                                if ((c.name || "").toLowerCase().indexOf(needle) >= 0 || (c.id || "").toLowerCase().indexOf(needle) >= 0) {
+                                    out.push(c)
+                                }
+                            }
+                            return out
+                        }
+
+                        property var filteredPeers: {
+                            var needle = sidebarFilterField.text.trim().toLowerCase()
+                            var list = wireloom.peers || []
+                            if (needle.length === 0) return list
+                            var out = []
+                            for (var i = 0; i < list.length; i++) {
+                                var p = list[i]
+                                if ((p.name || "").toLowerCase().indexOf(needle) >= 0
+                                    || (p.fingerprint || "").toLowerCase().indexOf(needle) >= 0
+                                    || (p.endpoints || "").toLowerCase().indexOf(needle) >= 0) {
+                                    out.push(p)
+                                }
+                            }
+                            return out
+                        }
+
+                        ColumnLayout {
                             anchors.fill: parent
-                            anchors.margins: 6
-                            orientation: Qt.Vertical
-                            handle: Rectangle {
-                                implicitHeight: 6
-                                color: SplitHandle.pressed ? "#38bdf8" : (SplitHandle.hovered ? "#254061" : "#1a2333")
-                                Connections {
-                                    target: SplitHandle
-                                    function onPressedChanged() {
-                                        if (!SplitHandle.pressed) root.persistSplitSizes()
+                            anchors.margins: 8
+                            spacing: 6
+
+                            // Top search/filter + `+` create-channel modal button
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 5
+                                TextField {
+                                    id: sidebarFilterField
+                                    Layout.fillWidth: true
+                                    placeholderText: wireloom.tr.sidebarFilterPlaceholder
+                                    font.pixelSize: 11
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        acceptedButtons: Qt.RightButton
+                                        onClicked: sidebarFilterMenu.popup()
                                     }
+                                    Menu {
+                                        id: sidebarFilterMenu
+                                        MenuItem { text: wireloom.tr.menuCut; onTriggered: sidebarFilterField.cut() }
+                                        MenuItem { text: wireloom.tr.menuCopy; onTriggered: sidebarFilterField.copy() }
+                                        MenuItem { text: wireloom.tr.menuPaste; onTriggered: sidebarFilterField.paste() }
+                                        MenuItem { text: wireloom.tr.menuSelectAll; onTriggered: sidebarFilterField.selectAll() }
+                                    }
+                                }
+                                Button {
+                                    text: "+"
+                                    implicitWidth: 30
+                                    implicitHeight: 30
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: wireloom.tr.createChannelTitle
+                                    onClicked: root.openPrompt("create_channel", wireloom.tr.createChannelTitle, wireloom.tr.newChannelPlaceholder, "")
                                 }
                             }
 
-                            // Top: Channels
-                            ColumnLayout {
-                                id: channelsBox
-                                SplitView.preferredHeight: wireloom.leftChannelsHeight
-                                SplitView.minimumHeight: 90
-                                SplitView.maximumHeight: 360
-                                SplitView.fillWidth: true
-                                spacing: 5
+                            Label { text: wireloom.tr.channels; color: "#94a3b8"; font.bold: true; font.pixelSize: 11 }
 
-                                Label { text: wireloom.tr.channels; color: "#e2e8f0"; font.bold: true; font.pixelSize: 12 }
-                                ListView {
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    clip: true
-                                    spacing: 3
-                                    model: wireloom.channels
-                                    delegate: Rectangle {
-                                        width: ListView.view.width
-                                        implicitHeight: 28
-                                        radius: 6
-                                        readonly property bool isActiveCh: modelData.id === wireloom.activeChannel
-                                        color: isActiveCh ? "#142845" : (chMouse.containsMouse ? "#1a2436" : "#111827")
-                                        border.color: isActiveCh ? "#38bdf8" : "#1c2638"
-                                        Label {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            anchors.left: parent.left; anchors.leftMargin: 8
-                                            anchors.right: parent.right; anchors.rightMargin: 8
-                                            text: "# " + modelData.name
-                                            color: isActiveCh ? "#e0f2fe" : "#b8c5d6"
-                                            font.bold: isActiveCh
-                                            font.pixelSize: 12
-                                            elide: Text.ElideRight
-                                        }
-                                        MouseArea {
-                                            id: chMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                root.saveCurrentChannelScroll()
-                                                root.lastSavedChannel = modelData.id
-                                                root.editingEventId = ""
-                                                root.unreadBelow = 0
-                                                root.needsChannelScrollRestore = true
-                                                wireloom.selectChannel(modelData.id)
-                                            }
-                                        }
+                            // Auto-sizing Channels list (34px fixed row + 4px gap = 38px/item, capped at 40% of sidebar height)
+                            ListView {
+                                id: channelsListView
+                                Layout.fillWidth: true
+                                readonly property int maxCapH: Math.max(76, Math.floor(leftPane.height * 0.40) - 62)
+                                readonly property int natH: leftPane.filteredChannels.length === 0 ? 34 : (leftPane.filteredChannels.length * 38 - 4)
+                                Layout.preferredHeight: Math.min(natH, maxCapH)
+                                Layout.maximumHeight: maxCapH
+                                clip: true
+                                spacing: 4
+                                model: leftPane.filteredChannels
+                                delegate: Rectangle {
+                                    width: ListView.view.width
+                                    height: 34
+                                    implicitHeight: 34
+                                    radius: 6
+                                    readonly property bool isActiveCh: modelData.id === wireloom.activeChannel
+                                    color: isActiveCh ? "#17253b" : (chMouse.containsMouse ? "#1a2436" : "#111827")
+                                    border.color: isActiveCh ? "#3b4f6e" : "#1c2638"
+                                    Label {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.left: parent.left; anchors.leftMargin: 10
+                                        anchors.right: parent.right; anchors.rightMargin: 10
+                                        text: "# " + modelData.name
+                                        color: isActiveCh ? "#f1f5f9" : "#b8c5d6"
+                                        font.bold: isActiveCh
+                                        font.pixelSize: 12
+                                        elide: Text.ElideRight
                                     }
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 4
-                                    TextField {
-                                        id: newChannelField
-                                        Layout.fillWidth: true
-                                        placeholderText: wireloom.tr.newChannelPlaceholder
-                                        font.pixelSize: 11
-                                        onAccepted: {
-                                            root.saveCurrentChannelScroll()
-                                            root.needsChannelScrollRestore = true
-                                            wireloom.createChannel(text)
-                                            text = ""
-                                        }
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            acceptedButtons: Qt.RightButton
-                                            onClicked: newChMenu.popup()
-                                        }
-                                        Menu {
-                                            id: newChMenu
-                                            MenuItem { text: wireloom.tr.menuCut; onTriggered: newChannelField.cut() }
-                                            MenuItem { text: wireloom.tr.menuCopy; onTriggered: newChannelField.copy() }
-                                            MenuItem { text: wireloom.tr.menuPaste; onTriggered: newChannelField.paste() }
-                                            MenuItem { text: wireloom.tr.menuSelectAll; onTriggered: newChannelField.selectAll() }
-                                        }
-                                    }
-                                    Button {
-                                        text: "+"
-                                        implicitWidth: 28
+                                    MouseArea {
+                                        id: chMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
                                         onClicked: {
                                             root.saveCurrentChannelScroll()
+                                            root.lastSavedChannel = modelData.id
+                                            root.editingEventId = ""
+                                            root.unreadBelow = 0
                                             root.needsChannelScrollRestore = true
-                                            wireloom.createChannel(newChannelField.text)
-                                            newChannelField.text = ""
+                                            wireloom.selectChannel(modelData.id)
                                         }
                                     }
                                 }
                             }
 
-                            // Bottom: Peers (right-click context menu for peer actions)
-                            ColumnLayout {
-                                SplitView.fillWidth: true
-                                SplitView.fillHeight: true
-                                spacing: 5
+                            Rectangle { Layout.fillWidth: true; height: 1; color: "#1e293b" }
 
-                                Label { text: wireloom.tr.peersHeader; color: "#e2e8f0"; font.bold: true; font.pixelSize: 12 }
-                                ListView {
-                                    Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    clip: true
-                                    spacing: 5
-                                    model: wireloom.peers
-                                    delegate: Rectangle {
-                                        width: ListView.view.width
-                                        implicitHeight: peerCol.implicitHeight + 10
-                                        radius: 6
-                                        color: "#111a29"
-                                        border.color: modelData.online ? "#1f3649" : "#1c2536"
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            acceptedButtons: Qt.RightButton
-                                            onClicked: peerCtxMenu.popup()
+                            // Peers header + list (guaranteed >= 60% of sidebar height)
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Label { text: wireloom.tr.peersHeader; color: "#94a3b8"; font.bold: true; font.pixelSize: 11; Layout.fillWidth: true }
+                                Label { text: "" + leftPane.filteredPeers.length; color: "#64748b"; font.pixelSize: 11 }
+                            }
+
+                            ListView {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                clip: true
+                                spacing: 5
+                                model: leftPane.filteredPeers
+                                delegate: Rectangle {
+                                    width: ListView.view.width
+                                    implicitHeight: peerCol.implicitHeight + 12
+                                    radius: 6
+                                    color: peerMouse.containsMouse ? "#162235" : "#111a29"
+                                    border.color: modelData.online ? "#1f3649" : "#1c2536"
+                                    MouseArea {
+                                        id: peerMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                        onClicked: peerCtxMenu.popup()
+                                    }
+                                    Menu {
+                                        id: peerCtxMenu
+                                        MenuItem {
+                                            enabled: false
+                                            text: modelData.name + " · " + (modelData.stateText || "")
                                         }
-                                        Menu {
-                                            id: peerCtxMenu
-                                            MenuItem {
-                                                text: wireloom.tr.copyPeerInfo
-                                                onTriggered: wireloom.copyToClipboard(modelData.name + " (" + modelData.fingerprint + ") " + modelData.endpoints, false)
-                                            }
-                                            MenuItem {
-                                                visible: !modelData.isSelf
-                                                height: visible ? implicitHeight : 0
-                                                text: wireloom.tr.watchPeerScreen
-                                                onTriggered: wireloom.watchPeerScreen(modelData.nodeIdHex, modelData.rawName, root.shareBitrateMbps, root.shareFps)
-                                            }
-                                            MenuItem {
-                                                visible: !modelData.isSelf
-                                                height: visible ? implicitHeight : 0
-                                                text: wireloom.tr.peerVoiceMix
-                                                onTriggered: wireloom.rightPaneCollapsed = false
-                                            }
-                                            MenuSeparator { visible: !modelData.isSelf }
-                                            MenuItem {
-                                                visible: !modelData.isSelf
-                                                height: visible ? implicitHeight : 0
-                                                text: wireloom.tr.removePeer
-                                                onTriggered: root.openDanger("remove_peer", wireloom.tr.confirmRemovePeer + " (" + modelData.name + ")", modelData.nodeIdHex)
+                                        MenuItem {
+                                            enabled: false
+                                            text: wireloom.tr.peerDetailLink + ": " + (modelData.linkKind || "-") + " (" + modelData.metrics + ")"
+                                        }
+                                        MenuItem {
+                                            enabled: false
+                                            text: wireloom.tr.peerDetailEndpoint + ": " + (modelData.endpoints && modelData.endpoints.length > 0 ? modelData.endpoints : "-")
+                                        }
+                                        MenuItem {
+                                            enabled: false
+                                            text: wireloom.tr.peerDetailFingerprint + ": " + (modelData.fingerprint || "-")
+                                        }
+                                        MenuSeparator {}
+                                        MenuItem {
+                                            visible: modelData.endpoints && modelData.endpoints.length > 0
+                                            height: visible ? implicitHeight : 0
+                                            text: wireloom.tr.copyPeerAddress
+                                            onTriggered: wireloom.copyToClipboard(modelData.endpoints, false)
+                                        }
+                                        MenuItem {
+                                            text: wireloom.tr.copyPeerInfo
+                                            onTriggered: wireloom.copyToClipboard(modelData.name + " (" + modelData.fingerprint + ") " + modelData.endpoints, false)
+                                        }
+                                        MenuItem {
+                                            visible: !modelData.isSelf
+                                            height: visible ? implicitHeight : 0
+                                            text: wireloom.tr.watchPeerScreen
+                                            onTriggered: wireloom.watchPeerScreen(modelData.nodeIdHex, modelData.rawName, root.shareBitrateMbps, root.shareFps)
+                                        }
+                                        MenuItem {
+                                            visible: !modelData.isSelf
+                                            height: visible ? implicitHeight : 0
+                                            text: wireloom.tr.peerVoiceMix
+                                            onTriggered: wireloom.rightPaneCollapsed = false
+                                        }
+                                        MenuSeparator { visible: !modelData.isSelf }
+                                        MenuItem {
+                                            visible: !modelData.isSelf
+                                            height: visible ? implicitHeight : 0
+                                            text: wireloom.tr.removePeer
+                                            onTriggered: root.openDanger("remove_peer", wireloom.tr.confirmRemovePeer + " (" + modelData.name + ")", modelData.nodeIdHex)
+                                        }
+                                    }
+                                    ColumnLayout {
+                                        id: peerCol
+                                        anchors.fill: parent
+                                        anchors.margins: 6
+                                        spacing: 3
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 5
+                                            Label { text: modelData.online ? "●" : "○"; color: modelData.online ? "#22c55e" : "#64748b"; font.pixelSize: 10 }
+                                            Label { text: modelData.name; color: "#f8fafc"; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
+                                            Rectangle {
+                                                radius: 4
+                                                color: "#17253b"
+                                                implicitWidth: roleLbl.implicitWidth + 10
+                                                implicitHeight: roleLbl.implicitHeight + 2
+                                                Label { id: roleLbl; anchors.centerIn: parent; text: modelData.role; color: "#93c5fd"; font.pixelSize: 10 }
                                             }
                                         }
-                                        ColumnLayout {
-                                            id: peerCol
-                                            anchors.fill: parent
-                                            anchors.margins: 5
-                                            spacing: 2
-                                            RowLayout {
-                                                Layout.fillWidth: true
-                                                spacing: 5
-                                                Label { text: modelData.online ? "●" : "○"; color: modelData.online ? "#22c55e" : "#64748b"; font.pixelSize: 11 }
-                                                Label { text: modelData.name; color: "#f8fafc"; font.bold: true; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
-                                                Label { text: modelData.role; color: "#93c5fd"; font.pixelSize: 10 }
-                                            }
-                                            Label { text: modelData.metrics; color: "#94a3b8"; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
-                                        }
+                                        Label { text: modelData.metrics; color: "#94a3b8"; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
                                     }
                                 }
                             }
@@ -1370,6 +1435,9 @@ ApplicationWindow {
                 Button { text: wireloom.voiceActive ? ("● " + wireloom.tr.leaveVoice) : wireloom.tr.joinVoice; font.pixelSize: 11; onClicked: wireloom.voiceAction("toggle_join") }
                 Button { text: wireloom.voiceMuted ? ("🔇 " + wireloom.tr.unmute) : wireloom.tr.mute; font.pixelSize: 11; onClicked: wireloom.voiceAction("toggle_mute") }
                 Button { text: wireloom.voiceDeafened ? ("🔕 " + wireloom.tr.undeafen) : wireloom.tr.deafen; font.pixelSize: 11; onClicked: wireloom.voiceAction("toggle_deafen") }
+                Button { text: wireloom.screenSharing ? ("■ " + wireloom.tr.stopShareShort) : wireloom.tr.startShareShort; font.pixelSize: 11; onClicked: wireloom.screenShareAction("toggle_share", root.shareBitrateMbps, root.shareFps) }
+                Button { text: wireloom.screenWatching ? ("■ " + wireloom.tr.stopWatching) : wireloom.tr.watchViewer; font.pixelSize: 11; onClicked: wireloom.screenShareAction("toggle_watch", root.shareBitrateMbps, root.shareFps) }
+                Rectangle { width: 1; height: 20; color: "#283140" }
                 Button {
                     text: wireloom.tr.menuVoice + " ▾"
                     font.pixelSize: 11
@@ -1381,8 +1449,6 @@ ApplicationWindow {
                         MenuItem { text: wireloom.tr.toggleRightPane; onTriggered: wireloom.rightPaneCollapsed = !wireloom.rightPaneCollapsed }
                     }
                 }
-                Button { text: wireloom.screenSharing ? ("■ " + wireloom.tr.stopShareShort) : wireloom.tr.startShareShort; font.pixelSize: 11; onClicked: wireloom.screenShareAction("toggle_share", root.shareBitrateMbps, root.shareFps) }
-                Button { text: wireloom.screenWatching ? ("■ " + wireloom.tr.stopWatching) : wireloom.tr.watchViewer; font.pixelSize: 11; onClicked: wireloom.screenShareAction("toggle_watch", root.shareBitrateMbps, root.shareFps) }
                 Button {
                     text: wireloom.tr.menuScreen + " ▾"
                     font.pixelSize: 11

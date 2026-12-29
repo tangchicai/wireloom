@@ -18,8 +18,8 @@
          [52px Nav Rail | Main Workspace]
          [Full-width Bottom Media & Telemetry Bar] -->
     <DockPanel>
-      <!-- Zone 1: Full-width 44px Custom CSD Title & Header Bar -->
-      <Border x:Name="TitleBarBorder" DockPanel.Dock="Top" Height="44" Padding="10,0,6,0"
+      <!-- Zone 1: Full-width 40px Custom CSD Title & Header Bar -->
+      <Border x:Name="TitleBarBorder" DockPanel.Dock="Top" Height="40" Padding="10,0,6,0"
               Background="#101624" BorderBrush="#1E293B" BorderThickness="0,0,0,1"
               PointerPressed="OnTitleBarPointerPressed" DoubleTapped="OnTitleBarDoubleTapped">
         <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="10">
@@ -28,11 +28,11 @@
             <TextBlock Text="WireLoom — Avalonia 12" FontWeight="Bold" FontSize="12.5" Foreground="#F1F5F9" VerticalAlignment="Center" />
           </StackPanel>
           <TextBlock Grid.Column="1" Text="{Binding ConnectionStatus}" FontWeight="Bold" FontSize="11.5"
-                     Foreground="{Binding AccentColor}" VerticalAlignment="Center" IsHitTestVisible="False" />
-          <TextBlock Grid.Column="2" Text="{Binding NodeSummary}" FontSize="11" Foreground="#CBD5E1"
+                     Foreground="{Binding ConnectionStatusColor}" VerticalAlignment="Center" IsHitTestVisible="False" />
+          <TextBlock Grid.Column="2" Text="{Binding NodeSummary}" FontSize="11" Foreground="#94A3B8"
                      VerticalAlignment="Center" TextTrimming="CharacterEllipsis" IsHitTestVisible="False" />
           <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-            <Button Content="{Binding Str.MenuChannel}" FontSize="11" Padding="8,4">
+            <Button Content="{Binding MenuChannelLabel}" FontSize="11" Padding="8,4">
               <Button.Flyout>
                 <MenuFlyout>
                   <MenuItem Header="{Binding Str.NewChannelPlaceholder}" Command="{Binding OpenPromptCommand}" CommandParameter="create_channel" />
@@ -45,7 +45,7 @@
               </Button.Flyout>
             </Button>
 
-            <Button Content="{Binding Str.MenuCluster}" FontSize="11" Padding="8,4">
+            <Button Content="{Binding MenuClusterLabel}" FontSize="11" Padding="8,4">
               <Button.Flyout>
                 <MenuFlyout>
                   <MenuItem Header="{Binding Str.NewInvite}" Command="{Binding CreateInviteCommand}" />
@@ -86,7 +86,7 @@
         </Grid>
       </Border>
 
-      <!-- Zone 5: Full-width 42px Bottom Media Bar -->
+      <!-- Zone 5: Full-width 42px Bottom Media Bar (GPUI grouping order) -->
       <Border DockPanel.Dock="Bottom" Height="42" Padding="10,0" Background="#101624" BorderBrush="#1E293B" BorderThickness="0,1,0,0">
         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
           <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
@@ -96,7 +96,12 @@
                     Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_mute" />
             <Button Content="{Binding VoiceDeafenLabel}" FontSize="11" Padding="8,4"
                     Command="{Binding TriggerVoiceCommand}" CommandParameter="toggle_deafen" />
-            <Button Content="{Binding Str.MenuVoice}" FontSize="11" Padding="7,4">
+            <Button Content="{Binding ScreenShareLabel}" FontSize="11" Padding="8,4"
+                    Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_share" />
+            <Button Content="{Binding ScreenWatchLabel}" FontSize="11" Padding="8,4"
+                    Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_watch" />
+            <Border Width="1" Height="20" Background="#283140" Margin="2,0" />
+            <Button Content="{Binding MenuVoiceLabel}" FontSize="11" Padding="7,4">
               <Button.Flyout>
                 <MenuFlyout>
                   <MenuItem Header="{Binding VoicePttModeLabel}" Command="{Binding TriggerVoiceCommand}" CommandParameter="set_ptt_mode" />
@@ -105,11 +110,7 @@
                 </MenuFlyout>
               </Button.Flyout>
             </Button>
-            <Button Content="{Binding ScreenShareLabel}" FontSize="11" Padding="8,4"
-                    Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_share" />
-            <Button Content="{Binding ScreenWatchLabel}" FontSize="11" Padding="8,4"
-                    Command="{Binding TriggerScreenShareCommand}" CommandParameter="toggle_watch" />
-            <Button Content="{Binding Str.MenuScreen}" FontSize="11" Padding="7,4">
+            <Button Content="{Binding MenuScreenLabel}" FontSize="11" Padding="7,4">
               <Button.Flyout>
                 <MenuFlyout>
                   <MenuItem Header="{Binding Str.SharePortal}" Command="{Binding TriggerScreenShareCommand}" CommandParameter="start_share_portal" />
@@ -128,11 +129,11 @@
         </Grid>
       </Border>
 
-      <!-- Middle Row: Zone 2 (52px Left Nav Rail) + Main Workspace Host -->
-      <Grid ColumnDefinitions="52,*">
-        <Border Grid.Column="0" Background="#0B101B" BorderBrush="#1E293B" BorderThickness="0,0,1,0" Padding="4,10">
+      <!-- Middle Row: Zone 2 (56px Left Nav Rail with 5-6px horizontal breathing room) + Main Workspace Host -->
+      <Grid ColumnDefinitions="56,*">
+        <Border Grid.Column="0" Background="#0B101B" BorderBrush="#1E293B" BorderThickness="0,0,1,0" Padding="5,10,6,10">
           <DockPanel>
-            <Button DockPanel.Dock="Bottom" Width="44" Height="46" Padding="2"
+            <Button DockPanel.Dock="Bottom" Width="44" Height="46" Padding="2" HorizontalAlignment="Center"
                     Background="{Binding NavSettingsBg}" Foreground="White" CornerRadius="8"
                     Command="{Binding SwitchWorkspaceCommand}" CommandParameter="settings"
                     ToolTip.Tip="{Binding Str.NavSettings}">
@@ -141,8 +142,8 @@
                 <TextBlock Text="{Binding Str.NavSettings}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
               </StackPanel>
             </Button>
-            <StackPanel Spacing="8" VerticalAlignment="Top">
-              <Button Width="44" Height="46" Padding="2"
+            <StackPanel Spacing="8" VerticalAlignment="Top" HorizontalAlignment="Center">
+              <Button Width="44" Height="46" Padding="2" HorizontalAlignment="Center"
                       Background="{Binding NavChatBg}" Foreground="White" CornerRadius="8"
                       Command="{Binding SwitchWorkspaceCommand}" CommandParameter="chat"
                       ToolTip.Tip="{Binding Str.NavChat}">
@@ -151,16 +152,16 @@
                   <TextBlock Text="{Binding Str.NavChat}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
               </Button>
-              <Button Width="44" Height="46" Padding="2"
+              <Button Width="44" Height="46" Padding="2" HorizontalAlignment="Center"
                       Background="{Binding NavForzaBg}" Foreground="White" CornerRadius="8"
                       Command="{Binding SwitchWorkspaceCommand}" CommandParameter="forza"
                       ToolTip.Tip="{Binding Str.NavForza}">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="1">
-                  <TextBlock Text="🏎" FontSize="15" HorizontalAlignment="Center" />
+                  <TextBlock Text="🏎" FontSize="17" HorizontalAlignment="Center" />
                   <TextBlock Text="{Binding Str.NavForza}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
               </Button>
-              <Button Width="44" Height="46" Padding="2"
+              <Button Width="44" Height="46" Padding="2" HorizontalAlignment="Center"
                       Background="{Binding NavFilesBg}" Foreground="White" CornerRadius="8"
                       Command="{Binding SwitchWorkspaceCommand}" CommandParameter="files"
                       ToolTip.Tip="{Binding Str.NavFiles}">
@@ -185,59 +186,62 @@
               <ColumnDefinition Width="330" MinWidth="280" MaxWidth="480" />
             </Grid.ColumnDefinitions>
 
-            <!-- Left Sidebar: Vertical Split Channels + Peers -->
-            <Border x:Name="LeftSidebarPane" Grid.Column="0" Background="#0F1420" BorderBrush="#1E293B" BorderThickness="0,0,1,0" Padding="6">
-              <Grid x:Name="LeftVerticalGrid">
-                <Grid.RowDefinitions>
-                  <RowDefinition Height="150" MinHeight="90" MaxHeight="360" />
-                  <RowDefinition Height="6" />
-                  <RowDefinition Height="*" MinHeight="100" />
-                </Grid.RowDefinitions>
-
-                <!-- Channels -->
-                <DockPanel Grid.Row="0">
-                  <TextBlock DockPanel.Dock="Top" Text="{Binding Str.Channels}" FontWeight="Bold" FontSize="12"
-                             Foreground="#E2E8F0" Margin="2,0,0,5" />
-                  <Grid DockPanel.Dock="Bottom" ColumnDefinitions="*,Auto" ColumnSpacing="4" Margin="0,5,0,0">
-                    <TextBox x:Name="NewChannelBox" Grid.Column="0" FontSize="11.5"
-                             Text="{Binding NewChannelInput}" PlaceholderText="{Binding Str.NewChannelPlaceholder}" />
-                    <Button Grid.Column="1" Content="+" Padding="8,3" Command="{Binding CreateChannelCommand}" />
+            <!-- Left Sidebar: Top Filter + `+` Modal, Auto-Sizing Channels (40% cap) + Peers (>=60%) -->
+            <Border x:Name="LeftSidebarPane" Grid.Column="0" Background="#0F1420" BorderBrush="#1E293B" BorderThickness="0,0,1,0" Padding="8">
+              <DockPanel LastChildFill="True">
+                <!-- Channels Top Block (grows naturally at 38px/item up to 40% of sidebar height) -->
+                <StackPanel DockPanel.Dock="Top" Spacing="6">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="5">
+                    <TextBox x:Name="SidebarFilterBox" Grid.Column="0" FontSize="11.5" Padding="8,5"
+                             Text="{Binding SidebarFilter}" PlaceholderText="{Binding Str.SidebarFilterPlaceholder}" />
+                    <Button Grid.Column="1" Content="+" Width="30" Height="30" Padding="0" FontSize="15"
+                            ToolTip.Tip="{Binding Str.CreateChannelTitle}"
+                            Command="{Binding OpenPromptCommand}" CommandParameter="create_channel" />
                   </Grid>
-                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                  <TextBlock Text="{Binding Str.Channels}" FontWeight="SemiBold" FontSize="11.5"
+                             Foreground="#94A3B8" Margin="2,0,0,0" />
+                  <ScrollViewer x:Name="ChannelsScrollViewer" VerticalScrollBarVisibility="Auto" MaxHeight="260">
                     <ItemsControl ItemsSource="{Binding Channels}">
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:ChannelRow">
                           <Button Content="{Binding DisplayLabel}" HorizontalAlignment="Stretch"
-                                  HorizontalContentAlignment="Left" FontSize="12" Padding="8,4" Margin="0,1"
+                                  Height="34" CornerRadius="6" Padding="10,0" Margin="0,0,0,4"
+                                  HorizontalContentAlignment="Left" VerticalContentAlignment="Center"
+                                  FontSize="12"
+                                  Background="{Binding RowBackground}" BorderBrush="{Binding RowBorder}"
+                                  BorderThickness="1" Foreground="{Binding RowForeground}"
                                   Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectChannelCommand}"
                                   CommandParameter="{Binding Id}" />
                         </DataTemplate>
                       </ItemsControl.ItemTemplate>
                     </ItemsControl>
                   </ScrollViewer>
-                </DockPanel>
+                  <Border Height="1" Background="#1E293B" Margin="0,2,0,4" />
+                </StackPanel>
 
-                <GridSplitter x:Name="LeftChannelsSplitter" Grid.Row="1" Height="6" Background="#1A2333"
-                              ResizeDirection="Rows" DragCompleted="OnSplitterDragCompleted" DoubleTapped="OnLeftChannelsSplitterDoubleTapped" />
-
-                <!-- Peers -->
-                <DockPanel Grid.Row="2" Margin="0,4,0,0">
-                  <TextBlock DockPanel.Dock="Top" Text="{Binding Str.PeersHeader}" FontWeight="Bold" FontSize="12"
-                             Foreground="#E2E8F0" Margin="2,0,0,5" />
+                <!-- Peers (guaranteed >= 60% of sidebar height; moves up seamlessly when channels are few) -->
+                <DockPanel>
+                  <DockPanel DockPanel.Dock="Top" Margin="2,0,2,5">
+                    <TextBlock DockPanel.Dock="Right" Text="{Binding Peers.Count}" FontSize="11" Foreground="#64748B" />
+                    <TextBlock Text="{Binding Str.PeersHeader}" FontWeight="SemiBold" FontSize="11.5" Foreground="#94A3B8" />
+                  </DockPanel>
                   <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <ItemsControl ItemsSource="{Binding Peers}">
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:PeerRow">
                           <Border Background="#111A29" BorderBrush="#1F3649" BorderThickness="1" CornerRadius="6"
-                                  Padding="7,5" Margin="0,2"
-                                  Loaded="OnPeerCardLoaded" DataContextChanged="OnPeerCardDataContextChanged">
-                            <StackPanel Spacing="2">
+                                  Padding="8,6" Margin="0,0,0,5" Cursor="Hand"
+                                  Loaded="OnPeerCardLoaded" DataContextChanged="OnPeerCardDataContextChanged"
+                                  PointerPressed="OnPeerCardPointerPressed">
+                            <StackPanel Spacing="3">
                               <DockPanel>
-                                <TextBlock DockPanel.Dock="Right" Text="{Binding RoleText}" FontSize="10" Foreground="#93C5FD" />
-                                <StackPanel Orientation="Horizontal" Spacing="5">
-                                  <TextBlock Text="●" FontSize="10" Foreground="#22C55E" IsVisible="{Binding IsOnline}" />
-                                  <TextBlock Text="○" FontSize="10" Foreground="#64748B" IsVisible="{Binding !IsOnline}" />
-                                  <TextBlock Text="{Binding Name}" FontWeight="Bold" FontSize="12" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis" />
+                                <Border DockPanel.Dock="Right" Background="#17253B" CornerRadius="4" Padding="5,1" VerticalAlignment="Center">
+                                  <TextBlock Text="{Binding RoleText}" FontSize="9.5" Foreground="#93C5FD" />
+                                </Border>
+                                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                  <TextBlock Text="●" FontSize="10" Foreground="#22C55E" IsVisible="{Binding IsOnline}" VerticalAlignment="Center" />
+                                  <TextBlock Text="○" FontSize="10" Foreground="#64748B" IsVisible="{Binding !IsOnline}" VerticalAlignment="Center" />
+                                  <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="12" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                 </StackPanel>
                               </DockPanel>
                               <TextBlock Text="{Binding MetricsText}" FontSize="10.5" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" />
@@ -248,7 +252,7 @@
                     </ItemsControl>
                   </ScrollViewer>
                 </DockPanel>
-              </Grid>
+              </DockPanel>
             </Border>
 
             <GridSplitter x:Name="DailyLeftSplitter" Grid.Column="1" Width="6" Background="#1A2333"
@@ -552,7 +556,7 @@
                       <Button Content="{Binding ForzaRightMapLabel}" FontSize="10.5" Padding="6,2" Command="{Binding SetForzaRightModeCommand}" CommandParameter="map" />
                       <Button Content="{Binding ForzaRightChartLabel}" FontSize="10.5" Padding="6,2" Command="{Binding SetForzaRightModeCommand}" CommandParameter="chart" />
                       <Button Content="{Binding ForzaRightProLabel}" FontSize="10.5" Padding="6,2" Command="{Binding SetForzaRightModeCommand}" CommandParameter="pro" />
-                      <Button Content="{Binding Str.MenuForza}" FontSize="11" Padding="8,2">
+                      <Button Content="{Binding MenuForzaLabel}" FontSize="11" Padding="8,2">
                         <Button.Flyout>
                           <MenuFlyout>
                             <MenuItem Header="Demo 60 Hz" Command="{Binding SetForzaDemoHzCommand}" CommandParameter="60" />
@@ -625,14 +629,14 @@
 
     <!-- Modal Text Prompt Overlay -->
     <Border IsVisible="{Binding IsPromptOpen}" Background="#99000000">
-      <Border Width="420" Padding="16" CornerRadius="10" Background="#111827" BorderBrush="#38BDF8" BorderThickness="1"
+      <Border Width="420" Padding="16" CornerRadius="10" Background="#111827" BorderBrush="#3B4F6E" BorderThickness="1"
               HorizontalAlignment="Center" VerticalAlignment="Center">
         <StackPanel Spacing="10">
           <TextBlock Text="{Binding PromptTitle}" FontSize="14" FontWeight="Bold" Foreground="#F8FAFC" />
           <TextBox x:Name="PromptInputBox" Text="{Binding PromptInput}" PlaceholderText="{Binding PromptHint}" />
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
-            <Button Content="{Binding Str.Cancel}" Command="{Binding CancelPromptCommand}" />
-            <Button Content="{Binding Str.ConfirmAction}" Background="#0369A1" Foreground="White" Command="{Binding SubmitPromptCommand}" />
+            <Button Content="{Binding Str.Cancel}" Background="#1E293B" Foreground="#E2E8F0" Padding="14,6" Command="{Binding CancelPromptCommand}" />
+            <Button Content="{Binding PromptConfirmLabel}" Background="{Binding AccentColor}" Foreground="White" Padding="14,6" Command="{Binding SubmitPromptCommand}" />
           </StackPanel>
         </StackPanel>
       </Border>

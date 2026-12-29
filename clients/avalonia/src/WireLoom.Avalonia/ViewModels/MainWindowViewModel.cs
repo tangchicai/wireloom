@@ -16,7 +16,10 @@ namespace WireLoom.Avalonia.ViewModels;
 
 public sealed record ChannelRow(string Id, string Name, bool IsActive)
 {
-    public string DisplayLabel => IsActive ? $"▸ #{Name}" : $"  #{Name}";
+    public string DisplayLabel => $"# {Name}";
+    public string RowBackground => IsActive ? "#17253B" : "#111827";
+    public string RowBorder => IsActive ? "#3B4F6E" : "#1C2638";
+    public string RowForeground => IsActive ? "#F1F5F9" : "#B8C5D6";
 }
 
 public sealed record PeerRow(
@@ -25,6 +28,7 @@ public sealed record PeerRow(
     string RawName,
     string Name,
     string StateText,
+    string LinkKindText,
     string RoleText,
     string MetricsText,
     string EndpointsText,
@@ -288,6 +292,48 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _dangerKind = string.Empty;
     [ObservableProperty] private string _dangerText = string.Empty;
     [ObservableProperty] private string _dangerPayload = string.Empty;
+
+    [ObservableProperty] private string _connectionStatusColor = "#FACC15";
+    [ObservableProperty] private string _sidebarFilter = string.Empty;
+    private readonly List<ChannelRow> _allChannels = [];
+    private readonly List<PeerRow> _allPeers = [];
+
+    partial void OnSidebarFilterChanged(string value) => ApplySidebarFilter();
+
+    private void ApplySidebarFilter()
+    {
+        string needle = SidebarFilter.Trim();
+        Channels.Clear();
+        foreach (ChannelRow c in _allChannels)
+        {
+            if (string.IsNullOrEmpty(needle)
+                || c.Name.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || c.Id.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            {
+                Channels.Add(c);
+            }
+        }
+        Peers.Clear();
+        foreach (PeerRow p in _allPeers)
+        {
+            if (string.IsNullOrEmpty(needle)
+                || p.Name.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || p.Fingerprint.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || p.EndpointsText.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            {
+                Peers.Add(p);
+            }
+        }
+    }
+
+    public string MenuChannelLabel => $"{Str.MenuChannel} ▾";
+    public string MenuClusterLabel => $"{Str.MenuCluster} ▾";
+    public string MenuVoiceLabel => $"{Str.MenuVoice} ▾";
+    public string MenuScreenLabel => $"{Str.MenuScreen} ▾";
+    public string MenuForzaLabel => $"{Str.MenuForza} ▾";
+    public string PromptConfirmLabel => PromptKind == "create_channel" ? Str.CreateBtn : Str.ConfirmAction;
+
+    partial void OnPromptKindChanged(string value) => OnPropertyChanged(nameof(PromptConfirmLabel));
 
     public bool IsDangerDeleteChannel => DangerKind == "delete_channel";
     public string DangerConfirmButtonLabel => IsDangerDeleteChannel ? Str.DeleteMessages : Str.ConfirmAction;
@@ -650,6 +696,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private async Task SwitchWorkspaceAsync(string ws)
     {
         if (string.IsNullOrWhiteSpace(ws) || ws == ActiveWorkspace) return;
+        ActionBanner = string.Empty;
         bool wasForza = IsForzaWorkspace;
         ActiveWorkspace = ws;
         if (wasForza && !IsForzaWorkspace)
@@ -720,7 +767,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         PromptInput = kind == "forza_ports" ? ForzaUdpPortsText : string.Empty;
         (PromptTitle, PromptHint) = kind switch
         {
-            "create_channel" => (Str.Channels, Str.NewChannelPlaceholder),
+            "create_channel" => (Str.CreateChannelTitle, Str.NewChannelPlaceholder),
             "join_cluster" => (Str.Join, Str.InvitePastePlaceholder),
             "add_peer" => (Str.AddPeer, Str.AddPeerHint),
             "update_endpoints" => (Str.UpdateEndpoints, Str.UpdateEndpointsHint),
@@ -1246,7 +1293,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         _uiState.Language = UiStrings.ToCode(next);
         UiStateStore.Save(_uiState);
 
-        ConnectionStatus = _isConnected ? $"{Str.Connected} (v{_daemonVersion})" : Str.NotConnected;
+        ConnectionStatus = _isConnected ? $"● {Str.Connected} (v{_daemonVersion})" : $"● {Str.NotConnected}";
+        ConnectionStatusColor = _isConnected ? "#22C55E" : "#F87171";
         if (string.IsNullOrEmpty(TelemetrySummary) || TelemetrySummary == UiStrings.EnUs.TelemetryIdle || TelemetrySummary == UiStrings.ZhHans.TelemetryIdle)
             TelemetrySummary = Str.TelemetryIdle;
         if (!ScreenSharing && !ScreenWatching && (ScreenInfo == UiStrings.EnUs.ScreenIdle || ScreenInfo == UiStrings.ZhHans.ScreenIdle))
@@ -1264,6 +1312,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(EditingBanner));
         OnPropertyChanged(nameof(ActiveChannelTitle));
         OnPropertyChanged(nameof(SubmitButtonLabel));
+        OnPropertyChanged(nameof(MenuChannelLabel));
+        OnPropertyChanged(nameof(MenuClusterLabel));
+        OnPropertyChanged(nameof(MenuVoiceLabel));
+        OnPropertyChanged(nameof(MenuScreenLabel));
+        OnPropertyChanged(nameof(MenuForzaLabel));
+        OnPropertyChanged(nameof(PromptConfirmLabel));
         OnPropertyChanged(nameof(VoiceJoinLabel));
         OnPropertyChanged(nameof(VoiceMuteLabel));
         OnPropertyChanged(nameof(VoiceDeafenLabel));
@@ -1385,7 +1439,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
 
         _isConnected = false;
-        ConnectionStatus = Str.ConnectingDaemon;
+        ConnectionStatus = $"● {Str.ConnectingDaemon}";
+        ConnectionStatusColor = "#FACC15";
         try
         {
             WireLoomIpcClient client = await WireLoomIpcClient.ConnectAsync(_socketPath, _guiInformationalVersion);
@@ -1393,12 +1448,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             client.Disconnected += reason => Dispatcher.UIThread.Post(() =>
             {
                 _isConnected = false;
-                ConnectionStatus = $"{Str.Offline}: {reason}";
+                ConnectionStatus = $"● {Str.Offline}: {reason}";
+                ConnectionStatusColor = "#F87171";
             });
             _client = client;
             _isConnected = true;
             _daemonVersion = client.HelloAck.DaemonVersion;
-            ConnectionStatus = $"{Str.Connected} (v{_daemonVersion})";
+            ConnectionStatus = $"● {Str.Connected} (v{_daemonVersion})";
+            ConnectionStatusColor = "#22C55E";
             OnPropertyChanged(nameof(CoreVersionText));
             await RefreshCoreAsync(refreshAdapters: true, restoreScroll: true);
             await SyncVoiceStatusAsync();
@@ -1408,7 +1465,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         catch (Exception ex)
         {
             _isConnected = false;
-            ConnectionStatus = $"{Str.Offline}: {ex.Message}";
+            ConnectionStatus = $"● {Str.Offline}: {ex.Message}";
+            ConnectionStatusColor = "#F87171";
             OnPropertyChanged(nameof(CoreVersionText));
         }
     }
@@ -1499,27 +1557,27 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     if (string.IsNullOrWhiteSpace(DisplayNameInput))
                         DisplayNameInput = st.DisplayName;
                 }
-                string role = st.Role == NodeRole.Light ? Str.RoleLight : Str.RoleFull;
+                string role = st.Role == NodeRole.Light ? "LIGHT" : "FULL";
                 NodeSummary = $"{st.DisplayName} ({st.Fingerprint}) | {role} | MTU {st.EffectiveMtu} | {st.OnlinePeerCount}/{st.TotalPeerCount} | IPC: {st.ConnectedIpcClients}";
             }
 
             Response chResp = await _client.RequestAsync(new Request { ListChannels = new ListChannelsRequest() });
             if (chResp.Ok && chResp.ListChannels is { } lc)
             {
-                Channels.Clear();
+                _allChannels.Clear();
                 foreach (ChannelInfo c in lc.Channels)
-                    Channels.Add(new ChannelRow(c.ChannelId, c.Name, c.ChannelId == ActiveChannel));
+                    _allChannels.Add(new ChannelRow(c.ChannelId, c.Name, c.ChannelId == ActiveChannel));
             }
 
             Response peersResp = await _client.RequestAsync(new Request { ListPeers = new ListPeersRequest() });
             if (peersResp.Ok && peersResp.ListPeers is { } lp)
             {
-                Peers.Clear();
+                _allPeers.Clear();
                 PeerMixes.Clear();
                 foreach (PeerInfo p in lp.Peers)
                 {
                     PeerRow pr = ToPeerRow(p);
-                    Peers.Add(pr);
+                    _allPeers.Add(pr);
                     if (!p.IsSelf)
                     {
                         var (vol, muted) = _peerMixCache.TryGetValue(pr.NodeIdHex, out var cached) ? cached : (1.0f, false);
@@ -1528,6 +1586,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 }
                 OnPropertyChanged(nameof(HasPeerMixes));
             }
+            ApplySidebarFilter();
 
             await RefreshMessagesInternalAsync(restoreScroll);
 
@@ -1568,6 +1627,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private async Task SelectChannelAsync(string channelId)
     {
         if (string.IsNullOrWhiteSpace(channelId)) return;
+        ActionBanner = string.Empty;
         if (!string.Equals(channelId, ActiveChannel, StringComparison.Ordinal))
             PersistCurrentScrollState();
         ActiveChannel = channelId;
@@ -1594,9 +1654,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             EditingEventIdHex = string.Empty;
             EditingShortId = string.Empty;
             UnreadBelowCount = 0;
-            ActionBanner = moveToGeneral
-                ? $"#{targetCh} -> #general ({dc.AffectedMessages})"
-                : $"#{targetCh} ({dc.AffectedMessages})";
+            ActionBanner = string.Empty;
             await RefreshCoreAsync(refreshAdapters: false, restoreScroll: true);
         }
         else
@@ -2488,8 +2546,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             p.DisplayName,
             display,
             state,
+            link,
             role,
-            $"{state} · {link} · {p.RttMs}ms · MTU {p.EffectiveMtu}",
+            $"{p.RttMs}ms | MTU {p.EffectiveMtu}",
             string.Join(", ", p.Endpoints),
             p.State == PeerConnectionState.Online,
             !p.IsSelf);

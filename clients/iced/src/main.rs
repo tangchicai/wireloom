@@ -245,7 +245,7 @@ enum ContextMenuTarget {
     Composer,
     Search,
     Upload,
-    NewChannel,
+    SidebarFilter,
     DisplayName,
     Message { event_id: Vec<u8> },
     Peer { node_id: Vec<u8> },
@@ -738,8 +738,7 @@ enum Message {
     ToggleMenu(OpenMenu),
     CloseOverlays,
     SelectChannel(String),
-    NewChannelChanged(String),
-    CreateChannel,
+    SidebarFilterChanged(String),
     OpenPrompt(PromptKind),
     PromptInputChanged(String),
     PromptSubmit,
@@ -887,7 +886,7 @@ struct App {
     last_splitter_press: Option<(SplitterKind, Instant)>,
     active_channel: String,
     channels: Vec<ChannelView>,
-    new_channel_input: String,
+    sidebar_filter: String,
     peers: Vec<PeerView>,
     messages: Vec<MessageView>,
     has_older_messages: bool,
@@ -1006,6 +1005,118 @@ fn iced_ghost_btn(danger: bool) -> impl Fn(&Theme, button::Status) -> button::St
     }
 }
 
+fn iced_neutral_btn(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if active {
+                if hovered {
+                    Color::from_rgb8(0x28, 0x36, 0x4d)
+                } else {
+                    Color::from_rgb8(0x20, 0x2c, 0x40)
+                }
+            } else if hovered {
+                Color::from_rgb8(0x22, 0x30, 0x47)
+            } else {
+                Color::from_rgb8(0x16, 0x1f, 0x30)
+            })),
+            text_color: if active || hovered {
+                Color::from_rgb8(0xf1, 0xf5, 0xf9)
+            } else {
+                Color::from_rgb8(0xcb, 0xd5, 0xe1)
+            },
+            border: Border {
+                color: if active {
+                    Color::from_rgb8(0x52, 0x65, 0x80)
+                } else if hovered {
+                    Color::from_rgb8(0x3b, 0x4f, 0x6e)
+                } else {
+                    Color::from_rgb8(0x26, 0x34, 0x4a)
+                },
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn iced_primary_btn(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if hovered {
+            Color::from_rgb(
+                (accent.r + 0.08).min(1.0),
+                (accent.g + 0.08).min(1.0),
+                (accent.b + 0.08).min(1.0),
+            )
+        } else {
+            accent
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn iced_input_style() -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    |_, status| {
+        let border_col = match status {
+            text_input::Status::Focused { .. } => Color::from_rgb8(0x64, 0x74, 0x8b),
+            text_input::Status::Hovered => Color::from_rgb8(0x3b, 0x4c, 0x66),
+            _ => Color::from_rgb8(0x23, 0x31, 0x47),
+        };
+        text_input::Style {
+            background: Background::Color(Color::from_rgb8(0x0b, 0x10, 0x19)),
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            icon: Color::from_rgb8(0x64, 0x74, 0x8b),
+            placeholder: Color::from_rgb8(0x64, 0x74, 0x8b),
+            value: Color::from_rgb8(0xf1, 0xf5, 0xf9),
+            selection: Color::from_rgba8(0x38, 0xbd, 0xf8, 0.30),
+        }
+    }
+}
+
+fn iced_editor_style() -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    |_, status| {
+        let border_col = match status {
+            text_editor::Status::Focused { .. } => Color::from_rgb8(0x64, 0x74, 0x8b),
+            text_editor::Status::Hovered => Color::from_rgb8(0x3b, 0x4c, 0x66),
+            _ => Color::from_rgb8(0x23, 0x31, 0x47),
+        };
+        text_editor::Style {
+            background: Background::Color(Color::from_rgb8(0x0b, 0x10, 0x19)),
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            placeholder: Color::from_rgb8(0x64, 0x74, 0x8b),
+            value: Color::from_rgb8(0xf1, 0xf5, 0xf9),
+            selection: Color::from_rgba8(0x38, 0xbd, 0xf8, 0.30),
+        }
+    }
+}
+
+fn sender_initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
 fn pill_btn(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -1109,7 +1220,7 @@ impl App {
                 id: "general".into(),
                 name: "general".into(),
             }],
-            new_channel_input: String::new(),
+            sidebar_filter: String::new(),
             peers: Vec::new(),
             messages: Vec::new(),
             has_older_messages: false,
@@ -1564,10 +1675,17 @@ impl App {
             }
             Message::Refresh | Message::SearchSubmit => {
                 self.open_menu = None;
+                self.action_banner.clear();
                 self.refresh_now(false);
             }
-            Message::RefreshAdapters => self.refresh_now(true),
-            Message::SwitchWorkspace(ws) => self.switch_workspace(ws),
+            Message::RefreshAdapters => {
+                self.action_banner.clear();
+                self.refresh_now(true);
+            }
+            Message::SwitchWorkspace(ws) => {
+                self.action_banner.clear();
+                self.switch_workspace(ws);
+            }
             Message::ToggleLeftPane => {
                 self.open_menu = None;
                 self.ui_state.left_pane_collapsed = !self.ui_state.left_pane_collapsed;
@@ -1672,6 +1790,7 @@ impl App {
             }
             Message::SelectChannel(ch) => {
                 self.open_menu = None;
+                self.action_banner.clear();
                 if ch != self.active_channel {
                     self.save_current_channel_scroll();
                     self.active_channel = ch;
@@ -1684,22 +1803,7 @@ impl App {
                     self.refresh_now(false);
                 }
             }
-            Message::NewChannelChanged(s) => self.new_channel_input = s,
-            Message::CreateChannel => {
-                let id = self
-                    .new_channel_input
-                    .trim()
-                    .trim_start_matches('#')
-                    .to_ascii_lowercase()
-                    .replace(' ', "-");
-                if !id.is_empty() {
-                    self.save_current_channel_scroll();
-                    self.active_channel = id.clone();
-                    self.new_channel_input.clear();
-                    self.chat_needs_initial_scroll = true;
-                    self.send_cmd(DaemonCmd::CreateChannel { channel_id: id });
-                }
-            }
+            Message::SidebarFilterChanged(s) => self.sidebar_filter = s,
             Message::OpenPrompt(kind) => {
                 self.open_menu = None;
                 self.context_menu = None;
@@ -2210,8 +2314,8 @@ impl App {
                         }
                         ContextMenuTarget::Search => self.search_query.push_str(clip.trim()),
                         ContextMenuTarget::Upload => self.upload_path_input.push_str(clip.trim()),
-                        ContextMenuTarget::NewChannel => {
-                            self.new_channel_input.push_str(clip.trim());
+                        ContextMenuTarget::SidebarFilter => {
+                            self.sidebar_filter.push_str(clip.trim());
                         }
                         ContextMenuTarget::DisplayName => {
                             self.display_name_input.push_str(clip.trim());
@@ -2226,7 +2330,7 @@ impl App {
                 match target {
                     ContextMenuTarget::Search => self.search_query.clear(),
                     ContextMenuTarget::Upload => self.upload_path_input.clear(),
-                    ContextMenuTarget::NewChannel => self.new_channel_input.clear(),
+                    ContextMenuTarget::SidebarFilter => self.sidebar_filter.clear(),
                     ContextMenuTarget::DisplayName => self.display_name_input.clear(),
                     _ => {}
                 }
@@ -2783,16 +2887,16 @@ impl App {
         .height(Fill)
         .into();
 
-        // Subtle outer edge resize handles for frameless CSD window
+        // Subtle outer edge resize handles for frameless CSD window (3px top edge leaves 37px full-bar drag zone)
         let resize_overlay = column![
             row![
-                mouse_area(container(iced::widget::space::horizontal()).width(Length::Fixed(6.0)).height(Length::Fixed(4.0)))
+                mouse_area(container(iced::widget::space::horizontal()).width(Length::Fixed(6.0)).height(Length::Fixed(3.0)))
                     .interaction(mouse::Interaction::ResizingDiagonallyDown)
                     .on_press(Message::WindowResize(window::Direction::NorthWest)),
-                mouse_area(container(iced::widget::space::horizontal()).width(Fill).height(Length::Fixed(4.0)))
+                mouse_area(container(iced::widget::space::horizontal()).width(Fill).height(Length::Fixed(3.0)))
                     .interaction(mouse::Interaction::ResizingVertically)
                     .on_press(Message::WindowResize(window::Direction::North)),
-                mouse_area(container(iced::widget::space::horizontal()).width(Length::Fixed(6.0)).height(Length::Fixed(4.0)))
+                mouse_area(container(iced::widget::space::horizontal()).width(Length::Fixed(6.0)).height(Length::Fixed(3.0)))
                     .interaction(mouse::Interaction::ResizingDiagonallyUp)
                     .on_press(Message::WindowResize(window::Direction::NorthEast)),
             ],
@@ -2858,7 +2962,11 @@ impl App {
             .width(Length::Fixed(44.0))
             .height(Length::Fixed(46.0))
             .padding([2, 2])
-            .style(pill_btn(active, accent))
+            .style(if active {
+                Box::new(iced_primary_btn(accent)) as Box<dyn Fn(&Theme, button::Status) -> button::Style>
+            } else {
+                Box::new(iced_neutral_btn(false))
+            })
             .on_press(Message::SwitchWorkspace(ws))
         };
 
@@ -2875,29 +2983,40 @@ impl App {
             .align_x(Alignment::Center)
             .height(Fill),
         )
-        .width(Length::Fixed(52.0))
+        .width(Length::Fixed(54.0))
         .height(Fill)
-        .center_x(Length::Fixed(52.0))
-        .padding([10, 4])
+        .center_x(Length::Fixed(54.0))
+        .padding([10, 5])
         .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.05, 0.07, 0.11))),
+            background: Some(Background::Color(Color::from_rgb8(0x0b, 0x10, 0x1b))),
+            border: Border {
+                color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                width: 1.0,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .into()
     }
 
     fn view_top_bar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
-        let conn_col = if self.connected_version.is_some() {
-            Color::from_rgb(0.14, 0.90, 0.52)
-        } else {
-            Color::from_rgb(1.0, 0.45, 0.35)
-        };
-        let conn_txt = if let Some(ver) = &self.connected_version {
-            format!("● {} v{ver}", s.connected)
+        // Fixed 3-color semantic connection status (NEVER accent-colored):
+        // Connected = Green, Offline/Disconnected = Red, Connecting/Intermediate = Yellow
+        let (conn_col, conn_txt) = if let Some(ver) = &self.connected_version {
+            (
+                Color::from_rgb8(0x22, 0xc5, 0x5e),
+                format!("● {} (v{ver})", s.connected),
+            )
         } else if self.offline_reason.is_some() {
-            format!("○ {}", s.offline)
+            (
+                Color::from_rgb8(0xf8, 0x71, 0x71),
+                format!("● {}", s.offline),
+            )
         } else {
-            s.connecting_daemon.to_string()
+            (
+                Color::from_rgb8(0xfa, 0xcc, 0x15),
+                format!("● {}", s.connecting_daemon),
+            )
         };
         let node_txt = if self.node_summary.is_empty() {
             s.not_connected.to_string()
@@ -2905,49 +3024,81 @@ impl App {
             truncate_chars(&self.node_summary, 58)
         };
 
-        let accent = self.accent_color();
         let left_toggle_active = !self.ui_state.left_pane_collapsed;
         let right_toggle_active = !self.ui_state.right_pane_collapsed;
 
+        // Full-height, full-width drag hotzone covering icon, title, status, node summary & empty space
         let drag_region = mouse_area(
-            row![
-                iced_image(self.app_icon_handle.clone())
-                    .width(Length::Fixed(18.0))
-                    .height(Length::Fixed(18.0)),
-                text("WireLoom — iced 0.14")
-                    .size(12.5)
-                    .color(Color::from_rgb(0.92, 0.96, 1.0)),
-                text(conn_txt).size(11.5).color(conn_col),
-                text(node_txt)
-                    .size(11)
-                    .color(Color::from_rgb(0.68, 0.77, 0.88)),
-                iced::widget::space::horizontal(),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .width(Fill),
+            container(
+                row![
+                    iced_image(self.app_icon_handle.clone())
+                        .width(Length::Fixed(18.0))
+                        .height(Length::Fixed(18.0)),
+                    text("WireLoom — iced 0.14")
+                        .size(12.5)
+                        .color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
+                    text(conn_txt).size(11.5).color(conn_col),
+                    text(node_txt)
+                        .size(11)
+                        .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                    iced::widget::space::horizontal(),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Fill),
+            )
+            .width(Fill)
+            .height(Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: 8.0,
+                bottom: 0.0,
+                left: 10.0,
+            })
+            .align_y(iced::alignment::Vertical::Center),
         )
         .on_press(Message::WindowDrag);
 
         let win_controls = row![
-            button(text("─").size(12).align_x(iced::alignment::Horizontal::Center))
-                .width(Length::Fixed(32.0))
-                .height(Length::Fixed(28.0))
-                .padding(0)
-                .style(iced_win_ctrl_btn(false))
-                .on_press(Message::WindowMinimize),
-            button(text("□").size(12).align_x(iced::alignment::Horizontal::Center))
-                .width(Length::Fixed(32.0))
-                .height(Length::Fixed(28.0))
-                .padding(0)
-                .style(iced_win_ctrl_btn(false))
-                .on_press(Message::WindowToggleMaximize),
-            button(text("✕").size(12).align_x(iced::alignment::Horizontal::Center))
-                .width(Length::Fixed(32.0))
-                .height(Length::Fixed(28.0))
-                .padding(0)
-                .style(iced_win_ctrl_btn(true))
-                .on_press(Message::WindowClose),
+            button(
+                text("─")
+                    .size(12)
+                    .width(Fill)
+                    .height(Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Length::Fixed(32.0))
+            .height(Length::Fixed(28.0))
+            .padding(0)
+            .style(iced_win_ctrl_btn(false))
+            .on_press(Message::WindowMinimize),
+            button(
+                text("□")
+                    .size(12)
+                    .width(Fill)
+                    .height(Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Length::Fixed(32.0))
+            .height(Length::Fixed(28.0))
+            .padding(0)
+            .style(iced_win_ctrl_btn(false))
+            .on_press(Message::WindowToggleMaximize),
+            button(
+                text("✕")
+                    .size(12)
+                    .width(Fill)
+                    .height(Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Length::Fixed(32.0))
+            .height(Length::Fixed(28.0))
+            .padding(0)
+            .style(iced_win_ctrl_btn(true))
+            .on_press(Message::WindowClose),
         ]
         .spacing(2)
         .align_y(Alignment::Center);
@@ -2957,20 +3108,15 @@ impl App {
             drag_region,
             button(text(format!("{} ▾", s.menu_channel)).size(11))
                 .padding([4, 8])
-                .style(pill_btn(
-                    self.open_menu == Some(OpenMenu::Channel),
-                    accent,
-                ))
+                .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Channel)))
                 .on_press(Message::ToggleMenu(OpenMenu::Channel)),
             button(text(format!("{} ▾", s.menu_cluster)).size(11))
                 .padding([4, 8])
-                .style(pill_btn(
-                    self.open_menu == Some(OpenMenu::Cluster),
-                    accent,
-                ))
+                .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Cluster)))
                 .on_press(Message::ToggleMenu(OpenMenu::Cluster)),
         ]
-        .spacing(6)
+        .spacing(5)
+        .height(Fill)
         .align_y(Alignment::Center);
 
         if show_pane_toggles {
@@ -2978,13 +3124,13 @@ impl App {
                 .push(
                     button(text("◧").size(12))
                         .padding([4, 7])
-                        .style(pill_btn(left_toggle_active, accent))
+                        .style(iced_neutral_btn(left_toggle_active))
                         .on_press(Message::ToggleLeftPane),
                 )
                 .push(
                     button(text("◨").size(12))
                         .padding([4, 7])
-                        .style(pill_btn(right_toggle_active, accent))
+                        .style(iced_neutral_btn(right_toggle_active))
                         .on_press(Message::ToggleRightPane),
                 );
         }
@@ -2993,31 +3139,57 @@ impl App {
             .push(
                 button(text("⋯").size(12))
                     .padding([4, 8])
-                    .style(pill_btn(self.open_menu == Some(OpenMenu::More), accent))
+                    .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::More)))
                     .on_press(Message::ToggleMenu(OpenMenu::More)),
+            )
+            .push(
+                container(iced::widget::space::vertical())
+                    .width(Length::Fixed(1.0))
+                    .height(Length::Fixed(18.0))
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgb8(0x28, 0x31, 0x40))),
+                        ..Default::default()
+                    }),
             )
             .push(win_controls);
 
         container(top_row)
-        .height(Length::Fixed(44.0))
-        .width(Fill)
-        .padding([6, 10])
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.06, 0.085, 0.13))),
-            ..Default::default()
-        })
-        .into()
+            .height(Length::Fixed(40.0))
+            .width(Fill)
+            .padding(Padding {
+                top: 0.0,
+                right: 6.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb8(0x10, 0x16, 0x24))),
+                border: Border {
+                    color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                    width: 1.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
     }
 
     fn view_bottom_bar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
-        let info = if !self.action_banner.is_empty() {
-            truncate_chars(&self.action_banner, 52)
+        let (info, info_col) = if !self.action_banner.is_empty() {
+            (
+                truncate_chars(&self.action_banner, 52),
+                Color::from_rgb8(0xfd, 0xe0, 0x47),
+            )
         } else if let Some(t) = &self.telemetry_summary {
-            truncate_chars(t, 58)
+            (truncate_chars(t, 58), Color::from_rgb8(0x86, 0xef, 0xac))
         } else {
-            s.telemetry_idle.to_string()
+            (
+                s.telemetry_idle.to_string(),
+                Color::from_rgb8(0x86, 0xef, 0xac),
+            )
         };
 
+        // Unified GPUI grouping order: Immediate controls | divider | Dropdown menus
         container(
             row![
                 button(text(if self.voice_active { s.leave_voice } else { s.join_voice }).size(11))
@@ -3032,13 +3204,6 @@ impl App {
                     .padding([4, 8])
                     .style(pill_btn(self.voice_deafened, Color::from_rgb(1.0, 0.72, 0.14)))
                     .on_press(Message::VoiceAction("toggle_deafen".into())),
-                button(text(format!("{} ▾", s.menu_voice)).size(11))
-                    .padding([4, 7])
-                    .style(pill_btn(
-                        self.open_menu == Some(OpenMenu::Voice),
-                        Color::from_rgb(0.22, 0.74, 0.97),
-                    ))
-                    .on_press(Message::ToggleMenu(OpenMenu::Voice)),
                 button(
                     text(if self.screen_sharing {
                         s.stop_share_short
@@ -3061,17 +3226,23 @@ impl App {
                 .padding([4, 8])
                 .style(pill_btn(self.screen_watching, Color::from_rgb(0.56, 0.45, 0.98)))
                 .on_press(Message::ScreenShareAction("toggle_watch".into())),
+                container(iced::widget::space::vertical())
+                    .width(Length::Fixed(1.0))
+                    .height(Length::Fixed(20.0))
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgb8(0x28, 0x31, 0x40))),
+                        ..Default::default()
+                    }),
+                button(text(format!("{} ▾", s.menu_voice)).size(11))
+                    .padding([4, 7])
+                    .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Voice)))
+                    .on_press(Message::ToggleMenu(OpenMenu::Voice)),
                 button(text(format!("{} ▾", s.menu_screen)).size(11))
                     .padding([4, 7])
-                    .style(pill_btn(
-                        self.open_menu == Some(OpenMenu::Screen),
-                        Color::from_rgb(0.22, 0.74, 0.97),
-                    ))
+                    .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Screen)))
                     .on_press(Message::ToggleMenu(OpenMenu::Screen)),
                 iced::widget::space::horizontal(),
-                text(info)
-                    .size(11)
-                    .color(Color::from_rgb(0.68, 0.78, 0.88)),
+                text(info).size(11).color(info_col),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -3080,7 +3251,12 @@ impl App {
         .width(Fill)
         .padding([5, 10])
         .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.055, 0.08, 0.125))),
+            background: Some(Background::Color(Color::from_rgb8(0x10, 0x16, 0x24))),
+            border: Border {
+                color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                width: 1.0,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .into()
@@ -3163,58 +3339,102 @@ impl App {
 
     fn view_left_sidebar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
         let accent = self.accent_color();
-        let mut ch_list = column![].spacing(3);
-        for ch in &self.channels {
+        let needle = self.sidebar_filter.trim().to_ascii_lowercase();
+
+        let filtered_channels: Vec<&ChannelView> = self
+            .channels
+            .iter()
+            .filter(|ch| {
+                needle.is_empty()
+                    || ch.name.to_ascii_lowercase().contains(&needle)
+                    || ch.id.to_ascii_lowercase().contains(&needle)
+            })
+            .collect();
+
+        // Fixed 34px channel rows, 6px radius, [0, 10] padding, 4px vertical gap (38px per channel).
+        // Grows naturally up to 40% of sidebar height, then scrolls internally so Peers keeps >= 60%.
+        let mut ch_list = column![].spacing(4);
+        for ch in &filtered_channels {
             let active = ch.id == self.active_channel;
             ch_list = ch_list.push(
-                button(text(format!("# {}", ch.name)).size(12))
-                    .width(Fill)
-                    .padding([5, 8])
-                    .style(pill_btn(active, accent))
-                    .on_press(Message::SelectChannel(ch.id.clone())),
+                button(
+                    text(format!("# {}", ch.name))
+                        .size(12)
+                        .height(Fill)
+                        .align_y(iced::alignment::Vertical::Center),
+                )
+                .width(Fill)
+                .height(Length::Fixed(34.0))
+                .padding([0, 10])
+                .style(pill_btn(active, accent))
+                .on_press(Message::SelectChannel(ch.id.clone())),
             );
         }
 
-        let new_ch_input = mouse_area(
-            text_input(s.new_channel_placeholder, &self.new_channel_input)
-                .on_input(Message::NewChannelChanged)
-                .on_submit(Message::CreateChannel)
-                .size(12),
-        )
-        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::NewChannel));
+        let avail_sidebar_h = (self.logical_size.height - 40.0 - 42.0 - 16.0).max(240.0);
+        let max_ch_section_h = (avail_sidebar_h * 0.40).max(110.0);
+        let ch_header_overhead = 58.0; // filter bar (32) + label (18) + spacing (8)
+        let natural_ch_list_h = if filtered_channels.is_empty() {
+            34.0
+        } else {
+            (filtered_channels.len() as f32) * 38.0 - 4.0
+        };
+        let capped_ch_list_h = natural_ch_list_h.min((max_ch_section_h - ch_header_overhead).max(34.0));
 
-        let channels_section = container(
-            column![
-                row![
-                    text(s.channels).size(12).color(Color::from_rgb(0.75, 0.85, 0.96)),
-                    iced::widget::space::horizontal(),
-                    button(text("+").size(12))
-                        .padding([1, 6])
-                        .style(iced_ghost_btn(false))
-                        .on_press(Message::OpenPrompt(PromptKind::CreateChannel)),
-                ]
-                .align_y(Alignment::Center),
-                scrollable(ch_list).height(Fill),
-                row![
-                    new_ch_input,
-                    button(text("+").size(12))
-                        .padding([4, 8])
-                        .on_press(Message::CreateChannel),
-                ]
-                .spacing(4),
-            ]
-            .spacing(6),
+        let filter_input = mouse_area(
+            text_input(s.sidebar_filter_placeholder, &self.sidebar_filter)
+                .on_input(Message::SidebarFilterChanged)
+                .padding([5, 8])
+                .size(11.5)
+                .style(iced_input_style()),
         )
-        .height(Length::Fixed(self.ui_state.left_channels_height))
+        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::SidebarFilter));
+
+        let channels_section = column![
+            row![
+                container(filter_input).width(Fill),
+                button(
+                    text("+")
+                        .size(14)
+                        .width(Fill)
+                        .height(Fill)
+                        .align_x(iced::alignment::Horizontal::Center)
+                        .align_y(iced::alignment::Vertical::Center),
+                )
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(28.0))
+                .padding(0)
+                .style(iced_neutral_btn(false))
+                .on_press(Message::OpenPrompt(PromptKind::CreateChannel)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+            text(s.channels)
+                .size(11.5)
+                .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+            scrollable(ch_list).height(Length::Fixed(capped_ch_list_h)),
+        ]
+        .spacing(5)
         .width(Fill);
 
+        let filtered_peers: Vec<&PeerView> = self
+            .peers
+            .iter()
+            .filter(|p| {
+                needle.is_empty()
+                    || p.display_name.to_ascii_lowercase().contains(&needle)
+                    || p.fingerprint.to_ascii_lowercase().contains(&needle)
+                    || p.endpoints.to_ascii_lowercase().contains(&needle)
+            })
+            .collect();
+
         let mut peer_list = column![].spacing(5);
-        for p in &self.peers {
+        for p in &filtered_peers {
             let dot = if p.online { "●" } else { "○" };
             let dot_col = if p.online {
-                Color::from_rgb(0.14, 0.90, 0.52)
+                Color::from_rgb8(0x22, 0xc5, 0x5e)
             } else {
-                Color::from_rgb(0.45, 0.52, 0.62)
+                Color::from_rgb8(0x64, 0x74, 0x8b)
             };
             let display = if p.is_self {
                 format!("{} {}", p.display_name, s.self_suffix)
@@ -3222,55 +3442,77 @@ impl App {
                 p.display_name.clone()
             };
             let role_txt = if p.is_light { s.role_light } else { s.role_full };
-            let link_lbl = s.adapter_kind_label(p.link_kind);
-            let state_lbl = s.peer_state_label(p.state_enum);
+            let is_online = p.online;
             let card = container(
                 column![
                     row![
                         text(dot).size(11).color(dot_col),
-                        text(truncate_chars(&display, 22)).size(12),
+                        text(truncate_chars(&display, 20))
+                            .size(12)
+                            .color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
                         iced::widget::space::horizontal(),
-                        text(role_txt)
-                            .size(9.5)
-                            .color(Color::from_rgb(0.55, 0.66, 0.80)),
+                        container(
+                            text(role_txt)
+                                .size(9.5)
+                                .color(Color::from_rgb8(0x93, 0xc5, 0xfd)),
+                        )
+                        .padding([2, 5])
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb8(0x17, 0x25, 0x3b))),
+                            border: Border {
+                                radius: 4.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
                     ]
-                    .spacing(4)
+                    .spacing(5)
                     .align_y(Alignment::Center),
-                    text(format!(
-                        "{state_lbl} · {link_lbl} · {}ms · MTU {}",
-                        p.rtt_ms, p.effective_mtu
-                    ))
-                    .size(10)
-                    .color(Color::from_rgb(0.58, 0.68, 0.80)),
+                    text(format!("{}ms | MTU {}", p.rtt_ms, p.effective_mtu))
+                        .size(10.5)
+                        .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
                 ]
-                .spacing(2),
+                .spacing(3),
             )
             .width(Fill)
-            .padding([5, 7])
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.08, 0.11, 0.17))),
+            .padding([6, 8])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgb8(0x11, 0x1a, 0x29))),
                 border: Border {
-                    color: Color::from_rgb(0.14, 0.19, 0.28),
+                    color: if is_online {
+                        Color::from_rgb8(0x1f, 0x36, 0x49)
+                    } else {
+                        Color::from_rgb8(0x1c, 0x25, 0x36)
+                    },
                     width: 1.0,
                     radius: 6.0.into(),
                 },
                 ..Default::default()
             });
 
+            let nid_l = p.node_id.clone();
+            let nid_r = p.node_id.clone();
             peer_list = peer_list.push(
-                mouse_area(card).on_right_press(Message::OpenContextMenu(ContextMenuTarget::Peer {
-                    node_id: p.node_id.clone(),
-                })),
+                mouse_area(card)
+                    .interaction(mouse::Interaction::Pointer)
+                    .on_press(Message::OpenContextMenu(ContextMenuTarget::Peer {
+                        node_id: nid_l,
+                    }))
+                    .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Peer {
+                        node_id: nid_r,
+                    })),
             );
         }
 
         let peers_section = column![
             row![
-                text(s.peers_header).size(12).color(Color::from_rgb(0.75, 0.85, 0.96)),
+                text(s.peers_header)
+                    .size(11.5)
+                    .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
                 iced::widget::space::horizontal(),
-                text(format!("{}", self.peers.len()))
+                text(format!("{}", filtered_peers.len()))
                     .size(11)
-                    .color(Color::from_rgb(0.55, 0.66, 0.80)),
+                    .color(Color::from_rgb8(0x64, 0x74, 0x8b)),
             ],
             scrollable(peer_list).height(Fill),
         ]
@@ -3280,17 +3522,22 @@ impl App {
         container(
             column![
                 channels_section,
-                self.view_h_splitter(SplitterKind::LeftChannels),
+                rule::horizontal(1),
                 peers_section,
             ]
-            .spacing(6)
+            .spacing(8)
             .height(Fill),
         )
         .width(Length::Fixed(self.ui_state.left_pane_width))
         .height(Fill)
         .padding(8)
         .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.06, 0.08, 0.125))),
+            background: Some(Background::Color(Color::from_rgb8(0x0f, 0x14, 0x20))),
+            border: Border {
+                color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                width: 1.0,
+                ..Default::default()
+            },
             ..Default::default()
         })
         .into()
@@ -3302,18 +3549,20 @@ impl App {
             text_input(s.search_placeholder, &self.search_query)
                 .on_input(Message::SearchChanged)
                 .on_submit(Message::SearchSubmit)
-                .size(12),
+                .size(12)
+                .style(iced_input_style()),
         )
         .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Search));
 
         let header = row![
-            text(format!("# {}", self.active_channel))
+            text(format!("#{}", self.active_channel))
                 .size(15)
-                .color(Color::from_rgb(0.92, 0.97, 1.0)),
+                .color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
             iced::widget::space::horizontal(),
             container(search_input).width(Length::Fixed(210.0)),
             button(text(s.search).size(11))
-                .padding([4, 8])
+                .padding([5, 10])
+                .style(iced_neutral_btn(false))
                 .on_press(Message::SearchSubmit),
         ]
         .spacing(6)
@@ -3325,6 +3574,7 @@ impl App {
                 container(
                     button(text(s.load_older_messages).size(11))
                         .padding([4, 12])
+                        .style(iced_neutral_btn(false))
                         .on_press(Message::LoadOlderMessages),
                 )
                 .width(Fill)
@@ -3351,7 +3601,33 @@ impl App {
 
             let mut card_col = column![].spacing(4);
 
+            let is_self_av = msg.is_self;
+            let avatar = container(
+                text(sender_initial(&msg.sender))
+                    .size(11)
+                    .color(Color::from_rgb8(0xf0, 0xf9, 0xff))
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Length::Fixed(22.0))
+            .height(Length::Fixed(22.0))
+            .center_x(Length::Fixed(22.0))
+            .center_y(Length::Fixed(22.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if is_self_av {
+                    Color::from_rgb8(0x03, 0x69, 0xa1)
+                } else {
+                    Color::from_rgb8(0x24, 0x32, 0x47)
+                })),
+                border: Border {
+                    radius: 11.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+
             let mut hdr_row = row![
+                avatar,
                 text(&msg.sender)
                     .size(12.5)
                     .color(if msg.is_self {
@@ -3797,6 +4073,7 @@ impl App {
         let mut editor = text_editor(&self.composer_content)
             .placeholder(s.composer_placeholder)
             .size(13)
+            .style(iced_editor_style())
             .padding(Padding {
                 top: 7.0,
                 right: if show_expand_btn { 30.0 } else { 10.0 },
@@ -3912,7 +4189,7 @@ impl App {
             )
             .height(Length::Fixed(36.0))
             .padding([0, 12])
-            .style(pill_btn(false, accent))
+            .style(iced_neutral_btn(false))
             .on_press(Message::PickImage),
             container(editor_area).width(Fill),
             button(
@@ -3926,7 +4203,7 @@ impl App {
             .width(Length::Fixed(72.0))
             .height(Length::Fixed(36.0))
             .padding([0, 10])
-            .style(pill_btn(true, accent))
+            .style(iced_primary_btn(accent))
             .on_press(Message::SubmitChat),
         ]
         .spacing(6)
@@ -3949,15 +4226,21 @@ impl App {
         .padding(8)
         .width(Fill)
         .height(Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb8(0x11, 0x17, 0x24))),
+            ..Default::default()
+        })
         .into()
     }
 
     fn view_files_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let accent = self.accent_color();
         let upload_input = mouse_area(
             text_input(s.upload_placeholder, &self.upload_path_input)
                 .on_input(Message::UploadPathChanged)
                 .on_submit(Message::UploadFile)
-                .size(12),
+                .size(12)
+                .style(iced_input_style()),
         )
         .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Upload));
 
@@ -3985,6 +4268,7 @@ impl App {
                         iced::widget::space::horizontal(),
                         button(text(s.fetch).size(11))
                             .padding([4, 8])
+                            .style(iced_neutral_btn(false))
                             .on_press(Message::FetchFile {
                                 file_id: f.file_id.clone(),
                                 filename: f.filename.clone(),
@@ -4003,9 +4287,9 @@ impl App {
                 .width(Fill)
                 .padding([8, 10])
                 .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb(0.075, 0.105, 0.16))),
+                    background: Some(Background::Color(Color::from_rgb8(0x15, 0x1d, 0x2e))),
                     border: Border {
-                        color: Color::from_rgb(0.14, 0.20, 0.30),
+                        color: Color::from_rgb8(0x22, 0x30, 0x47),
                         width: 1.0,
                         radius: 6.0.into(),
                     },
@@ -4022,15 +4306,16 @@ impl App {
 
         container(
             column![
-                text(s.files_header).size(15).color(Color::from_rgb(0.90, 0.96, 1.0)),
+                text(s.files_header).size(15).color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
                 row![
                     upload_input,
                     button(text(s.pick_file).size(11.5))
                         .padding([5, 10])
+                        .style(iced_neutral_btn(false))
                         .on_press(Message::PickAnyFile),
                     button(text(s.upload).size(11.5))
                         .padding([5, 12])
-                        .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
+                        .style(iced_primary_btn(accent))
                         .on_press(Message::UploadFile),
                 ]
                 .spacing(6),
@@ -4050,6 +4335,10 @@ impl App {
         .padding(12)
         .width(Fill)
         .height(Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgb8(0x11, 0x17, 0x24))),
+            ..Default::default()
+        })
         .into()
     }
 
@@ -4058,7 +4347,8 @@ impl App {
             text_input(s.display_name_placeholder, &self.display_name_input)
                 .on_input(Message::DisplayNameInputChanged)
                 .on_submit(Message::SaveDisplayName)
-                .size(12),
+                .size(12)
+                .style(iced_input_style()),
         )
         .on_right_press(Message::OpenContextMenu(ContextMenuTarget::DisplayName));
 
@@ -4178,10 +4468,11 @@ impl App {
                 .on_input(Message::AccentInputChanged)
                 .on_submit(Message::ApplyAccentInput)
                 .width(Length::Fixed(150.0))
-                .size(12),
+                .size(12)
+                .style(iced_input_style()),
             button(text(s.accent_apply).size(11.5))
                 .padding([5, 10])
-                .style(pill_btn(true, accent))
+                .style(iced_primary_btn(accent))
                 .on_press(Message::ApplyAccentInput),
         ]
         .spacing(6)
@@ -4189,13 +4480,14 @@ impl App {
 
         let core_ver = self.connected_version.as_deref().unwrap_or(s.offline);
         let content = column![
-            text(s.settings_header).size(16).color(Color::from_rgb(0.92, 0.97, 1.0)),
+            text(s.settings_header).size(16).color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
             rule::horizontal(1),
             text(s.display_name_label).size(12.5),
             row![
                 name_input,
                 button(text(s.save_display_name).size(11.5))
                     .padding([5, 10])
+                    .style(iced_primary_btn(accent))
                     .on_press(Message::SaveDisplayName),
             ]
             .spacing(6),
@@ -4218,12 +4510,15 @@ impl App {
                 iced::widget::space::horizontal(),
                 button(text(s.auto_bind).size(11))
                     .padding([4, 8])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::SelectBindAdapter(String::new())),
                 button(text(s.update_endpoints).size(11))
                     .padding([4, 8])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::OpenPrompt(PromptKind::UpdateEndpoints)),
                 button(text(s.refresh).size(11))
                     .padding([4, 8])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::RefreshAdapters),
             ]
             .spacing(6)
@@ -4235,10 +4530,12 @@ impl App {
                 iced::widget::space::horizontal(),
                 button(text(s.diagnose_routes).size(11))
                     .padding([4, 10])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::DiagnoseRoutes),
                 if !self.route_diag_json.is_empty() {
                     button(text(s.copy_snippet).size(11))
                         .padding([4, 8])
+                        .style(iced_neutral_btn(false))
                         .on_press(Message::CopyText(self.route_diag_json.clone(), true))
                 } else {
                     button(text("").size(1)).padding(0).style(iced_ghost_btn(false))
@@ -4253,9 +4550,11 @@ impl App {
                 iced::widget::space::horizontal(),
                 button(text(s.about_copy_version).size(11))
                     .padding([4, 8])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::CopyVersionInfo),
                 button(text(s.reset_layout).size(11))
                     .padding([4, 8])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::ResetLayout),
             ]
             .spacing(6)
@@ -4270,7 +4569,14 @@ impl App {
         .spacing(8)
         .padding(12);
 
-        scrollable(content).width(Fill).height(Fill).into()
+        container(scrollable(content).width(Fill).height(Fill))
+            .width(Fill)
+            .height(Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb8(0x11, 0x17, 0x24))),
+                ..Default::default()
+            })
+            .into()
     }
 
     fn view_right_inspector<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
@@ -4335,6 +4641,7 @@ impl App {
                         iced::widget::space::horizontal(),
                         button(text("-").size(10))
                             .padding([2, 6])
+                            .style(iced_neutral_btn(false))
                             .on_press(Message::SetPeerMix {
                                 node_id: nid.clone(),
                                 volume: (vol - 0.1).max(0.0),
@@ -4343,6 +4650,7 @@ impl App {
                         text(format!("{:.0}%", vol * 100.0)).size(10.5),
                         button(text("+").size(10))
                             .padding([2, 6])
+                            .style(iced_neutral_btn(false))
                             .on_press(Message::SetPeerMix {
                                 node_id: nid.clone(),
                                 volume: (vol + 0.1).min(2.0),
@@ -4399,9 +4707,11 @@ impl App {
                 iced::widget::space::horizontal(),
                 button(text("-10%").size(10))
                     .padding([2, 6])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::SetVoiceMasterVol(self.voice_master_vol - 0.1)),
                 button(text("+10%").size(10))
                     .padding([2, 6])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::SetVoiceMasterVol(self.voice_master_vol + 0.1)),
             ]
             .spacing(4)
@@ -4411,9 +4721,11 @@ impl App {
                 iced::widget::space::horizontal(),
                 button(text("-5").size(10))
                     .padding([2, 6])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::SetVoiceVad(self.voice_vad_db - 5.0)),
                 button(text("+5").size(10))
                     .padding([2, 6])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::SetVoiceVad(self.voice_vad_db + 5.0)),
             ]
             .spacing(4)
@@ -4439,6 +4751,7 @@ impl App {
                 iced::widget::space::horizontal(),
                 button(text(s.switch_target).size(10.5))
                     .padding([3, 7])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::CycleMediaTarget),
             ]
             .align_y(Alignment::Center),
@@ -4462,6 +4775,7 @@ impl App {
             button(text(s.request_pli).size(11))
                 .width(Fill)
                 .padding([5, 8])
+                .style(iced_neutral_btn(false))
                 .on_press(Message::ScreenShareAction("pli".into())),
         ]
         .spacing(7)
@@ -5025,12 +5339,12 @@ impl App {
             }
             ContextMenuTarget::Search
             | ContextMenuTarget::Upload
-            | ContextMenuTarget::NewChannel
+            | ContextMenuTarget::SidebarFilter
             | ContextMenuTarget::DisplayName => {
                 let current_val = match ctx {
                     ContextMenuTarget::Search => self.search_query.clone(),
                     ContextMenuTarget::Upload => self.upload_path_input.clone(),
-                    ContextMenuTarget::NewChannel => self.new_channel_input.clone(),
+                    ContextMenuTarget::SidebarFilter => self.sidebar_filter.clone(),
                     ContextMenuTarget::DisplayName => self.display_name_input.clone(),
                     _ => String::new(),
                 };
@@ -5110,6 +5424,72 @@ impl App {
             }
             ContextMenuTarget::Peer { node_id } => {
                 if let Some(p) = self.peers.iter().find(|x| &x.node_id == node_id) {
+                    let link_lbl = s.adapter_kind_label(p.link_kind);
+                    let state_lbl = s.peer_state_label(p.state_enum);
+                    let ep_display = if p.endpoints.is_empty() {
+                        "-"
+                    } else {
+                        p.endpoints.as_str()
+                    };
+                    let detail_block = container(
+                        column![
+                            row![
+                                text(if p.online { "●" } else { "○" })
+                                    .size(10)
+                                    .color(if p.online {
+                                        Color::from_rgb8(0x22, 0xc5, 0x5e)
+                                    } else {
+                                        Color::from_rgb8(0x64, 0x74, 0x8b)
+                                    }),
+                                text(truncate_chars(&p.display_name, 18))
+                                    .size(12)
+                                    .color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
+                                iced::widget::space::horizontal(),
+                                text(state_lbl)
+                                    .size(10)
+                                    .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                            text(format!(
+                                "{}: {} ({}ms · MTU {})",
+                                s.peer_detail_link, link_lbl, p.rtt_ms, p.effective_mtu
+                            ))
+                            .size(10.5)
+                            .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                            text(format!(
+                                "{}: {}",
+                                s.peer_detail_endpoint,
+                                truncate_chars(ep_display, 28)
+                            ))
+                            .size(10.5)
+                            .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                            text(format!("{}: {}", s.peer_detail_fingerprint, p.fingerprint))
+                                .size(10.5)
+                                .color(Color::from_rgb8(0x64, 0x74, 0x8b)),
+                        ]
+                        .spacing(3),
+                    )
+                    .width(Fill)
+                    .padding([6, 8])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgb8(0x0b, 0x10, 0x19))),
+                        border: Border {
+                            color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    });
+                    items = items.push(detail_block);
+                    items = items.push(rule::horizontal(1));
+                    if !p.endpoints.is_empty() {
+                        items = items.push(self.menu_item_btn(
+                            s.copy_peer_address.to_string(),
+                            Message::CopyText(p.endpoints.clone(), false),
+                            false,
+                        ));
+                    }
                     let info = format!(
                         "{} ({}) {}",
                         p.display_name, p.fingerprint, p.endpoints
@@ -5266,12 +5646,14 @@ impl App {
                 col = col.push(
                     button(text(s.cancel).size(11.5))
                         .padding([5, 12])
+                        .style(iced_neutral_btn(false))
                         .on_press(Message::CloseOverlays),
                 );
                 col.into()
             }
             PromptKind::ForzaHudOptions => {
                 let lay = &self.ui_state.forza_hud_layout;
+                let accent = self.accent_color();
                 column![
                     text(s.forza_hud_config).size(14),
                     rule::horizontal(1),
@@ -5280,15 +5662,15 @@ impl App {
                         iced::widget::space::horizontal(),
                         button(text("Standard").size(11))
                             .padding([4, 8])
-                            .style(pill_btn(lay == "standard", Color::from_rgb(0.0, 0.85, 0.96)))
+                            .style(pill_btn(lay == "standard", accent))
                             .on_press(Message::ForzaSetHudLayout("standard".into())),
                         button(text("Compact").size(11))
                             .padding([4, 8])
-                            .style(pill_btn(lay == "compact", Color::from_rgb(0.0, 0.85, 0.96)))
+                            .style(pill_btn(lay == "compact", accent))
                             .on_press(Message::ForzaSetHudLayout("compact".into())),
                         button(text("Dual").size(11))
                             .padding([4, 8])
-                            .style(pill_btn(lay == "dual", Color::from_rgb(0.0, 0.85, 0.96)))
+                            .style(pill_btn(lay == "dual", accent))
                             .on_press(Message::ForzaSetHudLayout("dual".into())),
                     ]
                     .spacing(6)
@@ -5298,9 +5680,11 @@ impl App {
                         iced::widget::space::horizontal(),
                         button(text("-10%").size(11))
                             .padding([3, 8])
+                            .style(iced_neutral_btn(false))
                             .on_press(Message::ForzaSetHudOpacity(self.ui_state.forza_hud_opacity - 0.1)),
                         button(text("+10%").size(11))
                             .padding([3, 8])
+                            .style(iced_neutral_btn(false))
                             .on_press(Message::ForzaSetHudOpacity(self.ui_state.forza_hud_opacity + 0.1)),
                     ]
                     .spacing(6)
@@ -5321,13 +5705,14 @@ impl App {
                         ))
                         .on_press(Message::ForzaToggleHudLocked),
                         iced::widget::space::horizontal(),
-                        button(text(s.forza_hud).size(11.5))
-                            .padding([5, 12])
-                            .style(pill_btn(true, Color::from_rgb(0.0, 0.85, 0.96)))
-                            .on_press(Message::ForzaLaunchHud),
                         button(text(s.cancel).size(11.5))
                             .padding([5, 10])
+                            .style(iced_neutral_btn(false))
                             .on_press(Message::CloseOverlays),
+                        button(text(s.forza_hud).size(11.5))
+                            .padding([5, 12])
+                            .style(iced_primary_btn(accent))
+                            .on_press(Message::ForzaLaunchHud),
                     ]
                     .spacing(6),
                 ]
@@ -5340,6 +5725,7 @@ impl App {
                     button(text(lbl).size(11.5))
                         .width(Fill)
                         .padding([5, 10])
+                        .style(iced_neutral_btn(false))
                         .on_press(Message::SetAdapterOverride {
                             target: target.clone(),
                             kind: k as i32,
@@ -5356,6 +5742,7 @@ impl App {
                     button(text(s.clear_override).size(11.5))
                         .width(Fill)
                         .padding([5, 10])
+                        .style(iced_neutral_btn(false))
                         .on_press(Message::SetAdapterOverride {
                             target,
                             kind: 0,
@@ -5363,36 +5750,50 @@ impl App {
                         }),
                     button(text(s.cancel).size(11.5))
                         .padding([5, 10])
+                        .style(iced_neutral_btn(false))
                         .on_press(Message::CloseOverlays),
                 ]
                 .spacing(6)
                 .into()
             }
             _ => {
-                let (title, hint) = match kind {
-                    PromptKind::CreateChannel => (s.channels, s.new_channel_placeholder),
-                    PromptKind::JoinCluster => (s.join, s.invite_paste_placeholder),
-                    PromptKind::AddPeer => (s.add_peer, s.add_peer_hint),
-                    PromptKind::UpdateEndpoints => (s.update_endpoints, s.update_endpoints_hint),
-                    PromptKind::ForzaCarName { .. } => (s.forza_edit_car, s.forza_edit_car),
-                    PromptKind::ForzaDriverAlias { .. } => (s.forza_edit_driver, s.forza_edit_driver),
-                    PromptKind::ForzaUdpPorts => (s.forza_udp_ports_label, "5300, 5555"),
-                    _ => ("", ""),
+                let accent = self.accent_color();
+                let (title, hint, confirm_lbl) = match kind {
+                    PromptKind::CreateChannel => {
+                        (s.create_channel_title, s.new_channel_placeholder, s.create_btn)
+                    }
+                    PromptKind::JoinCluster => (s.join, s.invite_paste_placeholder, s.confirm_action),
+                    PromptKind::AddPeer => (s.add_peer, s.add_peer_hint, s.confirm_action),
+                    PromptKind::UpdateEndpoints => {
+                        (s.update_endpoints, s.update_endpoints_hint, s.confirm_action)
+                    }
+                    PromptKind::ForzaCarName { .. } => {
+                        (s.forza_edit_car, s.forza_edit_car, s.confirm_action)
+                    }
+                    PromptKind::ForzaDriverAlias { .. } => {
+                        (s.forza_edit_driver, s.forza_edit_driver, s.confirm_action)
+                    }
+                    PromptKind::ForzaUdpPorts => {
+                        (s.forza_udp_ports_label, "5300, 5555", s.confirm_action)
+                    }
+                    _ => ("", "", s.confirm_action),
                 };
                 column![
-                    text(title).size(14),
+                    text(title).size(14).color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
                     text_input(hint, &self.prompt_input)
                         .on_input(Message::PromptInputChanged)
                         .on_submit(Message::PromptSubmit)
-                        .size(12.5),
+                        .size(12.5)
+                        .style(iced_input_style()),
                     row![
                         iced::widget::space::horizontal(),
                         button(text(s.cancel).size(11.5))
-                            .padding([5, 12])
-                            .on_press(Message::CloseOverlays),
-                        button(text(s.confirm_action).size(11.5))
                             .padding([5, 14])
-                            .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
+                            .style(iced_neutral_btn(false))
+                            .on_press(Message::CloseOverlays),
+                        button(text(confirm_lbl).size(11.5))
+                            .padding([5, 14])
+                            .style(iced_primary_btn(accent))
                             .on_press(Message::PromptSubmit),
                     ]
                     .spacing(8),
@@ -5446,12 +5847,13 @@ impl App {
         let buttons_row = match act {
             DangerAction::DeleteChannel { .. } => row![
                 button(text(s.cancel).size(11.5))
-                    .padding([5, 10])
+                    .padding([5, 12])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::CancelDanger),
                 iced::widget::space::horizontal(),
                 button(text(s.keep_messages_general).size(11.5))
                     .padding([5, 10])
-                    .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .style(iced_primary_btn(self.accent_color()))
                     .on_press(Message::ConfirmDanger {
                         move_messages_to_general: true,
                     }),
@@ -5467,6 +5869,7 @@ impl App {
                 iced::widget::space::horizontal(),
                 button(text(s.cancel).size(11.5))
                     .padding([5, 12])
+                    .style(iced_neutral_btn(false))
                     .on_press(Message::CancelDanger),
                 button(text(s.confirm_action).size(11.5))
                     .padding([5, 14])

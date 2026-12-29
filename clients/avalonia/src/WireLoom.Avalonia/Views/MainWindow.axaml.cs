@@ -59,7 +59,7 @@ public partial class MainWindow : Window
         PttHoldButton.PointerCaptureLost += (_, _) => _ = _boundVm?.SetPttPressedAsync(false);
 
         // Attach localized right-click ContextMenu to EVERY TextBox in MainWindow
-        AttachTextBoxContextMenu(NewChannelBox);
+        AttachTextBoxContextMenu(SidebarFilterBox);
         AttachTextBoxContextMenu(UploadPathBox);
         AttachTextBoxContextMenu(DisplayNameBox);
         AttachTextBoxContextMenu(PromptInputBox);
@@ -68,6 +68,8 @@ public partial class MainWindow : Window
         AttachTextBoxContextMenu(ForzaDriverIdBox);
         AttachTextBoxContextMenu(ForzaDriverAliasBox);
 
+        LeftSidebarPane.SizeChanged += (_, _) => UpdateChannelsMaxHeight();
+
         PromptInputBox.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter && _boundVm is not null)
@@ -75,13 +77,10 @@ public partial class MainWindow : Window
                 e.Handled = true;
                 _ = _boundVm.SubmitPromptCommand.ExecuteAsync(null);
             }
-        };
-        NewChannelBox.KeyDown += (_, e) =>
-        {
-            if (e.Key == Key.Enter && _boundVm is not null)
+            else if (e.Key == Key.Escape && _boundVm is not null)
             {
                 e.Handled = true;
-                _ = _boundVm.CreateChannelCommand.ExecuteAsync(null);
+                _boundVm.CancelPromptCommand.Execute(null);
             }
         };
         UploadPathBox.KeyDown += (_, e) =>
@@ -144,7 +143,6 @@ public partial class MainWindow : Window
         {
             var brush = new global::Avalonia.Media.SolidColorBrush(col);
             Application.Current.Resources["WlAccentBrush"] = brush;
-            Application.Current.Resources["TextControlBorderBrushFocused"] = brush;
             Application.Current.Resources["TextControlSelectionHighlightColor"] = brush;
         }
     }
@@ -215,7 +213,6 @@ public partial class MainWindow : Window
         var leftSplitCol = DailyGrid.ColumnDefinitions[1];
         var rightSplitCol = DailyGrid.ColumnDefinitions[3];
         var rightCol = DailyGrid.ColumnDefinitions[4];
-        var chRow = LeftVerticalGrid.RowDefinitions[0];
         var fCol0 = ForzaGrid.ColumnDefinitions[0];
         var fCol2 = ForzaGrid.ColumnDefinitions[2];
 
@@ -226,8 +223,7 @@ public partial class MainWindow : Window
         leftCol.MaxWidth = hideLeft ? 0 : 380;
         leftCol.Width = hideLeft ? new GridLength(0) : new GridLength(_boundVm.LeftPaneWidth);
         leftSplitCol.Width = hideLeft ? new GridLength(0) : new GridLength(6);
-
-        chRow.Height = new GridLength(_boundVm.LeftChannelsHeight);
+        UpdateChannelsMaxHeight();
 
         bool hideRight = _boundVm.RightPaneCollapsed || _boundVm.IsFullRightWorkspace;
         RightInspectorPane.IsVisible = !hideRight;
@@ -254,13 +250,20 @@ public partial class MainWindow : Window
         }
     }
 
+    private void UpdateChannelsMaxHeight()
+    {
+        double avail = LeftSidebarPane.Bounds.Height;
+        if (avail < 200) avail = Math.Max(400, Bounds.Height - 90);
+        // Channels auto-grow up to 40% of sidebar height, leaving >= 60% for Peers
+        ChannelsScrollViewer.MaxHeight = Math.Max(76.0, avail * 0.40 - 62.0);
+    }
+
     private void PersistSplitSizes()
     {
         if (_boundVm is null) return;
-        double lw = !_boundVm.LeftPaneCollapsed && LeftSidebarPane.Bounds.Width >= 200
+        double lw = !_boundVm.LeftPaneCollapsed && LeftSidebarPane.Bounds.Width >= 150
             ? LeftSidebarPane.Bounds.Width : _boundVm.LeftPaneWidth;
-        double lh = LeftVerticalGrid.RowDefinitions[0].ActualHeight >= 90
-            ? LeftVerticalGrid.RowDefinitions[0].ActualHeight : _boundVm.LeftChannelsHeight;
+        double lh = _boundVm.LeftChannelsHeight;
         double rw = !_boundVm.RightPaneCollapsed && RightInspectorPane.Bounds.Width >= 280
             ? RightInspectorPane.Bounds.Width : _boundVm.RightPaneWidth;
         double fr = _boundVm.ForzaSplitRatio;
@@ -436,7 +439,7 @@ public partial class MainWindow : Window
         box.ContextMenu = menu;
     }
 
-    // Peer Context Menu
+    // Peer Detail & Action Popover Menu (opens on BOTH left-click AND right-click)
     private void OnPeerCardLoaded(object? sender, RoutedEventArgs e)
     {
         if (sender is Border b && b.DataContext is PeerRow row) b.ContextMenu = BuildPeerMenu(row);
@@ -445,6 +448,14 @@ public partial class MainWindow : Window
     {
         if (sender is Border b && b.DataContext is PeerRow row) b.ContextMenu = BuildPeerMenu(row);
     }
+    private void OnPeerCardPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (sender is Border b && e.GetCurrentPoint(b).Properties.IsLeftButtonPressed && b.ContextMenu is { } menu)
+        {
+            e.Handled = true;
+            menu.Open(b);
+        }
+    }
     private ContextMenu BuildPeerMenu(PeerRow peer)
     {
         var menu = new ContextMenu();
@@ -452,6 +463,21 @@ public partial class MainWindow : Window
         {
             UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
             menu.Items.Clear();
+
+            string epsDisplay = string.IsNullOrWhiteSpace(peer.EndpointsText) ? "-" : peer.EndpointsText;
+            menu.Items.Add(new MenuItem { Header = $"{peer.Name} · {peer.StateText}", IsEnabled = false });
+            menu.Items.Add(new MenuItem { Header = $"{s.PeerDetailLink}: {peer.LinkKindText} ({peer.MetricsText})", IsEnabled = false });
+            menu.Items.Add(new MenuItem { Header = $"{s.PeerDetailEndpoint}: {epsDisplay}", IsEnabled = false });
+            menu.Items.Add(new MenuItem { Header = $"{s.PeerDetailFingerprint}: {peer.Fingerprint}", IsEnabled = false });
+            menu.Items.Add(new Separator());
+
+            if (!string.IsNullOrWhiteSpace(peer.EndpointsText))
+            {
+                var cpAddr = new MenuItem { Header = s.CopyPeerAddress };
+                cpAddr.Click += (_, _) => CopyToClipboard(peer.EndpointsText, s.TextCopied);
+                menu.Items.Add(cpAddr);
+            }
+
             var cp = new MenuItem { Header = s.CopyPeerInfo };
             cp.Click += (_, _) => CopyToClipboard($"{peer.Name} ({peer.Fingerprint}) {peer.EndpointsText}", s.TextCopied);
             menu.Items.Add(cp);

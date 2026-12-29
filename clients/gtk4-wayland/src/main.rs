@@ -65,8 +65,20 @@ mod wayland_app {
 
     const CUSTOM_CSS: &str = r#"
         .wl-topbar {
-            min-height: 44px;
+            min-height: 40px;
             padding: 0 6px;
+        }
+        .wl-conn-ok {
+            color: #22c55e;
+            font-weight: 700;
+        }
+        .wl-conn-err {
+            color: #f87171;
+            font-weight: 700;
+        }
+        .wl-conn-warn {
+            color: #facc15;
+            font-weight: 700;
         }
         .wl-bottombar {
             min-height: 42px;
@@ -75,18 +87,71 @@ mod wayland_app {
         .wl-nav-rail {
             background-color: #0b101b;
             border-right: 1px solid #1e2b3f;
-            padding: 6px 4px;
+            padding: 10px 5px;
         }
         .wl-nav-btn {
-            min-width: 40px;
-            min-height: 38px;
-            padding: 4px;
+            min-width: 44px;
+            min-height: 46px;
+            padding: 2px;
             border-radius: 8px;
+        }
+        .wl-nav-icon {
             font-size: 16px;
+        }
+        .wl-nav-icon-forza {
+            font-size: 18px;
+        }
+        .wl-nav-lbl {
+            font-size: 9px;
         }
         .wl-nav-active {
             background-color: #1d4ed8;
             color: #ffffff;
+        }
+        .wl-ch-btn {
+            min-height: 34px;
+            padding: 0 10px;
+            border-radius: 6px;
+            margin: 2px 0;
+            background-color: #111827;
+            border: 1px solid #1c2638;
+            color: #b8c5d6;
+        }
+        .wl-ch-btn:hover {
+            background-color: #1a2436;
+        }
+        .wl-ch-active {
+            background-color: #142845;
+            border: 1px solid #38bdf8;
+            color: #f1f5f9;
+            font-weight: 700;
+        }
+        .wl-peer-card {
+            background-color: #111a29;
+            border: 1px solid #1f3649;
+            border-radius: 6px;
+            padding: 6px 8px;
+            margin: 2px 0;
+        }
+        .wl-peer-card:hover {
+            background-color: #162235;
+            border-color: #2d4261;
+        }
+        .wl-peer-role {
+            background-color: #17253b;
+            color: #93c5fd;
+            border-radius: 4px;
+            padding: 1px 5px;
+            font-size: 10px;
+        }
+        .wl-peer-dot-on { color: #22c55e; }
+        .wl-peer-dot-off { color: #64748b; }
+        .wl-peer-sub { color: #94a3b8; font-size: 10.5px; }
+        .wl-peer-detail-box {
+            background-color: #0b1019;
+            border: 1px solid #1e293b;
+            border-radius: 6px;
+            padding: 6px 8px;
         }
         .wl-danger-btn {
             color: #f87171;
@@ -186,10 +251,18 @@ mod wayland_app {
             background-color: #0b1019;
             border: 1px solid #283548;
             border-radius: 8px;
+            min-height: 34px;
+            margin: 0;
+            padding: 0;
+        }
+        .wl-composer-scroll:focus-within {
+            border-color: #64748b;
         }
         .wl-composer-btn {
             min-height: 36px;
             padding: 0 12px;
+            margin: 0;
+            border-radius: 8px;
         }
         .wl-composer-expand-btn {
             min-width: 24px;
@@ -197,13 +270,13 @@ mod wayland_app {
             padding: 0;
             margin: 4px 6px 0 0;
             font-size: 11px;
-            background-color: rgba(22, 34, 53, 0.88);
+            background-color: rgba(22, 34, 53, 0.92);
             border: 1px solid #2d4261;
             border-radius: 5px;
             color: #cbd5e1;
         }
         .wl-composer-expand-btn:hover {
-            border-color: #38bdf8;
+            border-color: #64748b;
             color: #ffffff;
         }
         .wl-msg-highlight {
@@ -267,7 +340,9 @@ mod wayland_app {
             background-color: transparent;
             color: #f1f5f9;
             padding: 0;
+            margin: 0;
             border-radius: 6px;
+            font-size: 13px;
         }
         paned > separator {
             min-width: 6px;
@@ -500,12 +575,14 @@ mod wayland_app {
             move |hex: &str| {
                 let t = ThemeTokens::from_hex(hex);
                 let css_str = format!(
-                    ".wl-nav-active {{ background: {acc}; border-color: {txt}; color: #ffffff; }}\n\
+                    ".wl-nav-active {{ background: {acc}; border-color: {brd}; color: #ffffff; }}\n\
+                     .wl-ch-active {{ background: {soft}; border-color: {brd}; color: {txt}; }}\n\
                      button.suggested-action {{ background: {acc}; color: #ffffff; }}\n\
                      button.suggested-action:hover {{ background: {hov}; }}\n\
                      .wl-quote-box {{ border-left-color: {acc}; background: {soft}; }}\n\
                      .wl-file-card {{ background: #0f1726; border: 1px solid #273549; border-radius: 8px; padding: 8px 10px; }}\n\
-                     entry:focus, textview:focus {{ outline-color: {acc}; border-color: {brd}; }}",
+                     entry:focus {{ outline-color: #64748b; border-color: #64748b; }}\n\
+                     textview:focus {{ outline: none; }}",
                     acc = t.accent_css_hex(),
                     hov = t.hover_css_hex(),
                     soft = t.soft_bg_css_hex(),
@@ -598,9 +675,10 @@ mod wayland_app {
         header.add_css_class("wl-topbar");
 
         let status_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let conn_label = gtk4::Label::new(Some(s0.connecting_daemon));
+        let conn_label = gtk4::Label::new(Some(&format!("● {}", s0.connecting_daemon)));
         conn_label.set_halign(gtk4::Align::Start);
         conn_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        conn_label.add_css_class("wl-conn-warn");
         let node_label = gtk4::Label::new(Some(s0.not_connected));
         node_label.set_halign(gtk4::Align::Start);
         node_label.set_hexpand(true);
@@ -609,20 +687,27 @@ mod wayland_app {
         status_strip.append(&node_label);
         header.set_title_widget(Some(&status_strip));
 
+        // Helper: GtkMenuButton with explicit Label child avoids GTK4's duplicate native dropdown arrow
+        let make_menu_btn = |text: &str, dir: gtk4::ArrowType| -> (gtk4::MenuButton, gtk4::Label) {
+            let lbl = gtk4::Label::new(Some(&format!("{text} ▾")));
+            let btn = gtk4::MenuButton::builder().direction(dir).build();
+            btn.set_child(Some(&lbl));
+            (btn, lbl)
+        };
+
         // Top bar right-side menu triggers + layout toggles (schema v1.1.0)
-        let channel_menu_btn = gtk4::MenuButton::builder()
-            .label(&format!("{} ▾", s0.menu_channel))
-            .build();
-        let cluster_menu_btn = gtk4::MenuButton::builder()
-            .label(&format!("{} ▾", s0.menu_cluster))
-            .build();
+        let (channel_menu_btn, channel_menu_lbl) =
+            make_menu_btn(s0.menu_channel, gtk4::ArrowType::Down);
+        let (cluster_menu_btn, cluster_menu_lbl) =
+            make_menu_btn(s0.menu_cluster, gtk4::ArrowType::Down);
         let toggle_left_btn = gtk4::ToggleButton::with_label("◧");
         toggle_left_btn.set_tooltip_text(Some(s0.toggle_left_pane));
         toggle_left_btn.set_active(!left_collapsed_cell.get());
         let toggle_right_btn = gtk4::ToggleButton::with_label("◨");
         toggle_right_btn.set_tooltip_text(Some(s0.toggle_right_pane));
         toggle_right_btn.set_active(!right_collapsed_cell.get());
-        let more_menu_btn = gtk4::MenuButton::builder().label("⋯").build();
+        let more_menu_btn = gtk4::MenuButton::new();
+        more_menu_btn.set_child(Some(&gtk4::Label::new(Some("⋯"))));
         more_menu_btn.set_tooltip_text(Some(s0.menu_more));
 
         header.pack_end(&more_menu_btn);
@@ -633,35 +718,52 @@ mod wayland_app {
         root_box.append(&header);
 
         // =========================================================================
-        // 2. MIDDLE BODY: Fixed 52px Nav Rail + Workspace Stack (Daily vs Forza)
+        // 2. MIDDLE BODY: Fixed 54px Nav Rail + Workspace Stack (Daily vs Forza)
         // =========================================================================
         let body_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         body_row.set_vexpand(true);
 
-        // Fixed 52px Left Navigation Rail (`zone: nav`) — always visible across all modes
-        let nav_rail = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        nav_rail.set_width_request(52);
+        // Fixed 54px Left Navigation Rail (`zone: nav`) — Icon + Text Label across all 5 GUIs
+        let nav_rail = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        nav_rail.set_width_request(54);
         nav_rail.set_hexpand(false);
         nav_rail.add_css_class("wl-nav-rail");
 
-        let nav_chat_btn = gtk4::Button::with_label("💬");
-        nav_chat_btn.add_css_class("wl-nav-btn");
+        let make_nav_btn = |icon: &str, text: &str, is_forza: bool| -> (gtk4::Button, gtk4::Label) {
+            let b = gtk4::Button::new();
+            b.add_css_class("wl-nav-btn");
+            let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+            inner.set_halign(gtk4::Align::Center);
+            inner.set_valign(gtk4::Align::Center);
+            let ic = gtk4::Label::new(Some(icon));
+            ic.add_css_class(if is_forza {
+                "wl-nav-icon-forza"
+            } else {
+                "wl-nav-icon"
+            });
+            let lb = gtk4::Label::new(Some(text));
+            lb.add_css_class("wl-nav-lbl");
+            lb.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            inner.append(&ic);
+            inner.append(&lb);
+            b.set_child(Some(&inner));
+            (b, lb)
+        };
+
+        let (nav_chat_btn, nav_chat_lbl) = make_nav_btn("💬", s0.nav_chat, false);
         nav_chat_btn.add_css_class("wl-nav-active");
         nav_chat_btn.set_tooltip_text(Some(&format!("{} (Ctrl+1)", s0.nav_chat)));
 
-        let nav_forza_btn = gtk4::Button::with_label("🏎");
-        nav_forza_btn.add_css_class("wl-nav-btn");
+        let (nav_forza_btn, nav_forza_lbl) = make_nav_btn("🏎", s0.nav_forza, true);
         nav_forza_btn.set_tooltip_text(Some(&format!("{} (Ctrl+2)", s0.nav_forza)));
 
-        let nav_files_btn = gtk4::Button::with_label("📁");
-        nav_files_btn.add_css_class("wl-nav-btn");
+        let (nav_files_btn, nav_files_lbl) = make_nav_btn("📁", s0.nav_files, false);
         nav_files_btn.set_tooltip_text(Some(&format!("{} (Ctrl+3)", s0.nav_files)));
 
         let nav_spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         nav_spacer.set_vexpand(true);
 
-        let nav_settings_btn = gtk4::Button::with_label("⚙");
-        nav_settings_btn.add_css_class("wl-nav-btn");
+        let (nav_settings_btn, nav_settings_lbl) = make_nav_btn("⚙", s0.nav_settings, false);
         nav_settings_btn.set_tooltip_text(Some(&format!("{} (Ctrl+,)", s0.nav_settings)));
 
         nav_rail.append(&nav_chat_btn);
@@ -679,20 +781,25 @@ mod wayland_app {
         workspace_stack.set_vexpand(true);
         workspace_stack.set_transition_type(gtk4::StackTransitionType::None);
 
-        // --- LEFT PANE (Daily): Vertical Paned Channels (top) + Peers (bottom) ---
-        let left_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        // --- LEFT PANE (Daily): Top Filter + `+` Modal, Auto-Sizing Channels (40% cap) + Peers (>=60%) ---
+        let left_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         left_box.set_margin_top(6);
         left_box.set_margin_bottom(6);
         left_box.set_margin_start(6);
         left_box.set_margin_end(4);
         left_box.set_width_request(MIN_LEFT_PANE_WIDTH as i32);
 
-        let left_vpaned = gtk4::Paned::new(gtk4::Orientation::Vertical);
-        left_vpaned.set_vexpand(true);
-        left_vpaned.set_shrink_start_child(false);
-        left_vpaned.set_shrink_end_child(false);
-        left_vpaned.set_resize_start_child(false);
-        left_vpaned.set_resize_end_child(true);
+        let sidebar_top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+        let sidebar_filter_entry = gtk4::Entry::builder()
+            .placeholder_text(s0.sidebar_filter_placeholder)
+            .hexpand(true)
+            .build();
+        let add_ch_modal_btn = gtk4::Button::with_label("+");
+        add_ch_modal_btn.set_size_request(30, 30);
+        add_ch_modal_btn.set_tooltip_text(Some(s0.create_channel_title));
+        sidebar_top_row.append(&sidebar_filter_entry);
+        sidebar_top_row.append(&add_ch_modal_btn);
+        left_box.append(&sidebar_top_row);
 
         let ch_section = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         let ch_header = gtk4::Label::new(Some(s0.channels));
@@ -700,37 +807,46 @@ mod wayland_app {
         let ch_list = gtk4::ListBox::new();
         ch_list.set_selection_mode(gtk4::SelectionMode::None);
         let ch_scroll = gtk4::ScrolledWindow::builder()
-            .vexpand(true)
+            .vexpand(false)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .propagate_natural_height(true)
+            .max_content_height(260)
             .child(&ch_list)
             .build();
-        let new_ch_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        let new_ch_entry = gtk4::Entry::builder()
-            .placeholder_text(s0.new_channel_placeholder)
-            .hexpand(true)
-            .build();
-        let new_ch_btn = gtk4::Button::with_label("+");
-        new_ch_row.append(&new_ch_entry);
-        new_ch_row.append(&new_ch_btn);
         ch_section.append(&ch_header);
         ch_section.append(&ch_scroll);
-        ch_section.append(&new_ch_row);
+        left_box.append(&ch_section);
+        left_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
         let peer_section = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        peer_section.set_vexpand(true);
         let peer_lbl = gtk4::Label::new(Some(s0.peers_header));
         peer_lbl.set_halign(gtk4::Align::Start);
         let peer_list = gtk4::ListBox::new();
         peer_list.set_selection_mode(gtk4::SelectionMode::None);
         let peer_scroll = gtk4::ScrolledWindow::builder()
             .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
             .child(&peer_list)
             .build();
         peer_section.append(&peer_lbl);
         peer_section.append(&peer_scroll);
+        left_box.append(&peer_section);
 
-        left_vpaned.set_start_child(Some(&ch_section));
-        left_vpaned.set_end_child(Some(&peer_section));
-        left_vpaned.set_position(left_ch_height_cell.get() as i32);
-        left_box.append(&left_vpaned);
+        let cached_channels: Rc<RefCell<Vec<ipc::ChannelInfo>>> = Rc::new(RefCell::new(Vec::new()));
+        let cached_peers: Rc<RefCell<Vec<ipc::PeerInfo>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let sync_channels_cap: Rc<dyn Fn()> = {
+            let cs = ch_scroll.clone();
+            let win_c = window.clone();
+            Rc::new(move || {
+                let win_h = win_c.height().max(640);
+                let avail_sidebar_h = (win_h - 40 - 42 - 20).max(260);
+                let max_ch_h = ((avail_sidebar_h as f64 * 0.40) as i32 - 58).max(76);
+                cs.set_max_content_height(max_ch_h);
+            })
+        };
 
         // --- CENTER CHAT COMPONENT (Reused identically in Daily Chat & Forza Side Chat!) ---
         let center_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -742,7 +858,7 @@ mod wayland_app {
         center_box.set_margin_end(6);
 
         let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let chat_title = gtk4::Label::new(Some(&format!("#general — {}", s0.chat_header_suffix)));
+        let chat_title = gtk4::Label::new(Some("#general"));
         chat_title.set_halign(gtk4::Align::Start);
         chat_title.set_hexpand(true);
         chat_title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -818,13 +934,14 @@ mod wayland_app {
 
         let composer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         composer_row.add_css_class("wl-composer-dock");
+        composer_row.set_valign(gtk4::Align::End);
         let composer_expanded = Rc::new(Cell::new(false));
         let composer_view = gtk4::TextView::new();
         composer_view.buffer().set_enable_undo(true);
         composer_view.set_wrap_mode(gtk4::WrapMode::WordChar);
         composer_view.set_accepts_tab(false);
-        composer_view.set_top_margin(7);
-        composer_view.set_bottom_margin(7);
+        composer_view.set_top_margin(6);
+        composer_view.set_bottom_margin(6);
         composer_view.set_left_margin(10);
         composer_view.set_right_margin(10);
         composer_view.add_css_class("wl-composer");
@@ -844,23 +961,24 @@ mod wayland_app {
         composer_expand_btn.add_css_class("wl-composer-expand-btn");
         composer_expand_btn.set_halign(gtk4::Align::End);
         composer_expand_btn.set_valign(gtk4::Align::Start);
+        composer_expand_btn.set_can_target(true);
         composer_expand_btn.set_tooltip_text(Some(s0.expand_composer));
         composer_expand_btn.set_visible(false);
         let composer_overlay = gtk4::Overlay::new();
         composer_overlay.set_hexpand(true);
+        composer_overlay.set_valign(gtk4::Align::End);
         composer_overlay.set_child(Some(&composer_scroll));
         composer_overlay.add_overlay(&composer_expand_btn);
 
         let img_pick_btn = gtk4::Button::with_label(&format!("+ {}", s0.attach_file));
         img_pick_btn.add_css_class("wl-composer-btn");
-        img_pick_btn.set_height_request(36);
+        img_pick_btn.set_size_request(-1, 36);
         img_pick_btn.set_tooltip_text(Some(s0.paste_image_hint));
         img_pick_btn.set_valign(gtk4::Align::End);
         let send_btn = gtk4::Button::with_label(s0.send);
         send_btn.add_css_class("suggested-action");
         send_btn.add_css_class("wl-composer-btn");
-        send_btn.set_height_request(36);
-        send_btn.set_width_request(72);
+        send_btn.set_size_request(72, 36);
         send_btn.set_valign(gtk4::Align::End);
         composer_row.append(&img_pick_btn);
         composer_row.append(&composer_overlay);
@@ -870,6 +988,8 @@ mod wayland_app {
         let sync_composer_layout: Rc<dyn Fn()> = {
             let cv = composer_view.clone();
             let cs = composer_scroll.clone();
+            let co = composer_overlay.clone();
+            let cr = composer_row.clone();
             let eb = composer_expand_btn.clone();
             let exp = composer_expanded.clone();
             let cb = center_box.clone();
@@ -888,23 +1008,31 @@ mod wayland_app {
                 let (_, end_iter) = buf.bounds();
                 let end_loc = cv.iter_location(&end_iter);
                 let text_bottom = end_loc.y() + end_loc.height();
-                let is_multiline = buf.line_count() > 1 || text_bottom > 28;
+                let vadj_upper = cs.vadjustment().upper();
+                let is_multiline = buf.line_count() > 1 || vadj_upper > 42.0 || text_bottom > 26;
                 let is_exp = exp.get();
                 let show_btn = is_multiline || is_exp;
                 eb.set_visible(show_btn);
-                cv.set_right_margin(if show_btn { 32 } else { 10 });
+                cv.set_right_margin(if show_btn { 34 } else { 10 });
                 if is_exp {
+                    let target_h = (expanded_h - 2).max(158);
                     cs.set_propagate_natural_height(false);
-                    cs.set_min_content_height((expanded_h - 2).max(158));
-                    cs.set_max_content_height((expanded_h - 2).max(158));
+                    cs.set_min_content_height(target_h);
+                    cs.set_max_content_height(target_h);
+                    cs.set_height_request(target_h);
+                    co.set_height_request(target_h);
                     eb.set_label("⤡");
                     eb.set_tooltip_text(Some(s.collapse_composer));
+                    cr.queue_resize();
                 } else {
+                    co.set_height_request(-1);
+                    cs.set_height_request(-1);
                     cs.set_propagate_natural_height(true);
                     cs.set_min_content_height(34);
                     cs.set_max_content_height((auto_max_h - 2).max(34));
                     eb.set_label("⤢");
                     eb.set_tooltip_text(Some(s.expand_composer));
+                    cr.queue_resize();
                 }
             })
         };
@@ -925,16 +1053,36 @@ mod wayland_app {
         }
         {
             let sync_c = sync_composer_layout.clone();
-            window.connect_notify_local(Some("default-height"), move |_, _| {
-                let sync_idle = sync_c.clone();
-                glib::idle_add_local_once(move || sync_idle());
+            let exp_c = composer_expanded.clone();
+            composer_scroll.vadjustment().connect_upper_notify(move |_| {
+                if !exp_c.get() {
+                    let sync_idle = sync_c.clone();
+                    glib::idle_add_local_once(move || sync_idle());
+                }
             });
         }
         {
             let sync_c = sync_composer_layout.clone();
+            let sync_ch = sync_channels_cap.clone();
+            window.connect_notify_local(Some("default-height"), move |_, _| {
+                let s1 = sync_c.clone();
+                let s2 = sync_ch.clone();
+                glib::idle_add_local_once(move || {
+                    s1();
+                    s2();
+                });
+            });
+        }
+        {
+            let sync_c = sync_composer_layout.clone();
+            let sync_ch = sync_channels_cap.clone();
             window.connect_notify_local(Some("maximized"), move |_, _| {
-                let sync_idle = sync_c.clone();
-                glib::idle_add_local_once(move || sync_idle());
+                let s1 = sync_c.clone();
+                let s2 = sync_ch.clone();
+                glib::idle_add_local_once(move || {
+                    s1();
+                    s2();
+                });
             });
         }
 
@@ -1354,9 +1502,8 @@ mod wayland_app {
         let forza_report_btn = gtk4::Button::with_label(s0.forza_send_report);
         let forza_hud_btn = gtk4::Button::with_label(s0.forza_hud);
         let forza_mirror_btn = gtk4::Button::with_label(&format!("⇄ {}", s0.forza_mirror_chat));
-        let forza_menu_btn = gtk4::MenuButton::builder()
-            .label(&format!("{} ▾", s0.menu_forza))
-            .build();
+        let (forza_menu_btn, forza_menu_lbl) =
+            make_menu_btn(s0.menu_forza, gtk4::ArrowType::Down);
         let forza_badge_lbl = gtk4::Label::new(Some(&format!("○ {}", s0.forza_idle)));
         forza_badge_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         forza_topbar.append(&forza_car_lbl);
@@ -1406,14 +1553,10 @@ mod wayland_app {
         let voice_deafen_btn = gtk4::Button::with_label(s0.deafen);
         let screen_share_btn = gtk4::Button::with_label(s0.start_share_short);
         let watch_btn = gtk4::Button::with_label(s0.watch_viewer);
-        let voice_menu_btn = gtk4::MenuButton::builder()
-            .label(&format!("{} ▾", s0.menu_voice))
-            .direction(gtk4::ArrowType::Up)
-            .build();
-        let screen_menu_btn = gtk4::MenuButton::builder()
-            .label(&format!("{} ▾", s0.menu_screen))
-            .direction(gtk4::ArrowType::Up)
-            .build();
+        let (voice_menu_btn, voice_menu_lbl) =
+            make_menu_btn(s0.menu_voice, gtk4::ArrowType::Up);
+        let (screen_menu_btn, screen_menu_lbl) =
+            make_menu_btn(s0.menu_screen, gtk4::ArrowType::Up);
 
         let telemetry_lbl = gtk4::Label::new(Some(s0.telemetry_idle));
         telemetry_lbl.set_hexpand(true);
@@ -1511,18 +1654,6 @@ mod wayland_app {
             });
         }
         {
-            let lch = left_ch_height_cell.clone();
-            let sup = suppress_paned_notify.clone();
-            left_vpaned.connect_position_notify(move |p| {
-                if sup.get() {
-                    return;
-                }
-                let pos = (p.position() as f32)
-                    .clamp(MIN_LEFT_CHANNELS_HEIGHT, MAX_LEFT_CHANNELS_HEIGHT);
-                lch.set(pos);
-            });
-        }
-        {
             let rw = right_width_cell.clone();
             let sup = suppress_paned_notify.clone();
             inner_paned.connect_position_notify(move |p| {
@@ -1603,7 +1734,6 @@ mod wayland_app {
             let rc = right_collapsed_cell.clone();
             let fr = forza_ratio_cell.clone();
             let op = outer_paned.clone();
-            let lvp = left_vpaned.clone();
             let ip = inner_paned.clone();
             let fp = forza_paned.clone();
             let lb = left_box.clone();
@@ -1631,7 +1761,6 @@ mod wayland_app {
                 tlb.set_active(true);
                 trb.set_active(true);
                 op.set_position(DEFAULT_LEFT_PANE_WIDTH as i32);
-                lvp.set_position(DEFAULT_LEFT_CHANNELS_HEIGHT as i32);
                 let total_i = ip.width().max(900);
                 ip.set_position((total_i as f32 - DEFAULT_RIGHT_PANE_WIDTH).max(380.0) as i32);
                 fp.set_start_child(gtk4::Widget::NONE);
@@ -1847,8 +1976,8 @@ mod wayland_app {
                         sf_c();
                         *ch_c.borrow_mut() = "general".into();
                         ns_c.set(true);
-                        let st = Strings::for_pref(ui_c.borrow().language);
-                        ct_c.set_text(&format!("#general — {}", st.chat_header_suffix));
+                        let _ = &ui_c;
+                        ct_c.set_text("#general");
                         let _ = tx_c.send(DaemonCmd::DeleteChannel {
                             channel_id: c.clone(),
                             move_messages_to_general: keep,
@@ -1896,11 +2025,11 @@ mod wayland_app {
                 let ns_c = ns.clone();
                 dialogs::prompt_text(
                     &win,
-                    s.channels,
+                    s.create_channel_title,
                     s.new_channel_placeholder,
                     s.new_channel_placeholder,
                     "",
-                    s.confirm_action,
+                    s.create_btn,
                     s.cancel,
                     move |raw| {
                         let id = raw.trim_start_matches('#').to_ascii_lowercase().replace(' ', "-");
@@ -1908,8 +2037,8 @@ mod wayland_app {
                             sf_c();
                             *ch_c.borrow_mut() = id.clone();
                             ns_c.set(true);
-                            let st = Strings::for_pref(ui_c.borrow().language);
-                            ct_c.set_text(&format!("#{id} — {}", st.chat_header_suffix));
+                            let _ = &ui_c;
+                            ct_c.set_text(&format!("#{id}"));
                             let _ = tx_c.send(DaemonCmd::CreateChannel { channel_id: id });
                         }
                     },
@@ -2745,16 +2874,21 @@ mod wayland_app {
             let nav_forza_btn = nav_forza_btn.clone();
             let nav_files_btn = nav_files_btn.clone();
             let nav_settings_btn = nav_settings_btn.clone();
+            let nav_chat_lbl = nav_chat_lbl.clone();
+            let nav_forza_lbl = nav_forza_lbl.clone();
+            let nav_files_lbl = nav_files_lbl.clone();
+            let nav_settings_lbl = nav_settings_lbl.clone();
             let toggle_left_btn = toggle_left_btn.clone();
             let toggle_right_btn = toggle_right_btn.clone();
-            let channel_menu_btn = channel_menu_btn.clone();
-            let cluster_menu_btn = cluster_menu_btn.clone();
+            let channel_menu_lbl = channel_menu_lbl.clone();
+            let cluster_menu_lbl = cluster_menu_lbl.clone();
             let more_menu_btn = more_menu_btn.clone();
-            let voice_menu_btn = voice_menu_btn.clone();
-            let screen_menu_btn = screen_menu_btn.clone();
-            let forza_menu_btn = forza_menu_btn.clone();
+            let voice_menu_lbl = voice_menu_lbl.clone();
+            let screen_menu_lbl = screen_menu_lbl.clone();
+            let forza_menu_lbl = forza_menu_lbl.clone();
             let ch_header = ch_header.clone();
-            let new_ch_entry = new_ch_entry.clone();
+            let sidebar_filter_entry = sidebar_filter_entry.clone();
+            let add_ch_modal_btn = add_ch_modal_btn.clone();
             let peer_lbl = peer_lbl.clone();
             let chat_title = chat_title.clone();
             let search_entry = search_entry.clone();
@@ -2879,19 +3013,24 @@ mod wayland_app {
                 nav_forza_btn.set_tooltip_text(Some(&format!("{} (Ctrl+2)", s.nav_forza)));
                 nav_files_btn.set_tooltip_text(Some(&format!("{} (Ctrl+3)", s.nav_files)));
                 nav_settings_btn.set_tooltip_text(Some(&format!("{} (Ctrl+,)", s.nav_settings)));
+                nav_chat_lbl.set_text(s.nav_chat);
+                nav_forza_lbl.set_text(s.nav_forza);
+                nav_files_lbl.set_text(s.nav_files);
+                nav_settings_lbl.set_text(s.nav_settings);
                 toggle_left_btn.set_tooltip_text(Some(s.toggle_left_pane));
                 toggle_right_btn.set_tooltip_text(Some(s.toggle_right_pane));
-                channel_menu_btn.set_label(&format!("{} ▾", s.menu_channel));
-                cluster_menu_btn.set_label(&format!("{} ▾", s.menu_cluster));
+                channel_menu_lbl.set_text(&format!("{} ▾", s.menu_channel));
+                cluster_menu_lbl.set_text(&format!("{} ▾", s.menu_cluster));
                 more_menu_btn.set_tooltip_text(Some(s.menu_more));
-                voice_menu_btn.set_label(&format!("{} ▾", s.menu_voice));
-                screen_menu_btn.set_label(&format!("{} ▾", s.menu_screen));
-                forza_menu_btn.set_label(&format!("{} ▾", s.menu_forza));
+                voice_menu_lbl.set_text(&format!("{} ▾", s.menu_voice));
+                screen_menu_lbl.set_text(&format!("{} ▾", s.menu_screen));
+                forza_menu_lbl.set_text(&format!("{} ▾", s.menu_forza));
 
                 ch_header.set_text(s.channels);
-                new_ch_entry.set_placeholder_text(Some(s.new_channel_placeholder));
+                sidebar_filter_entry.set_placeholder_text(Some(s.sidebar_filter_placeholder));
+                add_ch_modal_btn.set_tooltip_text(Some(s.create_channel_title));
                 peer_lbl.set_text(s.peers_header);
-                chat_title.set_text(&format!("#{} — {}", ch.borrow(), s.chat_header_suffix));
+                chat_title.set_text(&format!("#{}", ch.borrow()));
                 search_entry.set_placeholder_text(Some(s.search_placeholder));
                 search_btn.set_label(s.search);
                 cancel_edit_btn.set_label(s.cancel_edit);
@@ -3500,29 +3639,43 @@ mod wayland_app {
             });
         }
         {
+            let win = window.clone();
+            let ui_st = ui_state.clone();
             let tx = cmd_tx.clone();
             let ch = active_channel.clone();
-            let entry = new_ch_entry.clone();
             let title = chat_title.clone();
-            let ui_st = ui_state.clone();
             let save_fn = save_scroll_now.clone();
             let needs_scroll = chat_needs_initial_scroll.clone();
-            let create_fn = Rc::new(move || {
-                let raw = entry.text().trim().trim_start_matches('#').to_string();
-                if !raw.is_empty() {
-                    save_fn();
-                    let id = raw.to_ascii_lowercase().replace(' ', "-");
-                    *ch.borrow_mut() = id.clone();
-                    needs_scroll.set(true);
-                    let s = Strings::for_pref(ui_st.borrow().language);
-                    title.set_text(&format!("#{id} — {}", s.chat_header_suffix));
-                    entry.set_text("");
-                    let _ = tx.send(DaemonCmd::CreateChannel { channel_id: id });
-                }
+            add_ch_modal_btn.connect_clicked(move |_| {
+                let s = Strings::for_pref(ui_st.borrow().language);
+                let tx_c = tx.clone();
+                let ch_c = ch.clone();
+                let ct_c = title.clone();
+                let sf_c = save_fn.clone();
+                let ns_c = needs_scroll.clone();
+                dialogs::prompt_text(
+                    &win,
+                    s.create_channel_title,
+                    s.new_channel_placeholder,
+                    s.new_channel_placeholder,
+                    "",
+                    s.create_btn,
+                    s.cancel,
+                    move |raw| {
+                        let id = raw
+                            .trim_start_matches('#')
+                            .to_ascii_lowercase()
+                            .replace(' ', "-");
+                        if !id.is_empty() {
+                            sf_c();
+                            *ch_c.borrow_mut() = id.clone();
+                            ns_c.set(true);
+                            ct_c.set_text(&format!("#{id}"));
+                            let _ = tx_c.send(DaemonCmd::CreateChannel { channel_id: id });
+                        }
+                    },
+                );
             });
-            let c1 = create_fn.clone();
-            new_ch_btn.connect_clicked(move |_| c1());
-            new_ch_entry.connect_activate(move |_| create_fn());
         }
 
         // Voice controls (uses active channel room_id, TRUE press/release PTT Hold!)
@@ -4637,8 +4790,400 @@ mod wayland_app {
         let reply_bar_ui = reply_bar.clone();
         let reply_lbl_ui = reply_label.clone();
         let send_btn_ui = send_btn.clone();
+        let rebuild_sidebar_fn: Rc<dyn Fn()> = {
+            let cached_ch = cached_channels.clone();
+            let cached_p = cached_peers.clone();
+            let filter_entry = sidebar_filter_entry.clone();
+            let ch_list_r = ch_list.clone();
+            let peer_list_r = peer_list.clone();
+            let ch_ref_r = active_channel.clone();
+            let tx_r = cmd_tx.clone();
+            let se_r = search_entry.clone();
+            let ct_r = chat_title.clone();
+            let ui_st_r = ui_state.clone();
+            let save_fn_r = save_scroll_now.clone();
+            let needs_scroll_r = chat_needs_initial_scroll.clone();
+            let unread_r = unread_below.clone();
+            let notif_r = os_notifier.clone();
+            let apply_r = apply_language_labels.clone();
+            let sw_r = switch_workspace.clone();
+            let aw_r = active_workspace.clone();
+            let win_r = window.clone();
+            let cache_mix_r = peer_mix_cache.clone();
+            let br_r = share_bitrate.clone();
+            let fps_r = share_fps.clone();
+            let bl_r = banner_lbl.clone();
+            let sync_cap_r = sync_channels_cap.clone();
+            Rc::new(move || {
+                sync_cap_r();
+                let s = Strings::for_pref(ui_st_r.borrow().language);
+                let needle = filter_entry.text().trim().to_ascii_lowercase();
+                let cur_ch = ch_ref_r.borrow().clone();
+
+                // Channels list (fixed 34px rows, no ▸ prefix, auto-sized up to 40% cap)
+                clear_listbox(&ch_list_r);
+                for c in cached_ch.borrow().iter() {
+                    if !needle.is_empty()
+                        && !c.name.to_ascii_lowercase().contains(&needle)
+                        && !c.channel_id.to_ascii_lowercase().contains(&needle)
+                    {
+                        continue;
+                    }
+                    let is_active = c.channel_id == cur_ch;
+                    let lbl = gtk4::Label::new(Some(&format!("# {}", c.name)));
+                    lbl.set_halign(gtk4::Align::Start);
+                    lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    let b = gtk4::Button::new();
+                    b.set_child(Some(&lbl));
+                    b.set_halign(gtk4::Align::Fill);
+                    b.set_size_request(-1, 34);
+                    b.add_css_class("wl-ch-btn");
+                    if is_active {
+                        b.add_css_class("wl-ch-active");
+                    }
+                    let cid = c.channel_id.clone();
+                    let tx = tx_r.clone();
+                    let ch_ref = ch_ref_r.clone();
+                    let se = se_r.clone();
+                    let ct = ct_r.clone();
+                    let save_fn = save_fn_r.clone();
+                    let needs_scroll = needs_scroll_r.clone();
+                    let unread_c = unread_r.clone();
+                    let notif_c = notif_r.clone();
+                    let apply_c = apply_r.clone();
+                    let sw_c = sw_r.clone();
+                    let aw_c = aw_r.clone();
+                    let bl_c = bl_r.clone();
+                    b.connect_clicked(move |_| {
+                        save_fn();
+                        bl_c.set_text("");
+                        *ch_ref.borrow_mut() = cid.clone();
+                        needs_scroll.set(true);
+                        unread_c.set(0);
+                        notif_c.dismiss_channel(&cid);
+                        ct.set_text(&format!("#{cid}"));
+                        if aw_c.get() != ActiveWorkspace::Forza {
+                            sw_c(ActiveWorkspace::Chat);
+                        }
+                        apply_c();
+                        let _ = tx.send(DaemonCmd::Refresh {
+                            channel_id: cid.clone(),
+                            search_query: se.text().to_string(),
+                            refresh_adapters: false,
+                        });
+                    });
+                    ch_list_r.append(&b);
+                }
+
+                // Peers list (GPUI-aligned compact card + unified left/right-click detail popover)
+                clear_listbox(&peer_list_r);
+                for p in cached_p.borrow().iter() {
+                    let eps_joined = p.endpoints.join(", ");
+                    if !needle.is_empty()
+                        && !p.display_name.to_ascii_lowercase().contains(&needle)
+                        && !p.fingerprint.to_ascii_lowercase().contains(&needle)
+                        && !eps_joined.to_ascii_lowercase().contains(&needle)
+                    {
+                        continue;
+                    }
+                    let online = p.state == ipc::PeerConnectionState::Online as i32;
+                    let role = if p.role == NodeRole::Light as i32 {
+                        s.role_light
+                    } else {
+                        s.role_full
+                    };
+                    let display_name = if p.is_self {
+                        format!("{} {}", p.display_name, s.self_suffix)
+                    } else {
+                        p.display_name.clone()
+                    };
+
+                    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                    card.add_css_class("wl-peer-card");
+
+                    let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+                    let dot_lbl = gtk4::Label::new(Some(if online { "●" } else { "○" }));
+                    dot_lbl.add_css_class(if online {
+                        "wl-peer-dot-on"
+                    } else {
+                        "wl-peer-dot-off"
+                    });
+                    let name_lbl = gtk4::Label::new(Some(&display_name));
+                    name_lbl.set_halign(gtk4::Align::Start);
+                    name_lbl.set_hexpand(true);
+                    name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    let role_lbl = gtk4::Label::new(Some(role));
+                    role_lbl.add_css_class("wl-peer-role");
+                    top_row.append(&dot_lbl);
+                    top_row.append(&name_lbl);
+                    top_row.append(&role_lbl);
+
+                    let sub_lbl = gtk4::Label::new(Some(&format!(
+                        "{}ms | MTU {}",
+                        p.rtt_ms, p.effective_mtu
+                    )));
+                    sub_lbl.set_halign(gtk4::Align::Start);
+                    sub_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    sub_lbl.add_css_class("wl-peer-sub");
+
+                    card.append(&top_row);
+                    card.append(&sub_lbl);
+
+                    // Left-click AND right-click both open the unified Peer Detail & Action Popover
+                    let open_peer_popover = {
+                        let peer_clone = p.clone();
+                        let tx_c = tx_r.clone();
+                        let win_c = win_r.clone();
+                        let ui_c = ui_st_r.clone();
+                        let cache_c = cache_mix_r.clone();
+                        let br_c = br_r.clone();
+                        let fps_c = fps_r.clone();
+                        let ch_c = ch_ref_r.clone();
+                        let bl_c = bl_r.clone();
+                        Rc::new(move |parent_w: &gtk4::Widget, x: f64, y: f64| {
+                            let st = Strings::for_pref(ui_c.borrow().language);
+                            let pop = gtk4::Popover::new();
+                            pop.set_parent(parent_w);
+                            pop.set_pointing_to(Some(&gdk::Rectangle::new(
+                                x as i32, y as i32, 1, 1,
+                            )));
+                            let pbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+
+                            // Top read-only peer details (link kind, endpoint, fingerprint)
+                            let detail_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                            detail_box.add_css_class("wl-peer-detail-box");
+                            let link_lbl = st.adapter_kind_label(peer_clone.link_kind);
+                            let state_lbl = st.peer_state_label(peer_clone.state);
+                            let eps_txt = if peer_clone.endpoints.is_empty() {
+                                "-".to_string()
+                            } else {
+                                peer_clone.endpoints.join(", ")
+                            };
+                            let d_head = gtk4::Label::new(Some(&format!(
+                                "{} · {}",
+                                peer_clone.display_name, state_lbl
+                            )));
+                            d_head.set_halign(gtk4::Align::Start);
+                            let d_link = gtk4::Label::new(Some(&format!(
+                                "{}: {} ({}ms · MTU {})",
+                                st.peer_detail_link,
+                                link_lbl,
+                                peer_clone.rtt_ms,
+                                peer_clone.effective_mtu
+                            )));
+                            d_link.set_halign(gtk4::Align::Start);
+                            d_link.add_css_class("wl-peer-sub");
+                            let d_ep = gtk4::Label::new(Some(&format!(
+                                "{}: {}",
+                                st.peer_detail_endpoint, eps_txt
+                            )));
+                            d_ep.set_halign(gtk4::Align::Start);
+                            d_ep.set_max_width_chars(34);
+                            d_ep.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                            d_ep.add_css_class("wl-peer-sub");
+                            let d_fp = gtk4::Label::new(Some(&format!(
+                                "{}: {}",
+                                st.peer_detail_fingerprint, peer_clone.fingerprint
+                            )));
+                            d_fp.set_halign(gtk4::Align::Start);
+                            d_fp.add_css_class("wl-peer-sub");
+                            detail_box.append(&d_head);
+                            detail_box.append(&d_link);
+                            detail_box.append(&d_ep);
+                            detail_box.append(&d_fp);
+                            pbox.append(&detail_box);
+                            pbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+
+                            if !peer_clone.endpoints.is_empty() {
+                                let copy_ep = gtk4::Button::with_label(st.copy_peer_address);
+                                copy_ep.add_css_class("flat");
+                                let pop_w = pop.downgrade();
+                                let win_cc = win_c.clone();
+                                let bl_cc = bl_c.clone();
+                                let eps_c = eps_txt.clone();
+                                let copied = st.text_copied;
+                                copy_ep.connect_clicked(move |_| {
+                                    if let Some(p) = pop_w.upgrade() {
+                                        p.popdown();
+                                    }
+                                    win_cc.clipboard().set_text(&eps_c);
+                                    bl_cc.set_text(copied);
+                                });
+                                pbox.append(&copy_ep);
+                            }
+
+                            let copy_p = gtk4::Button::with_label(st.copy_peer_info);
+                            copy_p.add_css_class("flat");
+                            {
+                                let pop_w = pop.downgrade();
+                                let win_cc = win_c.clone();
+                                let bl_cc = bl_c.clone();
+                                let info = format!(
+                                    "{} ({}) {}",
+                                    peer_clone.display_name,
+                                    peer_clone.fingerprint,
+                                    eps_txt
+                                );
+                                let copied = st.text_copied;
+                                copy_p.connect_clicked(move |_| {
+                                    if let Some(p) = pop_w.upgrade() {
+                                        p.popdown();
+                                    }
+                                    win_cc.clipboard().set_text(&info);
+                                    bl_cc.set_text(copied);
+                                });
+                            }
+                            pbox.append(&copy_p);
+
+                            if !peer_clone.is_self {
+                                pbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+                                let (pvol, pmut) = cache_c
+                                    .borrow()
+                                    .get(&peer_clone.node_id)
+                                    .copied()
+                                    .unwrap_or((1.0, false));
+                                let mix_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+                                let m_lbl = gtk4::Label::new(Some(&format!(
+                                    "{}: {:.0}%",
+                                    st.peer_voice_mix,
+                                    pvol * 100.0
+                                )));
+                                let md = gtk4::Button::with_label("-");
+                                let mu = gtk4::Button::with_label("+");
+                                let mm = gtk4::Button::with_label(if pmut { "🔇" } else { "🔊" });
+                                for (b, dlt) in [(&md, -0.1_f32), (&mu, 0.1_f32)] {
+                                    let nid = peer_clone.node_id.clone();
+                                    let cc = cache_c.clone();
+                                    let txc = tx_c.clone();
+                                    let chc = ch_c.clone();
+                                    let ml = m_lbl.clone();
+                                    let prefix = st.peer_voice_mix;
+                                    b.connect_clicked(move |_| {
+                                        let cur = cc.borrow().get(&nid).copied().unwrap_or((1.0, false));
+                                        let nv = ((cur.0 + dlt).clamp(0.0, 2.0) * 20.0).round() / 20.0;
+                                        cc.borrow_mut().insert(nid.clone(), (nv, cur.1));
+                                        ml.set_text(&format!("{prefix}: {:.0}%", nv * 100.0));
+                                        let _ = txc.send(DaemonCmd::VoiceAction {
+                                            action: "set_peer_mix".into(),
+                                            room_id: chc.borrow().clone(),
+                                            flag: cur.1,
+                                            volume: nv,
+                                            vad_threshold_db: -45.0,
+                                            quality_preset: String::new(),
+                                            target_node_id: nid.clone(),
+                                        });
+                                    });
+                                }
+                                {
+                                    let nid = peer_clone.node_id.clone();
+                                    let cc = cache_c.clone();
+                                    let txc = tx_c.clone();
+                                    let chc = ch_c.clone();
+                                    mm.connect_clicked(move |mb| {
+                                        let cur = cc.borrow().get(&nid).copied().unwrap_or((1.0, false));
+                                        let nm = !cur.1;
+                                        cc.borrow_mut().insert(nid.clone(), (cur.0, nm));
+                                        mb.set_label(if nm { "🔇" } else { "🔊" });
+                                        let _ = txc.send(DaemonCmd::VoiceAction {
+                                            action: "set_peer_mix".into(),
+                                            room_id: chc.borrow().clone(),
+                                            flag: nm,
+                                            volume: cur.0,
+                                            vad_threshold_db: -45.0,
+                                            quality_preset: String::new(),
+                                            target_node_id: nid.clone(),
+                                        });
+                                    });
+                                }
+                                mix_row.append(&m_lbl);
+                                mix_row.append(&md);
+                                mix_row.append(&mu);
+                                mix_row.append(&mm);
+                                pbox.append(&mix_row);
+
+                                let watch_p = gtk4::Button::with_label(st.watch_peer_screen);
+                                watch_p.add_css_class("flat");
+                                watch_p.set_sensitive(
+                                    peer_clone.state == ipc::PeerConnectionState::Online as i32,
+                                );
+                                let pop_w = pop.downgrade();
+                                let nid = peer_clone.node_id.clone();
+                                let txc = tx_c.clone();
+                                let brv = br_c.get();
+                                let fpsv = fps_c.get();
+                                watch_p.connect_clicked(move |_| {
+                                    if let Some(p) = pop_w.upgrade() {
+                                        p.popdown();
+                                    }
+                                    let _ = txc.send(DaemonCmd::ScreenShareAction {
+                                        action: "watch".into(),
+                                        target_node_id: nid.clone(),
+                                        bitrate_mbps: brv,
+                                        fps: fpsv,
+                                    });
+                                });
+                                pbox.append(&watch_p);
+
+                                pbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+                                let rm_p = gtk4::Button::with_label(st.remove_peer);
+                                rm_p.add_css_class("flat");
+                                rm_p.add_css_class("wl-danger-btn");
+                                let pop_w = pop.downgrade();
+                                let win_cc = win_c.clone();
+                                let txc = tx_c.clone();
+                                let nid = peer_clone.node_id.clone();
+                                let pname = peer_clone.display_name.clone();
+                                rm_p.connect_clicked(move |_| {
+                                    if let Some(p) = pop_w.upgrade() {
+                                        p.popdown();
+                                    }
+                                    let txc2 = txc.clone();
+                                    let nid2 = nid.clone();
+                                    dialogs::confirm_danger(
+                                        &win_cc,
+                                        st.remove_peer,
+                                        &format!("{} ({pname})", st.confirm_remove_peer),
+                                        st.confirm_action,
+                                        st.cancel,
+                                        move || {
+                                            let _ = txc2.send(DaemonCmd::RemovePeer {
+                                                node_id: nid2.clone(),
+                                            });
+                                        },
+                                    );
+                                });
+                                pbox.append(&rm_p);
+                            }
+
+                            pop.set_child(Some(&pbox));
+                            pop.connect_closed(|p| p.unparent());
+                            pop.popup();
+                        })
+                    };
+
+                    for btn_num in [1u32, 3u32] {
+                        let click = gtk4::GestureClick::new();
+                        click.set_button(btn_num);
+                        let open_fn = open_peer_popover.clone();
+                        click.connect_pressed(move |gesture, _, x, y| {
+                            if let Some(w) = gesture.widget() {
+                                open_fn(&w, x, y);
+                            }
+                        });
+                        card.add_controller(click);
+                    }
+
+                    peer_list_r.append(&card);
+                }
+            })
+        };
+
+        {
+            let rb = rebuild_sidebar_fn.clone();
+            sidebar_filter_entry.connect_changed(move |_| rb());
+        }
+
         let comp_ui = composer_view.clone();
-        let chat_title_ui = chat_title.clone();
         let banner_ui = banner_lbl.clone();
         let name_entry_ui = name_entry.clone();
         let hz_btns_ui = hz_btns.clone();
@@ -4650,12 +5195,18 @@ mod wayland_app {
                 match upd {
                     DaemonUpdate::Connected(ver) => {
                         *daemon_version_cell.borrow_mut() = ver.clone();
+                        conn_label.remove_css_class("wl-conn-err");
+                        conn_label.remove_css_class("wl-conn-warn");
+                        conn_label.add_css_class("wl-conn-ok");
                         conn_label.set_text(&format!("● {} (v{ver})", s.connected));
                         core_ver_lbl.set_text(&format!("{}: wireloomd v{ver}", s.core_version_label));
                     }
                     DaemonUpdate::Disconnected(reason) => {
                         daemon_version_cell.borrow_mut().clear();
-                        conn_label.set_text(&format!("○ {}: {reason}", s.offline));
+                        conn_label.remove_css_class("wl-conn-ok");
+                        conn_label.remove_css_class("wl-conn-warn");
+                        conn_label.add_css_class("wl-conn-err");
+                        conn_label.set_text(&format!("● {}: {reason}", s.offline));
                         core_ver_lbl
                             .set_text(&format!("{}: {}", s.core_version_label, s.not_connected));
                     }
@@ -4681,263 +5232,18 @@ mod wayland_app {
                             }
                         }
 
-                        // Channels list
-                        clear_listbox(&ch_list);
+                        // Cache & render filtered Channels + Peers sidebar
                         let cur_ch = ch_for_ui.borrow().clone();
-                        for c in channels {
-                            let label = if c.channel_id == cur_ch {
-                                format!("▸ #{}", c.name)
-                            } else {
-                                format!("  #{}", c.name)
-                            };
-                            let b = gtk4::Button::with_label(&label);
-                            b.set_halign(gtk4::Align::Fill);
-                            let cid = c.channel_id.clone();
-                            let tx = cmd_for_ui.clone();
-                            let ch_ref = ch_for_ui.clone();
-                            let se = search_for_ui.clone();
-                            let ct = chat_title_ui.clone();
-                            let ui_st = ui_state.clone();
-                            let save_fn = save_scroll_now.clone();
-                            let needs_scroll = chat_needs_initial_scroll.clone();
-                            let unread_c = unread_below.clone();
-                            let notif_c = os_notifier.clone();
-                            let apply_c = apply_language_labels.clone();
-                            let sw_c = switch_workspace.clone();
-                            let aw_c = active_workspace.clone();
-                            b.connect_clicked(move |_| {
-                                save_fn();
-                                *ch_ref.borrow_mut() = cid.clone();
-                                needs_scroll.set(true);
-                                unread_c.set(0);
-                                notif_c.dismiss_channel(&cid);
-                                let s = Strings::for_pref(ui_st.borrow().language);
-                                ct.set_text(&format!("#{cid} — {}", s.chat_header_suffix));
-                                if aw_c.get() != ActiveWorkspace::Forza {
-                                    sw_c(ActiveWorkspace::Chat);
-                                }
-                                apply_c();
-                                let _ = tx.send(DaemonCmd::Refresh {
-                                    channel_id: cid.clone(),
-                                    search_query: se.text().to_string(),
-                                    refresh_adapters: false,
-                                });
-                            });
-                            ch_list.append(&b);
-                        }
+                        *cached_channels.borrow_mut() = channels;
+                        *cached_peers.borrow_mut() = peers.clone();
+                        rebuild_sidebar_fn();
                         ch_pop_del_btn.set_sensitive(cur_ch != "general");
 
-                        // Peers list + Per-Peer Mix + Right-Click Context Menu (`ctx.peer`)
-                        clear_listbox(&peer_list);
+                        // Per-Peer Mix in right inspector
                         clear_listbox(&peer_mix_list);
                         remote_peers_cache.borrow_mut().clear();
                         let mut remote_mix_count = 0usize;
                         for p in peers {
-                            let dot = if p.state == ipc::PeerConnectionState::Online as i32 {
-                                "●"
-                            } else {
-                                "○"
-                            };
-                            let role = if p.role == NodeRole::Light as i32 {
-                                s.role_light
-                            } else {
-                                s.role_full
-                            };
-                            let self_tag = if p.is_self {
-                                format!(" {}", s.self_suffix)
-                            } else {
-                                String::new()
-                            };
-                            let txt = format!(
-                                "{dot} {}{self_tag} [{role}]\n  {}ms | MTU {} | {}",
-                                p.display_name,
-                                p.rtt_ms,
-                                p.effective_mtu,
-                                p.endpoints.join(", ")
-                            );
-                            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-                            let lbl = gtk4::Label::new(Some(&txt));
-                            lbl.set_halign(gtk4::Align::Start);
-                            lbl.set_hexpand(true);
-                            lbl.set_wrap(true);
-                            row.append(&lbl);
-
-                            // Attach Right-Click Context Menu (`ctx.peer`)
-                            {
-                                let rclick = gtk4::GestureClick::new();
-                                rclick.set_button(3);
-                                let peer_clone = p.clone();
-                                let tx_c = cmd_for_ui.clone();
-                                let win_c = win_for_ui.clone();
-                                let ui_c = ui_state.clone();
-                                let cache_c = peer_mix_cache.clone();
-                                let br_c = share_bitrate.clone();
-                                let fps_c = share_fps.clone();
-                                let ch_c = ch_for_ui.clone();
-                                let bl_c = banner_ui.clone();
-                                rclick.connect_pressed(move |gesture, _, x, y| {
-                                    let Some(parent_w) = gesture.widget() else {
-                                        return;
-                                    };
-                                    let st = Strings::for_pref(ui_c.borrow().language);
-                                    let pop = gtk4::Popover::new();
-                                    pop.set_parent(&parent_w);
-                                    pop.set_pointing_to(Some(&gdk::Rectangle::new(
-                                        x as i32, y as i32, 1, 1,
-                                    )));
-                                    let pbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-
-                                    if !peer_clone.is_self {
-                                        let (pvol, pmut) = cache_c
-                                            .borrow()
-                                            .get(&peer_clone.node_id)
-                                            .copied()
-                                            .unwrap_or((1.0, false));
-                                        let mix_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-                                        let m_lbl = gtk4::Label::new(Some(&format!(
-                                            "{}: {:.0}%",
-                                            st.peer_voice_mix,
-                                            pvol * 100.0
-                                        )));
-                                        let md = gtk4::Button::with_label("-");
-                                        let mu = gtk4::Button::with_label("+");
-                                        let mm = gtk4::Button::with_label(if pmut { "🔇" } else { "🔊" });
-                                        for (b, dlt) in [(&md, -0.1_f32), (&mu, 0.1_f32)] {
-                                            let nid = peer_clone.node_id.clone();
-                                            let cc = cache_c.clone();
-                                            let txc = tx_c.clone();
-                                            let chc = ch_c.clone();
-                                            let ml = m_lbl.clone();
-                                            let prefix = st.peer_voice_mix;
-                                            b.connect_clicked(move |_| {
-                                                let cur = cc.borrow().get(&nid).copied().unwrap_or((1.0, false));
-                                                let nv = ((cur.0 + dlt).clamp(0.0, 2.0) * 20.0).round() / 20.0;
-                                                cc.borrow_mut().insert(nid.clone(), (nv, cur.1));
-                                                ml.set_text(&format!("{prefix}: {:.0}%", nv * 100.0));
-                                                let _ = txc.send(DaemonCmd::VoiceAction {
-                                                    action: "set_peer_mix".into(),
-                                                    room_id: chc.borrow().clone(),
-                                                    flag: cur.1,
-                                                    volume: nv,
-                                                    vad_threshold_db: -45.0,
-                                                    quality_preset: String::new(),
-                                                    target_node_id: nid.clone(),
-                                                });
-                                            });
-                                        }
-                                        {
-                                            let nid = peer_clone.node_id.clone();
-                                            let cc = cache_c.clone();
-                                            let txc = tx_c.clone();
-                                            let chc = ch_c.clone();
-                                            mm.connect_clicked(move |mb| {
-                                                let cur = cc.borrow().get(&nid).copied().unwrap_or((1.0, false));
-                                                let nm = !cur.1;
-                                                cc.borrow_mut().insert(nid.clone(), (cur.0, nm));
-                                                mb.set_label(if nm { "🔇" } else { "🔊" });
-                                                let _ = txc.send(DaemonCmd::VoiceAction {
-                                                    action: "set_peer_mix".into(),
-                                                    room_id: chc.borrow().clone(),
-                                                    flag: nm,
-                                                    volume: cur.0,
-                                                    vad_threshold_db: -45.0,
-                                                    quality_preset: String::new(),
-                                                    target_node_id: nid.clone(),
-                                                });
-                                            });
-                                        }
-                                        mix_row.append(&m_lbl);
-                                        mix_row.append(&md);
-                                        mix_row.append(&mu);
-                                        mix_row.append(&mm);
-                                        pbox.append(&mix_row);
-
-                                        let watch_p = gtk4::Button::with_label(st.watch_peer_screen);
-                                        watch_p.add_css_class("flat");
-                                        watch_p.set_sensitive(
-                                            peer_clone.state == ipc::PeerConnectionState::Online as i32,
-                                        );
-                                        let pop_w = pop.downgrade();
-                                        let nid = peer_clone.node_id.clone();
-                                        let txc = tx_c.clone();
-                                        let brv = br_c.get();
-                                        let fpsv = fps_c.get();
-                                        watch_p.connect_clicked(move |_| {
-                                            if let Some(p) = pop_w.upgrade() {
-                                                p.popdown();
-                                            }
-                                            let _ = txc.send(DaemonCmd::ScreenShareAction {
-                                                action: "watch".into(),
-                                                target_node_id: nid.clone(),
-                                                bitrate_mbps: brv,
-                                                fps: fpsv,
-                                            });
-                                        });
-                                        pbox.append(&watch_p);
-                                    }
-
-                                    let copy_p = gtk4::Button::with_label(st.copy_peer_info);
-                                    copy_p.add_css_class("flat");
-                                    {
-                                        let pop_w = pop.downgrade();
-                                        let win_cc = win_c.clone();
-                                        let bl_cc = bl_c.clone();
-                                        let info = format!(
-                                            "{} ({}) {}",
-                                            peer_clone.display_name,
-                                            peer_clone.fingerprint,
-                                            peer_clone.endpoints.join(", ")
-                                        );
-                                        let copied = st.text_copied;
-                                        copy_p.connect_clicked(move |_| {
-                                            if let Some(p) = pop_w.upgrade() {
-                                                p.popdown();
-                                            }
-                                            win_cc.clipboard().set_text(&info);
-                                            bl_cc.set_text(copied);
-                                        });
-                                    }
-                                    pbox.append(&copy_p);
-
-                                    if !peer_clone.is_self {
-                                        pbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-                                        let rm_p = gtk4::Button::with_label(st.remove_peer);
-                                        rm_p.add_css_class("flat");
-                                        rm_p.add_css_class("wl-danger-btn");
-                                        let pop_w = pop.downgrade();
-                                        let win_cc = win_c.clone();
-                                        let txc = tx_c.clone();
-                                        let nid = peer_clone.node_id.clone();
-                                        let pname = peer_clone.display_name.clone();
-                                        rm_p.connect_clicked(move |_| {
-                                            if let Some(p) = pop_w.upgrade() {
-                                                p.popdown();
-                                            }
-                                            let txc2 = txc.clone();
-                                            let nid2 = nid.clone();
-                                            dialogs::confirm_danger(
-                                                &win_cc,
-                                                st.remove_peer,
-                                                &format!("{} ({pname})", st.confirm_remove_peer),
-                                                st.confirm_action,
-                                                st.cancel,
-                                                move || {
-                                                    let _ = txc2.send(DaemonCmd::RemovePeer {
-                                                        node_id: nid2.clone(),
-                                                    });
-                                                },
-                                            );
-                                        });
-                                        pbox.append(&rm_p);
-                                    }
-
-                                    pop.set_child(Some(&pbox));
-                                    pop.connect_closed(|p| p.unparent());
-                                    pop.popup();
-                                });
-                                row.add_controller(rclick);
-                            }
-
                             if !p.is_self {
                                 remote_mix_count += 1;
                                 remote_peers_cache
@@ -5016,7 +5322,6 @@ mod wayland_app {
                                 mrow.append(&mm_btn);
                                 peer_mix_list.append(&mrow);
                             }
-                            peer_list.append(&row);
                         }
                         if remote_mix_count == 0 {
                             let empty_lbl = gtk4::Label::new(Some(s.peer_mix_empty));
@@ -6472,10 +6777,8 @@ mod wayland_app {
                                         move_messages_to_general,
                                     })),
                                 }).await {
-                                    if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!(
-                                            "-#{channel_id} ({})", dc.affected_messages
-                                        )));
+                                    if r.ok && let Some(response::Payload::DeleteChannel(_dc)) = r.payload {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(String::new()));
                                     } else if let Some(err) = r.error {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
                                     }

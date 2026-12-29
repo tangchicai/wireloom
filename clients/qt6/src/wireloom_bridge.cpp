@@ -617,6 +617,13 @@ QVariantMap WireLoomBridge::strings() const {
     put("attachmentDownloading", "Syncing attachment...", "正在同步附件...");
     put("expandComposer", "Expand input", "展开输入");
     put("collapseComposer", "Collapse input", "收起输入");
+    put("sidebarFilterPlaceholder", "Filter channels & peers...", "筛选频道与节点...");
+    put("createChannelTitle", "New Channel", "新建频道");
+    put("createBtn", "Create", "创建");
+    put("peerDetailLink", "Link", "连接方式");
+    put("peerDetailEndpoint", "Endpoint", "节点地址");
+    put("peerDetailFingerprint", "Fingerprint", "节点指纹");
+    put("copyPeerAddress", "Copy Address", "复制地址");
     put("imageLoading", "Loading image...", "正在同步图片...");
     put("displayNameLabel", "Display Name", "节点昵称");
     put("displayNamePlaceholder", "Enter new display name...", "输入新的显示名称...");
@@ -685,12 +692,18 @@ QString WireLoomBridge::coreVersionText() const {
 QString WireLoomBridge::connectionStatus() const {
     const QVariantMap t = strings();
     if (!m_connectedVersion.isEmpty()) {
-        return QStringLiteral("%1 (v%2)").arg(t.value(QStringLiteral("connected")).toString(), m_connectedVersion);
+        return QStringLiteral("● %1 (v%2)").arg(t.value(QStringLiteral("connected")).toString(), m_connectedVersion);
     }
     if (!m_offlineReason.isEmpty()) {
-        return QStringLiteral("%1: %2").arg(t.value(QStringLiteral("offline")).toString(), m_offlineReason);
+        return QStringLiteral("● %1: %2").arg(t.value(QStringLiteral("offline")).toString(), m_offlineReason);
     }
-    return t.value(QStringLiteral("connectingDaemon")).toString();
+    return QStringLiteral("● %1").arg(t.value(QStringLiteral("connectingDaemon")).toString());
+}
+
+QString WireLoomBridge::connectionStatusColor() const {
+    if (!m_connectedVersion.isEmpty()) return QStringLiteral("#22c55e");
+    if (!m_offlineReason.isEmpty()) return QStringLiteral("#f87171");
+    return QStringLiteral("#facc15");
 }
 
 QString WireLoomBridge::nodeSummary() const {
@@ -971,6 +984,8 @@ void WireLoomBridge::refreshFiles() {
 void WireLoomBridge::selectChannel(const QString& channelId) {
     if (channelId.isEmpty() || channelId == m_activeChannel) return;
     m_activeChannel = channelId;
+    m_actionBanner.clear();
+    Q_EMIT stateChanged();
     Q_EMIT channelsChanged();
     refreshAll(m_activeSearchQuery, false);
 }
@@ -1548,8 +1563,8 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         const auto& st = resp.get_status();
         m_localDisplayName = QString::fromStdString(st.display_name());
         const QString role = (st.role() == NODE_ROLE_LIGHT)
-            ? t.value(QStringLiteral("roleLight")).toString()
-            : t.value(QStringLiteral("roleFull")).toString();
+            ? QStringLiteral("LIGHT")
+            : QStringLiteral("FULL");
         m_nodeSummary = QStringLiteral("%1 (%2) | %3 | MTU %4 | %5/%6 | IPC: %7")
             .arg(m_localDisplayName)
             .arg(QString::fromStdString(st.fingerprint()))
@@ -1624,8 +1639,9 @@ void WireLoomBridge::handleResponse(const Response& resp) {
                 ? t.value(QStringLiteral("roleLight")).toString()
                 : t.value(QStringLiteral("roleFull")).toString());
             row.insert(QStringLiteral("online"), p.state() == PEER_CONNECTION_STATE_ONLINE);
-            row.insert(QStringLiteral("metrics"), QStringLiteral("%1 · %2 · %3ms · MTU %4")
-                .arg(peerStateStr(p.state()), adapterKindStr(p.link_kind()))
+            row.insert(QStringLiteral("stateText"), peerStateStr(p.state()));
+            row.insert(QStringLiteral("linkKind"), adapterKindStr(p.link_kind()));
+            row.insert(QStringLiteral("metrics"), QStringLiteral("%1ms | MTU %2")
                 .arg(p.rtt_ms())
                 .arg(p.effective_mtu()));
             QStringList eps;
@@ -1770,8 +1786,7 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         break;
     }
     case Response::kDeleteChannel: {
-        const auto& dc = resp.delete_channel();
-        m_actionBanner = QStringLiteral("-%1").arg(dc.affected_messages());
+        m_actionBanner.clear();
         Q_EMIT stateChanged();
         refreshAll(m_activeSearchQuery, false);
         break;

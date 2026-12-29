@@ -412,6 +412,14 @@ pub struct Strings {
     pub attachment_downloading: &'static str,
     pub expand_composer: &'static str,
     pub collapse_composer: &'static str,
+    // Sidebar Filter, Create Channel Modal & Peer Detail Popover
+    pub sidebar_filter_placeholder: &'static str,
+    pub create_channel_title: &'static str,
+    pub create_btn: &'static str,
+    pub peer_detail_link: &'static str,
+    pub peer_detail_endpoint: &'static str,
+    pub peer_detail_fingerprint: &'static str,
+    pub copy_peer_address: &'static str,
 }
 
 pub const EN_US: Strings = Strings {
@@ -697,6 +705,13 @@ pub const EN_US: Strings = Strings {
     attachment_downloading: "Syncing attachment...",
     expand_composer: "Expand input",
     collapse_composer: "Collapse input",
+    sidebar_filter_placeholder: "Filter channels & peers...",
+    create_channel_title: "New Channel",
+    create_btn: "Create",
+    peer_detail_link: "Link",
+    peer_detail_endpoint: "Endpoint",
+    peer_detail_fingerprint: "Fingerprint",
+    copy_peer_address: "Copy Address",
 };
 
 pub const ZH_HANS: Strings = Strings {
@@ -982,6 +997,13 @@ pub const ZH_HANS: Strings = Strings {
     attachment_downloading: "正在同步附件...",
     expand_composer: "展开输入",
     collapse_composer: "收起输入",
+    sidebar_filter_placeholder: "筛选频道与节点...",
+    create_channel_title: "新建频道",
+    create_btn: "创建",
+    peer_detail_link: "连接方式",
+    peer_detail_endpoint: "节点地址",
+    peer_detail_fingerprint: "节点指纹",
+    copy_peer_address: "复制地址",
 };
 
 impl Strings {

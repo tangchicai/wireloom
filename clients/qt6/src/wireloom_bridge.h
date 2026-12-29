@@ -23,6 +23,7 @@ class ChatMessage;
 class WireLoomBridge : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString connectionStatus READ connectionStatus NOTIFY stateChanged)
+    Q_PROPERTY(QString connectionStatusColor READ connectionStatusColor NOTIFY stateChanged)
     Q_PROPERTY(QString nodeSummary READ nodeSummary NOTIFY stateChanged)
     Q_PROPERTY(QString localDisplayName READ localDisplayName NOTIFY stateChanged)
     Q_PROPERTY(QString telemetrySummary READ telemetrySummary NOTIFY stateChanged)
@@ -88,6 +89,7 @@ public:
     explicit WireLoomBridge(const QString& socketPath, QObject* parent = nullptr);
 
     QString connectionStatus() const;
+    QString connectionStatusColor() const;
     QString nodeSummary() const;
     QString localDisplayName() const { return m_localDisplayName; }
     QString telemetrySummary() const;

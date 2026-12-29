@@ -1467,7 +1467,7 @@ impl Render for ImeInput {
                 .bg(rgb(0x0b1019))
                 .border_1()
                 .border_color(if focused {
-                    rgb(0x38bdf8)
+                    rgb(0x64748b)
                 } else {
                     rgb(0x283548)
                 })

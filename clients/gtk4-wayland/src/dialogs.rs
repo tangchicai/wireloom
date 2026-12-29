@@ -47,6 +47,7 @@ pub fn prompt_text(
         .placeholder_text(placeholder)
         .text(initial)
         .hexpand(true)
+        .activates_default(true)
         .build();
     dlg.set_extra_child(Some(&entry));
     dlg.add_response("cancel", cancel_lbl);
