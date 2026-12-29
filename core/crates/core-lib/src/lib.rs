@@ -1261,7 +1261,7 @@ impl WireLoomCore {
                 .upsert_manual_seed_peer(node_id, &display_name, role, req.endpoints)?;
         self.mesh.trigger_reconnect();
 
-        let peer_proto = peer_to_proto(&stored, None);
+        let peer_proto = peer_to_proto(&stored, None, String::new());
         self.emit_event(event::Payload::PeerBookUpdated(ipc::PeerBookUpdated {
             peer: Some(peer_proto.clone()),
             reason: "manual".to_string(),
@@ -1285,7 +1285,7 @@ impl WireLoomCore {
         if let Ok(mut map) = self.peer_media_ports.write() {
             map.remove(&node_id);
         }
-        let stub = existing.map(|p| peer_to_proto(&p, None)).unwrap_or_else(|| ipc::PeerInfo {
+        let stub = existing.map(|p| peer_to_proto(&p, None, String::new())).unwrap_or_else(|| ipc::PeerInfo {
             node_id: node_id.to_vec(),
             fingerprint: node_id.fingerprint(),
             ..Default::default()
@@ -1474,7 +1474,7 @@ impl WireLoomCore {
         }
         // Check if chunks are already present locally and materialize once.
         if let Ok(Some(st)) = self.store.get_file_status(&fid) {
-            if st.chunks_present_locally >= st.total_chunks && st.total_chunks > 0 {
+            if st.chunks_present_locally >= st.manifest.total_chunks && st.manifest.total_chunks > 0 {
                 let ext = image_extension_for(&st.manifest.mime_type, &st.manifest.filename);
                 let dest = self.image_cache_dir.join(format!("avatar-{hex}.{ext}"));
                 let tmp = self.image_cache_dir.join(format!("avatar-{hex}.tmp.{ext}"));
@@ -3191,7 +3191,8 @@ fn prepare_avatar_image(
             "unsupported avatar image format ({mime})"
         )));
     }
-    std::fs::create_dir_all(cache_dir)?;
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| CoreError::InvalidArgument(format!("failed to create avatar cache dir: {e}")))?;
     let ts = now_unix_ms();
     let working_src = if matches!(mime, "image/jxl" | "image/heic" | "image/heif" | "image/avif") {
         let decoded = cache_dir.join(format!("avatar-dec-{ts}.png"));
@@ -3224,7 +3225,9 @@ fn prepare_avatar_image(
                 .into(),
         ));
     };
-    let sz = std::fs::metadata(&fallback_src)?.len();
+    let sz = std::fs::metadata(&fallback_src)
+        .map_err(|e| CoreError::InvalidArgument(format!("failed to stat avatar file: {e}")))?
+        .len();
     if sz == 0 || sz > MAX_AVATAR_RAW_FALLBACK_BYTES {
         return Err(CoreError::InvalidArgument(
             "avatar image exceeds 1 MiB fallback limit when no image resizer is available".into(),
@@ -3232,7 +3235,8 @@ fn prepare_avatar_image(
     }
     let ext = image_extension_for(mime, &fallback_src.to_string_lossy());
     let copy_dst = cache_dir.join(format!("avatar-raw-{ts}.{ext}"));
-    std::fs::copy(&fallback_src, &copy_dst)?;
+    std::fs::copy(&fallback_src, &copy_dst)
+        .map_err(|e| CoreError::InvalidArgument(format!("failed to stage avatar file: {e}")))?;
     Ok((copy_dst, mime.to_string(), ext))
 }
 
