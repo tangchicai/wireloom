@@ -410,6 +410,8 @@ pub struct Strings {
     pub save_file: &'static str,
     pub open_file: &'static str,
     pub attachment_downloading: &'static str,
+    pub expand_composer: &'static str,
+    pub collapse_composer: &'static str,
 }
 
 pub const EN_US: Strings = Strings {
@@ -693,6 +695,8 @@ pub const EN_US: Strings = Strings {
     save_file: "Save",
     open_file: "Open",
     attachment_downloading: "Syncing attachment...",
+    expand_composer: "Expand input",
+    collapse_composer: "Collapse input",
 };
 
 pub const ZH_HANS: Strings = Strings {
@@ -976,6 +980,8 @@ pub const ZH_HANS: Strings = Strings {
     save_file: "保存",
     open_file: "打开",
     attachment_downloading: "正在同步附件...",
+    expand_composer: "展开输入",
+    collapse_composer: "收起输入",
 };
 
 impl Strings {

@@ -16,6 +16,7 @@ public partial class ChatWorkspaceView : UserControl
     private MainWindowViewModel? _boundVm;
     private bool _programmaticScroll;
     private bool _imeComposing;
+    private bool _composerExpanded;
 
     public ChatWorkspaceView()
     {
@@ -24,6 +25,8 @@ public partial class ChatWorkspaceView : UserControl
 
         ComposerBox.AddHandler(KeyDownEvent, OnComposerKeyDown, RoutingStrategies.Tunnel);
         ComposerBox.AddHandler(TextInputEvent, (_, _) => _imeComposing = false, RoutingStrategies.Tunnel);
+        ComposerBox.TextChanged += (_, _) => Dispatcher.UIThread.Post(UpdateComposerLayout, DispatcherPriority.Render);
+        SizeChanged += (_, _) => UpdateComposerLayout();
         ChatScrollViewer.ScrollChanged += OnChatScrollChanged;
 
         AttachTextBoxContextMenu(ComposerBox, isComposer: true);
@@ -63,6 +66,7 @@ public partial class ChatWorkspaceView : UserControl
             _boundVm.RestoreChannelScrollRequested -= OnRestoreChannelScroll;
             _boundVm.ScrollToBottomRequested -= OnScrollToBottomRequested;
             _boundVm.ScrollToMessageRequested -= OnScrollToMessageRequested;
+            _boundVm.ComposerSubmitted -= OnComposerSubmitted;
             _boundVm.LanguageChanged -= OnLanguageChanged;
             _boundVm.CaptureCurrentScrollState = null;
         }
@@ -73,8 +77,77 @@ public partial class ChatWorkspaceView : UserControl
             _boundVm.RestoreChannelScrollRequested += OnRestoreChannelScroll;
             _boundVm.ScrollToBottomRequested += OnScrollToBottomRequested;
             _boundVm.ScrollToMessageRequested += OnScrollToMessageRequested;
+            _boundVm.ComposerSubmitted += OnComposerSubmitted;
             _boundVm.LanguageChanged += OnLanguageChanged;
             _boundVm.CaptureCurrentScrollState = CaptureScrollState;
+        }
+        UpdateComposerLayout();
+    }
+
+    private void OnComposerSubmitted()
+    {
+        if (_composerExpanded)
+        {
+            _composerExpanded = false;
+        }
+        Dispatcher.UIThread.Post(UpdateComposerLayout, DispatcherPriority.Render);
+    }
+
+    private void OnToggleComposerExpandClicked(object? sender, RoutedEventArgs e)
+    {
+        _composerExpanded = !_composerExpanded;
+        UpdateComposerLayout();
+    }
+
+    private static int EstimateWrappedLines(string text, double width)
+    {
+        if (string.IsNullOrEmpty(text)) return 1;
+        double usableW = Math.Max(100.0, width - 36.0);
+        double unitsPerLine = Math.Max(10.0, usableW / 7.6);
+        int lines = 0;
+        foreach (string para in text.Split('\n'))
+        {
+            double units = 0.0;
+            foreach (char c in para)
+            {
+                if (c == '\r') continue;
+                units += c <= 0x7F ? 1.0 : 1.85;
+            }
+            lines += Math.Max(1, (int)Math.Ceiling(units / unitsPerLine));
+        }
+        return Math.Max(1, lines);
+    }
+
+    private void UpdateComposerLayout()
+    {
+        double chatContentH = Math.Max(200.0, Bounds.Height - 54.0);
+        double autoMaxH = Math.Max(36.0, Math.Min(150.0, Math.Floor(chatContentH * 0.25)));
+        double expandedH = Math.Max(160.0, Math.Floor(chatContentH * 0.50));
+        string txt = ComposerBox.Text ?? string.Empty;
+        bool isMultiLine = !string.IsNullOrEmpty(txt)
+            && (txt.Contains('\n')
+                || (!_composerExpanded && ComposerBox.Bounds.Height > 44.0)
+                || EstimateWrappedLines(txt, ComposerBox.Bounds.Width) > 1);
+        bool showExpand = isMultiLine || _composerExpanded;
+        ComposerExpandBtn.IsVisible = showExpand;
+        ComposerBox.Padding = new Thickness(10, 7, showExpand ? 34 : 10, 7);
+
+        UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
+        if (_composerExpanded)
+        {
+            ComposerBox.MinHeight = expandedH;
+            ComposerBox.MaxHeight = expandedH;
+            ComposerBox.Height = expandedH;
+            ComposerExpandBtn.Content = "⤡";
+            ToolTip.SetTip(ComposerExpandBtn, s.CollapseComposer);
+        }
+        else
+        {
+            ComposerBox.Height = double.NaN;
+            ComposerBox.MinHeight = 36.0;
+            ComposerBox.MaxHeight = autoMaxH;
+            ComposerExpandBtn.Content = "⤢";
+            ToolTip.SetTip(ComposerExpandBtn, s.ExpandComposer);
         }
     }
 
@@ -98,7 +171,14 @@ public partial class ChatWorkspaceView : UserControl
         }
         if (e.Key == Key.Escape)
         {
+            bool wasComposing = _imeComposing;
             _imeComposing = false;
+            if (!wasComposing && _composerExpanded)
+            {
+                _composerExpanded = false;
+                UpdateComposerLayout();
+                e.Handled = true;
+            }
             return;
         }
 
@@ -359,6 +439,7 @@ public partial class ChatWorkspaceView : UserControl
             if (v is StackPanel sp && sp.Name == "MarkdownBodyHost")
                 RenderMarkdownForPanel(sp);
         UpdateScrollTelemetryNow();
+        UpdateComposerLayout();
     }
 
     private void CopyToClipboard(string text, string bannerText)

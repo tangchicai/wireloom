@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::i18n::LanguagePref;
 
 pub const DEFAULT_LEFT_PANE_WIDTH: f32 = 250.0;
-pub const MIN_LEFT_PANE_WIDTH: f32 = 200.0;
+pub const MIN_LEFT_PANE_WIDTH: f32 = 150.0;
 pub const MAX_LEFT_PANE_WIDTH: f32 = 380.0;
 
 pub const DEFAULT_LEFT_CHANNELS_HEIGHT: f32 = 150.0;

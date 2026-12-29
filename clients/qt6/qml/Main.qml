@@ -32,6 +32,7 @@ ApplicationWindow {
     property bool pinnedToBottom: true
     property string highlightedEventId: ""
     property string pendingJumpEventId: ""
+    property bool composerExpanded: false
 
     // Modal state for text prompts and 6 danger confirmations
     property string promptKind: ""
@@ -114,6 +115,7 @@ ApplicationWindow {
             root.pendingImagePath = ""
         }
         composer.text = ""
+        root.composerExpanded = false
     }
 
     Component.onCompleted: reparentChatWorkspace()
@@ -518,7 +520,7 @@ ApplicationWindow {
                     text: "◧"
                     font.pixelSize: 12
                     checked: !wireloom.leftPaneCollapsed
-                    visible: root.activeWorkspace !== 2 && root.activeWorkspace !== 3
+                    visible: root.activeWorkspace === 0
                     ToolTip.visible: hovered
                     ToolTip.text: wireloom.tr.toggleLeftPane
                     onClicked: wireloom.leftPaneCollapsed = !wireloom.leftPaneCollapsed
@@ -528,7 +530,7 @@ ApplicationWindow {
                     text: "◨"
                     font.pixelSize: 12
                     checked: !wireloom.rightPaneCollapsed
-                    visible: root.activeWorkspace !== 2 && root.activeWorkspace !== 3
+                    visible: root.activeWorkspace === 0
                     ToolTip.visible: hovered
                     ToolTip.text: wireloom.tr.toggleRightPane
                     onClicked: wireloom.rightPaneCollapsed = !wireloom.rightPaneCollapsed
@@ -661,7 +663,7 @@ ApplicationWindow {
                         id: leftPane
                         visible: !wireloom.leftPaneCollapsed && root.activeWorkspace !== 2 && root.activeWorkspace !== 3
                         SplitView.preferredWidth: wireloom.leftPaneWidth
-                        SplitView.minimumWidth: 200
+                        SplitView.minimumWidth: 150
                         SplitView.maximumWidth: 380
                         SplitView.fillHeight: true
                         color: "#0f1420"
@@ -1430,6 +1432,14 @@ ApplicationWindow {
     // Single reusable full Chat Workspace (reparented between Daily Chat and Forza Collaborative Chat)
     Item {
         id: chatWorkspace
+        readonly property real chatContentHeight: Math.max(200, chatWorkspace.height - 52)
+        readonly property real composerAutoMaxH: Math.max(36, Math.min(150, Math.floor(chatContentHeight * 0.25)))
+        readonly property real composerExpandedH: Math.max(160, Math.floor(chatContentHeight * 0.50))
+        readonly property bool composerIsMultiLine: composer.lineCount > 1 || composer.contentHeight > 28
+        readonly property bool showComposerExpandBtn: composerIsMultiLine || root.composerExpanded
+        readonly property real composerTargetH: root.composerExpanded
+            ? composerExpandedH
+            : Math.max(36, Math.min(composerAutoMaxH, Math.ceil(composer.contentHeight + 16)))
         DropArea {
             anchors.fill: parent
             onDropped: (drop) => {
@@ -1623,11 +1633,6 @@ ApplicationWindow {
                                         composer.text = modelData.body
                                     }
                                 }
-                                Button {
-                                    visible: modelData.canMutate
-                                    flat: true; text: wireloom.tr.delete; font.pixelSize: 10
-                                    onClicked: root.openDanger("delete_message", wireloom.tr.confirmDeleteMessage, modelData.eventIdHex)
-                                }
                             }
 
                             Rectangle {
@@ -1794,69 +1799,102 @@ ApplicationWindow {
 
             RowLayout {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 66
-                Layout.maximumHeight: 110
                 spacing: 6
                 Button {
                     text: "+ " + wireloom.tr.attachFile
                     font.pixelSize: 12; font.bold: true
-                    Layout.fillHeight: true
+                    Layout.preferredHeight: 36
+                    Layout.alignment: Qt.AlignBottom
                     ToolTip.visible: hovered; ToolTip.text: wireloom.tr.pasteImageHint
                     onClicked: imagePickerDialog.open()
                 }
-                ScrollView {
-                    Layout.fillWidth: true; Layout.fillHeight: true
-                    TextArea {
-                        id: composer
-                        wrapMode: TextEdit.Wrap
-                        placeholderText: wireloom.tr.composerPlaceholder
-                        MouseArea { anchors.fill: parent; acceptedButtons: Qt.RightButton; onClicked: composerMenu.popup() }
-                        Menu {
-                            id: composerMenu
-                            MenuItem { text: wireloom.tr.menuUndo; enabled: composer.canUndo; onTriggered: composer.undo() }
-                            MenuItem { text: wireloom.tr.menuRedo; enabled: composer.canRedo; onTriggered: composer.redo() }
-                            MenuSeparator {}
-                            MenuItem { text: wireloom.tr.menuCut; onTriggered: composer.cut() }
-                            MenuItem { text: wireloom.tr.menuCopy; onTriggered: composer.copy() }
-                            MenuItem {
-                                text: wireloom.tr.menuPaste
-                                onTriggered: {
+                Item {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: chatWorkspace.composerTargetH
+                    Layout.alignment: Qt.AlignBottom
+                    ScrollView {
+                        anchors.fill: parent
+                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                        TextArea {
+                            id: composer
+                            wrapMode: TextEdit.Wrap
+                            font.pixelSize: 13
+                            topPadding: 8
+                            bottomPadding: 8
+                            leftPadding: 10
+                            rightPadding: chatWorkspace.showComposerExpandBtn ? 34 : 10
+                            placeholderText: wireloom.tr.composerPlaceholder
+                            MouseArea { anchors.fill: parent; acceptedButtons: Qt.RightButton; onClicked: composerMenu.popup() }
+                            Menu {
+                                id: composerMenu
+                                MenuItem { text: wireloom.tr.menuUndo; enabled: composer.canUndo; onTriggered: composer.undo() }
+                                MenuItem { text: wireloom.tr.menuRedo; enabled: composer.canRedo; onTriggered: composer.redo() }
+                                MenuSeparator {}
+                                MenuItem { text: wireloom.tr.menuCut; onTriggered: composer.cut() }
+                                MenuItem { text: wireloom.tr.menuCopy; onTriggered: composer.copy() }
+                                MenuItem {
+                                    text: wireloom.tr.menuPaste
+                                    onTriggered: {
+                                        var pasted = wireloom.pasteImageFromClipboard()
+                                        if (pasted.length > 0) root.pendingImagePath = pasted
+                                        else composer.paste()
+                                    }
+                                }
+                                MenuItem { text: wireloom.tr.menuSelectAll; onTriggered: composer.selectAll() }
+                            }
+                            Keys.onPressed: (event) => {
+                                if (event.key === Qt.Key_Escape && root.composerExpanded && preeditText.length === 0) {
+                                    root.composerExpanded = false
+                                    event.accepted = true
+                                    return
+                                }
+                                if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
                                     var pasted = wireloom.pasteImageFromClipboard()
-                                    if (pasted.length > 0) root.pendingImagePath = pasted
-                                    else composer.paste()
+                                    if (pasted.length > 0) {
+                                        root.pendingImagePath = pasted
+                                        event.accepted = true
+                                    }
+                                } else if (event.key === Qt.Key_Enter) {
+                                    if (preeditText.length > 0 || (event.modifiers & Qt.ShiftModifier)) {
+                                        event.accepted = false
+                                    } else {
+                                        event.accepted = true
+                                        root.submitComposer()
+                                    }
                                 }
                             }
-                            MenuItem { text: wireloom.tr.menuSelectAll; onTriggered: composer.selectAll() }
-                        }
-                        Keys.onPressed: (event) => {
-                            if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_V) {
-                                var pasted = wireloom.pasteImageFromClipboard()
-                                if (pasted.length > 0) {
-                                    root.pendingImagePath = pasted
-                                    event.accepted = true
-                                }
-                            } else if (event.key === Qt.Key_Enter) {
+                            Keys.onReturnPressed: (event) => {
                                 if (preeditText.length > 0 || (event.modifiers & Qt.ShiftModifier)) {
                                     event.accepted = false
-                                } else {
-                                    event.accepted = true
-                                    root.submitComposer()
+                                    return
                                 }
+                                event.accepted = true
+                                root.submitComposer()
                             }
                         }
-                        Keys.onReturnPressed: (event) => {
-                            if (preeditText.length > 0 || (event.modifiers & Qt.ShiftModifier)) {
-                                event.accepted = false
-                                return
-                            }
-                            event.accepted = true
-                            root.submitComposer()
-                        }
+                    }
+                    Button {
+                        visible: chatWorkspace.showComposerExpandBtn
+                        anchors.top: parent.top
+                        anchors.right: parent.right
+                        anchors.topMargin: 5
+                        anchors.rightMargin: 6
+                        width: 24
+                        height: 22
+                        padding: 0
+                        flat: true
+                        text: root.composerExpanded ? "⤡" : "⤢"
+                        font.pixelSize: 11
+                        ToolTip.visible: hovered
+                        ToolTip.text: root.composerExpanded ? wireloom.tr.collapseComposer : wireloom.tr.expandComposer
+                        onClicked: root.composerExpanded = !root.composerExpanded
                     }
                 }
                 Button {
                     text: root.editingEventId.length > 0 ? wireloom.tr.save : wireloom.tr.send
-                    Layout.preferredWidth: 74; Layout.fillHeight: true
+                    Layout.preferredWidth: 74
+                    Layout.preferredHeight: 36
+                    Layout.alignment: Qt.AlignBottom
                     onClicked: root.submitComposer()
                 }
             }

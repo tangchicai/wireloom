@@ -182,6 +182,30 @@ mod wayland_app {
             border-radius: 10px;
             padding: 6px;
         }
+        .wl-composer-scroll {
+            background-color: #0b1019;
+            border: 1px solid #283548;
+            border-radius: 8px;
+        }
+        .wl-composer-btn {
+            min-height: 36px;
+            padding: 0 12px;
+        }
+        .wl-composer-expand-btn {
+            min-width: 24px;
+            min-height: 22px;
+            padding: 0;
+            margin: 4px 6px 0 0;
+            font-size: 11px;
+            background-color: rgba(22, 34, 53, 0.88);
+            border: 1px solid #2d4261;
+            border-radius: 5px;
+            color: #cbd5e1;
+        }
+        .wl-composer-expand-btn:hover {
+            border-color: #38bdf8;
+            color: #ffffff;
+        }
         .wl-msg-highlight {
             background-color: #163459;
             border: 2px solid #38bdf8;
@@ -240,9 +264,9 @@ mod wayland_app {
         .wl-fz-mini-bar trough { min-height: 4px; }
         .wl-fz-mini-bar progress { background-color: #38bdf8; border-radius: 2px; }
         .wl-composer {
-            background-color: #0b1019;
+            background-color: transparent;
             color: #f1f5f9;
-            padding: 6px;
+            padding: 0;
             border-radius: 6px;
         }
         paned > separator {
@@ -792,30 +816,127 @@ mod wayland_app {
         img_bar.set_visible(false);
         center_box.append(&img_bar);
 
-        let composer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let composer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         composer_row.add_css_class("wl-composer-dock");
+        let composer_expanded = Rc::new(Cell::new(false));
         let composer_view = gtk4::TextView::new();
         composer_view.buffer().set_enable_undo(true);
         composer_view.set_wrap_mode(gtk4::WrapMode::WordChar);
         composer_view.set_accepts_tab(false);
+        composer_view.set_top_margin(7);
+        composer_view.set_bottom_margin(7);
+        composer_view.set_left_margin(10);
+        composer_view.set_right_margin(10);
         composer_view.add_css_class("wl-composer");
         composer_view.set_tooltip_text(Some(s0.composer_placeholder));
         let composer_scroll = gtk4::ScrolledWindow::builder()
             .hexpand(true)
-            .min_content_height(50)
-            .max_content_height(130)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .propagate_natural_height(true)
+            .min_content_height(34)
+            .max_content_height(148)
             .child(&composer_view)
             .build();
+        composer_scroll.add_css_class("wl-composer-scroll");
+        let composer_expand_btn = gtk4::Button::with_label("⤢");
+        composer_expand_btn.add_css_class("flat");
+        composer_expand_btn.add_css_class("wl-composer-expand-btn");
+        composer_expand_btn.set_halign(gtk4::Align::End);
+        composer_expand_btn.set_valign(gtk4::Align::Start);
+        composer_expand_btn.set_tooltip_text(Some(s0.expand_composer));
+        composer_expand_btn.set_visible(false);
+        let composer_overlay = gtk4::Overlay::new();
+        composer_overlay.set_hexpand(true);
+        composer_overlay.set_child(Some(&composer_scroll));
+        composer_overlay.add_overlay(&composer_expand_btn);
+
         let img_pick_btn = gtk4::Button::with_label(&format!("+ {}", s0.attach_file));
+        img_pick_btn.add_css_class("wl-composer-btn");
+        img_pick_btn.set_height_request(36);
         img_pick_btn.set_tooltip_text(Some(s0.paste_image_hint));
         img_pick_btn.set_valign(gtk4::Align::End);
         let send_btn = gtk4::Button::with_label(s0.send);
         send_btn.add_css_class("suggested-action");
+        send_btn.add_css_class("wl-composer-btn");
+        send_btn.set_height_request(36);
+        send_btn.set_width_request(72);
         send_btn.set_valign(gtk4::Align::End);
         composer_row.append(&img_pick_btn);
-        composer_row.append(&composer_scroll);
+        composer_row.append(&composer_overlay);
         composer_row.append(&send_btn);
         center_box.append(&composer_row);
+
+        let sync_composer_layout: Rc<dyn Fn()> = {
+            let cv = composer_view.clone();
+            let cs = composer_scroll.clone();
+            let eb = composer_expand_btn.clone();
+            let exp = composer_expanded.clone();
+            let cb = center_box.clone();
+            let win_c = window.clone();
+            let ui_st = ui_state.clone();
+            Rc::new(move || {
+                let s = Strings::for_pref(ui_st.borrow().language);
+                let mut chat_h = cb.height();
+                if chat_h < 200 {
+                    chat_h = (win_c.height() - 100).max(200);
+                }
+                let chat_content_h = (chat_h - 46).max(200);
+                let auto_max_h = ((chat_content_h as f64 * 0.25) as i32).min(150).max(36);
+                let expanded_h = ((chat_content_h as f64 * 0.50) as i32).max(160);
+                let buf = cv.buffer();
+                let (_, end_iter) = buf.bounds();
+                let end_loc = cv.iter_location(&end_iter);
+                let text_bottom = end_loc.y() + end_loc.height();
+                let is_multiline = buf.line_count() > 1 || text_bottom > 28;
+                let is_exp = exp.get();
+                let show_btn = is_multiline || is_exp;
+                eb.set_visible(show_btn);
+                cv.set_right_margin(if show_btn { 32 } else { 10 });
+                if is_exp {
+                    cs.set_propagate_natural_height(false);
+                    cs.set_min_content_height((expanded_h - 2).max(158));
+                    cs.set_max_content_height((expanded_h - 2).max(158));
+                    eb.set_label("⤡");
+                    eb.set_tooltip_text(Some(s.collapse_composer));
+                } else {
+                    cs.set_propagate_natural_height(true);
+                    cs.set_min_content_height(34);
+                    cs.set_max_content_height((auto_max_h - 2).max(34));
+                    eb.set_label("⤢");
+                    eb.set_tooltip_text(Some(s.expand_composer));
+                }
+            })
+        };
+        {
+            let sync_c = sync_composer_layout.clone();
+            let exp_c = composer_expanded.clone();
+            composer_expand_btn.connect_clicked(move |_| {
+                exp_c.set(!exp_c.get());
+                sync_c();
+            });
+        }
+        {
+            let sync_c = sync_composer_layout.clone();
+            composer_view.buffer().connect_changed(move |_| {
+                let sync_idle = sync_c.clone();
+                glib::idle_add_local_once(move || sync_idle());
+            });
+        }
+        {
+            let sync_c = sync_composer_layout.clone();
+            window.connect_notify_local(Some("default-height"), move |_, _| {
+                let sync_idle = sync_c.clone();
+                glib::idle_add_local_once(move || sync_idle());
+            });
+        }
+        {
+            let sync_c = sync_composer_layout.clone();
+            window.connect_notify_local(Some("maximized"), move |_, _| {
+                let sync_idle = sync_c.clone();
+                glib::idle_add_local_once(move || sync_idle());
+            });
+        }
 
         // --- DAILY CENTER STACK: Chat / Files / Settings ---
         let daily_center_stack = gtk4::Stack::new();
@@ -3079,6 +3200,8 @@ mod wayland_app {
             let cv = composer_view.clone();
             let ui_st = ui_state.clone();
             let notif = os_notifier.clone();
+            let comp_exp = composer_expanded.clone();
+            let sync_comp = sync_composer_layout.clone();
             Rc::new(move || {
                 let buf = cv.buffer();
                 let (start, end) = buf.bounds();
@@ -3112,7 +3235,9 @@ mod wayland_app {
                         local_image_path: img,
                     });
                 }
+                comp_exp.set(false);
                 buf.set_text("");
+                sync_comp();
             })
         };
         {
@@ -3300,7 +3425,14 @@ mod wayland_app {
             let il = img_label.clone();
             let ui_st = ui_state.clone();
             let cv_for_paste = composer_view.clone();
+            let comp_exp_k = composer_expanded.clone();
+            let sync_comp_k = sync_composer_layout.clone();
             key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+                if key == gdk::Key::Escape && comp_exp_k.get() {
+                    comp_exp_k.set(false);
+                    sync_comp_k();
+                    return glib::Propagation::Stop;
+                }
                 if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
                     && !mods.contains(gdk::ModifierType::SHIFT_MASK)
                     && !mods.contains(gdk::ModifierType::CONTROL_MASK)

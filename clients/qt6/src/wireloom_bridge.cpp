@@ -249,7 +249,7 @@ WireLoomBridge::WireLoomBridge(const QString& socketPath, QObject* parent)
 }
 
 void WireLoomBridge::clampLayout() {
-    m_leftPaneWidth = std::clamp(m_leftPaneWidth, 200.0, 380.0);
+    m_leftPaneWidth = std::clamp(m_leftPaneWidth, 150.0, 380.0);
     m_leftChannelsHeight = std::clamp(m_leftChannelsHeight, 90.0, 360.0);
     m_rightPaneWidth = std::clamp(m_rightPaneWidth, 280.0, 480.0);
     m_forzaSplitRatio = std::clamp(m_forzaSplitRatio, 0.45, 0.80);
@@ -328,7 +328,7 @@ void WireLoomBridge::saveUiState() const {
 }
 
 void WireLoomBridge::setLeftPaneWidth(double w) {
-    const double clamped = std::clamp(w, 200.0, 380.0);
+    const double clamped = std::clamp(w, 150.0, 380.0);
     if (std::abs(m_leftPaneWidth - clamped) < 0.5) return;
     m_leftPaneWidth = clamped;
     Q_EMIT layoutChanged();
@@ -615,6 +615,8 @@ QVariantMap WireLoomBridge::strings() const {
     put("accentApply", "Apply", "应用");
     put("saveFile", "Save", "保存");
     put("attachmentDownloading", "Syncing attachment...", "正在同步附件...");
+    put("expandComposer", "Expand input", "展开输入");
+    put("collapseComposer", "Collapse input", "收起输入");
     put("imageLoading", "Loading image...", "正在同步图片...");
     put("displayNameLabel", "Display Name", "节点昵称");
     put("displayNamePlaceholder", "Enter new display name...", "输入新的显示名称...");

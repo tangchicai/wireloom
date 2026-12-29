@@ -393,6 +393,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     public event Action? ScrollToBottomRequested;
+    public event Action? ComposerSubmitted;
     public event Action? LanguageChanged;
     public Func<ChannelScrollState>? CaptureCurrentScrollState { get; set; }
 
@@ -634,7 +635,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public void SaveLayoutFromView(double leftW, double leftChH, double rightW, double forzaRatio)
     {
         bool dirty = false;
-        double lw = Math.Clamp(leftW, 200.0, 380.0);
+        double lw = Math.Clamp(leftW, 150.0, 380.0);
         double lh = Math.Clamp(leftChH, 90.0, 360.0);
         double rw = Math.Clamp(rightW, 280.0, 480.0);
         double fr = Math.Clamp(forzaRatio, 0.45, 0.80);
@@ -1829,6 +1830,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     EditingEventIdHex = string.Empty;
                     EditingShortId = string.Empty;
                     ComposerText = string.Empty;
+                    ComposerSubmitted?.Invoke();
                     await RefreshMessagesInternalAsync(restoreScroll: false);
                 }
                 else ActionBanner = $"{resp.Error?.Message}";
@@ -1851,6 +1853,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 CancelReply();
                 IsAtBottom = true;
                 UnreadBelowCount = 0;
+                ComposerSubmitted?.Invoke();
                 ScrollToBottomRequested?.Invoke();
             }
             else ActionBanner = $"{sendResp.Error?.Message}";

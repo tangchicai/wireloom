@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod forza_view;
+mod selectable_text;
+
+use selectable_text::{SelectableContent, SelectableText};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -14,11 +17,11 @@ use iced::keyboard::{self, Key, key::Named};
 use iced::mouse;
 use iced::widget::{
     button, canvas, column, container, image as iced_image, mouse_area, operation, row, rule,
-    scrollable, stack, text, text_editor, text_input,
+    scrollable, stack, text, text_editor, text_input, tooltip,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Event as IcedEvent, Fill, Font, Length, Point,
-    Size, Subscription, Task, Theme, font, window,
+    Alignment, Background, Border, Color, Element, Event as IcedEvent, Fill, Font, Length, Padding,
+    Point, Size, Subscription, Task, Theme, font, window,
 };
 use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
@@ -297,14 +300,14 @@ struct PeerView {
 
 enum RenderedBlock {
     Text {
-        content: text_editor::Content,
+        content: SelectableContent,
         is_quote: bool,
         has_inline_md: bool,
     },
     Code {
         lang: String,
         raw_code: String,
-        content: text_editor::Content,
+        content: SelectableContent,
     },
 }
 
@@ -416,8 +419,8 @@ impl MessageView {
     fn selected_text(&self) -> Option<String> {
         for b in &self.blocks {
             let sel = match b {
-                RenderedBlock::Text { content, .. } => content.selection(),
-                RenderedBlock::Code { content, .. } => content.selection(),
+                RenderedBlock::Text { content, .. } => content.selected_text(),
+                RenderedBlock::Code { content, .. } => content.selected_text(),
             };
             if let Some(s) = sel
                 && !s.is_empty()
@@ -470,7 +473,7 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
         lines.clear();
         let has_inline_md = text_has_inline_md(&combined);
         out.push(RenderedBlock::Text {
-            content: text_editor::Content::with_text(&combined),
+            content: SelectableContent::with_text(&combined),
             is_quote: false,
             has_inline_md,
         });
@@ -479,7 +482,7 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
         match blk {
             MdBlock::CodeBlock { lang, code } => {
                 flush_merged(&mut merged_lines, &mut out);
-                let content = text_editor::Content::with_text(&code);
+                let content = SelectableContent::with_text(&code);
                 out.push(RenderedBlock::Code {
                     lang,
                     raw_code: code,
@@ -492,7 +495,7 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
                 let plain = spans_to_plain(&spans);
                 let has_inline_md = text_has_inline_md(&plain);
                 out.push(RenderedBlock::Text {
-                    content: text_editor::Content::with_text(&plain),
+                    content: SelectableContent::with_text(&plain),
                     is_quote: true,
                     has_inline_md,
                 });
@@ -512,7 +515,7 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
     flush_merged(&mut merged_lines, &mut out);
     if out.is_empty() {
         out.push(RenderedBlock::Text {
-            content: text_editor::Content::with_text(body),
+            content: SelectableContent::with_text(body),
             is_quote: false,
             has_inline_md: text_has_inline_md(body),
         });
@@ -748,11 +751,8 @@ enum Message {
     ComposerAction(text_editor::Action),
     ComposerUndo,
     ComposerRedo,
-    MessageBlockAction {
-        event_id: Vec<u8>,
-        block_idx: usize,
-        action: text_editor::Action,
-    },
+    ToggleComposerExpand,
+    CollapseComposerExpand,
     SubmitChat,
     StartEdit {
         event_id: Vec<u8>,
@@ -907,6 +907,7 @@ struct App {
     adapters: Vec<AdapterView>,
     search_query: String,
     composer_content: text_editor::Content,
+    composer_expanded: bool,
     composer_undo_stack: Vec<String>,
     composer_redo_stack: Vec<String>,
     composer_last_edit_at: Option<Instant>,
@@ -1128,6 +1129,7 @@ impl App {
             adapters: Vec::new(),
             search_query: String::new(),
             composer_content: text_editor::Content::new(),
+            composer_expanded: false,
             composer_undo_stack: Vec::new(),
             composer_redo_stack: Vec::new(),
             composer_last_edit_at: None,
@@ -1625,8 +1627,8 @@ impl App {
                         SplitterKind::DailyLeft => {
                             let max_left = (self.logical_size.width - 52.0 - 380.0
                                 - if self.ui_state.right_pane_collapsed { 0.0 } else { self.ui_state.right_pane_width })
-                                .clamp(200.0, 380.0);
-                            self.ui_state.left_pane_width = (start_val + dx).clamp(200.0, max_left);
+                                .clamp(150.0, 380.0);
+                            self.ui_state.left_pane_width = (start_val + dx).clamp(150.0, max_left);
                         }
                         SplitterKind::DailyRight => {
                             let max_right = (self.logical_size.width - 52.0 - 380.0
@@ -1664,6 +1666,9 @@ impl App {
                 self.context_menu = None;
                 self.prompt_dialog = None;
                 self.danger_dialog = None;
+                if self.composer_expanded && !self.ime_preedit_active {
+                    self.composer_expanded = false;
+                }
             }
             Message::SelectChannel(ch) => {
                 self.open_menu = None;
@@ -1938,20 +1943,12 @@ impl App {
                     self.composer_last_edit_at = None;
                 }
             }
-            Message::MessageBlockAction {
-                event_id,
-                block_idx,
-                action,
-            } => {
-                self.context_menu = None;
-                if !action.is_edit()
-                    && let Some(msg) = self.messages.iter_mut().find(|m| m.event_id == event_id)
-                    && let Some(blk) = msg.blocks.get_mut(block_idx)
-                {
-                    match blk {
-                        RenderedBlock::Text { content, .. } => content.perform(action),
-                        RenderedBlock::Code { content, .. } => content.perform(action),
-                    }
+            Message::ToggleComposerExpand => {
+                self.composer_expanded = !self.composer_expanded;
+            }
+            Message::CollapseComposerExpand => {
+                if !self.ime_preedit_active {
+                    self.composer_expanded = false;
                 }
             }
             Message::SubmitChat => {
@@ -1984,6 +1981,7 @@ impl App {
                     });
                 }
                 self.composer_content = text_editor::Content::new();
+                self.composer_expanded = false;
                 self.composer_undo_stack.clear();
                 self.composer_redo_stack.clear();
                 self.composer_last_edit_at = None;
@@ -2837,15 +2835,29 @@ impl App {
         let nav_btn = |icon: &'static str, lbl: &'static str, ws: ActiveWorkspace| {
             let active = self.workspace == ws;
             button(
-                column![
-                    text(icon).size(16),
-                    text(truncate_chars(lbl, 5)).size(9),
-                ]
-                .align_x(Alignment::Center)
-                .spacing(2),
+                container(
+                    column![
+                        text(icon)
+                            .size(16)
+                            .width(Fill)
+                            .align_x(iced::alignment::Horizontal::Center),
+                        text(truncate_chars(lbl, 5))
+                            .size(9)
+                            .width(Fill)
+                            .align_x(iced::alignment::Horizontal::Center),
+                    ]
+                    .width(Fill)
+                    .align_x(Alignment::Center)
+                    .spacing(2),
+                )
+                .width(Fill)
+                .height(Fill)
+                .center_x(Fill)
+                .center_y(Fill),
             )
             .width(Length::Fixed(44.0))
-            .padding([6, 2])
+            .height(Length::Fixed(46.0))
+            .padding([2, 2])
             .style(pill_btn(active, accent))
             .on_press(Message::SwitchWorkspace(ws))
         };
@@ -2859,11 +2871,13 @@ impl App {
                 nav_btn("⚙", s.nav_settings, ActiveWorkspace::Settings),
             ]
             .spacing(8)
+            .width(Fill)
             .align_x(Alignment::Center)
             .height(Fill),
         )
         .width(Length::Fixed(52.0))
         .height(Fill)
+        .center_x(Length::Fixed(52.0))
         .padding([10, 4])
         .style(|_| container::Style {
             background: Some(Background::Color(Color::from_rgb(0.05, 0.07, 0.11))),
@@ -3395,14 +3409,6 @@ impl App {
                                 body: msg.body.clone(),
                             }),
                     );
-                    hdr_row = hdr_row.push(
-                        button(text(s.delete).size(10))
-                            .padding([1, 5])
-                            .style(iced_ghost_btn(true))
-                            .on_press(Message::RequestDanger(DangerAction::DeleteMessage {
-                                event_id: msg.event_id.clone(),
-                            })),
-                    );
                 }
             }
             card_col = card_col.push(hdr_row);
@@ -3432,8 +3438,7 @@ impl App {
                         .color(Color::from_rgb(0.55, 0.60, 0.68)),
                 );
             } else {
-                for (b_idx, blk) in msg.blocks.iter().enumerate() {
-                    let eid = msg.event_id.clone();
+                for blk in &msg.blocks {
                     match blk {
                         RenderedBlock::Text {
                             content,
@@ -3441,26 +3446,13 @@ impl App {
                             has_inline_md,
                         } => {
                             let ed: Element<'_, Message> = if *has_inline_md {
-                                text_editor(content)
+                                SelectableText::new(content)
                                     .size(13)
                                     .padding(2)
                                     .highlight_with::<InlineMdHighlighter>((), format_md_token)
-                                    .on_action(move |act| Message::MessageBlockAction {
-                                        event_id: eid.clone(),
-                                        block_idx: b_idx,
-                                        action: act,
-                                    })
                                     .into()
                             } else {
-                                text_editor(content)
-                                    .size(13)
-                                    .padding(2)
-                                    .on_action(move |act| Message::MessageBlockAction {
-                                        event_id: eid.clone(),
-                                        block_idx: b_idx,
-                                        action: act,
-                                    })
-                                    .into()
+                                SelectableText::new(content).size(13).padding(2).into()
                             };
                             let wrapped: Element<'_, Message> = if *is_quote {
                                 container(ed)
@@ -3487,15 +3479,12 @@ impl App {
                             raw_code,
                             content,
                         } => {
-                            let code_ed = text_editor(content)
+                            let code_ed: Element<'_, Message> = SelectableText::new(content)
                                 .font(Font::MONOSPACE)
                                 .size(12)
                                 .padding(6)
-                                .on_action(move |act| Message::MessageBlockAction {
-                                    event_id: eid.clone(),
-                                    block_idx: b_idx,
-                                    action: act,
-                                });
+                                .color(Color::from_rgb(0.86, 0.92, 0.99))
+                                .into();
                             let code_box = container(
                                 column![
                                     row![
@@ -3768,12 +3757,59 @@ impl App {
         }
 
         let ime_active = self.ime_preedit_active;
-        let editor = text_editor(&self.composer_content)
+        let composer_expanded = self.composer_expanded;
+        let chat_pane_h = (self.logical_size.height - 44.0 - 42.0 - 52.0).max(200.0);
+        let auto_max_h = (chat_pane_h * 0.25).min(150.0).max(36.0);
+        let expanded_h = (chat_pane_h * 0.50).max(160.0);
+        // Estimate whether composer has grown beyond 1 visual line (explicit newline OR word-wrap)
+        let chat_pane_w = if self.workspace == ActiveWorkspace::Forza {
+            ((self.logical_size.width - 68.0) * (1.0 - self.ui_state.forza_split_ratio)).max(260.0)
+        } else {
+            let lw = if self.ui_state.left_pane_collapsed {
+                0.0
+            } else {
+                self.ui_state.left_pane_width + 6.0
+            };
+            let rw = if self.ui_state.right_pane_collapsed {
+                0.0
+            } else {
+                self.ui_state.right_pane_width + 6.0
+            };
+            (self.logical_size.width - 52.0 - lw - rw).max(260.0)
+        };
+        let editor_inner_w = (chat_pane_w - 190.0).max(120.0);
+        let est_chars_per_line = (editor_inner_w / 7.5).max(12.0);
+        let est_visual_lines: usize = self
+            .composer_content
+            .lines()
+            .map(|l| {
+                let units: f32 = l
+                    .text
+                    .chars()
+                    .map(|c| if c.is_ascii() { 1.0 } else { 1.85 })
+                    .sum();
+                (units / est_chars_per_line).ceil().max(1.0) as usize
+            })
+            .sum::<usize>()
+            .max(1);
+        let show_expand_btn = est_visual_lines > 1 || composer_expanded;
+
+        let mut editor = text_editor(&self.composer_content)
             .placeholder(s.composer_placeholder)
-            .height(Length::Fixed(72.0))
             .size(13)
+            .padding(Padding {
+                top: 7.0,
+                right: if show_expand_btn { 30.0 } else { 10.0 },
+                bottom: 7.0,
+                left: 10.0,
+            })
             .on_action(Message::ComposerAction)
             .key_binding(move |kp| {
+                if kp.key == Key::Named(Named::Escape) && composer_expanded && !ime_active {
+                    return Some(text_editor::Binding::Custom(
+                        Message::CollapseComposerExpand,
+                    ));
+                }
                 if kp.key == Key::Named(Named::Enter) {
                     if ime_active {
                         return None;
@@ -3805,31 +3841,96 @@ impl App {
                 text_editor::Binding::from_key_press(kp)
             });
 
+        editor = if composer_expanded {
+            editor.height(Length::Fixed(expanded_h))
+        } else {
+            editor
+                .height(Length::Shrink)
+                .min_height(22.0)
+                .max_height((auto_max_h - 14.0).max(22.0))
+        };
+
+        let editor_area: Element<'_, Message> = if show_expand_btn {
+            let icon = if composer_expanded { "⤡" } else { "⤢" };
+            let tip = if composer_expanded {
+                s.collapse_composer
+            } else {
+                s.expand_composer
+            };
+            let toggle_btn = tooltip(
+                button(
+                    text(icon)
+                        .size(12)
+                        .width(Fill)
+                        .align_x(iced::alignment::Horizontal::Center),
+                )
+                .width(Length::Fixed(24.0))
+                .height(Length::Fixed(22.0))
+                .padding(0)
+                .style(iced_ghost_btn(false))
+                .on_press(Message::ToggleComposerExpand),
+                container(text(tip).size(11))
+                    .padding([3, 7])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgb(0.08, 0.12, 0.19))),
+                        border: Border {
+                            color: Color::from_rgb(0.22, 0.30, 0.44),
+                            width: 1.0,
+                            radius: 5.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+                tooltip::Position::Top,
+            );
+            stack![
+                mouse_area(editor)
+                    .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Composer)),
+                container(toggle_btn)
+                    .width(Fill)
+                    .height(Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .align_y(iced::alignment::Vertical::Top)
+                    .padding([4, 4]),
+            ]
+            .width(Fill)
+            .into()
+        } else {
+            mouse_area(editor)
+                .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Composer))
+                .into()
+        };
+
         let accent = self.accent_color();
-        // GPUI-aligned composer bar: [+ Attach] [Multiline Editor] [Send]
+        // Unified 36px single-line baseline, bottom-aligned buttons, 1→6 line auto-grow & 50% expand
         let composer_row = row![
             button(
                 text(format!("+ {}", s.attach_file))
                     .size(11.5)
-                    .align_x(iced::alignment::Horizontal::Center),
+                    .height(Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Center),
             )
-            .padding([8, 12])
+            .height(Length::Fixed(36.0))
+            .padding([0, 12])
             .style(pill_btn(false, accent))
             .on_press(Message::PickImage),
-            mouse_area(editor).on_right_press(Message::OpenContextMenu(ContextMenuTarget::Composer)),
+            container(editor_area).width(Fill),
             button(
                 text(if self.editing_target.is_some() { s.save } else { s.send })
                     .size(12)
                     .width(Fill)
-                    .align_x(iced::alignment::Horizontal::Center),
+                    .height(Fill)
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Center),
             )
             .width(Length::Fixed(72.0))
-            .padding([8, 10])
+            .height(Length::Fixed(36.0))
+            .padding([0, 10])
             .style(pill_btn(true, accent))
             .on_press(Message::SubmitChat),
         ]
         .spacing(6)
-        .align_y(Alignment::Center);
+        .align_y(Alignment::End);
 
         composer_col = composer_col.push(composer_row);
         let _ = locale;

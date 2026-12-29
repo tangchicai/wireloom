@@ -78,7 +78,7 @@ public sealed class UiStateModel
 
     public void ClampLayout()
     {
-        LeftPaneWidth = double.IsFinite(LeftPaneWidth) ? Math.Clamp(LeftPaneWidth, 200.0, 380.0) : 250.0;
+        LeftPaneWidth = double.IsFinite(LeftPaneWidth) ? Math.Clamp(LeftPaneWidth, 150.0, 380.0) : 250.0;
         LeftChannelsHeight = double.IsFinite(LeftChannelsHeight) ? Math.Clamp(LeftChannelsHeight, 90.0, 360.0) : 150.0;
         RightPaneWidth = double.IsFinite(RightPaneWidth) ? Math.Clamp(RightPaneWidth, 280.0, 480.0) : 330.0;
         ForzaSplitRatio = double.IsFinite(ForzaSplitRatio) ? Math.Clamp(ForzaSplitRatio, 0.45, 0.80) : 0.66;

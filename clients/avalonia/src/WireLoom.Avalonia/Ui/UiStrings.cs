@@ -166,6 +166,8 @@ public sealed class UiStrings
     public string AccentApply { get; init; } = "";
     public string SaveFile { get; init; } = "";
     public string AttachmentDownloading { get; init; } = "";
+    public string ExpandComposer { get; init; } = "";
+    public string CollapseComposer { get; init; } = "";
     public string ImageAttachedPrefix { get; init; } = "";
     public string ImageLoading { get; init; } = "";
     public string DisplayNameLabel { get; init; } = "";
@@ -418,6 +420,8 @@ public sealed class UiStrings
         AccentApply = "Apply",
         SaveFile = "Save",
         AttachmentDownloading = "Syncing attachment...",
+        ExpandComposer = "Expand input",
+        CollapseComposer = "Collapse input",
         ImageAttachedPrefix = "Image attached",
         ImageLoading = "Loading image...",
         DisplayNameLabel = "Display Name",
@@ -650,6 +654,8 @@ public sealed class UiStrings
         AccentApply = "应用",
         SaveFile = "保存",
         AttachmentDownloading = "正在同步附件...",
+        ExpandComposer = "展开输入",
+        CollapseComposer = "收起输入",
         ImageAttachedPrefix = "已附加图片",
         ImageLoading = "正在同步图片...",
         DisplayNameLabel = "节点昵称",

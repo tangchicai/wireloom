@@ -593,6 +593,7 @@ struct WireLoomGpuiView {
     expanded_timestamps: HashSet<Vec<u8>>,
     chat_scroll_handle: ScrollHandle,
     chat_at_bottom: bool,
+    composer_expanded: bool,
     chat_needs_initial_scroll: bool,
     unread_below: u32,
     highlighted_event_id: Option<(Vec<u8>, Instant)>,
@@ -738,8 +739,12 @@ impl WireLoomGpuiView {
                                 local_image_path: img,
                             });
                         }
+                        this.composer_expanded = false;
                         input.update(cx, |i, cx| i.clear(window, cx));
                     }
+                    cx.notify();
+                }
+                ImeInputEvent::VisualLinesChanged(_) => {
                     cx.notify();
                 }
                 ImeInputEvent::ContextMenu(pos) => {
@@ -933,6 +938,7 @@ impl WireLoomGpuiView {
             expanded_timestamps: HashSet::new(),
             chat_scroll_handle: ScrollHandle::new(),
             chat_at_bottom: true,
+            composer_expanded: false,
             chat_needs_initial_scroll: true,
             unread_below: 0,
             highlighted_event_id: None,
@@ -1889,6 +1895,9 @@ impl Render for WireLoomGpuiView {
                 v.context_menu = None;
                 v.confirm_dialog = None;
                 v.prompt_dialog = None;
+                if v.composer_expanded && !v.composer_input.read(cx).is_composing() {
+                    v.composer_expanded = false;
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|v, _: &NavChat, _, cx| v.set_workspace(ActiveWorkspace::Chat, cx)))
@@ -2209,8 +2218,6 @@ impl Render for WireLoomGpuiView {
                                         .cursor_pointer()
                                         .rounded(px(6.0))
                                         .overflow_hidden()
-                                        .border_1()
-                                        .border_color(rgb(theme.accent_border_rgb))
                                         .max_w(px(320.0))
                                         .max_h(px(240.0))
                                         .on_click(move |_, _, _| open_file_native(&open_p))
@@ -2733,6 +2740,59 @@ impl Render for WireLoomGpuiView {
             );
         }
 
+        let win_h: f32 = window.viewport_size().height.into();
+        let chat_pane_h = (win_h - 44.0 - 42.0 - 52.0).max(200.0);
+        let composer_auto_max_h = (chat_pane_h * 0.25).min(150.0).max(36.0);
+        let composer_expanded_h = (chat_pane_h * 0.50).max(160.0);
+        let composer_is_multiline = self.composer_input.read(cx).visual_line_count() > 1;
+        let show_expand_btn = composer_is_multiline || self.composer_expanded;
+        let composer_expanded = self.composer_expanded;
+        self.composer_input.update(cx, |inp, _| {
+            inp.set_composer_bounds(
+                composer_auto_max_h,
+                composer_expanded.then_some(composer_expanded_h),
+                show_expand_btn,
+            );
+        });
+
+        let mut composer_input_wrap = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .child(self.composer_input.clone());
+        if show_expand_btn {
+            let icon = if composer_expanded { "⤡" } else { "⤢" };
+            composer_input_wrap = composer_input_wrap.child(
+                div()
+                    .id("btn-composer-expand")
+                    .absolute()
+                    .top(px(5.0))
+                    .right(px(5.0))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .bg(rgba(0x162235cc))
+                    .border_1()
+                    .border_color(rgb(0x2d4261))
+                    .text_size(px(11.5))
+                    .text_color(rgb(0xcbd5e1))
+                    .cursor_pointer()
+                    .hover(move |st| {
+                        st.bg(rgb(theme.accent_soft_bg_rgb))
+                            .border_color(rgb(theme.accent_border_rgb))
+                            .text_color(rgb(0xffffff))
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.composer_expanded = !v.composer_expanded;
+                        cx.notify();
+                    }))
+                    .child(icon),
+            );
+        }
+
         center_chat = center_chat.child(
             div()
                 .flex()
@@ -2747,11 +2807,14 @@ impl Render for WireLoomGpuiView {
                 .child(
                     div()
                         .id("btn-pick-img")
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
                         .bg(rgb(theme.accent_soft_bg_rgb))
                         .border_1()
                         .border_color(rgb(theme.accent_border_rgb))
@@ -2780,15 +2843,19 @@ impl Render for WireLoomGpuiView {
                         }))
                         .child(format!("+ {}", s.attach_file)),
                 )
-                .child(div().flex_1().min_w_0().child(self.composer_input.clone()))
+                .child(composer_input_wrap)
                 .child(
                     div()
                         .id("btn-send-chat")
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .flex_shrink_0()
                         .whitespace_nowrap()
+                        .h(px(36.0))
+                        .min_w(px(72.0))
                         .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
+                        .rounded(px(8.0))
                         .bg(rgb(theme.accent_rgb))
                         .border_1()
                         .border_color(rgb(theme.accent_border_rgb))
@@ -2819,6 +2886,7 @@ impl Render for WireLoomGpuiView {
                                     });
                                 }
                                 v.notifier.dismiss_channel(&v.active_channel);
+                                v.composer_expanded = false;
                                 v.composer_input.update(cx, |i, cx| i.clear(win, cx));
                                 cx.notify();
                             }
@@ -3279,6 +3347,7 @@ impl Render for WireLoomGpuiView {
                     .flex()
                     .flex_col()
                     .w(px(lw))
+                    .min_w(px(MIN_LEFT_PANE_WIDTH))
                     .flex_shrink_0()
                     .h_full()
                     .overflow_hidden()
@@ -3288,70 +3357,85 @@ impl Render for WireLoomGpuiView {
                     .bg(rgb(0x131720))
                     .border_1()
                     .border_color(rgb(0x283140))
-                    .child(div().text_size(px(12.0)).text_color(rgb(0x94a3b8)).child(s.channels))
                     .child(
+                        // Wrap entire Channels block (header + list + new-channel input) in `h(px(lch))`
+                        // so the divider between Channels and Peers shrinks down to 90px total just like Avalonia 12 & Iced.
                         div()
-                            .id("ch-scroll")
                             .flex()
                             .flex_col()
                             .h(px(lch))
                             .flex_shrink_0()
-                            .overflow_y_scroll()
-                            .gap(px(3.0))
-                            .children(self.channels.iter().enumerate().map(|(idx, c)| {
-                                let is_active = c.id == self.active_channel;
-                                let cid = c.id.clone();
+                            .min_h(px(MIN_LEFT_CHANNELS_HEIGHT))
+                            .overflow_hidden()
+                            .gap(px(4.0))
+                            .child(div().flex_shrink_0().text_size(px(12.0)).text_color(rgb(0x94a3b8)).child(s.channels))
+                            .child(
                                 div()
-                                    .id(("ch-btn", idx))
+                                    .id("ch-scroll")
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(if is_active {
-                                        rgb(theme.accent_soft_bg_rgb)
-                                    } else {
-                                        rgb(0x111827)
-                                    })
-                                    .border_1()
-                                    .border_color(if is_active {
-                                        rgb(theme.accent_border_rgb)
-                                    } else {
-                                        rgb(0x1c2638)
-                                    })
-                                    .text_size(px(12.0))
-                                    .text_color(if is_active {
-                                        rgb(theme.accent_text_rgb)
-                                    } else {
-                                        rgb(0xb8c5d6)
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        if cid != v.active_channel {
-                                            v.save_scroll_state();
-                                            v.active_channel = cid.clone();
-                                            v.editing_target = None;
-                                            v.context_menu = None;
-                                            v.unread_below = 0;
-                                            v.chat_needs_initial_scroll = true;
-                                            v.workspace = ActiveWorkspace::Chat;
-                                            let _ = v.cmd_tx.send(DaemonCmd::Refresh {
-                                                channel_id: cid.clone(),
-                                                search_query: v.search_input.read(cx).text().to_string(),
-                                                refresh_adapters: false,
-                                            });
-                                            cx.notify();
-                                        } else {
-                                            v.workspace = ActiveWorkspace::Chat;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(format!("# {}", c.name))
-                            })),
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .gap(px(3.0))
+                                    .children(self.channels.iter().enumerate().map(|(idx, c)| {
+                                        let is_active = c.id == self.active_channel;
+                                        let cid = c.id.clone();
+                                        div()
+                                            .id(("ch-btn", idx))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(if is_active {
+                                                rgb(theme.accent_soft_bg_rgb)
+                                            } else {
+                                                rgb(0x111827)
+                                            })
+                                            .border_1()
+                                            .border_color(if is_active {
+                                                rgb(theme.accent_border_rgb)
+                                            } else {
+                                                rgb(0x1c2638)
+                                            })
+                                            .text_size(px(12.0))
+                                            .text_color(if is_active {
+                                                rgb(theme.accent_text_rgb)
+                                            } else {
+                                                rgb(0xb8c5d6)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                if cid != v.active_channel {
+                                                    v.save_scroll_state();
+                                                    v.active_channel = cid.clone();
+                                                    v.editing_target = None;
+                                                    v.context_menu = None;
+                                                    v.unread_below = 0;
+                                                    v.chat_needs_initial_scroll = true;
+                                                    v.workspace = ActiveWorkspace::Chat;
+                                                    let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                                        channel_id: cid.clone(),
+                                                        search_query: v.search_input.read(cx).text().to_string(),
+                                                        refresh_adapters: false,
+                                                    });
+                                                    cx.notify();
+                                                } else {
+                                                    v.workspace = ActiveWorkspace::Chat;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(format!("# {}", c.name))
+                                    })),
+                            )
+                            .child(div().flex_shrink_0().min_w_0().child(self.new_channel_input.clone())),
                     )
-                    .child(self.new_channel_input.clone())
                     // Vertical draggable splitter between Channels & Peers
                     .child(
                         div()

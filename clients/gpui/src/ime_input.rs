@@ -47,6 +47,7 @@ pub enum ImeInputEvent {
     Commit(String),
     ContextMenu(Point<Pixels>),
     PastedImage(String),
+    VisualLinesChanged(usize),
 }
 
 const MAX_UNDO_HISTORY: usize = 128;
@@ -86,6 +87,10 @@ pub struct ImeInput {
     last_paras: Vec<WrappedParaLayout>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
+    last_visual_lines: usize,
+    multiline_max_h: f32,
+    multiline_fixed_h: Option<f32>,
+    right_inset_for_overlay: f32,
     scroll_handle: ScrollHandle,
     scroll_to_caret: bool,
     is_selecting: bool,
@@ -136,6 +141,10 @@ impl ImeInput {
             last_paras: Vec::new(),
             last_bounds: None,
             last_line_height: px(20.0),
+            last_visual_lines: 1,
+            multiline_max_h: 134.0,
+            multiline_fixed_h: None,
+            right_inset_for_overlay: 0.0,
             scroll_handle: ScrollHandle::new(),
             scroll_to_caret: false,
             is_selecting: false,
@@ -152,6 +161,30 @@ impl ImeInput {
 
     pub fn text(&self) -> &str {
         self.content.as_ref()
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
+    pub fn visual_line_count(&self) -> usize {
+        if self.content.is_empty() {
+            1
+        } else {
+            self.last_visual_lines.max(self.content.split('\n').count())
+        }
+    }
+
+    pub fn set_composer_bounds(
+        &mut self,
+        max_total_h: f32,
+        expanded_total_h: Option<f32>,
+        reserve_top_right: bool,
+    ) {
+        // Outer container has py(7) * 2 + border(1) * 2 = 16px vertical chrome.
+        self.multiline_max_h = (max_total_h - 16.0).max(20.0);
+        self.multiline_fixed_h = expanded_total_h.map(|h| (h - 16.0).max(120.0));
+        self.right_inset_for_overlay = if reserve_top_right { 26.0 } else { 0.0 };
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -173,6 +206,7 @@ impl ImeInput {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.last_visual_lines = 1;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_edit_op = LastEditOp::None;
@@ -1019,7 +1053,7 @@ impl Element for ImeTextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let (content, placeholder, multiline, read_only, wrap_enabled) = {
+        let (content, placeholder, _multiline, _read_only, wrap_enabled) = {
             let input = self.input.read(cx);
             (
                 input.content.clone(),
@@ -1102,8 +1136,8 @@ impl Element for ImeTextElement {
 
                 // Measure full content height so the outer overflow_y_scroll container clips & scrolls
                 // cleanly without long text ever overflowing past the composer box.
-                let min_lines = if multiline && !read_only { 2 } else { 1 };
-                let visible_lines = total_rows.max(min_lines);
+                // Start at exactly 1 line (20px inner -> 36px total with 14px padding + 2px border).
+                let visible_lines = total_rows.max(1);
                 size(width, lh * (visible_lines as f32))
             },
         );
@@ -1321,10 +1355,29 @@ impl Element for ImeTextElement {
             window.paint_quad(cursor);
         }
         let paras_saved = std::mem::take(&mut prepaint.paras);
-        self.input.update(cx, |input, _| {
+        let measured_visual_lines: usize = if paras_saved.is_empty() {
+            1
+        } else {
+            paras_saved
+                .iter()
+                .map(|p| p.wrapped.wrap_boundaries().len() + 1)
+                .sum::<usize>()
+                .max(1)
+        };
+        self.input.update(cx, |input, cx| {
+            let prev_multi = input.last_visual_lines > 1;
             input.last_paras = paras_saved;
             input.last_bounds = Some(bounds);
             input.last_line_height = lh;
+            input.last_visual_lines = if input.content.is_empty() {
+                1
+            } else {
+                measured_visual_lines
+            };
+            let next_multi = input.last_visual_lines > 1;
+            if input.multiline && !input.read_only && prev_multi != next_multi {
+                cx.emit(ImeInputEvent::VisualLinesChanged(input.last_visual_lines));
+            }
             if input.multiline && !input.read_only && input.scroll_to_caret {
                 input.scroll_to_caret = false;
                 let cursor = input.cursor_offset();
@@ -1428,17 +1481,23 @@ impl Render for ImeInput {
             let vp_h: f32 = self.scroll_handle.bounds().size.height.into();
             let off_y: f32 = self.scroll_handle.offset().y.into();
             let show_sb = max_y > 1.0 && vp_h > 10.0;
-            let scroll_inner = div()
+            let right_pad = self.right_inset_for_overlay + if show_sb { 10.0 } else { 0.0 };
+            let mut scroll_inner = div()
                 .id("ime-multiline-scroll")
                 .track_scroll(&self.scroll_handle)
                 .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                 .w_full()
                 .min_w_0()
-                .min_h(px(40.0))
-                .max_h(px(136.0))
                 .overflow_y_scroll()
-                .when(show_sb, |el| el.pr(px(10.0)))
+                .when(right_pad > 0.5, |el| el.pr(px(right_pad)))
                 .child(ImeTextElement { input: cx.entity() });
+            scroll_inner = if let Some(fixed_h) = self.multiline_fixed_h {
+                scroll_inner.h(px(fixed_h))
+            } else {
+                scroll_inner
+                    .min_h(px(20.0))
+                    .max_h(px(self.multiline_max_h))
+            };
 
             let mut scroll_wrap = div().relative().w_full().min_w_0().child(scroll_inner);
             if show_sb {
@@ -1447,10 +1506,15 @@ impl Render for ImeInput {
                 let thumb_h = ((vp_h / total_h) * track_h).clamp(18.0, track_h);
                 let frac = ((-off_y).clamp(0.0, max_y) / max_y).clamp(0.0, 1.0);
                 let thumb_top = 2.0 + frac * (track_h - thumb_h);
+                let sb_top = if self.right_inset_for_overlay > 0.5 { 26.0 } else { 2.0 };
+                let sb_track_h = (vp_h - sb_top - 2.0).max(12.0);
+                let sb_thumb_h = ((vp_h / total_h) * sb_track_h).clamp(16.0, sb_track_h);
+                let sb_thumb_top = frac * (sb_track_h - sb_thumb_h);
+                let _ = (track_h, thumb_h, thumb_top);
                 scroll_wrap = scroll_wrap.child(
                     div()
                         .absolute()
-                        .top(px(2.0))
+                        .top(px(sb_top))
                         .right(px(1.0))
                         .bottom(px(2.0))
                         .w(px(5.0))
@@ -1459,10 +1523,10 @@ impl Render for ImeInput {
                         .child(
                             div()
                                 .absolute()
-                                .top(px(thumb_top - 2.0))
+                                .top(px(sb_thumb_top))
                                 .left_0()
                                 .right_0()
-                                .h(px(thumb_h))
+                                .h(px(sb_thumb_h))
                                 .rounded(px(3.0))
                                 .bg(rgba(0x64748bcc)),
                         ),

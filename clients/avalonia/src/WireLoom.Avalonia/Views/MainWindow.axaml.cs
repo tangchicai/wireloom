@@ -222,7 +222,7 @@ public partial class MainWindow : Window
         bool hideLeft = _boundVm.LeftPaneCollapsed || _boundVm.IsFullRightWorkspace;
         LeftSidebarPane.IsVisible = !hideLeft;
         DailyLeftSplitter.IsVisible = !hideLeft;
-        leftCol.MinWidth = hideLeft ? 0 : 200;
+        leftCol.MinWidth = hideLeft ? 0 : 150;
         leftCol.MaxWidth = hideLeft ? 0 : 380;
         leftCol.Width = hideLeft ? new GridLength(0) : new GridLength(_boundVm.LeftPaneWidth);
         leftSplitCol.Width = hideLeft ? new GridLength(0) : new GridLength(6);
