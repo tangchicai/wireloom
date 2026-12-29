@@ -2575,12 +2575,16 @@ impl WireLoomCore {
                 }
             }
             "stop_watch" => {
+                let was_watching = self.video.status().watching;
                 if let Ok(local) = self.store.load_local_state() {
                     self.video.remove_viewer_peer(&local.identity.node_id());
                 }
                 let st = self.video.stop_watch();
                 let ctrl = self.build_video_control("stop_watch");
                 self.mesh.broadcast_media_control(ctrl).await;
+                if was_watching {
+                    self.emit_media_telemetry_snapshot();
+                }
                 st
             }
             "toggle_watch" => {
@@ -2591,6 +2595,7 @@ impl WireLoomCore {
                     let st = self.video.stop_watch();
                     let ctrl = self.build_video_control("stop_watch");
                     self.mesh.broadcast_media_control(ctrl).await;
+                    self.emit_media_telemetry_snapshot();
                     st
                 } else {
                     let local = self.store.load_local_state()?;
@@ -2676,6 +2681,37 @@ impl WireLoomCore {
     /// Invoked automatically by `wireloomd` IPC server when the last `wireloom-viewer` process
     /// disconnects (e.g. user closed `wireloom-viewer.exe` window directly on Windows/Linux/macOS).
     /// Stops active watching cleanly and broadcasts updated telemetry so all GUI heads reset immediately.
+    pub fn emit_media_telemetry_snapshot(&self) {
+        let v = self.voice.telemetry();
+        let vid = self.video.telemetry();
+        let eff_mtu = if vid.effective_mtu > 0 {
+            vid.effective_mtu
+        } else {
+            v.effective_mtu
+        };
+        let loss = if vid.watching {
+            vid.packet_loss_percent
+        } else {
+            v.packet_loss_percent
+        };
+        self.emit_event(event::Payload::MediaTelemetry(ipc::MediaTelemetryEvent {
+            video_bitrate_kbps: vid.video_bitrate_kbps,
+            video_fps: vid.video_fps,
+            rtt_ms: v.rtt_ms,
+            effective_mtu: eff_mtu,
+            packet_loss_percent: loss,
+            fec_overhead_percent: vid.fec_overhead_percent,
+            voice_level_db: v.voice_level_db,
+            zero_copy_active: vid.zero_copy_active,
+            deafened: v.deafened,
+            transmitting: v.transmitting,
+            tx_bitrate_kbps: v.tx_bitrate_kbps,
+            voice_active: v.active,
+            screen_sharing: vid.sharing,
+            screen_watching: vid.watching,
+        }));
+    }
+
     pub async fn on_last_viewer_disconnected(&self) {
         if !self.video.status().watching {
             return;
@@ -2686,6 +2722,7 @@ impl WireLoomCore {
         let _ = self.video.stop_watch();
         let ctrl = self.build_video_control("stop_watch");
         self.mesh.broadcast_media_control(ctrl).await;
+        self.emit_media_telemetry_snapshot();
     }
 
     pub async fn handle_request(&self, req: Request, connected_ipc_clients: u32) -> Response {
