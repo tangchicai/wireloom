@@ -24,6 +24,11 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "t
 windows = { version = "0.62", features = [
     "Data_Xml_Dom",
     "UI_Notifications",
+    "Win32_Foundation",
     "Win32_Globalization",
     "Win32_System_Com",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }

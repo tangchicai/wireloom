@@ -25,6 +25,21 @@ const SCHEMA_VERSION_M5: i64 = 5;
 const SCHEMA_VERSION_M6: i64 = 6;
 const SCHEMA_VERSION_M7: i64 = 7;
 const SCHEMA_VERSION_M8: i64 = 8;
+const SCHEMA_VERSION_M9: i64 = 9;
+
+#[derive(Clone, Debug)]
+pub struct StoredGameSaveSummary {
+    pub id: String,
+    pub game_id: String,
+    pub title: String,
+    pub variant: i32,
+    pub ai_level: i32,
+    pub move_count: i32,
+    pub is_over: bool,
+    pub winner: i32,
+    pub reason: String,
+    pub saved_at_ms: u64,
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -505,7 +520,107 @@ impl CoreStore {
             )?;
         }
 
+        if current_version < SCHEMA_VERSION_M9 {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS game_saves (
+                    id           TEXT PRIMARY KEY,
+                    game_id      TEXT NOT NULL,
+                    title        TEXT NOT NULL,
+                    variant      INTEGER NOT NULL,
+                    ai_level     INTEGER NOT NULL,
+                    move_count   INTEGER NOT NULL,
+                    is_over      INTEGER NOT NULL,
+                    winner       INTEGER NOT NULL,
+                    reason       TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL,
+                    saved_at_ms  INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_game_saves_game_time
+                    ON game_saves(game_id, saved_at_ms DESC);
+                "#,
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_M9, now_unix_ms() as i64],
+            )?;
+        }
+
         Ok(())
+    }
+
+    pub fn upsert_game_save(
+        &self,
+        summary: &StoredGameSaveSummary,
+        payload_json: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            r#"
+            INSERT OR REPLACE INTO game_saves
+            (id, game_id, title, variant, ai_level, move_count, is_over, winner, reason, payload_json, saved_at_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "#,
+            params![
+                summary.id,
+                summary.game_id,
+                summary.title,
+                summary.variant,
+                summary.ai_level,
+                summary.move_count,
+                if summary.is_over { 1i64 } else { 0i64 },
+                summary.winner,
+                summary.reason,
+                payload_json,
+                summary.saved_at_ms as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_game_saves(&self, game_id: &str) -> Result<Vec<StoredGameSaveSummary>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT id, game_id, title, variant, ai_level, move_count, is_over, winner, reason, saved_at_ms
+            FROM game_saves
+            WHERE (?1 = '' OR game_id = ?1)
+            ORDER BY saved_at_ms DESC
+            LIMIT 100
+            "#,
+        )?;
+        let rows = stmt.query_map(params![game_id], |r| {
+            Ok(StoredGameSaveSummary {
+                id: r.get(0)?,
+                game_id: r.get(1)?,
+                title: r.get(2)?,
+                variant: r.get(3)?,
+                ai_level: r.get(4)?,
+                move_count: r.get(5)?,
+                is_over: r.get::<_, i64>(6)? != 0,
+                winner: r.get(7)?,
+                reason: r.get(8)?,
+                saved_at_ms: r.get::<_, i64>(9)?.max(0) as u64,
+            })
+        })?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    pub fn load_game_save(&self, id: &str) -> Result<Option<(String, String)>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.query_row(
+            "SELECT game_id, payload_json FROM game_saves WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn delete_game_save(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let n = conn.execute("DELETE FROM game_saves WHERE id = ?1", params![id])?;
+        Ok(n > 0)
     }
 
     pub fn load_or_init_local_state(

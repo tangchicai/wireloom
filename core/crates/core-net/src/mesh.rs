@@ -104,6 +104,10 @@ pub enum MeshEvent {
         peer_remote_addr: SocketAddr,
         control: MediaSessionControl,
     },
+    GameWireReceived {
+        peer_id: NodeId,
+        packet: wireloom_proto::wire::v1::GameWirePacket,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -280,6 +284,35 @@ impl MeshEngine {
     pub async fn broadcast_media_control(&self, control: MediaSessionControl) {
         let frame = WireFrame {
             body: Some(wire_frame::Body::MediaControl(control)),
+        };
+        broadcast_frame(&self.shared, frame, None).await;
+    }
+
+    /// Sends a `GameWirePacket` message over the authenticated QUIC control stream to one peer.
+    pub async fn send_game_wire(
+        &self,
+        peer_id: NodeId,
+        packet: wireloom_proto::wire::v1::GameWirePacket,
+    ) -> bool {
+        let tx_opt = {
+            let sessions = self.shared.sessions.lock().await;
+            sessions.get(&peer_id).map(|s| s.tx.clone())
+        };
+        if let Some(tx) = tx_opt {
+            tx.send(WireFrame {
+                body: Some(wire_frame::Body::GameWire(packet)),
+            })
+            .await
+            .is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Broadcasts a `GameWirePacket` message to all currently online peers.
+    pub async fn broadcast_game_wire(&self, packet: wireloom_proto::wire::v1::GameWirePacket) {
+        let frame = WireFrame {
+            body: Some(wire_frame::Body::GameWire(packet)),
         };
         broadcast_frame(&self.shared, frame, None).await;
     }
@@ -1426,6 +1459,12 @@ async fn run_authenticated_session(
                     peer_id,
                     peer_remote_addr: conn.remote_address(),
                     control,
+                });
+            }
+            Some(wire_frame::Body::GameWire(packet)) => {
+                let _ = shared.events_tx.send(MeshEvent::GameWireReceived {
+                    peer_id,
+                    packet,
                 });
             }
             _ => {}

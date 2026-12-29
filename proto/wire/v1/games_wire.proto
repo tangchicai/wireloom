@@ -1,0 +1,83 @@
+syntax = "proto3";
+package wireloom.wire.v1;
+
+// Authoritative P2P mini-game wire packets exchanged over authenticated QUIC control streams.
+// SECURITY INVARIANT: Hidden Xiangqi `Truth[90]` is NEVER included in any wire packet!
+
+message GameWireSeat {
+  bytes node_id = 1;
+  string display_name = 2;
+  bool online = 3;
+}
+
+message GameWireXiangqiMove {
+  int32 from_sq = 1;
+  int32 to_sq = 2;
+  int32 side = 3;
+  bool was_hidden = 4;
+  int32 slot_type = 5;
+  int32 revealed_type = 6;
+  int32 revealed_side = 7;
+  bool converted = 8;
+  int32 captured_side = 9;
+  bool captured_hidden = 10;
+  int32 captured_slot = 11;
+  int32 captured_type = 12;
+  string piece_name = 13;
+  string chinese_notation = 14;
+  string coord_notation = 15;
+  string captured_name = 16;
+}
+
+message GameWireGomokuMove {
+  int32 cell = 1;
+  int32 side = 2;
+  string coord = 3;
+  int32 ply = 4;
+}
+
+message GameWirePublicRoom {
+  string room_id = 1;
+  string channel_id = 2;
+  string game_id = 3;
+  int32 variant = 4;
+  bytes host_node_id = 5;
+  string host_name = 6;
+  bytes target_node_id = 7;
+  GameWireSeat first_seat = 8;
+  GameWireSeat second_seat = 9;
+  uint32 spectator_count = 10;
+  int32 side_to_move = 11;
+  bool is_over = 12;
+  int32 winner = 13;
+  string reason = 14;
+  int32 pending_undo_from = 15;
+  int32 pending_draw_from = 16;
+  string notice = 17;
+
+  // Xiangqi sanitized board (no Truth!)
+  repeated int32 xiangqi_board = 20;
+  repeated int32 xiangqi_seen_red = 21;
+  repeated int32 xiangqi_seen_black = 22;
+  bool xiangqi_in_check = 23;
+  bool xiangqi_self_exposed = 24;
+  repeated GameWireXiangqiMove xiangqi_moves = 25;
+
+  // Gomoku board
+  repeated int32 gomoku_board = 30;
+  repeated int32 gomoku_winning_line = 31;
+  repeated GameWireGomokuMove gomoku_moves = 32;
+}
+
+message GameWirePacket {
+  // "room_state" | "room_closed" | "sync_request" | "join" | "leave" | "move"
+  // "request_undo" | "respond_undo" | "request_draw" | "respond_draw" | "resign"
+  string action = 1;
+  string room_id = 2;
+  string sender_display_name = 3;
+  string desired_role = 4;
+  int32 from_sq = 5;
+  int32 to_sq = 6;
+  bool accept = 7;
+  GameWirePublicRoom public_room = 8;
+}

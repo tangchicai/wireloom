@@ -1,4 +1,5 @@
 pub mod forza_shm;
+pub mod games_ui;
 pub mod i18n;
 pub mod markdown;
 pub mod media_picker;

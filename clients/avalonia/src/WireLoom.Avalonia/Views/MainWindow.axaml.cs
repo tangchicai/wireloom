@@ -32,6 +32,14 @@ public partial class MainWindow : Window
             UpdateDiagnostics();
             ApplyLayoutFromVm();
             ReparentChatWorkspace();
+            UpdateMaximizedEdgeState();
+        };
+        PropertyChanged += (_, e) =>
+        {
+            if (e.Property == WindowStateProperty)
+            {
+                UpdateMaximizedEdgeState();
+            }
         };
         ScalingChanged += (_, _) => UpdateDiagnostics();
         SizeChanged += (_, _) =>
@@ -131,6 +139,7 @@ public partial class MainWindow : Window
             _boundVm.AccentColorChanged += ApplyAccentBrushResource;
             _boundVm.SetWindowActive(IsActive);
             ForzaDashControl.SetStrings(_boundVm.Str);
+            GamesWorkspace.BindViewModel(_boundVm);
             ApplyAccentBrushResource(_boundVm.AccentColor);
             ApplyLayoutFromVm();
             ReparentChatWorkspace();
@@ -260,9 +269,19 @@ public partial class MainWindow : Window
     private void ToggleMaximize()
     {
         WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+        UpdateMaximizedEdgeState();
+    }
+
+    private void UpdateMaximizedEdgeState()
+    {
         bool isMax = WindowState == WindowState.Maximized;
         MaxIconNormal.IsVisible = !isMax;
         MaxIconRestore.IsVisible = isMax;
+        if (OperatingSystem.IsLinux())
+        {
+            // Hide 4px edge resize grips when maximized so x = screen_width - 1 directly hits right-edge scrollbars (Fitts's Law).
+            LinuxResizeGrips.IsVisible = !isMax;
+        }
     }
 
     private void OnLanguageChanged()
@@ -284,7 +303,17 @@ public partial class MainWindow : Window
             if (!ReferenceEquals(ForzaChatHost.Content, _chatView))
             {
                 DailyChatHost.Content = null;
+                GamesWorkspace.ChatHost.Content = null;
                 ForzaChatHost.Content = _chatView;
+            }
+        }
+        else if (_boundVm is { IsGamesWorkspace: true })
+        {
+            if (!ReferenceEquals(GamesWorkspace.ChatHost.Content, _chatView))
+            {
+                DailyChatHost.Content = null;
+                ForzaChatHost.Content = null;
+                GamesWorkspace.ChatHost.Content = _chatView;
             }
         }
         else
@@ -292,6 +321,7 @@ public partial class MainWindow : Window
             if (!ReferenceEquals(DailyChatHost.Content, _chatView))
             {
                 ForzaChatHost.Content = null;
+                GamesWorkspace.ChatHost.Content = null;
                 DailyChatHost.Content = _chatView;
             }
         }

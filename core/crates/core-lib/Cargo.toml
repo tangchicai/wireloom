@@ -20,6 +20,9 @@ wireloom-net = { workspace = true }
 wireloom-audio = { workspace = true, default-features = false }
 wireloom-video = { workspace = true, default-features = false, features = ["engine"] }
 wireloom-forza = { workspace = true }
+wireloom-games = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }

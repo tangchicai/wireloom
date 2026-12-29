@@ -4,6 +4,7 @@ package wireloom.wire.v1;
 import "wire/v1/pex.proto";
 import "wire/v1/sync.proto";
 import "wire/v1/media_ctl.proto";
+import "wire/v1/games_wire.proto";
 
 // Framed on QUIC control streams as [4-byte u32 LE length][WireFrame].
 message WireFrame {
@@ -23,6 +24,9 @@ message WireFrame {
 
     // Reserved for M4/M5 Media Control
     MediaSessionControl media_control = 30;
+
+    // Authoritative P2P Mini-Games (Xiangqi + Gomoku)
+    GameWirePacket game_wire = 35;
   }
 }
 

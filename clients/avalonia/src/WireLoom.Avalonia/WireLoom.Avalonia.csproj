@@ -44,5 +44,6 @@
     <Protobuf Include="..\..\..\..\proto\ipc\v1\storage.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
     <Protobuf Include="..\..\..\..\proto\ipc\v1\media.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
     <Protobuf Include="..\..\..\..\proto\ipc\v1\forza.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
+    <Protobuf Include="..\..\..\..\proto\ipc\v1\games.proto" ProtoRoot="..\..\..\..\proto" GrpcServices="None" />
   </ItemGroup>
 </Project>

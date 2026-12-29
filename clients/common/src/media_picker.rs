@@ -3,18 +3,19 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Opens a native OS image file picker dialog (blocking — run on a background thread).
-/// On Linux Wayland, prefers the desktop-agnostic `org.freedesktop.portal.FileChooser` D-Bus
-/// portal (works on GNOME, KDE, Hyprland, Sway without requiring `zenity` or `kdialog`),
-/// with `zenity` and `kdialog` as fallbacks.
+/// - Linux Wayland: uses `org.freedesktop.portal.FileChooser` D-Bus portal natively (never falls back to
+///   XWayland zenity/kdialog if the user cancels the portal dialog).
+/// - Windows: uses in-process COM `IFileOpenDialog` under `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`
+///   with the active foreground window as owner HWND for razor-sharp HiDPI rendering.
 pub fn pick_image_file() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         #[cfg(feature = "dbus-notify")]
-        if let Some(p) = pick_image_file_portal() {
-            return Some(p);
+        if let Ok(paths) = pick_files_portal(true, false) {
+            return paths.into_iter().next();
         }
 
-        // Fallbacks when xdg-desktop-portal is unavailable
+        // Fallbacks ONLY when xdg-desktop-portal is unavailable
         if let Ok(out) = Command::new("zenity")
             .args([
                 "--file-selection",
@@ -48,25 +49,7 @@ pub fn pick_image_file() -> Option<String> {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let script = concat!(
-            "Add-Type -AssemblyName System.Windows.Forms;",
-            "$d = New-Object System.Windows.Forms.OpenFileDialog;",
-            "$d.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.jxl;*.heic;*.heif;*.avif|All Files|*.*';",
-            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
-        );
-        if let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(0x0800_0000)
-            .output()
-            && out.status.success()
-        {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(p);
-            }
-        }
-        None
+        win32_open_file_dialog(true, false).into_iter().next()
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -160,11 +143,8 @@ pub fn pick_any_files() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
         #[cfg(feature = "dbus-notify")]
-        {
-            let res = pick_files_portal(false, true);
-            if !res.is_empty() {
-                return res;
-            }
+        if let Ok(res) = pick_files_portal(false, true) {
+            return res;
         }
 
         if let Ok(out) = Command::new("zenity")
@@ -211,27 +191,7 @@ pub fn pick_any_files() -> Vec<String> {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let script = concat!(
-            "Add-Type -AssemblyName System.Windows.Forms;",
-            "$d = New-Object System.Windows.Forms.OpenFileDialog;",
-            "$d.Multiselect = $true;",
-            "$d.Filter = 'All Files|*.*';",
-            "if ($d.ShowDialog() -eq 'OK') { $d.FileNames | ForEach-Object { Write-Output $_ } }"
-        );
-        if let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .creation_flags(0x0800_0000)
-            .output()
-            && out.status.success()
-        {
-            return String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-        }
-        Vec::new()
+        win32_open_file_dialog(false, true)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -258,18 +218,23 @@ pub fn save_file_as_native(src_path: &str, suggested_name: &str) -> Option<Strin
     #[cfg(target_os = "linux")]
     {
         #[cfg(feature = "dbus-notify")]
-        let mut dest: Option<String> = save_file_portal(&clean_name);
-        #[cfg(not(feature = "dbus-notify"))]
+        if let Ok(maybe_dest) = save_file_portal(&clean_name) {
+            if let Some(target) = maybe_dest
+                && std::fs::copy(src, &target).is_ok()
+            {
+                return Some(target);
+            }
+            return None;
+        }
         let mut dest: Option<String> = None;
-        if dest.is_none()
-            && let Ok(out) = Command::new("zenity")
-                .args([
-                    "--file-selection",
-                    "--save",
-                    "--confirm-overwrite",
-                    &format!("--filename={clean_name}"),
-                ])
-                .output()
+        if let Ok(out) = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                &format!("--filename={clean_name}"),
+            ])
+            .output()
             && out.status.success()
         {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -298,25 +263,9 @@ pub fn save_file_as_native(src_path: &str, suggested_name: &str) -> Option<Strin
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let esc = clean_name.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.SaveFileDialog; \
-             $d.FileName = '{esc}'; \
-             $d.Filter = 'All Files|*.*'; \
-             if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
-        );
-        if let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", &script])
-            .creation_flags(0x0800_0000)
-            .output()
-            && out.status.success()
-        {
-            let target = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !target.is_empty() && std::fs::copy(src, &target).is_ok() {
-                return Some(target);
-            }
+        let target = win32_save_file_dialog(&clean_name)?;
+        if std::fs::copy(src, &target).is_ok() {
+            return Some(target);
         }
         None
     }
@@ -328,27 +277,198 @@ pub fn save_file_as_native(src_path: &str, suggested_name: &str) -> Option<Strin
     }
 }
 
-/// Opens a native OS file picker dialog for any file (blocking — run on a background thread).
+/// Opens a native OS single-file picker dialog for any file (blocking — run on a background thread).
 pub fn pick_any_file() -> Option<String> {
-    pick_any_files().into_iter().next()
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(feature = "dbus-notify")]
+        if let Ok(paths) = pick_files_portal(false, false) {
+            return paths.into_iter().next();
+        }
+        pick_any_files().into_iter().next()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        win32_open_file_dialog(false, false).into_iter().next()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct ThreadDpiGuard {
+    prev: windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT,
+}
+
+#[cfg(target_os = "windows")]
+impl ThreadDpiGuard {
+    fn enter_per_monitor_v2() -> Self {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        let prev = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        Self { prev }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ThreadDpiGuard {
+    fn drop(&mut self) {
+        use windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext;
+        if !self.prev.is_invalid() {
+            let _ = unsafe { SetThreadDpiAwarenessContext(self.prev) };
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win32_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn win32_open_file_dialog(images_only: bool, multiple: bool) -> Vec<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+        FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows::core::PCWSTR;
+
+    let _dpi = ThreadDpiGuard::enter_per_monitor_v2();
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let should_uninit = com_hr.is_ok();
+
+    let result = (|| -> windows::core::Result<Vec<String>> {
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)? };
+        let mut opts = unsafe { dialog.GetOptions()? };
+        opts |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST;
+        if multiple {
+            opts |= FOS_ALLOWMULTISELECT;
+        }
+        unsafe { dialog.SetOptions(opts)? };
+
+        if images_only {
+            let img_name = win32_wide_null("Images");
+            let img_spec = win32_wide_null("*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.jxl;*.heic;*.heif;*.avif");
+            let all_name = win32_wide_null("All Files");
+            let all_spec = win32_wide_null("*.*");
+            let filters = [
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(img_name.as_ptr()),
+                    pszSpec: PCWSTR(img_spec.as_ptr()),
+                },
+                COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(all_name.as_ptr()),
+                    pszSpec: PCWSTR(all_spec.as_ptr()),
+                },
+            ];
+            unsafe { dialog.SetFileTypes(&filters)? };
+            unsafe { dialog.SetFileTypeIndex(1)? };
+        }
+
+        let owner: HWND = unsafe { GetForegroundWindow() };
+        unsafe { dialog.Show(Some(owner))? };
+
+        let mut paths = Vec::new();
+        if multiple {
+            let items = unsafe { dialog.GetResults()? };
+            let count = unsafe { items.GetCount()? };
+            for i in 0..count {
+                let item = unsafe { items.GetItemAt(i)? };
+                let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
+                if let Ok(s) = unsafe { pwstr.to_string() }
+                    && !s.is_empty()
+                {
+                    paths.push(s);
+                }
+                unsafe { CoTaskMemFree(Some(pwstr.0 as *const _)) };
+            }
+        } else {
+            let item = unsafe { dialog.GetResult()? };
+            let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
+            if let Ok(s) = unsafe { pwstr.to_string() }
+                && !s.is_empty()
+            {
+                paths.push(s);
+            }
+            unsafe { CoTaskMemFree(Some(pwstr.0 as *const _)) };
+        }
+        Ok(paths)
+    })();
+
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
+    result.unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+fn win32_save_file_dialog(suggested_name: &str) -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FileSaveDialog,
+        IFileSaveDialog, SIGDN_FILESYSPATH,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows::core::PCWSTR;
+
+    let _dpi = ThreadDpiGuard::enter_per_monitor_v2();
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let should_uninit = com_hr.is_ok();
+
+    let result = (|| -> windows::core::Result<Option<String>> {
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)? };
+        let mut opts = unsafe { dialog.GetOptions()? };
+        opts |= FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST;
+        unsafe { dialog.SetOptions(opts)? };
+
+        let name_w = win32_wide_null(suggested_name);
+        unsafe { dialog.SetFileName(PCWSTR(name_w.as_ptr()))? };
+
+        let owner: HWND = unsafe { GetForegroundWindow() };
+        unsafe { dialog.Show(Some(owner))? };
+
+        let item = unsafe { dialog.GetResult()? };
+        let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? };
+        let chosen = unsafe { pwstr.to_string() }.ok().filter(|s| !s.is_empty());
+        unsafe { CoTaskMemFree(Some(pwstr.0 as *const _)) };
+        Ok(chosen)
+    })();
+
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
+    result.ok().flatten()
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus-notify"))]
-fn pick_image_file_portal() -> Option<String> {
-    pick_files_portal(true, false).into_iter().next()
-}
-
-#[cfg(all(target_os = "linux", feature = "dbus-notify"))]
-fn pick_files_portal(images_only: bool, multiple: bool) -> Vec<String> {
+fn pick_files_portal(images_only: bool, multiple: bool) -> Result<Vec<String>, ()> {
     use std::collections::HashMap;
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
     let Ok(conn) = Connection::session() else {
-        return Vec::new();
+        return Err(());
     };
     let Some(unique) = conn.unique_name().map(|u| u.as_str().to_string()) else {
-        return Vec::new();
+        return Err(());
     };
     let sender_token = unique.trim_start_matches(':').replace('.', "_");
     let ts = SystemTime::now()
@@ -364,10 +484,10 @@ fn pick_files_portal(images_only: bool, multiple: bool) -> Vec<String> {
         req_path.as_str(),
         "org.freedesktop.portal.Request",
     ) else {
-        return Vec::new();
+        return Err(());
     };
     let Ok(mut responses) = req_proxy.receive_signal("Response") else {
-        return Vec::new();
+        return Err(());
     };
 
     let Ok(chooser_proxy) = Proxy::new(
@@ -376,7 +496,7 @@ fn pick_files_portal(images_only: bool, multiple: bool) -> Vec<String> {
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.FileChooser",
     ) else {
-        return Vec::new();
+        return Err(());
     };
 
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
@@ -415,37 +535,38 @@ fn pick_files_portal(images_only: bool, multiple: bool) -> Vec<String> {
     let Ok(_returned_path): Result<OwnedObjectPath, _> =
         chooser_proxy.call("OpenFile", &("", title, options))
     else {
-        return Vec::new();
+        return Err(());
     };
 
     let Some(sig) = responses.next() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok((response_code, results)): Result<(u32, HashMap<String, OwnedValue>), _> =
         sig.body().deserialize()
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if response_code != 0 {
-        return Vec::new();
+        // User explicitly cancelled the native Wayland portal dialog — never fall back to zenity!
+        return Ok(Vec::new());
     }
     let Some(uris_val) = results.get("uris") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(uris): Result<Vec<String>, _> = uris_val.clone().try_into() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    uris.iter().filter_map(|u| decode_file_uri(u)).collect()
+    Ok(uris.iter().filter_map(|u| decode_file_uri(u)).collect())
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus-notify"))]
-fn save_file_portal(suggested_name: &str) -> Option<String> {
+fn save_file_portal(suggested_name: &str) -> Result<Option<String>, ()> {
     use std::collections::HashMap;
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-    let conn = Connection::session().ok()?;
-    let unique = conn.unique_name()?.as_str().to_string();
+    let conn = Connection::session().map_err(|_| ())?;
+    let unique = conn.unique_name().ok_or(())?.as_str().to_string();
     let sender_token = unique.trim_start_matches(':').replace('.', "_");
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -460,31 +581,40 @@ fn save_file_portal(suggested_name: &str) -> Option<String> {
         req_path.as_str(),
         "org.freedesktop.portal.Request",
     )
-    .ok()?;
-    let mut responses = req_proxy.receive_signal("Response").ok()?;
+    .map_err(|_| ())?;
+    let mut responses = req_proxy.receive_signal("Response").map_err(|_| ())?;
     let chooser_proxy = Proxy::new(
         &conn,
         "org.freedesktop.portal.Desktop",
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.FileChooser",
     )
-    .ok()?;
+    .map_err(|_| ())?;
 
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert("handle_token", Value::from(handle_token.as_str()));
     options.insert("current_name", Value::from(suggested_name));
     let _returned_path: OwnedObjectPath = chooser_proxy
         .call("SaveFile", &("", "Save File", options))
-        .ok()?;
-    let sig = responses.next()?;
-    let (response_code, results): (u32, HashMap<String, OwnedValue>) =
-        sig.body().deserialize().ok()?;
+        .map_err(|_| ())?;
+    let Some(sig) = responses.next() else {
+        return Ok(None);
+    };
+    let Ok((response_code, results)): Result<(u32, HashMap<String, OwnedValue>), _> =
+        sig.body().deserialize()
+    else {
+        return Ok(None);
+    };
     if response_code != 0 {
-        return None;
+        return Ok(None);
     }
-    let uris_val = results.get("uris")?;
-    let uris: Vec<String> = uris_val.clone().try_into().ok()?;
-    decode_file_uri(uris.first()?)
+    let Some(uris_val) = results.get("uris") else {
+        return Ok(None);
+    };
+    let Ok(uris): Result<Vec<String>, _> = uris_val.clone().try_into() else {
+        return Ok(None);
+    };
+    Ok(uris.first().and_then(|u| decode_file_uri(u)))
 }
 
 pub fn decode_file_uri(uri: &str) -> Option<String> {

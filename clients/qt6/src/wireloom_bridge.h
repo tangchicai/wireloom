@@ -18,6 +18,7 @@ class Request;
 class Response;
 class Event;
 class ChatMessage;
+class GameStateSnapshot;
 }
 
 class WireLoomBridge : public QObject {
@@ -91,6 +92,8 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(QString accentColor READ accentColor WRITE setAccentColor NOTIFY layoutChanged)
     Q_PROPERTY(QVariantMap theme READ themeTokens NOTIFY layoutChanged)
     Q_PROPERTY(QVariantList accentPresets READ accentPresets CONSTANT)
+    Q_PROPERTY(QVariantMap gameState READ gameState NOTIFY gameStateChanged)
+    Q_PROPERTY(bool gameTurnAlert READ gameTurnAlert NOTIFY gameStateChanged)
 
 public:
     explicit WireLoomBridge(const QString& socketPath, QObject* parent = nullptr);
@@ -177,6 +180,9 @@ public:
     Q_INVOKABLE void saveLayoutState() const;
     Q_INVOKABLE void resetLayout();
     Q_INVOKABLE void copyVersionInfo();
+    QVariantMap gameState() const { return m_gameState; }
+    bool gameTurnAlert() const { return m_gameTurnAlert; }
+    Q_INVOKABLE void gameAction(const QString& action, const QString& gameId = QString(), int fromSq = 0, int toSq = 0, int intArg = 0, bool boolArg = false, const QString& textArg = QString(), const QString& targetHex = QString());
 
     Q_INVOKABLE void reconnect();
     Q_INVOKABLE void refreshAll(const QString& searchQuery = QString(), bool refreshAdapters = false);
@@ -251,6 +257,7 @@ Q_SIGNALS:
     void adaptersChanged();
     void mediaStateChanged();
     void forzaStateChanged();
+    void gameStateChanged();
     void routeDiagChanged();
     void languageChanged();
     void layoutChanged();
@@ -268,6 +275,7 @@ private:
     void handleResponse(const wireloom::ipc::v1::Response& resp);
     void handleEvent(const wireloom::ipc::v1::Event& ev);
     QVariantMap messageToVariant(const wireloom::ipc::v1::ChatMessage& m) const;
+    void applyGameStateSnapshot(const wireloom::ipc::v1::GameStateSnapshot& s);
 
     void spawnTrackedViewer(const QString& targetPeerHex);
 
@@ -343,6 +351,8 @@ private:
     QString m_routeDiagSummary;
     QString m_routeDiagJson;
     bool m_routeHasHijack = false;
+    QVariantMap m_gameState;
+    bool m_gameTurnAlert = false;
     bool m_windowActive = true;
     bool m_chatAtBottom = true;
     QHash<QString, QList<uint>> m_activeNotifIds;

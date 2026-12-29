@@ -1,3 +1,5 @@
+pub mod games_service;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -163,6 +165,7 @@ pub struct WireLoomCore {
     voice: VoiceEngine,
     video: VideoEngine,
     forza: ForzaHub,
+    games: Arc<std::sync::Mutex<wireloom_games::manager::GamesManager>>,
     peer_media_ports: Arc<RwLock<std::collections::HashMap<NodeId, u16>>>,
     image_cache_dir: PathBuf,
     image_fetch_inflight: Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
@@ -408,6 +411,13 @@ impl WireLoomCore {
         let (events_tx, _) = broadcast::channel(512);
         let event_seq = Arc::new(AtomicU64::new(1));
 
+        let games = Arc::new(std::sync::Mutex::new(
+            wireloom_games::manager::GamesManager::new(
+                local_state.identity.node_id().to_vec(),
+                local_state.display_name.clone(),
+            ),
+        ));
+
         let core = Self {
             store,
             chunks,
@@ -416,6 +426,7 @@ impl WireLoomCore {
             voice,
             video,
             forza,
+            games,
             peer_media_ports: Arc::new(RwLock::new(std::collections::HashMap::new())),
             image_cache_dir,
             image_fetch_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -754,6 +765,7 @@ impl WireLoomCore {
                                     let offer = core.build_video_control("offer");
                                     let _ = core.mesh.send_media_control(snap.node_id, offer).await;
                                 }
+                                core.sync_hosted_rooms_to_peer(snap.node_id).await;
                             }
                             PeerConnState::Connecting => {}
                         }
@@ -950,6 +962,9 @@ impl WireLoomCore {
                             }
                             _ => {}
                         }
+                    }
+                    MeshEvent::GameWireReceived { peer_id, packet } => {
+                        core.handle_game_wire(peer_id, packet).await;
                     }
                 }
             }
@@ -2855,6 +2870,12 @@ impl WireLoomCore {
                 .diagnose_routes(r)
                 .await
                 .map(response::Payload::DiagnoseRoutes),
+
+            // Pure-Rust Mini-Games (Yijie Xiangqi + Gomoku 15x15)
+            request::Payload::GameAction(r) => self
+                .game_action(r)
+                .await
+                .map(response::Payload::GameAction),
         };
 
         match result {

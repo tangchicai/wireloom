@@ -9,6 +9,8 @@ compile_error!(
 mod dialogs;
 #[cfg(target_os = "linux")]
 mod forza_view;
+#[cfg(target_os = "linux")]
+mod games_view;
 
 #[cfg(target_os = "linux")]
 mod wayland_app {
@@ -54,6 +56,7 @@ mod wayland_app {
 
     use super::dialogs;
     use super::forza_view::{self, ForzaPanelMode};
+    use super::games_view::GamesGtkWidget;
 
     type EditTarget = Rc<RefCell<Option<(Vec<u8>, String)>>>;
     type ReplyTarget = Rc<RefCell<Option<(Vec<u8>, String, String)>>>;
@@ -62,6 +65,7 @@ mod wayland_app {
     enum ActiveWorkspace {
         Chat,
         Forza,
+        Games,
         Files,
         Settings,
     }
@@ -455,6 +459,7 @@ mod wayland_app {
             udp_ports: Vec<u32>,
         },
         DiagnoseRoutes,
+        GameAction(ipc::GameActionRequest),
         ScreenShareAction {
             action: String,
             target_node_id: Vec<u8>,
@@ -508,6 +513,7 @@ mod wayland_app {
             #[allow(dead_code)]
             udp_packets_total: u64,
         },
+        GameState(Box<ipc::GameStateSnapshot>),
         RouteDiag {
             summary: String,
             sing_box_json: String,
@@ -813,8 +819,22 @@ mod wayland_app {
         let (nav_forza_btn, nav_forza_lbl) = make_nav_btn("🏎", s0.nav_forza, true);
         nav_forza_btn.set_tooltip_text(Some(&format!("{} (Ctrl+2)", s0.nav_forza)));
 
+        let (nav_games_btn, nav_games_lbl) = make_nav_btn("♟", s0.nav_games, false);
+        nav_games_btn.set_tooltip_text(Some(&format!("{} (Ctrl+3)", s0.nav_games)));
+        let games_alert_dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        games_alert_dot.set_size_request(8, 8);
+        games_alert_dot.set_halign(gtk4::Align::End);
+        games_alert_dot.set_valign(gtk4::Align::Start);
+        games_alert_dot.set_margin_top(4);
+        games_alert_dot.set_margin_end(5);
+        games_alert_dot.add_css_class("wl-dot-warn");
+        games_alert_dot.set_visible(false);
+        let nav_games_overlay = gtk4::Overlay::new();
+        nav_games_overlay.set_child(Some(&nav_games_btn));
+        nav_games_overlay.add_overlay(&games_alert_dot);
+
         let (nav_files_btn, nav_files_lbl) = make_nav_btn("📁", s0.nav_files, false);
-        nav_files_btn.set_tooltip_text(Some(&format!("{} (Ctrl+3)", s0.nav_files)));
+        nav_files_btn.set_tooltip_text(Some(&format!("{} (Ctrl+4)", s0.nav_files)));
 
         let nav_spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         nav_spacer.set_vexpand(true);
@@ -824,6 +844,7 @@ mod wayland_app {
 
         nav_rail.append(&nav_chat_btn);
         nav_rail.append(&nav_forza_btn);
+        nav_rail.append(&nav_games_overlay);
         nav_rail.append(&nav_files_btn);
         nav_rail.append(&nav_spacer);
         nav_rail.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
@@ -907,10 +928,12 @@ mod wayland_app {
         center_box.set_vexpand(true);
         center_box.set_margin_top(6);
         center_box.set_margin_bottom(6);
-        center_box.set_margin_start(6);
-        center_box.set_margin_end(6);
+        center_box.set_margin_start(0);
+        center_box.set_margin_end(0);
 
         let search_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        search_row.set_margin_start(8);
+        search_row.set_margin_end(8);
         let chat_title = gtk4::Label::new(Some("#general"));
         chat_title.set_halign(gtk4::Align::Start);
         chat_title.set_hexpand(true);
@@ -927,6 +950,8 @@ mod wayland_app {
 
         let msg_list = gtk4::ListBox::new();
         msg_list.set_selection_mode(gtk4::SelectionMode::None);
+        msg_list.set_margin_start(8);
+        msg_list.set_margin_end(10);
         let msg_scroll = gtk4::ScrolledWindow::builder()
             .vexpand(true)
             .child(&msg_list)
@@ -1165,9 +1190,11 @@ mod wayland_app {
         let files_page_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         files_page_box.set_margin_top(8);
         files_page_box.set_margin_bottom(8);
-        files_page_box.set_margin_start(8);
-        files_page_box.set_margin_end(8);
+        files_page_box.set_margin_start(0);
+        files_page_box.set_margin_end(0);
         let files_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        files_hdr_row.set_margin_start(10);
+        files_hdr_row.set_margin_end(10);
         let files_title = gtk4::Label::new(Some(s0.files_header));
         files_title.set_halign(gtk4::Align::Start);
         files_title.set_hexpand(true);
@@ -1180,6 +1207,8 @@ mod wayland_app {
         files_page_box.append(&files_hdr_row);
 
         let upload_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        upload_row.set_margin_start(10);
+        upload_row.set_margin_end(10);
         let upload_entry = gtk4::Entry::builder()
             .placeholder_text(s0.upload_placeholder)
             .hexpand(true)
@@ -1196,6 +1225,8 @@ mod wayland_app {
 
         let file_list = gtk4::ListBox::new();
         file_list.set_selection_mode(gtk4::SelectionMode::None);
+        file_list.set_margin_start(10);
+        file_list.set_margin_end(10);
         let file_scroll = gtk4::ScrolledWindow::builder()
             .vexpand(true)
             .child(&file_list)
@@ -1647,6 +1678,57 @@ mod wayland_app {
         }
         workspace_stack.add_named(&forza_paned, Some("forza"));
 
+        // --- GAMES WORKSPACE (FH6-aligned: Left Vector Board + 4-Tab Panel | Right Collapsible Chat!) ---
+        let game_target_peer: Rc<RefCell<Option<(Vec<u8>, String)>>> = Rc::new(RefCell::new(None));
+        let games_widget = {
+            let tx_g = cmd_tx.clone();
+            let ch_g = active_channel.clone();
+            let send_game_fn: Rc<dyn Fn(ipc::GameActionRequest)> = Rc::new(move |mut req| {
+                if req.channel_id.is_empty() {
+                    req.channel_id = ch_g.borrow().clone();
+                }
+                let _ = tx_g.send(DaemonCmd::GameAction(req));
+            });
+            let peers_cyc = cached_peers.clone();
+            let tgt_cyc = game_target_peer.clone();
+            let ui_cyc = ui_state.clone();
+            let cycle_tgt: Rc<dyn Fn() -> (Vec<u8>, String)> = Rc::new(move || {
+                let s = Strings::for_pref(ui_cyc.borrow().language);
+                let remote: Vec<(Vec<u8>, String)> = peers_cyc
+                    .borrow()
+                    .iter()
+                    .filter(|p| !p.is_self && p.state == 3)
+                    .map(|p| (p.node_id.clone(), p.display_name.clone()))
+                    .collect();
+                let mut cur = tgt_cyc.borrow_mut();
+                if remote.is_empty() {
+                    *cur = None;
+                    return (Vec::new(), s.game_online_all_channel.to_string());
+                }
+                let next = match cur.as_ref() {
+                    Some((cid, _)) => match remote.iter().position(|(id, _)| id == cid) {
+                        Some(i) if i + 1 < remote.len() => Some(remote[i + 1].clone()),
+                        _ => None,
+                    },
+                    None => Some(remote[0].clone()),
+                };
+                *cur = next.clone();
+                next.unwrap_or_else(|| (Vec::new(), s.game_online_all_channel.to_string()))
+            });
+            let tgt_cur = game_target_peer.clone();
+            let ui_cur = ui_state.clone();
+            let current_tgt: Rc<dyn Fn() -> (Vec<u8>, String)> = Rc::new(move || {
+                let s = Strings::for_pref(ui_cur.borrow().language);
+                tgt_cur
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| (Vec::new(), s.game_online_all_channel.to_string()))
+            });
+            let init_tok = ThemeTokens::from_hex(&ui_state.borrow().accent_color);
+            GamesGtkWidget::new(s0, init_tok.accent_rgb, send_game_fn, cycle_tgt, current_tgt)
+        };
+        workspace_stack.add_named(&games_widget.root_paned, Some("games"));
+
         body_row.append(&workspace_stack);
         root_box.append(&body_row);
 
@@ -1892,8 +1974,10 @@ mod wayland_app {
             let c_box = center_box.clone();
             let host_daily = chat_host_daily.clone();
             let host_forza = forza_chat_slot.clone();
+            let host_games = games_widget.chat_slot.clone();
             let b_chat = nav_chat_btn.clone();
             let b_forza = nav_forza_btn.clone();
+            let b_games = nav_games_btn.clone();
             let b_files = nav_files_btn.clone();
             let b_settings = nav_settings_btn.clone();
             let tlb = toggle_left_btn.clone();
@@ -1906,6 +1990,7 @@ mod wayland_app {
             let tx = cmd_tx.clone();
             let ch = active_channel.clone();
             let fp = forza_paned.clone();
+            let gp = games_widget.root_paned.clone();
             let fr = forza_ratio_cell.clone();
             let sup = suppress_paned_notify.clone();
             let l_box = left_box.clone();
@@ -1915,30 +2000,50 @@ mod wayland_app {
             Rc::new(move |target: ActiveWorkspace| {
                 let prev = aw.get();
                 aw.set(target);
-                for b in [&b_chat, &b_forza, &b_files, &b_settings] {
+                for b in [&b_chat, &b_forza, &b_games, &b_files, &b_settings] {
                     b.remove_css_class("wl-nav-active");
                 }
                 match target {
                     ActiveWorkspace::Chat => b_chat.add_css_class("wl-nav-active"),
                     ActiveWorkspace::Forza => b_forza.add_css_class("wl-nav-active"),
+                    ActiveWorkspace::Games => b_games.add_css_class("wl-nav-active"),
                     ActiveWorkspace::Files => b_files.add_css_class("wl-nav-active"),
                     ActiveWorkspace::Settings => b_settings.add_css_class("wl-nav-active"),
                 }
 
                 let is_forza = target == ActiveWorkspace::Forza;
+                let is_games = target == ActiveWorkspace::Games;
                 let is_full_pane = matches!(target, ActiveWorkspace::Settings | ActiveWorkspace::Files);
-                tlb.set_visible(!is_forza && !is_full_pane);
-                trb.set_visible(!is_forza && !is_full_pane);
+                tlb.set_visible(!is_forza && !is_games && !is_full_pane);
+                trb.set_visible(!is_forza && !is_games && !is_full_pane);
                 if is_full_pane {
                     // Full right-pane Settings / Files workspace (hides Channels/Peers & Inspector)
                     l_box.set_visible(false);
                     r_box.set_visible(false);
-                } else if !is_forza {
+                } else if !is_forza && !is_games {
                     l_box.set_visible(!lc_cell.get());
                     r_box.set_visible(!rc_cell.get());
                 }
 
-                if is_forza {
+                if is_games {
+                    if c_box.parent().as_ref() != Some(host_games.upcast_ref::<gtk4::Widget>()) {
+                        c_box.unparent();
+                        host_games.append(&c_box);
+                    }
+                    ws_stack.set_visible_child_name("games");
+                    let gp_c = gp.clone();
+                    glib::idle_add_local_once(move || {
+                        let total = gp_c.width();
+                        if total > 700 {
+                            gp_c.set_position((total - 330).max(520));
+                        }
+                    });
+                    let _ = tx.send(DaemonCmd::GameAction(ipc::GameActionRequest {
+                        action: "get_state".into(),
+                        channel_id: ch.borrow().clone(),
+                        ..Default::default()
+                    }));
+                } else if is_forza {
                     if c_box.parent().as_ref() != Some(host_forza.upcast_ref::<gtk4::Widget>()) {
                         c_box.unparent();
                         host_forza.append(&c_box);
@@ -1994,7 +2099,7 @@ mod wayland_app {
                         ActiveWorkspace::Chat => "chat",
                         ActiveWorkspace::Files => "files",
                         ActiveWorkspace::Settings => "settings",
-                        ActiveWorkspace::Forza => "chat",
+                        ActiveWorkspace::Forza | ActiveWorkspace::Games => "chat",
                     };
                     daily_stack.set_visible_child_name(page);
                 }
@@ -2008,6 +2113,10 @@ mod wayland_app {
         {
             let sw = switch_workspace.clone();
             nav_forza_btn.connect_clicked(move |_| sw(ActiveWorkspace::Forza));
+        }
+        {
+            let sw = switch_workspace.clone();
+            nav_games_btn.connect_clicked(move |_| sw(ActiveWorkspace::Games));
         }
         {
             let sw = switch_workspace.clone();
@@ -2856,10 +2965,12 @@ mod wayland_app {
             let avatar_reset_btn = avatar_reset_btn.clone();
             let nav_chat_btn = nav_chat_btn.clone();
             let nav_forza_btn = nav_forza_btn.clone();
+            let nav_games_btn = nav_games_btn.clone();
             let nav_files_btn = nav_files_btn.clone();
             let nav_settings_btn = nav_settings_btn.clone();
             let nav_chat_lbl = nav_chat_lbl.clone();
             let nav_forza_lbl = nav_forza_lbl.clone();
+            let nav_games_lbl = nav_games_lbl.clone();
             let nav_files_lbl = nav_files_lbl.clone();
             let nav_settings_lbl = nav_settings_lbl.clone();
             let toggle_left_btn = toggle_left_btn.clone();
@@ -2991,10 +3102,12 @@ mod wayland_app {
 
                 nav_chat_btn.set_tooltip_text(Some(&format!("{} (Ctrl+1)", s.nav_chat)));
                 nav_forza_btn.set_tooltip_text(Some(&format!("{} (Ctrl+2)", s.nav_forza)));
+                nav_games_btn.set_tooltip_text(Some(s.nav_games));
                 nav_files_btn.set_tooltip_text(Some(&format!("{} (Ctrl+3)", s.nav_files)));
                 nav_settings_btn.set_tooltip_text(Some(&format!("{} (Ctrl+,)", s.nav_settings)));
                 nav_chat_lbl.set_text(s.nav_chat);
                 nav_forza_lbl.set_text(s.nav_forza);
+                nav_games_lbl.set_text(s.nav_games);
                 nav_files_lbl.set_text(s.nav_files);
                 nav_settings_lbl.set_text(s.nav_settings);
                 toggle_left_btn.set_tooltip_text(Some(s.toggle_left_pane));
@@ -6134,6 +6247,11 @@ mod wayland_app {
                         }
                         apply_language_labels();
                     }
+                    DaemonUpdate::GameState(st) => {
+                        let s = Strings::for_pref(ui_state.borrow().language);
+                        games_alert_dot.set_visible(st.your_turn_alert);
+                        games_widget.apply_state(*st, s);
+                    }
                     DaemonUpdate::ForzaState {
                         active,
                         udp_listening,
@@ -7657,6 +7775,27 @@ mod wayland_app {
                                     }
                                 }
                             }
+                            DaemonCmd::GameAction(req) => {
+                                if let Ok(r) = client
+                                    .request(Request {
+                                        payload: Some(request::Payload::GameAction(req)),
+                                    })
+                                    .await
+                                {
+                                    if r.ok
+                                        && let Some(response::Payload::GameAction(ga)) = r.payload
+                                    {
+                                        if let Some(st) = ga.state {
+                                            let _ = upd_tx.send(DaemonUpdate::GameState(Box::new(st)));
+                                        }
+                                        if !ga.message.is_empty() {
+                                            let _ = upd_tx.send(DaemonUpdate::Banner(ga.message));
+                                        }
+                                    } else if let Some(e) = r.error {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message)));
+                                    }
+                                }
+                            }
                             DaemonCmd::DiagnoseRoutes => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::DiagnoseRoutes(ipc::DiagnoseRoutesRequest::default())),
@@ -7799,6 +7938,11 @@ mod wayland_app {
                                     screen_sharing: t.screen_sharing,
                                     screen_watching: t.screen_watching,
                                 });
+                            }
+                            Some(ipc_event::Payload::GameStateChanged(gs)) => {
+                                if let Some(st) = gs.state {
+                                    let _ = upd_tx.send(DaemonUpdate::GameState(Box::new(st)));
+                                }
                             }
                             Some(ipc_event::Payload::ForzaStateChanged(fz)) => {
                                 let _ = upd_tx.send(DaemonUpdate::ForzaState {

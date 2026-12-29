@@ -1,0 +1,158 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="using:WireLoom.Avalonia.Views"
+             x:Class="WireLoom.Avalonia.Views.GamesWorkspaceView"
+             Background="{DynamicResource WlBgL2}">
+  <Grid x:Name="RootGrid" ColumnDefinitions="*,Auto">
+    <!-- Left Main Game Stage -->
+    <DockPanel Grid.Column="0" Background="{DynamicResource WlBgL2}">
+      <!-- 1. Compact Top Control Bar -->
+      <Border DockPanel.Dock="Top" Background="{DynamicResource WlBgL1}" Padding="10,6"
+              BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="0,0,0,1">
+        <WrapPanel Orientation="Horizontal" ItemSpacing="5" LineSpacing="4" VerticalAlignment="Center">
+          <Button x:Name="BtnXiangqi" FontSize="11.5" Padding="9,4" Click="OnSelectXiangqi" />
+          <Button x:Name="BtnGomoku" FontSize="11.5" Padding="9,4" Click="OnSelectGomoku" />
+          <Border Width="1" Height="18" Background="{DynamicResource WlBorderRest}" Margin="2,0" />
+          <Button x:Name="BtnModeAi" FontSize="11" Padding="7,4" Click="OnModeAi" />
+          <Button x:Name="BtnModeLocal" FontSize="11" Padding="7,4" Click="OnModeLocal" />
+          <Button x:Name="BtnModeOnline" FontSize="11" Padding="7,4" Click="OnModeOnline" />
+          <Border Width="1" Height="18" Background="{DynamicResource WlBorderRest}" Margin="2,0" />
+          <Button x:Name="BtnVar0" FontSize="11" Padding="7,4" Click="OnVar0" />
+          <Button x:Name="BtnVar1" FontSize="11" Padding="7,4" Click="OnVar1" />
+          <Button x:Name="BtnVar2" FontSize="11" Padding="7,4" Click="OnVar2" />
+          <Button x:Name="BtnSide" FontSize="11" Padding="7,4" Click="OnToggleSide" />
+          <StackPanel Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
+            <Button x:Name="BtnLvDown" Content="-" FontSize="11" Width="24" Height="26" Padding="0" Click="OnLevelDown" />
+            <TextBlock x:Name="TxtLevel" Text="Lv.5" FontSize="11" FontWeight="SemiBold"
+                       Foreground="{DynamicResource WlTextPrimary}" VerticalAlignment="Center" Margin="2,0" />
+            <Button x:Name="BtnLvUp" Content="+" FontSize="11" Width="24" Height="26" Padding="0" Click="OnLevelUp" />
+          </StackPanel>
+          <Button x:Name="BtnAutoAssist" FontSize="11" Padding="7,4" Click="OnToggleAutoAssist" />
+          <Border x:Name="StatusPill" CornerRadius="999" Padding="9,3" VerticalAlignment="Center"
+                  Background="{DynamicResource WlBgL3}">
+            <TextBlock x:Name="TxtStatus" FontSize="11" FontWeight="Bold" Foreground="{DynamicResource WlTextPrimary}" />
+          </Border>
+          <Button x:Name="BtnTogglePanel" FontSize="11" Padding="7,4" Click="OnTogglePanel" />
+          <Button x:Name="BtnToggleChat" FontSize="11" Padding="7,4" Click="OnToggleChat" />
+        </WrapPanel>
+      </Border>
+
+      <!-- 2. Online Room / Invite Bar -->
+      <Border x:Name="OnlineBar" DockPanel.Dock="Top" IsVisible="False" Background="{DynamicResource WlBgL1}"
+              Padding="10,5" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="0,0,0,1">
+        <WrapPanel x:Name="OnlineBarContent" Orientation="Horizontal" ItemSpacing="6" LineSpacing="4" VerticalAlignment="Center">
+          <Button x:Name="BtnCreateRoom" FontSize="11" Padding="8,3" Click="OnCreateRoom" />
+          <Button x:Name="BtnPostToChat" FontSize="11" Padding="8,3" Click="OnPostToChat" />
+          <Button x:Name="BtnLeaveRoom" FontSize="11" Padding="8,3" IsVisible="False" Click="OnLeaveRoom" />
+          <StackPanel x:Name="RoomsStrip" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" />
+        </WrapPanel>
+      </Border>
+
+      <!-- 2b. Pending Undo / Draw Offer Banner -->
+      <Border x:Name="PendingOfferBar" DockPanel.Dock="Top" IsVisible="False" Background="{DynamicResource WlBgL3}"
+              Padding="10,5" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="0,0,0,1">
+        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <TextBlock x:Name="TxtPendingOffer" FontSize="11.5" FontWeight="SemiBold" Foreground="#F59E0B" VerticalAlignment="Center" />
+          <Button x:Name="BtnAcceptOffer" FontSize="11" Padding="8,3" Click="OnAcceptOffer" />
+          <Button x:Name="BtnDeclineOffer" FontSize="11" Padding="8,3" Click="OnDeclineOffer" />
+        </StackPanel>
+      </Border>
+
+      <!-- 3. Play Area: Vector Board + Collapsible 4-Tab Panel -->
+      <Grid ColumnDefinitions="*,Auto">
+        <!-- Board Column -->
+        <DockPanel Grid.Column="0" Margin="10,8">
+          <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" Margin="0,0,0,6">
+            <TextBlock x:Name="TxtOpponentInfo" Grid.Column="0" FontSize="11.5" Foreground="{DynamicResource WlTextSecondary}" VerticalAlignment="Center" />
+            <TextBlock x:Name="TxtNotice" Grid.Column="1" FontSize="11.5" Foreground="#F59E0B" VerticalAlignment="Center" />
+          </Grid>
+
+          <DockPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
+            <WrapPanel DockPanel.Dock="Right" Orientation="Horizontal" ItemSpacing="5" LineSpacing="4" VerticalAlignment="Center">
+              <Button x:Name="BtnNewGame" FontSize="11" Padding="8,4" Click="OnNewGame" />
+              <Button x:Name="BtnFlip" FontSize="11" Padding="8,4" Click="OnFlip" />
+              <Button x:Name="BtnUndo" FontSize="11" Padding="8,4" Click="OnUndo" />
+              <Button x:Name="BtnHint" FontSize="11" Padding="8,4" Click="OnHint" />
+              <Button x:Name="BtnSave" FontSize="11" Padding="8,4" Click="OnSave" />
+              <Button x:Name="BtnDraw" FontSize="11" Padding="8,4" Click="OnDraw" />
+              <Button x:Name="BtnResign" FontSize="11" Padding="8,4" Foreground="#FCA5A5" Click="OnResign" />
+            </WrapPanel>
+            <TextBlock x:Name="TxtSelfInfo" FontSize="11.5" Foreground="{DynamicResource WlTextPrimary}" VerticalAlignment="Center" />
+          </DockPanel>
+
+          <views:GamesBoardControl x:Name="BoardControl" />
+        </DockPanel>
+
+        <!-- Collapsible 4-Tab Functional Side Panel (flush scrollbar on right) -->
+        <Border x:Name="SidePanelBorder" Grid.Column="1" Width="284" Background="{DynamicResource WlBgL1}"
+                BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1,0,0,0">
+          <DockPanel>
+            <UniformGrid DockPanel.Dock="Top" Columns="4" Margin="8,8,8,6">
+              <Button x:Name="TabAssistBtn" FontSize="10.5" Padding="4,4" Margin="0,0,2,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Click="OnTabAssist" />
+              <Button x:Name="TabMovesBtn" FontSize="10.5" Padding="4,4" Margin="1,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Click="OnTabMoves" />
+              <Button x:Name="TabReviewBtn" FontSize="10.5" Padding="4,4" Margin="1,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Click="OnTabReview" />
+              <Button x:Name="TabSavesBtn" FontSize="10.5" Padding="4,4" Margin="2,0,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" Click="OnTabSaves" />
+            </UniformGrid>
+
+            <Grid>
+              <!-- Tab 0: AI Assist -->
+              <ScrollViewer x:Name="TabAssistPane" VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="8" Margin="10,4,10,10">
+                  <Border x:Name="AntiCheatBanner" IsVisible="False" Background="{DynamicResource WlBgL3}" CornerRadius="6" Padding="8">
+                    <TextBlock x:Name="TxtAntiCheat" FontSize="11" Foreground="#F59E0B" TextWrapping="Wrap" />
+                  </Border>
+                  <StackPanel x:Name="AssistBody" Spacing="8">
+                    <TextBlock x:Name="TxtWinRate" FontSize="12" FontWeight="Bold" Foreground="{DynamicResource WlTextPrimary}" />
+                    <ProgressBar x:Name="WinRateBar" Minimum="0" Maximum="100" Value="50" Height="8" />
+                    <TextBlock x:Name="TxtEvalStats" FontSize="10.5" Foreground="{DynamicResource WlTextMuted}" TextWrapping="Wrap" />
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                      <Button x:Name="BtnAssistHint" FontSize="11" Padding="9,4" Click="OnHint" />
+                      <Button x:Name="BtnPlayBest" FontSize="11" Padding="9,4" Click="OnPlayBest" />
+                    </StackPanel>
+                    <StackPanel x:Name="CandidatesList" Spacing="4" />
+                    <TextBlock x:Name="TxtPvHeader" FontSize="10.5" FontWeight="SemiBold" Foreground="{DynamicResource WlTextSecondary}" IsVisible="False" />
+                    <TextBlock x:Name="TxtPvBody" FontSize="11" Foreground="{DynamicResource WlTextSecondary}" TextWrapping="Wrap" IsVisible="False" />
+                  </StackPanel>
+                </StackPanel>
+              </ScrollViewer>
+
+              <!-- Tab 1: Moves -->
+              <ScrollViewer x:Name="TabMovesPane" IsVisible="False" VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="6" Margin="10,4,10,10">
+                  <Button x:Name="BtnBackLive" IsVisible="False" FontSize="11" Padding="8,4" HorizontalAlignment="Stretch" Click="OnBackLive" />
+                  <StackPanel x:Name="MovesList" Spacing="3" />
+                </StackPanel>
+              </ScrollViewer>
+
+              <!-- Tab 2: Review -->
+              <DockPanel x:Name="TabReviewPane" IsVisible="False" Margin="10,4,0,10">
+                <StackPanel DockPanel.Dock="Top" Spacing="6" Margin="0,0,10,6">
+                  <Button x:Name="BtnStartReview" FontSize="11" Padding="8,4" HorizontalAlignment="Stretch" Click="OnToggleReview" />
+                  <views:WinRateSparkControl x:Name="SparkControl" Height="64" />
+                  <TextBlock x:Name="TxtReviewSummary" FontSize="11" Foreground="{DynamicResource WlTextPrimary}" TextWrapping="Wrap" />
+                </StackPanel>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                  <StackPanel x:Name="ReviewPliesList" Spacing="3" Margin="0,0,10,0" />
+                </ScrollViewer>
+              </DockPanel>
+
+              <!-- Tab 3: Saves -->
+              <ScrollViewer x:Name="TabSavesPane" IsVisible="False" VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="6" Margin="10,4,10,10">
+                  <Button x:Name="BtnSaveNow" FontSize="11" Padding="8,4" HorizontalAlignment="Stretch" Click="OnSave" />
+                  <StackPanel x:Name="SavesList" Spacing="4" />
+                </StackPanel>
+              </ScrollViewer>
+            </Grid>
+          </DockPanel>
+        </Border>
+      </Grid>
+    </DockPanel>
+
+    <!-- Right Collapsible FH6 Chat Host (flush to window right edge) -->
+    <Border x:Name="GamesChatBorder" Grid.Column="1" Width="330" Background="{DynamicResource WlBgL2}"
+            BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1,0,0,0">
+      <ContentControl x:Name="GamesChatHostControl" />
+    </Border>
+  </Grid>
+</UserControl>

@@ -891,6 +891,47 @@ QVariantMap WireLoomBridge::strings() const {
     put("textCopied", "Copied to clipboard", "已复制到剪贴板");
     put("navChat", "Chat", "聊天");
     put("navForza", "Forza", "Forza");
+    put("navGames", "Games", "对弈");
+    put("gameXiangqi", "Yijie Xiangqi", "弈界象棋");
+    put("gameGomoku", "Gomoku 15×15", "五子棋 15×15");
+    put("gameModeAi", "Single AI", "单机人机");
+    put("gameModeLocal", "Local 2P", "本地双人");
+    put("gameModeOnline", "Channel Online", "频道联机");
+    put("xqNormal", "Normal", "普通象棋");
+    put("xqSemiBlind", "Semi-Blind", "半盲揭棋");
+    put("xqFullBlind", "Full-Blind", "全随机盲棋");
+    put("gmFreestyle", "Freestyle", "无禁手");
+    put("gmRenju", "Pro Renju", "专业禁手");
+    put("gameSideRed", "Red 1st", "执红先手");
+    put("gameSideBlack", "Black", "执黑");
+    put("gameSideWhite", "White 2nd", "执白后手");
+    put("gameAutoAssist", "Auto Assist", "自动辅助");
+    put("gameNew", "New", "新局");
+    put("gameFlip", "Flip", "翻转");
+    put("gameUndo", "Undo", "悔棋");
+    put("gameHint", "Hint +1", "高一档提示");
+    put("gamePlayBest", "Play Best", "一键走子");
+    put("gameSave", "Save", "存档");
+    put("gameDraw", "Draw", "求和");
+    put("gameResign", "Resign", "认输");
+    put("gameTabAssist", "AI Assist", "AI 辅助");
+    put("gameTabMoves", "Moves", "着法记录");
+    put("gameTabReview", "Review", "整局复盘");
+    put("gameTabSaves", "Saves", "棋局存档");
+    put("gameStartReview", "Analyze Game", "开始整局复盘");
+    put("gameCancelReview", "Stop", "停止分析");
+    put("gameLiveBoard", "Live", "回到实时");
+    put("gameOnlineInvite", "Create Invite", "发起联机邀请");
+    put("gameSendToChat", "Post to Chat", "发战报/邀请");
+    put("gameOnlineJoin", "Play", "应战");
+    put("gameOnlineWatch", "Watch", "观战");
+    put("gameOnlineLeave", "Leave", "退出房间");
+    put("gameAccept", "Accept", "同意");
+    put("gameDecline", "Decline", "拒绝");
+    put("gameAntiCheat", "AI Assist locked during live online play (anti-cheat)", "联机对战进行中已由核心禁用 AI 辅助（防作弊）");
+    put("gameLoad", "Load", "读档");
+    put("gameTogglePanel", "Panel", "面板");
+    put("gameToggleChat", "Chat", "聊天");
     put("navFiles", "Files", "文件");
     put("navSettings", "Settings", "设置");
     put("menuChannel", "Channel", "频道");
@@ -1753,6 +1794,179 @@ void WireLoomBridge::forzaAction(const QString& action, int demoHz, bool hasImpe
     sendRequest(req);
 }
 
+void WireLoomBridge::gameAction(const QString& action, const QString& gameId, int fromSq, int toSq, int intArg, bool boolArg, const QString& textArg, const QString& targetHex) {
+    Request req;
+    auto* g = req.mutable_game_action();
+    g->set_action(action.toStdString());
+    g->set_game_id(gameId.toStdString());
+    g->set_channel_id(m_activeChannel.toStdString());
+    g->set_from_sq(fromSq);
+    g->set_to_sq(toSq);
+    g->set_int_arg(intArg);
+    g->set_bool_arg(boolArg);
+    g->set_text_arg(textArg.toStdString());
+    if (!targetHex.isEmpty()) {
+        const QByteArray raw = QByteArray::fromHex(targetHex.toUtf8());
+        if (raw.size() == 32) g->set_target_node_id(raw.constData(), raw.size());
+    }
+    sendRequest(req);
+}
+
+void WireLoomBridge::applyGameStateSnapshot(const wireloom::ipc::v1::GameStateSnapshot& s) {
+    QVariantMap m;
+    m[QStringLiteral("activeGame")] = QString::fromStdString(s.active_game());
+    m[QStringLiteral("playMode")] = s.play_mode();
+    m[QStringLiteral("variant")] = s.variant();
+    m[QStringLiteral("humanSide")] = s.human_side();
+    m[QStringLiteral("aiLevel")] = s.ai_level();
+    m[QStringLiteral("assistLevel")] = s.assist_level();
+    m[QStringLiteral("autoAssist")] = s.auto_assist();
+    m[QStringLiteral("assistAllowed")] = s.assist_allowed();
+    m[QStringLiteral("flipped")] = s.flipped();
+    m[QStringLiteral("sideToMove")] = s.side_to_move();
+    m[QStringLiteral("isOver")] = s.is_over();
+    m[QStringLiteral("winner")] = s.winner();
+    m[QStringLiteral("reason")] = QString::fromStdString(s.reason());
+    m[QStringLiteral("inCheck")] = s.in_check();
+    m[QStringLiteral("selfExposed")] = s.self_exposed();
+    m[QStringLiteral("thinking")] = s.thinking();
+    m[QStringLiteral("assistThinking")] = s.assist_thinking();
+    m[QStringLiteral("reviewRunning")] = s.review_running();
+    m[QStringLiteral("reviewDone")] = static_cast<int>(s.review_done_plies());
+    m[QStringLiteral("reviewTotal")] = static_cast<int>(s.review_total_plies());
+    m[QStringLiteral("reviewCursor")] = s.review_cursor();
+    m[QStringLiteral("notice")] = QString::fromStdString(s.notice());
+
+    QVariantList xqBoard;
+    xqBoard.reserve(s.xiangqi_board_size());
+    for (int i = 0; i < s.xiangqi_board_size(); ++i) xqBoard.append(s.xiangqi_board(i));
+    m[QStringLiteral("xiangqiBoard")] = xqBoard;
+    m[QStringLiteral("xqRedHidden")] = s.xiangqi_red_hidden();
+    m[QStringLiteral("xqRedRevealed")] = s.xiangqi_red_revealed();
+    m[QStringLiteral("xqBlackHidden")] = s.xiangqi_black_hidden();
+    m[QStringLiteral("xqBlackRevealed")] = s.xiangqi_black_revealed();
+
+    QVariantList xqMoves;
+    for (const auto& mv : s.xiangqi_moves()) {
+        QVariantMap mm;
+        mm[QStringLiteral("from")] = mv.from_sq();
+        mm[QStringLiteral("to")] = mv.to_sq();
+        mm[QStringLiteral("side")] = mv.side();
+        mm[QStringLiteral("cn")] = QString::fromStdString(mv.chinese_notation());
+        xqMoves.append(mm);
+    }
+    m[QStringLiteral("xiangqiMoves")] = xqMoves;
+
+    QVariantList gmBoard;
+    gmBoard.reserve(s.gomoku_board_size());
+    for (int i = 0; i < s.gomoku_board_size(); ++i) gmBoard.append(s.gomoku_board(i));
+    m[QStringLiteral("gomokuBoard")] = gmBoard;
+    QVariantList gmWin;
+    for (int i = 0; i < s.gomoku_winning_line_size(); ++i) gmWin.append(s.gomoku_winning_line(i));
+    m[QStringLiteral("gomokuWinningLine")] = gmWin;
+    QVariantList gmForb;
+    for (int i = 0; i < s.gomoku_forbidden_cells_size(); ++i) gmForb.append(s.gomoku_forbidden_cells(i));
+    m[QStringLiteral("gomokuForbidden")] = gmForb;
+    QVariantList gmMoves;
+    for (const auto& mv : s.gomoku_moves()) {
+        QVariantMap mm;
+        mm[QStringLiteral("cell")] = mv.cell();
+        mm[QStringLiteral("side")] = mv.side();
+        mm[QStringLiteral("coord")] = QString::fromStdString(mv.coord());
+        gmMoves.append(mm);
+    }
+    m[QStringLiteral("gomokuMoves")] = gmMoves;
+    m[QStringLiteral("gmBlackCount")] = s.gomoku_black_count();
+    m[QStringLiteral("gmWhiteCount")] = s.gomoku_white_count();
+
+    m[QStringLiteral("firstWinRate")] = s.first_win_rate();
+    m[QStringLiteral("advantageText")] = QString::fromStdString(s.advantage_text());
+    m[QStringLiteral("evalDepth")] = s.eval_depth();
+    m[QStringLiteral("evalSamples")] = static_cast<int>(s.eval_samples());
+    m[QStringLiteral("evalElapsedMs")] = static_cast<qulonglong>(s.eval_elapsed_ms());
+
+    QVariantList cands;
+    for (const auto& c : s.candidates()) {
+        QVariantMap cm;
+        cm[QStringLiteral("from")] = c.from_sq();
+        cm[QStringLiteral("to")] = c.to_sq();
+        cm[QStringLiteral("label")] = QString::fromStdString(c.label());
+        cm[QStringLiteral("winRate")] = c.win_rate();
+        cands.append(cm);
+    }
+    m[QStringLiteral("candidates")] = cands;
+
+    QStringList pvParts;
+    for (const auto& p : s.principal_variation()) {
+        QString lbl = QString::fromStdString(p.label());
+        if (p.is_check()) lbl += QStringLiteral("⚡");
+        pvParts.append(lbl);
+    }
+    m[QStringLiteral("pvText")] = pvParts.join(QStringLiteral(" → "));
+
+    QVariantList curve;
+    if (s.has_review_summary() && s.review_summary().first_win_rate_curve_size() > 0) {
+        for (int i = 0; i < s.review_summary().first_win_rate_curve_size(); ++i)
+            curve.append(s.review_summary().first_win_rate_curve(i));
+    } else {
+        for (int i = 0; i < s.win_rate_history_size(); ++i)
+            curve.append(s.win_rate_history(i));
+    }
+    m[QStringLiteral("winRateCurve")] = curve;
+
+    if (s.has_review_summary()) {
+        const auto& r = s.review_summary();
+        m[QStringLiteral("reviewSummaryText")] = QStringLiteral("准确度 %1% · 好手 %2 / 稳健 %3 / 缓手 %4 / 失误 %5")
+            .arg(r.accuracy_percent()).arg(r.good_count()).arg(r.ok_count()).arg(r.inaccuracy_count()).arg(r.blunder_count());
+        QVariantList rplies;
+        for (const auto& p : r.plies()) {
+            QVariantMap pm;
+            pm[QStringLiteral("ply")] = p.ply_index();
+            pm[QStringLiteral("label")] = QString::fromStdString(p.move_label());
+            pm[QStringLiteral("grade")] = p.grade();
+            rplies.append(pm);
+        }
+        m[QStringLiteral("reviewPlies")] = rplies;
+    } else {
+        m[QStringLiteral("reviewSummaryText")] = QString();
+        m[QStringLiteral("reviewPlies")] = QVariantList();
+    }
+
+    m[QStringLiteral("activeRoomId")] = QString::fromStdString(s.active_room_id());
+    m[QStringLiteral("yourRole")] = s.your_role();
+    m[QStringLiteral("firstPlayerName")] = QString::fromStdString(s.first_player_name());
+    m[QStringLiteral("secondPlayerName")] = QString::fromStdString(s.second_player_name());
+    m[QStringLiteral("pendingUndoFrom")] = s.pending_undo_from();
+    m[QStringLiteral("pendingDrawFrom")] = s.pending_draw_from();
+
+    QVariantList rooms;
+    for (const auto& rm : s.channel_rooms()) {
+        QVariantMap rmv;
+        rmv[QStringLiteral("roomId")] = QString::fromStdString(rm.room_id());
+        rmv[QStringLiteral("gameId")] = QString::fromStdString(rm.game_id());
+        rmv[QStringLiteral("first")] = QString::fromStdString(rm.first_player_name());
+        rmv[QStringLiteral("second")] = QString::fromStdString(rm.second_player_name());
+        rmv[QStringLiteral("status")] = QString::fromStdString(rm.status_text());
+        rooms.append(rmv);
+    }
+    m[QStringLiteral("channelRooms")] = rooms;
+
+    QVariantList saves;
+    for (const auto& sv : s.saves()) {
+        QVariantMap sm;
+        sm[QStringLiteral("id")] = QString::fromStdString(sv.id());
+        sm[QStringLiteral("title")] = QString::fromStdString(sv.title());
+        sm[QStringLiteral("aiLevel")] = sv.ai_level();
+        sm[QStringLiteral("moveCount")] = sv.move_count();
+        saves.append(sm);
+    }
+    m[QStringLiteral("saves")] = saves;
+
+    m_gameState = m;
+    m_gameTurnAlert = s.your_turn_alert();
+    Q_EMIT gameStateChanged();
+}
+
 void WireLoomBridge::forzaSetDemoHz(int demoHz) {
     const QString act = m_forzaDemoDual ? QStringLiteral("start_demo_dual") : QStringLiteral("start_demo");
     forzaAction(act, demoHz);
@@ -2351,6 +2565,17 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         Q_EMIT stateChanged();
         break;
     }
+    case Response::kGameAction: {
+        const auto& ga = resp.game_action();
+        if (ga.has_state()) {
+            applyGameStateSnapshot(ga.state());
+        }
+        if (!ga.message().empty()) {
+            m_actionBanner = QString::fromStdString(ga.message());
+            Q_EMIT stateChanged();
+        }
+        break;
+    }
     case Response::kForzaAction: {
         const auto& fz = resp.forza_action();
         m_forzaStreaming = fz.active();
@@ -2470,6 +2695,13 @@ void WireLoomBridge::handleEvent(const Event& ev) {
             .arg(p.bytes_per_sec() / 1024)
             .arg(p.active_sources());
         Q_EMIT stateChanged();
+        break;
+    }
+    case Event::kGameStateChanged: {
+        const auto& gs = ev.game_state_changed();
+        if (gs.has_state()) {
+            applyGameStateSnapshot(gs.state());
+        }
         break;
     }
     case Event::kForzaStateChanged: {

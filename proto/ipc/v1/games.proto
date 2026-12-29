@@ -1,0 +1,211 @@
+syntax = "proto3";
+package wireloom.ipc.v1;
+
+// Strongly-typed IPC contract for WireLoom pure-Rust Mini-Games (Yijie Xiangqi + Gomoku 15x15).
+// All rules, parallel PIMC / Alpha-Beta AI, review analysis, and host-authoritative multiplayer
+// live exclusively inside `core-games` / `wireloomd`.
+
+message GameActionRequest {
+  // "get_state" | "select_game" | "set_mode" | "set_variant" | "set_human_side" | "set_ai_level"
+  // "set_auto_assist" | "new_game" | "flip_board" | "make_move" | "undo" | "resign"
+  // "offer_draw" | "respond_draw" | "respond_undo" | "request_hint" | "play_best_move"
+  // "start_review" | "cancel_review" | "set_review_cursor"
+  // "create_online_room" | "join_online_room" | "leave_online_room" | "close_online_room"
+  // "send_summary_to_chat" | "list_saves" | "save_game" | "load_save" | "delete_save"
+  string action = 1;
+  string game_id = 2;          // "xiangqi" | "gomoku"
+  string channel_id = 3;
+  int32 from_sq = 4;
+  int32 to_sq = 5;
+  int32 int_arg = 6;           // play_mode / variant / human_side / ai_level / review_cursor
+  bool bool_arg = 7;           // auto_assist / accept
+  string text_arg = 8;         // room_id / save_id / save_title / desired_role
+  bytes target_node_id = 9;    // optional direct challenge target peer node_id (empty = whole channel)
+}
+
+message GameActionResponse {
+  bool ok = 1;
+  string message = 2;
+  GameStateSnapshot state = 3;
+  repeated GameSaveSummary saves = 4;
+}
+
+message GameStateChanged {
+  GameStateSnapshot state = 1;
+}
+
+message XiangqiMoveProto {
+  int32 from_sq = 1;
+  int32 to_sq = 2;
+  int32 side = 3;
+  bool was_hidden = 4;
+  int32 slot_type = 5;
+  int32 revealed_type = 6;
+  int32 revealed_side = 7;
+  bool converted = 8;
+  int32 captured_side = 9;
+  bool captured_hidden = 10;
+  int32 captured_slot = 11;
+  int32 captured_type = 12;
+  string piece_name = 13;
+  string chinese_notation = 14;
+  string coord_notation = 15;
+  string captured_name = 16;
+}
+
+message GomokuMoveProto {
+  int32 cell = 1;
+  int32 side = 2;
+  string coord = 3;
+  int32 ply = 4;
+}
+
+message GameCandidateProto {
+  int32 from_sq = 1;
+  int32 to_sq = 2;
+  double score = 3;
+  double win_rate = 4;
+  string label = 5;
+  string coord = 6;
+}
+
+message GamePvStepProto {
+  int32 side = 1;
+  int32 from_sq = 2;
+  int32 to_sq = 3;
+  string label = 4;
+  string coord = 5;
+  string capture_label = 6;
+  bool is_check = 7;
+}
+
+message GameMoveGradeProto {
+  int32 ply_index = 1;
+  int32 side = 2;
+  int32 from_sq = 3;
+  int32 to_sq = 4;
+  string move_label = 5;
+  double delta = 6;
+  int32 grade = 7; // 0=Good, 1=Ok, 2=Inaccuracy, 3=Blunder
+  double best_score = 8;
+  double chosen_score = 9;
+  double first_win_rate = 10;
+  int32 best_from_sq = 11;
+  int32 best_to_sq = 12;
+  string best_move_label = 13;
+}
+
+message GameReviewSummaryProto {
+  int32 total_plies = 1;
+  int32 accuracy_percent = 2;
+  int32 good_count = 3;
+  int32 ok_count = 4;
+  int32 inaccuracy_count = 5;
+  int32 blunder_count = 6;
+  repeated double first_win_rate_curve = 7;
+  repeated GameMoveGradeProto plies = 8;
+}
+
+message GameRoomSummaryProto {
+  string room_id = 1;
+  string channel_id = 2;
+  string game_id = 3;
+  int32 variant = 4;
+  bytes host_node_id = 5;
+  string host_name = 6;
+  bytes target_node_id = 7;
+  string first_player_name = 8;
+  bytes first_player_node_id = 9;
+  string second_player_name = 10;
+  bytes second_player_node_id = 11;
+  uint32 spectator_count = 12;
+  uint32 move_count = 13;
+  bool is_over = 14;
+  int32 side_to_move = 15;
+  string status_text = 16;
+  int32 your_role = 17; // 0=Spectator, 1=First, 2=Second
+}
+
+message GameSaveSummary {
+  string id = 1;
+  string game_id = 2;
+  string title = 3;
+  int32 variant = 4;
+  int32 ai_level = 5;
+  int32 move_count = 6;
+  bool is_over = 7;
+  int32 winner = 8;
+  string reason = 9;
+  uint64 saved_at_ms = 10;
+}
+
+message GameStateSnapshot {
+  string active_game = 1;      // "xiangqi" | "gomoku"
+  int32 play_mode = 2;         // 0=SinglePlayer, 1=LocalTwoPlayer, 2=OnlineChannel
+  int32 variant = 3;           // Xiangqi: 0=Normal, 1=SemiBlind, 2=FullBlind; Gomoku: 0=Freestyle, 1=Renju
+  int32 human_side = 4;        // 1 (Red/Black) | -1 (Black/White)
+  int32 ai_level = 5;          // 1..10
+  int32 assist_level = 6;      // 2..11
+  bool auto_assist = 7;
+  bool assist_allowed = 8;     // Strictly false during active online multiplayer!
+  bool flipped = 9;
+  int32 side_to_move = 10;
+  bool is_over = 11;
+  int32 winner = 12;
+  string reason = 13;
+  bool in_check = 14;
+  bool self_exposed = 15;
+  bool thinking = 16;
+  bool assist_thinking = 17;
+  bool review_running = 18;
+  uint32 review_done_plies = 19;
+  uint32 review_total_plies = 20;
+  int32 review_cursor = 21;    // -1 = live board; >=0 = viewing historical ply
+  uint32 total_plies = 22;
+  string notice = 23;
+
+  // Xiangqi public board state (NEVER contains hidden Truth[90])
+  repeated int32 xiangqi_board = 30;
+  repeated int32 xiangqi_seen_red = 31;
+  repeated int32 xiangqi_seen_black = 32;
+  repeated XiangqiMoveProto xiangqi_moves = 33;
+  int32 xiangqi_red_hidden = 34;
+  int32 xiangqi_red_revealed = 35;
+  int32 xiangqi_black_hidden = 36;
+  int32 xiangqi_black_revealed = 37;
+
+  // Gomoku 15x15 state
+  repeated int32 gomoku_board = 40;
+  repeated int32 gomoku_winning_line = 41;
+  repeated int32 gomoku_forbidden_cells = 42;
+  repeated GomokuMoveProto gomoku_moves = 43;
+  int32 gomoku_black_count = 44;
+  int32 gomoku_white_count = 45;
+
+  // AI Assist, evaluation & review
+  double first_win_rate = 50;
+  string advantage_text = 51;
+  double eval_depth = 52;
+  uint64 eval_nodes = 53;
+  uint64 eval_elapsed_ms = 54;
+  uint32 eval_samples = 55;
+  repeated GameCandidateProto candidates = 56;
+  repeated GamePvStepProto principal_variation = 57;
+  repeated double win_rate_history = 58;
+  GameReviewSummaryProto review_summary = 59;
+
+  // Channel online multiplayer & spectating
+  string active_room_id = 70;
+  string active_room_channel = 71;
+  int32 your_role = 72;        // 0=Spectator, 1=First, 2=Second
+  string first_player_name = 73;
+  string second_player_name = 74;
+  uint32 spectator_count = 75;
+  int32 pending_undo_from = 76;
+  int32 pending_draw_from = 77;
+  repeated GameRoomSummaryProto channel_rooms = 78;
+  bool your_turn_alert = 79;
+
+  // Local SQLite saves for current game
+  repeated GameSaveSummary saves = 85;
+}

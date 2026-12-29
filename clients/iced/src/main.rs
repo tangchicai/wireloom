@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod forza_view;
+mod games_view;
 mod selectable_text;
 
 use selectable_text::{SelectableContent, SelectableText};
@@ -277,8 +278,18 @@ fn format_code_token(tok: &CodeTokenKind, _theme: &Theme) -> Format<Font> {
 enum ActiveWorkspace {
     Chat,
     Forza,
+    Games,
     Files,
     Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GamesPanelTab {
+    Assist,
+    Moves,
+    Review,
+    Saves,
+    Chat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -845,6 +856,7 @@ enum DaemonUpdate {
         udp_ports: Vec<u32>,
         udp_packets_total: u64,
     },
+    GameState(Box<ipc::GameStateSnapshot>),
     RouteDiag {
         lines: Vec<String>,
         sing_box_json: String,
@@ -974,6 +986,7 @@ enum DaemonCmd {
         udp_ports: Vec<u32>,
     },
     DiagnoseRoutes,
+    GameAction(ipc::GameActionRequest),
     ScreenShareAction {
         action: String,
         target_node_id: Vec<u8>,
@@ -988,6 +1001,12 @@ enum Message {
     ReconnectIpc,
     Refresh,
     SwitchWorkspace(ActiveWorkspace),
+    GameAction(ipc::GameActionRequest),
+    GameBoardEvt(games_view::GameBoardEvent),
+    GameSelectTab(GamesPanelTab),
+    GameTogglePanel,
+    GameToggleChat,
+    GameCycleTargetPeer,
     ToggleLeftPane,
     ToggleRightPane,
     ResetLayout,
@@ -1200,6 +1219,12 @@ struct App {
     avatar_handles: HashMap<Vec<u8>, (String, iced_image::Handle)>,
     forza_udp_ports: Vec<u32>,
     forza_packets_total: u64,
+    game_state: ipc::GameStateSnapshot,
+    game_selected_sq: Option<i32>,
+    game_panel_tab: GamesPanelTab,
+    game_panel_open: bool,
+    game_chat_open: bool,
+    game_target_peer: Option<(Vec<u8>, String)>,
     forza_drivers: Vec<(String, String)>,
     upload_path_input: String,
     chunk_progress: String,
@@ -1631,6 +1656,22 @@ impl App {
             avatar_handles: HashMap::new(),
             forza_udp_ports: vec![5300, 5555],
             forza_packets_total: 0,
+            game_state: ipc::GameStateSnapshot {
+                active_game: "xiangqi".into(),
+                ai_level: 5,
+                assist_level: 6,
+                human_side: 1,
+                side_to_move: 1,
+                first_win_rate: 0.5,
+                assist_allowed: true,
+                review_cursor: -1,
+                ..Default::default()
+            },
+            game_selected_sq: None,
+            game_panel_tab: GamesPanelTab::Assist,
+            game_panel_open: true,
+            game_chat_open: true,
+            game_target_peer: None,
             forza_drivers: Vec::new(),
             upload_path_input: String::new(),
             chunk_progress: String::new(),
@@ -1773,6 +1814,16 @@ impl App {
         self.sticky_date_label = format_date_pill(ms, self.ui_state.language.resolve());
     }
 
+    fn send_game_action(&self, mut req: ipc::GameActionRequest) {
+        if req.channel_id.is_empty() {
+            req.channel_id = self.active_channel.clone();
+        }
+        if req.game_id.is_empty() {
+            req.game_id = self.game_state.active_game.clone();
+        }
+        self.send_cmd(DaemonCmd::GameAction(req));
+    }
+
     fn switch_workspace(&mut self, next: ActiveWorkspace) {
         self.open_menu = None;
         self.context_menu = None;
@@ -1785,6 +1836,12 @@ impl App {
                 self.send_forza_simple("get_state", self.forza.demo_hz);
                 self.forza.force_refresh();
                 self.forza_drivers = self.forza.active_drivers();
+            }
+            ActiveWorkspace::Games => {
+                self.send_game_action(ipc::GameActionRequest {
+                    action: "get_state".into(),
+                    ..Default::default()
+                });
             }
             ActiveWorkspace::Settings => self.send_cmd(DaemonCmd::RefreshAdapters),
             ActiveWorkspace::Files => self.send_cmd(DaemonCmd::RefreshFiles),
@@ -2020,6 +2077,10 @@ impl App {
                         self.forza.rate.reset();
                     }
                 }
+                DaemonUpdate::GameState(st) => {
+                    self.game_state = *st;
+                    self.game_selected_sq = None;
+                }
                 DaemonUpdate::RouteDiag {
                     lines,
                     sing_box_json,
@@ -2101,6 +2162,77 @@ impl App {
             Message::SwitchWorkspace(ws) => {
                 self.action_banner.clear();
                 self.switch_workspace(ws);
+            }
+            Message::GameAction(req) => {
+                self.send_game_action(req);
+            }
+            Message::GameBoardEvt(ev) => match ev {
+                games_view::GameBoardEvent::XiangqiClickSquare(sq) => {
+                    if self.game_state.is_over || self.game_state.thinking {
+                        return Task::none();
+                    }
+                    let pc = self.game_state.xiangqi_board.get(sq as usize).copied().unwrap_or(0);
+                    let turn = self.game_state.side_to_move;
+                    if let Some(from) = self.game_selected_sq {
+                        if from == sq {
+                            self.game_selected_sq = None;
+                        } else if pc != 0 && ((pc > 0 && turn > 0) || (pc < 0 && turn < 0)) {
+                            self.game_selected_sq = Some(sq);
+                        } else {
+                            self.game_selected_sq = None;
+                            self.send_game_action(ipc::GameActionRequest {
+                                action: "make_move".into(),
+                                from_sq: from,
+                                to_sq: sq,
+                                ..Default::default()
+                            });
+                        }
+                    } else if pc != 0 && ((pc > 0 && turn > 0) || (pc < 0 && turn < 0)) {
+                        self.game_selected_sq = Some(sq);
+                    }
+                }
+                games_view::GameBoardEvent::GomokuClickCell(cell) => {
+                    if self.game_state.is_over || self.game_state.thinking {
+                        return Task::none();
+                    }
+                    if self.game_state.gomoku_board.get(cell as usize).copied().unwrap_or(1) == 0 {
+                        self.send_game_action(ipc::GameActionRequest {
+                            action: "make_move".into(),
+                            from_sq: cell,
+                            to_sq: cell,
+                            ..Default::default()
+                        });
+                    }
+                }
+            },
+            Message::GameSelectTab(t) => {
+                self.game_panel_tab = t;
+                self.game_panel_open = true;
+            }
+            Message::GameTogglePanel => {
+                self.game_panel_open = !self.game_panel_open;
+            }
+            Message::GameToggleChat => {
+                self.game_chat_open = !self.game_chat_open;
+            }
+            Message::GameCycleTargetPeer => {
+                let remote: Vec<(Vec<u8>, String)> = self
+                    .peers
+                    .iter()
+                    .filter(|p| !p.is_self && p.online)
+                    .map(|p| (p.node_id.clone(), p.display_name.clone()))
+                    .collect();
+                if remote.is_empty() {
+                    self.game_target_peer = None;
+                } else if let Some((ref cur_id, _)) = self.game_target_peer {
+                    let pos = remote.iter().position(|(id, _)| id == cur_id);
+                    self.game_target_peer = match pos {
+                        Some(i) if i + 1 < remote.len() => Some(remote[i + 1].clone()),
+                        _ => None,
+                    };
+                } else {
+                    self.game_target_peer = Some(remote[0].clone());
+                }
             }
             Message::ToggleLeftPane => {
                 self.open_menu = None;
@@ -3324,7 +3456,8 @@ impl App {
                         match key.as_ref() {
                             Key::Character("1") => self.switch_workspace(ActiveWorkspace::Chat),
                             Key::Character("2") => self.switch_workspace(ActiveWorkspace::Forza),
-                            Key::Character("3") => self.switch_workspace(ActiveWorkspace::Files),
+                            Key::Character("3") => self.switch_workspace(ActiveWorkspace::Games),
+                            Key::Character("4") => self.switch_workspace(ActiveWorkspace::Files),
                             Key::Character(",") => self.switch_workspace(ActiveWorkspace::Settings),
                             Key::Character("b") | Key::Character("B") => {
                                 if modifiers.shift() {
@@ -3466,23 +3599,21 @@ impl App {
         // [Full-width Bottom Status & Media Bar]
         let top_bar = self.view_top_bar(s);
         let nav_rail = self.view_nav_rail(s);
-        let main_area: Element<'_, Message> = if self.workspace == ActiveWorkspace::Forza {
-            self.view_forza_workspace(s)
-        } else {
-            self.view_daily_workspace(s)
+        let main_area: Element<'_, Message> = match self.workspace {
+            ActiveWorkspace::Forza => self.view_forza_workspace(s),
+            ActiveWorkspace::Games => self.view_games_workspace(s),
+            _ => self.view_daily_workspace(s),
         };
         let bottom_bar = self.view_bottom_bar(s);
 
-        let middle = row![nav_rail, rule::vertical(1), main_area]
+        let middle = row![nav_rail, main_area]
             .spacing(0)
             .width(Fill)
             .height(Fill);
 
         let base: Element<'_, Message> = column![
             top_bar,
-            rule::horizontal(1),
             middle,
-            rule::horizontal(1),
             bottom_bar,
         ]
         .spacing(0)
@@ -3576,10 +3707,38 @@ impl App {
             .on_press(Message::SwitchWorkspace(ws))
         };
 
+        let games_nav = if self.game_state.your_turn_alert {
+            stack![
+                nav_btn("♟", s.nav_games, ActiveWorkspace::Games),
+                container(
+                    container(iced::widget::space::horizontal())
+                        .width(Length::Fixed(8.0))
+                        .height(Length::Fixed(8.0))
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(rgb_col(SEMANTIC_WARNING))),
+                            border: Border {
+                                radius: 4.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                )
+                .width(Fill)
+                .height(Fill)
+                .align_x(iced::alignment::Horizontal::Right)
+                .align_y(iced::alignment::Vertical::Top)
+                .padding([3, 4]),
+            ]
+            .into()
+        } else {
+            Element::from(nav_btn("♟", s.nav_games, ActiveWorkspace::Games))
+        };
+
         container(
             column![
                 nav_btn("💬", s.nav_chat, ActiveWorkspace::Chat),
                 nav_btn("🏎", s.nav_forza, ActiveWorkspace::Forza),
+                games_nav,
                 nav_btn("📁", s.nav_files, ActiveWorkspace::Files),
                 iced::widget::space::vertical(),
                 nav_btn("⚙", s.nav_settings, ActiveWorkspace::Settings),
@@ -3595,11 +3754,6 @@ impl App {
         .padding([10, 5])
         .style(move |_| container::Style {
             background: Some(Background::Color(rgb_col(tok.bg_l0_rgb))),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
-                width: 1.0,
-                ..Default::default()
-            },
             ..Default::default()
         })
         .into()
@@ -3814,11 +3968,6 @@ impl App {
             })
             .style(move |_| container::Style {
                 background: Some(Background::Color(rgb_col(tok.bg_l0_rgb))),
-                border: Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
-                    width: 1.0,
-                    ..Default::default()
-                },
                 ..Default::default()
             })
             .into()
@@ -3929,11 +4078,6 @@ impl App {
         .align_y(iced::alignment::Vertical::Center)
         .style(move |_| container::Style {
             background: Some(Background::Color(rgb_col(tok.bg_l0_rgb))),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
-                width: 1.0,
-                ..Default::default()
-            },
             ..Default::default()
         })
         .into()
@@ -3942,16 +4086,24 @@ impl App {
     fn view_v_splitter<'a>(&'a self, kind: SplitterKind) -> Element<'a, Message> {
         let tok = self.theme_tokens();
         let active = self.dragging_splitter == Some(kind);
+        let hairline = container(iced::widget::space::vertical())
+            .width(Length::Fixed(1.0))
+            .height(Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if active {
+                    rgb_col(tok.accent_rgb)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                })),
+                ..Default::default()
+            });
         mouse_area(
-            container(iced::widget::space::vertical())
-                .width(Length::Fixed(5.0))
+            container(hairline)
+                .width(Length::Fixed(4.0))
                 .height(Fill)
+                .center_x(Length::Fixed(4.0))
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(if active {
-                        rgb_col(tok.accent_rgb)
-                    } else {
-                        rgb_col(tok.bg_l0_rgb)
-                    })),
+                    background: Some(Background::Color(rgb_col(tok.bg_l1_rgb))),
                     ..Default::default()
                 }),
         )
@@ -3963,16 +4115,24 @@ impl App {
     fn view_h_splitter<'a>(&'a self, kind: SplitterKind) -> Element<'a, Message> {
         let tok = self.theme_tokens();
         let active = self.dragging_splitter == Some(kind);
+        let hairline = container(iced::widget::space::horizontal())
+            .width(Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(if active {
+                    rgb_col(tok.accent_rgb)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+                })),
+                ..Default::default()
+            });
         mouse_area(
-            container(iced::widget::space::horizontal())
+            container(hairline)
                 .width(Fill)
-                .height(Length::Fixed(5.0))
+                .height(Length::Fixed(4.0))
+                .center_y(Length::Fixed(4.0))
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(if active {
-                        rgb_col(tok.accent_rgb)
-                    } else {
-                        rgb_col(tok.bg_l0_rgb)
-                    })),
+                    background: Some(Background::Color(rgb_col(tok.bg_l1_rgb))),
                     ..Default::default()
                 }),
         )
@@ -4006,7 +4166,7 @@ impl App {
             ActiveWorkspace::Chat => self.view_chat_pane(s),
             ActiveWorkspace::Files => self.view_files_workspace(s),
             ActiveWorkspace::Settings => self.view_settings_workspace(s),
-            ActiveWorkspace::Forza => self.view_chat_pane(s),
+            ActiveWorkspace::Forza | ActiveWorkspace::Games => self.view_chat_pane(s),
         };
         r = r.push(container(center).width(Fill).height(Fill));
         if !self.ui_state.right_pane_collapsed {
@@ -4213,10 +4373,10 @@ impl App {
         container(
             column![
                 channels_section,
-                rule::horizontal(1),
+                container(iced::widget::space::vertical()).height(Length::Fixed(14.0)),
                 peers_section,
             ]
-            .spacing(8)
+            .spacing(0)
             .height(Fill),
         )
         .width(Length::Fixed(self.ui_state.left_pane_width))
@@ -4224,11 +4384,6 @@ impl App {
         .padding(8)
         .style(move |_| container::Style {
             background: Some(Background::Color(rgb_col(tok.bg_l1_rgb))),
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
-                width: 1.0,
-                ..Default::default()
-            },
             ..Default::default()
         })
         .into()
@@ -5115,16 +5270,14 @@ impl App {
 
         container(
             column![
-                header,
-                rule::horizontal(1),
+                container(header).padding(Padding { top: 8.0, right: 10.0, bottom: 4.0, left: 10.0 }).width(Fill),
                 stack(list_layers).height(Fill).width(Fill),
-                rule::horizontal(1),
-                composer_col,
+                container(composer_col).padding(Padding { top: 4.0, right: 10.0, bottom: 8.0, left: 10.0 }).width(Fill),
             ]
-            .spacing(6)
+            .spacing(4)
             .height(Fill),
         )
-        .padding(8)
+        .padding(0)
         .width(Fill)
         .height(Fill)
         .style(move |_| container::Style {
@@ -5209,33 +5362,39 @@ impl App {
 
         container(
             column![
-                text(s.files_header).size(15).color(rgb_col(tok.text_primary_rgb)),
-                row![
-                    upload_input,
-                    button(text(s.pick_file).size(11.5))
-                        .padding([5, 10])
-                        .style(iced_neutral_btn(false, tok))
-                        .on_press(Message::PickAnyFile),
-                    button(text(s.upload).size(11.5))
-                        .padding([5, 12])
-                        .style(iced_primary_btn(tok))
-                        .on_press(Message::UploadFile),
-                ]
-                .spacing(6),
-                if !self.chunk_progress.is_empty() {
-                    text(&self.chunk_progress)
-                        .size(11)
-                        .color(rgb_col(tok.accent_text_rgb))
-                } else {
-                    text("").size(1)
-                },
-                rule::horizontal(1),
-                scrollable(list).height(Fill),
+                container(
+                    column![
+                        text(s.files_header).size(15).color(rgb_col(tok.text_primary_rgb)),
+                        row![
+                            upload_input,
+                            button(text(s.pick_file).size(11.5))
+                                .padding([5, 10])
+                                .style(iced_neutral_btn(false, tok))
+                                .on_press(Message::PickAnyFile),
+                            button(text(s.upload).size(11.5))
+                                .padding([5, 12])
+                                .style(iced_primary_btn(tok))
+                                .on_press(Message::UploadFile),
+                        ]
+                        .spacing(6),
+                        if !self.chunk_progress.is_empty() {
+                            text(&self.chunk_progress)
+                                .size(11)
+                                .color(rgb_col(tok.accent_text_rgb))
+                        } else {
+                            text("").size(1)
+                        },
+                    ]
+                    .spacing(8)
+                )
+                .padding(Padding { top: 12.0, right: 12.0, bottom: 8.0, left: 12.0 })
+                .width(Fill),
+                scrollable(container(list).padding(Padding { top: 0.0, right: 14.0, bottom: 12.0, left: 12.0 }).width(Fill)).height(Fill),
             ]
-            .spacing(8)
+            .spacing(0)
             .height(Fill),
         )
-        .padding(12)
+        .padding(0)
         .width(Fill)
         .height(Fill)
         .style(move |_| container::Style {
@@ -5802,6 +5961,949 @@ impl App {
             .style(pill_btn(self.share_fps == fps, self.accent_color(), tok))
             .on_press(Message::SetFps(fps))
             .into()
+    }
+
+    fn view_games_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
+        let accent = self.accent_color();
+        let st = &self.game_state;
+        let is_gomoku = st.active_game == "gomoku";
+        let narrow = self.logical_size.width < 1120.0;
+        let show_right_chat = !narrow && self.game_chat_open;
+
+        // 1. Compact Top Control Bar (Obsidian L1 surface)
+        let game_switch = row![
+            button(text(s.game_xiangqi).size(11.5))
+                .padding([4, 9])
+                .style(pill_btn(!is_gomoku, accent, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "select_game".into(),
+                    game_id: "xiangqi".into(),
+                    ..Default::default()
+                })),
+            button(text(s.game_gomoku).size(11.5))
+                .padding([4, 9])
+                .style(pill_btn(is_gomoku, accent, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "select_game".into(),
+                    game_id: "gomoku".into(),
+                    ..Default::default()
+                })),
+        ]
+        .spacing(4);
+
+        let mode_btns = row![
+            button(text(s.game_mode_ai).size(11))
+                .padding([4, 8])
+                .style(pill_btn(st.play_mode == 0, accent, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "set_mode".into(),
+                    int_arg: 0,
+                    ..Default::default()
+                })),
+            button(text(s.game_mode_local).size(11))
+                .padding([4, 8])
+                .style(pill_btn(st.play_mode == 1, accent, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "set_mode".into(),
+                    int_arg: 1,
+                    ..Default::default()
+                })),
+            button(text(s.game_mode_online).size(11))
+                .padding([4, 8])
+                .style(pill_btn(st.play_mode == 2, accent, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "set_mode".into(),
+                    int_arg: 2,
+                    ..Default::default()
+                })),
+        ]
+        .spacing(3);
+
+        let variant_btns: Element<'a, Message> = if is_gomoku {
+            row![
+                button(text(s.gm_variant_freestyle).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(st.variant == 0, accent, tok))
+                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                        action: "set_variant".into(),
+                        int_arg: 0,
+                        ..Default::default()
+                    })),
+                button(text(s.gm_variant_renju).size(11))
+                    .padding([4, 8])
+                    .style(pill_btn(st.variant == 1, accent, tok))
+                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                        action: "set_variant".into(),
+                        int_arg: 1,
+                        ..Default::default()
+                    })),
+            ]
+            .spacing(3)
+            .into()
+        } else {
+            row![
+                button(text(s.xq_variant_normal).size(11))
+                    .padding([4, 7])
+                    .style(pill_btn(st.variant == 0, accent, tok))
+                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                        action: "set_variant".into(),
+                        int_arg: 0,
+                        ..Default::default()
+                    })),
+                button(text(s.xq_variant_semiblind).size(11))
+                    .padding([4, 7])
+                    .style(pill_btn(st.variant == 1, accent, tok))
+                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                        action: "set_variant".into(),
+                        int_arg: 1,
+                        ..Default::default()
+                    })),
+                button(text(s.xq_variant_fullblind).size(11))
+                    .padding([4, 7])
+                    .style(pill_btn(st.variant == 2, accent, tok))
+                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                        action: "set_variant".into(),
+                        int_arg: 2,
+                        ..Default::default()
+                    })),
+            ]
+            .spacing(3)
+            .into()
+        };
+
+        let side_label = if is_gomoku {
+            if st.human_side >= 0 { s.game_side_black } else { s.game_side_white }
+        } else if st.human_side >= 0 {
+            s.game_side_red
+        } else {
+            s.game_side_black
+        };
+
+        let turn_pill_txt = if st.is_over {
+            format!("⚑ {}", st.reason)
+        } else if st.thinking {
+            format!("⏳ {}", s.game_thinking)
+        } else if st.self_exposed {
+            format!("⚠ {}", s.game_self_exposed_alert)
+        } else if st.in_check {
+            format!("⚡ {}", s.game_check_alert)
+        } else if is_gomoku {
+            if st.side_to_move > 0 { "● 黑方落子".into() } else { "○ 白方落子".into() }
+        } else if st.side_to_move > 0 {
+            "红方走棋".into()
+        } else {
+            "黑方走棋".into()
+        };
+        let turn_col = if st.is_over || st.in_check || st.self_exposed {
+            rgb_col(SEMANTIC_WARNING)
+        } else {
+            rgb_col(tok.accent_text_rgb)
+        };
+
+        let top_controls = container(
+            row![
+                game_switch,
+                mode_btns,
+                variant_btns,
+                button(text(side_label).size(11))
+                    .padding([4, 7])
+                    .style(iced_neutral_btn(false, tok))
+                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                        action: "set_human_side".into(),
+                        int_arg: if st.human_side >= 0 { -1 } else { 1 },
+                        ..Default::default()
+                    })),
+                row![
+                    button(text("-").size(11))
+                        .padding([3, 6])
+                        .style(iced_neutral_btn(false, tok))
+                        .on_press(Message::GameAction(ipc::GameActionRequest {
+                            action: "set_ai_level".into(),
+                            int_arg: (st.ai_level - 1).max(1),
+                            ..Default::default()
+                        })),
+                    text(format!("Lv.{}", st.ai_level))
+                        .size(11)
+                        .color(rgb_col(tok.text_primary_rgb)),
+                    button(text("+").size(11))
+                        .padding([3, 6])
+                        .style(iced_neutral_btn(false, tok))
+                        .on_press(Message::GameAction(ipc::GameActionRequest {
+                            action: "set_ai_level".into(),
+                            int_arg: (st.ai_level + 1).min(10),
+                            ..Default::default()
+                        })),
+                ]
+                .spacing(3)
+                .align_y(Alignment::Center),
+                button(text(s.game_auto_assist).size(11))
+                    .padding([4, 7])
+                    .style(pill_btn(st.auto_assist && st.assist_allowed, accent, tok))
+                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                        action: "set_auto_assist".into(),
+                        bool_arg: !st.auto_assist,
+                        ..Default::default()
+                    })),
+                iced::widget::space::horizontal(),
+                container(text(turn_pill_txt).size(11).color(turn_col))
+                    .padding([3, 8])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
+                        border: Border { radius: 999.0.into(), ..Default::default() },
+                        ..Default::default()
+                    }),
+                button(text(s.game_toggle_panel).size(11))
+                    .padding([4, 7])
+                    .style(iced_neutral_btn(self.game_panel_open, tok))
+                    .on_press(Message::GameTogglePanel),
+                button(text(s.game_toggle_chat).size(11))
+                    .padding([4, 7])
+                    .style(iced_neutral_btn(self.game_chat_open, tok))
+                    .on_press(Message::GameToggleChat),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([6, 10])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgb_col(tok.bg_l1_rgb))),
+            ..Default::default()
+        });
+
+        let mut stage_col = column![top_controls].spacing(6).width(Fill).height(Fill);
+
+        if st.play_mode == 2 || !st.channel_rooms.is_empty() {
+            let tgt_lbl = self
+                .game_target_peer
+                .as_ref()
+                .map(|(_, n)| n.as_str())
+                .unwrap_or(s.game_online_all_channel);
+            let mut online_row = row![
+                button(text(format!("🎯 {tgt_lbl}")).size(11))
+                    .padding([3, 8])
+                    .style(iced_neutral_btn(false, tok))
+                    .on_press(Message::GameCycleTargetPeer),
+                button(text(s.game_online_invite).size(11))
+                    .padding([3, 9])
+                    .style(iced_primary_btn(tok))
+                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                        action: "create_online_room".into(),
+                        int_arg: st.human_side,
+                        target_node_id: self
+                            .game_target_peer
+                            .as_ref()
+                            .map(|(id, _)| id.clone())
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    })),
+                button(text(s.game_send_to_chat).size(11))
+                    .padding([3, 8])
+                    .style(iced_neutral_btn(false, tok))
+                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                        action: "send_summary_to_chat".into(),
+                        ..Default::default()
+                    })),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+
+            if !st.active_room_id.is_empty() {
+                online_row = online_row.push(
+                    button(text(s.game_online_leave).size(11))
+                        .padding([3, 8])
+                        .style(iced_ghost_btn(true, tok))
+                        .on_press(Message::GameAction(ipc::GameActionRequest {
+                            action: "leave_online_room".into(),
+                            text_arg: st.active_room_id.clone(),
+                            ..Default::default()
+                        })),
+                );
+            }
+
+            for rm in st.channel_rooms.iter().take(4) {
+                let is_cur = rm.room_id == st.active_room_id;
+                let rid_play = rm.room_id.clone();
+                let rid_watch = rm.room_id.clone();
+                let tag = format!(
+                    "{} ({} vs {} · {})",
+                    if rm.game_id == "gomoku" { "五子棋" } else { "象棋" },
+                    if rm.first_player_name.is_empty() { "?" } else { &rm.first_player_name },
+                    if rm.second_player_name.is_empty() { "?" } else { &rm.second_player_name },
+                    rm.status_text
+                );
+                online_row = online_row.push(
+                    container(
+                        row![
+                            text(tag).size(10.5).color(rgb_col(tok.text_primary_rgb)),
+                            button(text(s.game_online_join).size(10))
+                                .padding([2, 6])
+                                .style(pill_btn(is_cur && rm.your_role > 0, accent, tok))
+                                .on_press(Message::GameAction(ipc::GameActionRequest {
+                                    action: "join_online_room".into(),
+                                    text_arg: rid_play,
+                                    int_arg: 1,
+                                    ..Default::default()
+                                })),
+                            button(text(s.game_online_spectate).size(10))
+                                .padding([2, 6])
+                                .style(iced_neutral_btn(false, tok))
+                                .on_press(Message::GameAction(ipc::GameActionRequest {
+                                    action: "join_online_room".into(),
+                                    text_arg: rid_watch,
+                                    int_arg: 0,
+                                    ..Default::default()
+                                })),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([3, 7])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
+                        border: Border { radius: 6.0.into(), ..Default::default() },
+                        ..Default::default()
+                    }),
+                );
+            }
+
+            stage_col = stage_col.push(
+                container(online_row)
+                    .width(Fill)
+                    .padding([4, 10])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgb_col(tok.bg_l1_rgb))),
+                        ..Default::default()
+                    }),
+            );
+        }
+
+        let my_side = if st.your_role == 1 {
+            1
+        } else if st.your_role == 2 {
+            -1
+        } else {
+            0
+        };
+        if my_side != 0 && st.pending_undo_from != 0 && st.pending_undo_from != my_side {
+            stage_col = stage_col.push(
+                container(
+                    row![
+                        text("对方请求悔棋").size(11.5).color(rgb_col(SEMANTIC_WARNING)),
+                        iced::widget::space::horizontal(),
+                        button(text(s.game_accept).size(11))
+                            .padding([3, 9])
+                            .style(iced_primary_btn(tok))
+                            .on_press(Message::GameAction(ipc::GameActionRequest {
+                                action: "respond_undo".into(),
+                                bool_arg: true,
+                                ..Default::default()
+                            })),
+                        button(text(s.game_decline).size(11))
+                            .padding([3, 9])
+                            .style(iced_neutral_btn(false, tok))
+                            .on_press(Message::GameAction(ipc::GameActionRequest {
+                                action: "respond_undo".into(),
+                                bool_arg: false,
+                                ..Default::default()
+                            })),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .width(Fill)
+                .padding([5, 10])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
+                    ..Default::default()
+                }),
+            );
+        }
+        if my_side != 0 && st.pending_draw_from != 0 && st.pending_draw_from != my_side {
+            stage_col = stage_col.push(
+                container(
+                    row![
+                        text("对方提议和棋").size(11.5).color(rgb_col(SEMANTIC_WARNING)),
+                        iced::widget::space::horizontal(),
+                        button(text(s.game_accept).size(11))
+                            .padding([3, 9])
+                            .style(iced_primary_btn(tok))
+                            .on_press(Message::GameAction(ipc::GameActionRequest {
+                                action: "respond_draw".into(),
+                                bool_arg: true,
+                                ..Default::default()
+                            })),
+                        button(text(s.game_decline).size(11))
+                            .padding([3, 9])
+                            .style(iced_neutral_btn(false, tok))
+                            .on_press(Message::GameAction(ipc::GameActionRequest {
+                                action: "respond_draw".into(),
+                                bool_arg: false,
+                                ..Default::default()
+                            })),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .width(Fill)
+                .padding([5, 10])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
+                    ..Default::default()
+                }),
+            );
+        }
+
+        let (top_info, bot_info) = if is_gomoku {
+            let b_str = format!("● {} ({})", st.first_player_name, st.gomoku_black_count);
+            let w_str = format!("○ {} ({})", st.second_player_name, st.gomoku_white_count);
+            if st.flipped { (b_str, w_str) } else { (w_str, b_str) }
+        } else {
+            let r_str = format!(
+                "红方 {} · 明 {} / 暗 {}",
+                st.first_player_name, st.xiangqi_red_revealed, st.xiangqi_red_hidden
+            );
+            let b_str = format!(
+                "黑方 {} · 明 {} / 暗 {}",
+                st.second_player_name, st.xiangqi_black_revealed, st.xiangqi_black_hidden
+            );
+            if st.flipped { (r_str, b_str) } else { (b_str, r_str) }
+        };
+
+        let board_el = games_view::game_board_widget(st, self.game_selected_sq, tok.accent_rgb)
+            .map(Message::GameBoardEvt);
+
+        let action_bar = row![
+            text(bot_info).size(11.5).color(rgb_col(tok.text_primary_rgb)),
+            iced::widget::space::horizontal(),
+            button(text(s.game_new).size(11))
+                .padding([4, 8])
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "new_game".into(),
+                    ..Default::default()
+                })),
+            button(text(s.game_flip).size(11))
+                .padding([4, 8])
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "flip_board".into(),
+                    ..Default::default()
+                })),
+            button(text(s.game_undo).size(11))
+                .padding([4, 8])
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "undo".into(),
+                    ..Default::default()
+                })),
+            button(text(s.game_hint).size(11))
+                .padding([4, 9])
+                .style(if st.assist_allowed {
+                    Box::new(iced_primary_btn(tok)) as Box<dyn Fn(&Theme, button::Status) -> button::Style>
+                } else {
+                    Box::new(iced_neutral_btn(false, tok))
+                })
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "request_hint".into(),
+                    ..Default::default()
+                })),
+            button(text(s.game_save).size(11))
+                .padding([4, 8])
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "save_game".into(),
+                    ..Default::default()
+                })),
+            button(text(s.game_draw).size(11))
+                .padding([4, 8])
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "offer_draw".into(),
+                    ..Default::default()
+                })),
+            button(text(s.game_resign).size(11))
+                .padding([4, 8])
+                .style(iced_ghost_btn(true, tok))
+                .on_press(Message::GameAction(ipc::GameActionRequest {
+                    action: "resign".into(),
+                    ..Default::default()
+                })),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
+        let board_col = container(
+            column![
+                row![
+                    text(top_info).size(11.5).color(rgb_col(tok.text_secondary_rgb)),
+                    iced::widget::space::horizontal(),
+                    text(&st.notice).size(11).color(rgb_col(SEMANTIC_WARNING)),
+                ]
+                .align_y(Alignment::Center),
+                container(board_el).width(Fill).height(Fill),
+                action_bar,
+            ]
+            .spacing(6)
+            .width(Fill)
+            .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .padding([6, 10]);
+
+        let mut play_row = row![board_col].spacing(0).width(Fill).height(Fill);
+
+        if self.game_panel_open {
+            let mut tab_bar = row![
+                button(text(s.game_tab_assist).size(10.5))
+                    .padding([4, 7])
+                    .style(pill_btn(self.game_panel_tab == GamesPanelTab::Assist, accent, tok))
+                    .on_press(Message::GameSelectTab(GamesPanelTab::Assist)),
+                button(text(s.game_tab_moves).size(10.5))
+                    .padding([4, 7])
+                    .style(pill_btn(self.game_panel_tab == GamesPanelTab::Moves, accent, tok))
+                    .on_press(Message::GameSelectTab(GamesPanelTab::Moves)),
+                button(text(s.game_tab_review).size(10.5))
+                    .padding([4, 7])
+                    .style(pill_btn(self.game_panel_tab == GamesPanelTab::Review, accent, tok))
+                    .on_press(Message::GameSelectTab(GamesPanelTab::Review)),
+                button(text(s.game_tab_saves).size(10.5))
+                    .padding([4, 7])
+                    .style(pill_btn(self.game_panel_tab == GamesPanelTab::Saves, accent, tok))
+                    .on_press(Message::GameSelectTab(GamesPanelTab::Saves)),
+            ]
+            .spacing(3);
+            if narrow {
+                tab_bar = tab_bar.push(
+                    button(text(s.game_tab_chat).size(10.5))
+                        .padding([4, 7])
+                        .style(pill_btn(self.game_panel_tab == GamesPanelTab::Chat, accent, tok))
+                        .on_press(Message::GameSelectTab(GamesPanelTab::Chat)),
+                );
+            }
+
+            let tab_body: Element<'a, Message> = match self.game_panel_tab {
+                GamesPanelTab::Chat if narrow => self.view_chat_pane(s),
+                GamesPanelTab::Assist => {
+                    let mut col = column![].spacing(8).width(Fill);
+                    if !st.assist_allowed {
+                        col = col.push(
+                            text(s.game_anti_cheat_locked)
+                                .size(11.5)
+                                .color(rgb_col(SEMANTIC_WARNING)),
+                        );
+                    } else {
+                        let wr_pct = (st.first_win_rate.clamp(0.0, 1.0) * 100.0).round() as i32;
+                        let side1_lbl = if is_gomoku { "黑方胜率" } else { "红方胜率" };
+                        col = col.push(
+                            row![
+                                text(format!("{side1_lbl} {wr_pct}%"))
+                                    .size(12)
+                                    .color(rgb_col(tok.text_primary_rgb)),
+                                iced::widget::space::horizontal(),
+                                text(&st.advantage_text)
+                                    .size(11.5)
+                                    .color(rgb_col(tok.accent_text_rgb)),
+                            ]
+                            .align_y(Alignment::Center),
+                        );
+                        let fill_p = (st.first_win_rate.clamp(0.05, 0.95) * 100.0) as u16;
+                        col = col.push(
+                            container(
+                                row![
+                                    container(iced::widget::space::horizontal())
+                                        .width(Length::FillPortion(fill_p.max(1)))
+                                        .height(Length::Fixed(8.0))
+                                        .style(move |_| container::Style {
+                                            background: Some(Background::Color(if is_gomoku {
+                                                Color::from_rgb8(0x27, 0x27, 0x2A)
+                                            } else {
+                                                Color::from_rgb8(0xB9, 0x1C, 0x1C)
+                                            })),
+                                            ..Default::default()
+                                        }),
+                                    container(iced::widget::space::horizontal())
+                                        .width(Length::FillPortion((100 - fill_p).max(1)))
+                                        .height(Length::Fixed(8.0))
+                                        .style(|_| container::Style {
+                                            background: Some(Background::Color(Color::from_rgb8(0xA3, 0xA3, 0xA3))),
+                                            ..Default::default()
+                                        }),
+                                ]
+                                .spacing(0),
+                            )
+                            .width(Fill)
+                            .style(move |_| container::Style {
+                                border: Border { radius: 4.0.into(), ..Default::default() },
+                                ..Default::default()
+                            }),
+                        );
+                        col = col.push(
+                            text(format!(
+                                "辅助 Lv.{} · 深度 {:.1} · 世界 {} · {}ms",
+                                st.assist_level, st.eval_depth, st.eval_samples, st.eval_elapsed_ms
+                            ))
+                            .size(10.5)
+                            .color(rgb_col(tok.text_secondary_rgb)),
+                        );
+                        col = col.push(
+                            row![
+                                button(text(s.game_hint).size(11))
+                                    .padding([4, 9])
+                                    .style(iced_primary_btn(tok))
+                                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                                        action: "request_hint".into(),
+                                        ..Default::default()
+                                    })),
+                                button(text(s.game_play_best).size(11))
+                                    .padding([4, 9])
+                                    .style(iced_neutral_btn(false, tok))
+                                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                                        action: "play_best_move".into(),
+                                        ..Default::default()
+                                    })),
+                            ]
+                            .spacing(6),
+                        );
+                        for (idx, c) in st.candidates.iter().take(5).enumerate() {
+                            let from_sq = c.from_sq;
+                            let to_sq = c.to_sq;
+                            col = col.push(
+                                button(
+                                    row![
+                                        text(format!("#{} {}", idx + 1, c.label))
+                                            .size(11.5)
+                                            .color(rgb_col(tok.text_primary_rgb)),
+                                        iced::widget::space::horizontal(),
+                                        text(format!("{:.0}%", c.win_rate * 100.0))
+                                            .size(11)
+                                            .color(rgb_col(tok.accent_text_rgb)),
+                                    ]
+                                    .align_y(Alignment::Center),
+                                )
+                                .width(Fill)
+                                .padding([5, 8])
+                                .style(iced_neutral_btn(idx == 0, tok))
+                                .on_press(Message::GameAction(ipc::GameActionRequest {
+                                    action: "make_move".into(),
+                                    from_sq,
+                                    to_sq,
+                                    ..Default::default()
+                                })),
+                            );
+                        }
+                        if !st.principal_variation.is_empty() {
+                            let pv_line: String = st
+                                .principal_variation
+                                .iter()
+                                .map(|p| {
+                                    if p.is_check {
+                                        format!("{}⚡", p.label)
+                                    } else {
+                                        p.label.clone()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" → ");
+                            col = col.push(
+                                container(
+                                    column![
+                                        text("后续推演（盲棋防剧透）")
+                                            .size(10.5)
+                                            .color(rgb_col(tok.text_secondary_rgb)),
+                                        text(pv_line).size(11).color(rgb_col(tok.text_primary_rgb)),
+                                    ]
+                                    .spacing(3),
+                                )
+                                .width(Fill)
+                                .padding(7)
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
+                                    border: Border { radius: 6.0.into(), ..Default::default() },
+                                    ..Default::default()
+                                }),
+                            );
+                        }
+                    }
+                    scrollable(container(col).padding([4, 10]).width(Fill)).height(Fill).into()
+                }
+                GamesPanelTab::Moves => {
+                    let mut col = column![].spacing(4).width(Fill);
+                    if st.review_cursor >= 0 {
+                        col = col.push(
+                            button(text(s.game_live_board).size(11))
+                                .padding([4, 8])
+                                .style(iced_primary_btn(tok))
+                                .on_press(Message::GameAction(ipc::GameActionRequest {
+                                    action: "set_review_cursor".into(),
+                                    int_arg: -1,
+                                    ..Default::default()
+                                })),
+                        );
+                    }
+                    if is_gomoku {
+                        if st.gomoku_moves.is_empty() {
+                            col = col.push(text(s.game_no_moves).size(11.5).color(rgb_col(tok.text_secondary_rgb)));
+                        }
+                        for (i, m) in st.gomoku_moves.iter().enumerate() {
+                            let ply = (i + 1) as i32;
+                            let active = st.review_cursor == ply;
+                            col = col.push(
+                                button(
+                                    text(format!(
+                                        "{}. {} {}",
+                                        ply,
+                                        if m.side > 0 { "●" } else { "○" },
+                                        m.coord
+                                    ))
+                                    .size(11.5),
+                                )
+                                .width(Fill)
+                                .padding([4, 8])
+                                .style(iced_neutral_btn(active, tok))
+                                .on_press(Message::GameAction(ipc::GameActionRequest {
+                                    action: "set_review_cursor".into(),
+                                    int_arg: ply,
+                                    ..Default::default()
+                                })),
+                            );
+                        }
+                    } else {
+                        if st.xiangqi_moves.is_empty() {
+                            col = col.push(text(s.game_no_moves).size(11.5).color(rgb_col(tok.text_secondary_rgb)));
+                        }
+                        for (i, m) in st.xiangqi_moves.iter().enumerate() {
+                            let ply = (i + 1) as i32;
+                            let active = st.review_cursor == ply;
+                            col = col.push(
+                                button(
+                                    text(format!(
+                                        "{}. {} {}",
+                                        ply,
+                                        if m.side > 0 { "红" } else { "黑" },
+                                        m.chinese_notation
+                                    ))
+                                    .size(11.5),
+                                )
+                                .width(Fill)
+                                .padding([4, 8])
+                                .style(iced_neutral_btn(active, tok))
+                                .on_press(Message::GameAction(ipc::GameActionRequest {
+                                    action: "set_review_cursor".into(),
+                                    int_arg: ply,
+                                    ..Default::default()
+                                })),
+                            );
+                        }
+                    }
+                    scrollable(container(col).padding([4, 10]).width(Fill)).height(Fill).into()
+                }
+                GamesPanelTab::Review => {
+                    let mut col = column![].spacing(7).width(Fill);
+                    col = col.push(
+                        row![
+                            button(
+                                text(if st.review_running {
+                                    s.game_cancel_review
+                                } else {
+                                    s.game_start_review
+                                })
+                                .size(11),
+                            )
+                            .padding([4, 9])
+                            .style(iced_primary_btn(tok))
+                            .on_press(Message::GameAction(ipc::GameActionRequest {
+                                action: if st.review_running {
+                                    "cancel_review"
+                                } else {
+                                    "start_review"
+                                }
+                                .into(),
+                                ..Default::default()
+                            })),
+                            if st.review_cursor >= 0 {
+                                button(text(s.game_live_board).size(11))
+                                    .padding([4, 8])
+                                    .style(iced_neutral_btn(false, tok))
+                                    .on_press(Message::GameAction(ipc::GameActionRequest {
+                                        action: "set_review_cursor".into(),
+                                        int_arg: -1,
+                                        ..Default::default()
+                                    }))
+                            } else {
+                                button(text("").size(1)).width(Length::Fixed(0.0)).padding(0)
+                            },
+                        ]
+                        .spacing(6),
+                    );
+                    if st.review_running {
+                        col = col.push(
+                            text(format!(
+                                "分析进度：{}/{}",
+                                st.review_done_plies, st.review_total_plies
+                            ))
+                            .size(11)
+                            .color(rgb_col(tok.accent_text_rgb)),
+                        );
+                    }
+                    let curve = st
+                        .review_summary
+                        .as_ref()
+                        .map(|r| r.first_win_rate_curve.as_slice())
+                        .unwrap_or(st.win_rate_history.as_slice());
+                    col = col.push(
+                        games_view::winrate_spark_widget(curve, tok.accent_rgb)
+                            .map(|_| Message::CloseOverlays),
+                    );
+                    if let Some(ref rev) = st.review_summary {
+                        col = col.push(
+                            text(format!(
+                                "准确度 {}% · 好手 {} / 稳健 {} / 缓手 {} / 失误 {}",
+                                rev.accuracy_percent,
+                                rev.good_count,
+                                rev.ok_count,
+                                rev.inaccuracy_count,
+                                rev.blunder_count
+                            ))
+                            .size(11)
+                            .color(rgb_col(tok.text_primary_rgb)),
+                        );
+                        for p in &rev.plies {
+                            let (badge, bcol) =
+                                wireloom_ui_common::games_ui::move_grade_badge(p.grade);
+                            let ply = p.ply_index;
+                            col = col.push(
+                                button(
+                                    row![
+                                        text(format!("{}. {}", ply, p.move_label))
+                                            .size(11)
+                                            .color(rgb_col(tok.text_primary_rgb)),
+                                        iced::widget::space::horizontal(),
+                                        text(badge).size(10.5).color(rgb_col(bcol)),
+                                    ]
+                                    .align_y(Alignment::Center),
+                                )
+                                .width(Fill)
+                                .padding([4, 7])
+                                .style(iced_neutral_btn(st.review_cursor == ply, tok))
+                                .on_press(Message::GameAction(ipc::GameActionRequest {
+                                    action: "set_review_cursor".into(),
+                                    int_arg: ply,
+                                    ..Default::default()
+                                })),
+                            );
+                        }
+                    }
+                    scrollable(container(col).padding([4, 10]).width(Fill)).height(Fill).into()
+                }
+                GamesPanelTab::Saves => {
+                    let mut col = column![].spacing(6).width(Fill);
+                    col = col.push(
+                        button(text(s.game_save).size(11))
+                            .width(Fill)
+                            .padding([5, 9])
+                            .style(iced_primary_btn(tok))
+                            .on_press(Message::GameAction(ipc::GameActionRequest {
+                                action: "save_game".into(),
+                                ..Default::default()
+                            })),
+                    );
+                    if st.saves.is_empty() {
+                        col = col.push(text(s.game_no_saves).size(11.5).color(rgb_col(tok.text_secondary_rgb)));
+                    }
+                    for sv in &st.saves {
+                        let id_load = sv.id.clone();
+                        let id_del = sv.id.clone();
+                        col = col.push(
+                            container(
+                                row![
+                                    column![
+                                        text(&sv.title).size(11.5).color(rgb_col(tok.text_primary_rgb)),
+                                        text(format!("Lv.{} · {}步", sv.ai_level, sv.move_count))
+                                            .size(10)
+                                            .color(rgb_col(tok.text_secondary_rgb)),
+                                    ]
+                                    .spacing(2),
+                                    iced::widget::space::horizontal(),
+                                    button(text(s.game_load).size(10.5))
+                                        .padding([3, 7])
+                                        .style(iced_neutral_btn(false, tok))
+                                        .on_press(Message::GameAction(ipc::GameActionRequest {
+                                            action: "load_save".into(),
+                                            text_arg: id_load,
+                                            ..Default::default()
+                                        })),
+                                    button(text(s.delete).size(10.5))
+                                        .padding([3, 7])
+                                        .style(iced_ghost_btn(true, tok))
+                                        .on_press(Message::GameAction(ipc::GameActionRequest {
+                                            action: "delete_save".into(),
+                                            text_arg: id_del,
+                                            ..Default::default()
+                                        })),
+                                ]
+                                .spacing(5)
+                                .align_y(Alignment::Center),
+                            )
+                            .width(Fill)
+                            .padding([6, 8])
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
+                                border: Border { radius: 6.0.into(), ..Default::default() },
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                    scrollable(container(col).padding([4, 10]).width(Fill)).height(Fill).into()
+                }
+                GamesPanelTab::Chat => self.view_chat_pane(s),
+            };
+
+            let side_panel = container(
+                column![
+                    container(tab_bar).padding([6, 8]).width(Fill),
+                    tab_body,
+                ]
+                .spacing(2)
+                .width(Fill)
+                .height(Fill),
+            )
+            .width(Length::Fixed(285.0))
+            .height(Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(tok.bg_l1_rgb))),
+                ..Default::default()
+            });
+
+            play_row = play_row.push(side_panel);
+        }
+
+        stage_col = stage_col.push(play_row);
+
+        let left_stage = container(stage_col)
+            .width(Fill)
+            .height(Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
+                ..Default::default()
+            });
+
+        if show_right_chat {
+            row![
+                left_stage,
+                container(self.view_chat_pane(s))
+                    .width(Length::Fixed(330.0))
+                    .height(Fill),
+            ]
+            .spacing(0)
+            .width(Fill)
+            .height(Fill)
+            .into()
+        } else {
+            left_stage.into()
+        }
     }
 
     fn view_forza_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
@@ -7709,6 +8811,27 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
+                            DaemonCmd::GameAction(req) => {
+                                if let Ok(r) = client
+                                    .request(Request {
+                                        payload: Some(request::Payload::GameAction(req)),
+                                    })
+                                    .await
+                                {
+                                    if r.ok
+                                        && let Some(response::Payload::GameAction(ga)) = r.payload
+                                    {
+                                        if let Some(st) = ga.state {
+                                            let _ = output.send(DaemonUpdate::GameState(Box::new(st))).await;
+                                        }
+                                        if !ga.message.is_empty() {
+                                            let _ = output.send(DaemonUpdate::Banner(ga.message)).await;
+                                        }
+                                    } else if let Some(e) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message))).await;
+                                    }
+                                }
+                            }
                             DaemonCmd::DiagnoseRoutes => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::DiagnoseRoutes(ipc::DiagnoseRoutesRequest::default())),
@@ -7840,6 +8963,11 @@ fn daemon_worker_stream(
                                     udp_ports: fz.udp_ports,
                                     udp_packets_total: fz.udp_packets_total,
                                 }).await;
+                            }
+                            Some(ipc_event::Payload::GameStateChanged(gs)) => {
+                                if let Some(st) = gs.state {
+                                    let _ = output.send(DaemonUpdate::GameState(Box::new(st))).await;
+                                }
                             }
                             _ => {}
                         }

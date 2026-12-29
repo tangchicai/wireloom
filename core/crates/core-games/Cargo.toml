@@ -1,0 +1,9 @@
+[package]
+name = "wireloom-games"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rand = { workspace = true }
+serde = { version = "1.0", features = ["derive"] }

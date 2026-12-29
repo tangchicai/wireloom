@@ -6,6 +6,7 @@ import "ipc/v1/chat.proto";
 import "ipc/v1/storage.proto";
 import "ipc/v1/media.proto";
 import "ipc/v1/forza.proto";
+import "ipc/v1/games.proto";
 
 // Length-prefixed over AF_UNIX stream socket:
 // [4-byte u32 LE payload_length][payload_length bytes serialized IpcEnvelope]
@@ -98,6 +99,9 @@ message Request {
     // Forza telemetry & route diagnostics RPCs
     ForzaActionRequest forza_action = 45;
     DiagnoseRoutesRequest diagnose_routes = 46;
+
+    // Pure-Rust Mini-Games RPCs (Yijie Xiangqi + Gomoku)
+    GameActionRequest game_action = 47;
   }
 }
 
@@ -144,6 +148,9 @@ message Response {
     // Forza telemetry & route diagnostics Responses
     ForzaActionResponse forza_action = 55;
     DiagnoseRoutesResponse diagnose_routes = 56;
+
+    // Pure-Rust Mini-Games Responses
+    GameActionResponse game_action = 57;
   }
 }
 
@@ -165,5 +172,8 @@ message Event {
 
     // Edge-triggered Forza state transitions
     ForzaStateChanged forza_state_changed = 45;
+
+    // Event-driven Mini-Games state transitions (zero periodic idle events)
+    GameStateChanged game_state_changed = 46;
   }
 }

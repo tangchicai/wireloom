@@ -33,6 +33,7 @@ set(IPC_PROTOS
     ipc/v1/storage.proto
     ipc/v1/media.proto
     ipc/v1/forza.proto
+    ipc/v1/games.proto
 )
 
 set(GENERATED_PROTO_SRCS)
@@ -73,6 +74,7 @@ qt_add_qml_module(wireloom-ui-qt6
     VERSION 1.0
     QML_FILES
         qml/Main.qml
+        qml/GamesWorkspace.qml
 )
 
 set(WIRELOOM_BUILD_VERSION "${PROJECT_VERSION}" CACHE STRING "WireLoom package build version")

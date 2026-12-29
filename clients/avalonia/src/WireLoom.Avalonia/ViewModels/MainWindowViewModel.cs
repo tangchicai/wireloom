@@ -614,10 +614,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     public bool IsChatWorkspace => ActiveWorkspace == "chat";
     public bool IsForzaWorkspace => ActiveWorkspace == "forza";
+    public bool IsGamesWorkspace => ActiveWorkspace == "games";
     public bool IsFilesWorkspace => ActiveWorkspace == "files";
     public bool IsSettingsWorkspace => ActiveWorkspace == "settings";
     public bool IsFullRightWorkspace => IsSettingsWorkspace || IsFilesWorkspace;
-    public bool IsDailyWorkspace => !IsForzaWorkspace;
+    public bool IsDailyWorkspace => !IsForzaWorkspace && !IsGamesWorkspace;
     public bool ForzaMode => IsForzaWorkspace;
     public bool IsLoadingOlderMessages { get; private set; }
     private bool _refreshInFlight;
@@ -630,13 +631,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     public string NavChatBg => IsChatWorkspace ? Theme.AccentPrimary : "Transparent";
     public string NavForzaBg => IsForzaWorkspace ? Theme.AccentPrimary : "Transparent";
+    public string NavGamesBg => IsGamesWorkspace ? Theme.AccentPrimary : "Transparent";
     public string NavFilesBg => IsFilesWorkspace ? Theme.AccentPrimary : "Transparent";
     public string NavSettingsBg => IsSettingsWorkspace ? Theme.AccentPrimary : "Transparent";
 
     public string NavChatFg => IsChatWorkspace ? Theme.AccentFg : Theme.TextSecondary;
     public string NavForzaFg => IsForzaWorkspace ? Theme.AccentFg : Theme.TextSecondary;
+    public string NavGamesFg => IsGamesWorkspace ? Theme.AccentFg : Theme.TextSecondary;
     public string NavFilesFg => IsFilesWorkspace ? Theme.AccentFg : Theme.TextSecondary;
     public string NavSettingsFg => IsSettingsWorkspace ? Theme.AccentFg : Theme.TextSecondary;
+
+    [ObservableProperty]
+    private bool _gameTurnAlert;
+
+    public GameStateSnapshot? GameState { get; private set; }
+    public event Action<GameStateSnapshot>? GameStateUpdated;
 
     public bool HasComposerDraft => !string.IsNullOrWhiteSpace(ComposerText) || PendingAttachments.Count > 0;
     public string ComposerSendFg => HasComposerDraft ? Theme.AccentLabel : Theme.TextSecondary;
@@ -708,10 +717,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         Theme.ApplyToApplicationResources();
         OnPropertyChanged(nameof(NavChatBg));
         OnPropertyChanged(nameof(NavForzaBg));
+        OnPropertyChanged(nameof(NavGamesBg));
         OnPropertyChanged(nameof(NavFilesBg));
         OnPropertyChanged(nameof(NavSettingsBg));
         OnPropertyChanged(nameof(NavChatFg));
         OnPropertyChanged(nameof(NavForzaFg));
+        OnPropertyChanged(nameof(NavGamesFg));
         OnPropertyChanged(nameof(NavFilesFg));
         OnPropertyChanged(nameof(NavSettingsFg));
         OnPropertyChanged(nameof(ComposerSendFg));
@@ -748,6 +759,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         OnPropertyChanged(nameof(IsChatWorkspace));
         OnPropertyChanged(nameof(IsForzaWorkspace));
+        OnPropertyChanged(nameof(IsGamesWorkspace));
         OnPropertyChanged(nameof(IsFilesWorkspace));
         OnPropertyChanged(nameof(IsSettingsWorkspace));
         OnPropertyChanged(nameof(IsFullRightWorkspace));
@@ -755,10 +767,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(ForzaMode));
         OnPropertyChanged(nameof(NavChatBg));
         OnPropertyChanged(nameof(NavForzaBg));
+        OnPropertyChanged(nameof(NavGamesBg));
         OnPropertyChanged(nameof(NavFilesBg));
         OnPropertyChanged(nameof(NavSettingsBg));
         OnPropertyChanged(nameof(NavChatFg));
         OnPropertyChanged(nameof(NavForzaFg));
+        OnPropertyChanged(nameof(NavGamesFg));
         OnPropertyChanged(nameof(NavFilesFg));
         OnPropertyChanged(nameof(NavSettingsFg));
         WorkspaceChanged?.Invoke(value);
@@ -1073,6 +1087,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (IsForzaWorkspace)
         {
             await SendForzaActionAsync($"get_state|{ForzaDemoHz}");
+            ScrollToBottomRequested?.Invoke();
+        }
+        else if (IsGamesWorkspace)
+        {
+            await SendGameActionAsync(new GameActionRequest { Action = "get_state", ChannelId = ActiveChannel });
             ScrollToBottomRequested?.Invoke();
         }
         else if (IsSettingsWorkspace)
@@ -1624,6 +1643,28 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         {
             ApplyForzaState(fz);
         }
+    }
+
+    public async Task SendGameActionAsync(GameActionRequest req)
+    {
+        if (_client is null) return;
+        try
+        {
+            if (string.IsNullOrEmpty(req.ChannelId)) req.ChannelId = ActiveChannel;
+            Response resp = await _client.RequestAsync(new Request { GameAction = req });
+            if (resp.Ok && resp.GameAction?.State is { } gs)
+            {
+                ApplyGameState(gs);
+            }
+        }
+        catch { }
+    }
+
+    private void ApplyGameState(GameStateSnapshot gs)
+    {
+        GameState = gs;
+        GameTurnAlert = gs.YourTurnAlert && !IsGamesWorkspace;
+        GameStateUpdated?.Invoke(gs);
     }
 
     [RelayCommand]
@@ -2942,7 +2983,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 case Event.PayloadOneofCase.ChatMessageReceived when ev.ChatMessageReceived.Message is { } msg:
                     string msgHex = Convert.ToHexString(msg.EventId.Span).ToLowerInvariant();
                     bool alreadyExists = Messages.Any(x => x.EventIdHex == msgHex);
-                    bool activelyReading = _isWindowActive && IsAtBottom && msg.ChannelId == ActiveChannel && (IsChatWorkspace || IsForzaWorkspace);
+                    bool activelyReading = _isWindowActive && IsAtBottom && msg.ChannelId == ActiveChannel && (IsChatWorkspace || IsForzaWorkspace || IsGamesWorkspace);
                     if (!msg.IsSelf && !msg.IsDeleted && !msg.IsEdited && !alreadyExists && !activelyReading)
                     {
                         string notifyBody = string.IsNullOrWhiteSpace(msg.BodyText) && !string.IsNullOrEmpty(msg.AttachmentFilename)
@@ -2969,6 +3010,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     break;
                 case Event.PayloadOneofCase.ForzaStateChanged when ev.ForzaStateChanged is { } fz:
                     ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.DemoHz, fz.UseImperial, fz.Recording, fz.GameProfile, fz.ShmPath, fz.UdpPorts);
+                    break;
+                case Event.PayloadOneofCase.GameStateChanged when ev.GameStateChanged?.State is { } gs:
+                    ApplyGameState(gs);
                     break;
                 case Event.PayloadOneofCase.MediaTelemetry when ev.MediaTelemetry is { } t:
                     bool wasWatching = ScreenWatching;

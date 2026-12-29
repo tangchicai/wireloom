@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod forza_view;
+mod games_view;
 mod ime_input;
 
 use std::collections::{HashMap, HashSet};
@@ -59,6 +60,7 @@ actions!(
         LightboxNext,
         NavChat,
         NavForza,
+        NavGames,
         NavFiles,
         NavSettings,
         ToggleLeftPane,
@@ -82,8 +84,18 @@ struct Args {
 enum ActiveWorkspace {
     Chat,
     Forza,
+    Games,
     Files,
     Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GamesPanelTab {
+    Assist,
+    Moves,
+    Review,
+    Saves,
+    Chat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -555,6 +567,7 @@ enum DaemonCmd {
         udp_ports: Vec<u32>,
     },
     DiagnoseRoutes,
+    GameAction(ipc::GameActionRequest),
     ScreenShareAction {
         action: String,
         target_node_id: Vec<u8>,
@@ -613,6 +626,7 @@ enum DaemonUpdate {
         sing_box_json: String,
         has_hijack: bool,
     },
+    GameState(Box<ipc::GameStateSnapshot>),
     ScreenState {
         sharing: bool,
         watching: bool,
@@ -629,6 +643,26 @@ enum DaemonUpdate {
     },
     Banner(String),
     InviteGenerated(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollbarTarget {
+    Chat,
+    Files,
+    Settings,
+    Inspector,
+    Channels,
+    Peers,
+    GamesSide,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveScrollbarDrag {
+    target: ScrollbarTarget,
+    track_top: f32,
+    travel: f32,
+    grab_offset: f32,
+    max_y: f32,
 }
 
 struct WireLoomGpuiView {
@@ -652,6 +686,7 @@ struct WireLoomGpuiView {
     lightbox: Option<LightboxState>,
     prompt_dialog: Option<PromptDialog>,
     active_splitter: Option<ActiveSplitter>,
+    active_scrollbar_drag: Option<ActiveScrollbarDrag>,
     active_channel: String,
     channels: Vec<ChannelView>,
     peers: Vec<PeerView>,
@@ -660,6 +695,19 @@ struct WireLoomGpuiView {
     loading_older: bool,
     expanded_timestamps: HashSet<Vec<u8>>,
     chat_scroll_handle: ScrollHandle,
+    files_scroll_handle: ScrollHandle,
+    settings_scroll_handle: ScrollHandle,
+    inspector_scroll_handle: ScrollHandle,
+    channels_scroll_handle: ScrollHandle,
+    peers_scroll_handle: ScrollHandle,
+    games_side_scroll_handle: ScrollHandle,
+    game_state: ipc::GameStateSnapshot,
+    game_selected_sq: Option<i32>,
+    game_panel_tab: GamesPanelTab,
+    game_panel_open: bool,
+    game_chat_open: bool,
+    game_target_peer: Option<(Vec<u8>, String)>,
+    game_board_bounds: Arc<Mutex<Bounds<Pixels>>>,
     chat_at_bottom: bool,
     composer_expanded: bool,
     chat_needs_initial_scroll: bool,
@@ -1029,6 +1077,7 @@ impl WireLoomGpuiView {
             lightbox: None,
             prompt_dialog: None,
             active_splitter: None,
+            active_scrollbar_drag: None,
             active_channel: "general".into(),
             channels: vec![ChannelView {
                 id: "general".into(),
@@ -1040,6 +1089,29 @@ impl WireLoomGpuiView {
             loading_older: false,
             expanded_timestamps: HashSet::new(),
             chat_scroll_handle: ScrollHandle::new(),
+            files_scroll_handle: ScrollHandle::new(),
+            settings_scroll_handle: ScrollHandle::new(),
+            inspector_scroll_handle: ScrollHandle::new(),
+            channels_scroll_handle: ScrollHandle::new(),
+            peers_scroll_handle: ScrollHandle::new(),
+            games_side_scroll_handle: ScrollHandle::new(),
+            game_state: ipc::GameStateSnapshot {
+                active_game: "xiangqi".into(),
+                ai_level: 5,
+                assist_level: 6,
+                human_side: 1,
+                side_to_move: 1,
+                first_win_rate: 0.5,
+                assist_allowed: true,
+                review_cursor: -1,
+                ..Default::default()
+            },
+            game_selected_sq: None,
+            game_panel_tab: GamesPanelTab::Assist,
+            game_panel_open: true,
+            game_chat_open: true,
+            game_target_peer: None,
+            game_board_bounds: Arc::new(Mutex::new(Bounds::default())),
             chat_at_bottom: true,
             composer_expanded: false,
             chat_needs_initial_scroll: true,
@@ -1314,8 +1386,137 @@ impl WireLoomGpuiView {
             let _ = self.cmd_tx.send(DaemonCmd::RefreshAdapters);
         } else if ws == ActiveWorkspace::Files {
             let _ = self.cmd_tx.send(DaemonCmd::RefreshFiles);
+        } else if ws == ActiveWorkspace::Games {
+            self.send_game_action(ipc::GameActionRequest {
+                action: "get_state".into(),
+                ..Default::default()
+            });
         }
         cx.notify();
+    }
+
+    fn scroll_handle_for(&self, target: ScrollbarTarget) -> &ScrollHandle {
+        match target {
+            ScrollbarTarget::Chat => &self.chat_scroll_handle,
+            ScrollbarTarget::Files => &self.files_scroll_handle,
+            ScrollbarTarget::Settings => &self.settings_scroll_handle,
+            ScrollbarTarget::Inspector => &self.inspector_scroll_handle,
+            ScrollbarTarget::Channels => &self.channels_scroll_handle,
+            ScrollbarTarget::Peers => &self.peers_scroll_handle,
+            ScrollbarTarget::GamesSide => &self.games_side_scroll_handle,
+        }
+    }
+
+    fn send_game_action(&self, mut req: ipc::GameActionRequest) {
+        if req.channel_id.is_empty() {
+            req.channel_id = self.active_channel.clone();
+        }
+        if req.game_id.is_empty() {
+            req.game_id = self.game_state.active_game.clone();
+        }
+        let _ = self.cmd_tx.send(DaemonCmd::GameAction(req));
+    }
+
+    fn apply_scrollbar_offset(&mut self, target: ScrollbarTarget, target_scroll: f32, max_y: f32) {
+        let clamped = target_scroll.clamp(0.0, max_y.max(0.0));
+        self.scroll_handle_for(target)
+            .set_offset(gpui::point(px(0.0), px(-clamped)));
+        if target == ScrollbarTarget::Chat {
+            let at_bottom = max_y <= 2.0 || (max_y - clamped) <= 24.0;
+            self.chat_at_bottom = at_bottom;
+            if at_bottom {
+                self.unread_below = 0;
+                self.notifier.dismiss_channel(&self.active_channel);
+            }
+        }
+    }
+
+    fn render_interactive_scrollbar(
+        &self,
+        id: &'static str,
+        target: ScrollbarTarget,
+        theme: ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let handle = self.scroll_handle_for(target);
+        let max_y: f32 = handle.max_offset().y.into();
+        let bounds = handle.bounds();
+        let vp_h: f32 = bounds.size.height.into();
+        let track_origin_y: f32 = bounds.origin.y.into();
+        let off_y: f32 = handle.offset().y.into();
+        if max_y <= 1.0 || vp_h <= 20.0 {
+            return None;
+        }
+        let pad_v = 2.0_f32;
+        let track_h = (vp_h - pad_v * 2.0).max(20.0);
+        let total_h = vp_h + max_y;
+        let thumb_h = ((vp_h / total_h) * track_h).clamp(28.0, track_h);
+        let travel = (track_h - thumb_h).max(1.0);
+        let cur_scroll = (-off_y).clamp(0.0, max_y);
+        let frac = (cur_scroll / max_y).clamp(0.0, 1.0);
+        let thumb_top = frac * travel;
+        let is_dragging = matches!(
+            self.active_scrollbar_drag,
+            Some(d) if d.target == target
+        );
+        let thumb_bg = if is_dragging {
+            rgb(theme.accent_rgb)
+        } else {
+            rgba(0xffffff38)
+        };
+        let track_top = track_origin_y + pad_v;
+
+        Some(
+            div()
+                .id(id)
+                .occlude()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .w(px(10.0))
+                .cursor_pointer()
+                .bg(if is_dragging {
+                    rgba(0xffffff0c)
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|st| st.bg(rgba(0xffffff0a)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let click_y: f32 = ev.position.y.into();
+                        let rel_y = (click_y - track_top).clamp(0.0, track_h);
+                        let grab_offset = if rel_y >= thumb_top && rel_y <= thumb_top + thumb_h {
+                            rel_y - thumb_top
+                        } else {
+                            let new_top = (rel_y - thumb_h * 0.5).clamp(0.0, travel);
+                            let new_scroll = (new_top / travel) * max_y;
+                            v.apply_scrollbar_offset(target, new_scroll, max_y);
+                            thumb_h * 0.5
+                        };
+                        v.active_scrollbar_drag = Some(ActiveScrollbarDrag {
+                            target,
+                            track_top,
+                            travel,
+                            grab_offset,
+                            max_y,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(pad_v + thumb_top))
+                        .right(px(2.0))
+                        .w(px(6.0))
+                        .h(px(thumb_h))
+                        .rounded(px(3.0))
+                        .bg(thumb_bg),
+                ),
+        )
     }
 
     fn compute_scroll_metrics(&self) -> (bool, f32) {
@@ -1693,6 +1894,10 @@ impl WireLoomGpuiView {
                 self.route_diag_summary = summary;
                 self.route_diag_json = sing_box_json;
                 self.route_has_hijack = has_hijack;
+            }
+            DaemonUpdate::GameState(st) => {
+                self.game_state = *st;
+                self.game_selected_sq = None;
             }
             DaemonUpdate::ScreenState {
                 sharing,
@@ -2167,11 +2372,15 @@ impl Render for WireLoomGpuiView {
         let cur_br = self.share_bitrate_mbps;
         let cur_fps = self.share_fps;
         let is_forza = self.workspace == ActiveWorkspace::Forza;
+        let is_games = self.workspace == ActiveWorkspace::Games;
         let is_full_pane = matches!(
             self.workspace,
             ActiveWorkspace::Settings | ActiveWorkspace::Files
         );
-        let chat_visible = matches!(self.workspace, ActiveWorkspace::Chat | ActiveWorkspace::Forza);
+        let chat_visible = matches!(
+            self.workspace,
+            ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+        );
 
         let conn_status_text: SharedString = if let Some(ver) = &self.connected_version {
             format!("{} (v{ver})", s.connected).into()
@@ -2226,6 +2435,7 @@ impl Render for WireLoomGpuiView {
             }))
             .on_action(cx.listener(|v, _: &NavChat, _, cx| v.set_workspace(ActiveWorkspace::Chat, cx)))
             .on_action(cx.listener(|v, _: &NavForza, _, cx| v.set_workspace(ActiveWorkspace::Forza, cx)))
+            .on_action(cx.listener(|v, _: &NavGames, _, cx| v.set_workspace(ActiveWorkspace::Games, cx)))
             .on_action(cx.listener(|v, _: &NavFiles, _, cx| v.set_workspace(ActiveWorkspace::Files, cx)))
             .on_action(cx.listener(|v, _: &NavSettings, _, cx| v.set_workspace(ActiveWorkspace::Settings, cx)))
             .on_action(cx.listener(|v, _: &ToggleLeftPane, _, cx| {
@@ -2251,6 +2461,14 @@ impl Render for WireLoomGpuiView {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
+                if let Some(drag) = v.active_scrollbar_drag {
+                    let cur_y: f32 = ev.position.y.into();
+                    let new_top = (cur_y - drag.track_top - drag.grab_offset).clamp(0.0, drag.travel);
+                    let frac = (new_top / drag.travel).clamp(0.0, 1.0);
+                    v.apply_scrollbar_offset(drag.target, frac * drag.max_y, drag.max_y);
+                    cx.notify();
+                    return;
+                }
                 let Some(sp) = v.active_splitter else {
                     return;
                 };
@@ -2291,6 +2509,12 @@ impl Render for WireLoomGpuiView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|v, _: &MouseUpEvent, _, cx| {
+                    if let Some(drag) = v.active_scrollbar_drag.take() {
+                        if drag.target == ScrollbarTarget::Chat {
+                            v.save_scroll_state();
+                        }
+                        cx.notify();
+                    }
                     if v.active_splitter.take().is_some() {
                         v.persist_ui_state();
                         cx.notify();
@@ -2329,9 +2553,15 @@ impl Render for WireLoomGpuiView {
             .id("chat-scroll")
             .track_scroll(&self.chat_scroll_handle)
             .on_scroll(cx.listener(|v, _, _, cx| {
+                let max_y: f32 = v.chat_scroll_handle.max_offset().y.into();
+                let off_y: f32 = v.chat_scroll_handle.offset().y.into();
+                let at_bottom = max_y <= 2.0 || (max_y + off_y) <= 24.0;
+                v.chat_at_bottom = at_bottom;
+                if at_bottom {
+                    v.unread_below = 0;
+                    v.notifier.dismiss_channel(&v.active_channel);
+                }
                 if v.has_older_messages && !v.loading_older {
-                    let max_y: f32 = v.chat_scroll_handle.max_offset().y.into();
-                    let off_y: f32 = v.chat_scroll_handle.offset().y.into();
                     if max_y > 80.0 && (-off_y) <= 36.0
                         && let Some(oldest) = v.messages.first()
                     {
@@ -2351,7 +2581,8 @@ impl Render for WireLoomGpuiView {
             .size_full()
             .overflow_y_scroll()
             .gap(px(8.0))
-            .pr(px(10.0))
+            .pl(px(10.0))
+            .pr(px(14.0))
             .when(self.has_older_messages, |el| {
                 el.child(
                     div().flex().justify_center().child(
@@ -2922,37 +3153,8 @@ impl Render for WireLoomGpuiView {
             .w_full()
             .child(chat_scroll_list);
 
-        {
-            let max_y: f32 = self.chat_scroll_handle.max_offset().y.into();
-            let vp_h: f32 = self.chat_scroll_handle.bounds().size.height.into();
-            let off_y: f32 = self.chat_scroll_handle.offset().y.into();
-            if max_y > 2.0 && vp_h > 20.0 {
-                let track_h = (vp_h - 8.0).max(20.0);
-                let total_h = vp_h + max_y;
-                let thumb_h = ((vp_h / total_h) * track_h).clamp(26.0, track_h);
-                let frac = ((-off_y).clamp(0.0, max_y) / max_y).clamp(0.0, 1.0);
-                let thumb_top = frac * (track_h - thumb_h);
-                chat_viewport = chat_viewport.child(
-                    div()
-                        .absolute()
-                        .top(px(4.0))
-                        .right(px(2.0))
-                        .bottom(px(4.0))
-                        .w(px(6.0))
-                        .rounded(px(3.0))
-                        .bg(rgba(0x1e293b88))
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(thumb_top))
-                                .left_0()
-                                .right_0()
-                                .h(px(thumb_h))
-                                .rounded(px(3.0))
-                                .bg(rgba(0x64748bcc)),
-                        ),
-                );
-            }
+        if let Some(sb) = self.render_interactive_scrollbar("chat-scrollbar", ScrollbarTarget::Chat, theme, cx) {
+            chat_viewport = chat_viewport.child(sb);
         }
 
         if !sticky_date.is_empty() {
@@ -3031,18 +3233,16 @@ impl Render for WireLoomGpuiView {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .p(px(8.0))
-            .gap(px(6.0))
-            .rounded(px(6.0))
             .bg(rgb(theme.bg_l2_rgb))
-            .border_1()
-            .border_color(rgba(0xffffff12))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .justify_between()
                     .items_center()
+                    .px(px(10.0))
+                    .pt(px(8.0))
+                    .pb(px(6.0))
                     .gap(px(6.0))
                     .child(
                         div()
@@ -3288,6 +3488,9 @@ impl Render for WireLoomGpuiView {
             || !self.pending_attachments.is_empty();
         center_chat = center_chat.child(
             div()
+                .mx(px(10.0))
+                .mb(px(8.0))
+                .mt(px(4.0))
                 .flex()
                 .flex_row()
                 .items_end()
@@ -3547,7 +3750,7 @@ impl Render for WireLoomGpuiView {
                     .child(s.menu_cluster)
                     .child(gpui_vec_icon(GpuiGlyph::ChevronDown, 10.0, theme.badge_text_rgb)),
             )
-            .when(!is_forza && !is_full_pane, |el| {
+            .when(!is_forza && !is_games && !is_full_pane, |el| {
                 let left_open = !self.ui_state.left_pane_collapsed;
                 let right_open = !self.ui_state.right_pane_collapsed;
                 el.child(
@@ -3720,6 +3923,33 @@ impl Render for WireLoomGpuiView {
                 .on_click(cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Forza, cx))),
             )
             .child(
+                div()
+                    .relative()
+                    .child(
+                        nav_rail_btn(
+                            "♟",
+                            s.nav_games,
+                            16.5,
+                            "nav-games",
+                            self.workspace == ActiveWorkspace::Games,
+                            theme,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| v.set_workspace(ActiveWorkspace::Games, cx))),
+                    )
+                    .when(self.game_state.your_turn_alert, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(5.0))
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded(px(3.5))
+                                .bg(rgb(SEMANTIC_WARNING)),
+                        )
+                    }),
+            )
+            .child(
                 nav_rail_btn(
                     "📁",
                     s.nav_files,
@@ -3749,7 +3979,880 @@ impl Render for WireLoomGpuiView {
         // =========================================================================
         // 3. WORKSPACE BODY: Daily 3-Pane Resizable OR Forza 2-Pane OR Full-Width Settings/Files!
         // =========================================================================
-        let workspace_body = if is_forza {
+        let workspace_body = if is_games {
+            let mut center_chat = center_chat;
+            let st = self.game_state.clone();
+            let is_gomoku = st.active_game == "gomoku";
+            let narrow = log_w < 1120.0;
+            let show_right_chat = !narrow && self.game_chat_open;
+            let accent_fg = theme.accent_fg_rgb;
+
+            let gpill = |label: String, id: &'static str, active: bool| {
+                div()
+                    .id(id)
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(if active { rgb(theme.accent_rgb) } else { rgb(theme.bg_l3_rgb) })
+                    .text_size(px(11.0))
+                    .text_color(if active { rgb(accent_fg) } else { rgb(theme.badge_text_rgb) })
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if active { s } else { s.bg(rgb(theme.bg_l3_hover_rgb)) }
+                    })
+                    .child(label)
+            };
+
+            let side_lbl = if is_gomoku {
+                if st.human_side >= 0 { s.game_side_black } else { s.game_side_white }
+            } else if st.human_side >= 0 {
+                s.game_side_red
+            } else {
+                s.game_side_black
+            };
+            let turn_txt = if st.is_over {
+                format!("⚑ {}", st.reason)
+            } else if st.thinking {
+                format!("⏳ {}", s.game_thinking)
+            } else if st.self_exposed {
+                format!("⚠ {}", s.game_self_exposed_alert)
+            } else if st.in_check {
+                format!("⚡ {}", s.game_check_alert)
+            } else if is_gomoku {
+                if st.side_to_move > 0 { "● 黑方落子".into() } else { "○ 白方落子".into() }
+            } else if st.side_to_move > 0 {
+                "红方走棋".into()
+            } else {
+                "黑方走棋".into()
+            };
+
+            let mut top_ctrl = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(5.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .bg(rgb(theme.bg_l1_rgb))
+                .child(gpill(s.game_xiangqi.into(), "gm-sel-xq", !is_gomoku).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        v.send_game_action(ipc::GameActionRequest {
+                            action: "select_game".into(),
+                            game_id: "xiangqi".into(),
+                            ..Default::default()
+                        });
+                        cx.notify();
+                    }),
+                ))
+                .child(gpill(s.game_gomoku.into(), "gm-sel-gm", is_gomoku).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        v.send_game_action(ipc::GameActionRequest {
+                            action: "select_game".into(),
+                            game_id: "gomoku".into(),
+                            ..Default::default()
+                        });
+                        cx.notify();
+                    }),
+                ))
+                .child(gpill(s.game_mode_ai.into(), "gm-m-ai", st.play_mode == 0).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        v.send_game_action(ipc::GameActionRequest {
+                            action: "set_mode".into(),
+                            int_arg: 0,
+                            ..Default::default()
+                        });
+                        cx.notify();
+                    }),
+                ))
+                .child(gpill(s.game_mode_local.into(), "gm-m-2p", st.play_mode == 1).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        v.send_game_action(ipc::GameActionRequest {
+                            action: "set_mode".into(),
+                            int_arg: 1,
+                            ..Default::default()
+                        });
+                        cx.notify();
+                    }),
+                ))
+                .child(gpill(s.game_mode_online.into(), "gm-m-ol", st.play_mode == 2).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        v.send_game_action(ipc::GameActionRequest {
+                            action: "set_mode".into(),
+                            int_arg: 2,
+                            ..Default::default()
+                        });
+                        cx.notify();
+                    }),
+                ));
+
+            if is_gomoku {
+                top_ctrl = top_ctrl
+                    .child(gpill(s.gm_variant_freestyle.into(), "gm-v-0", st.variant == 0).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest {
+                                action: "set_variant".into(),
+                                int_arg: 0,
+                                ..Default::default()
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(gpill(s.gm_variant_renju.into(), "gm-v-1", st.variant == 1).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest {
+                                action: "set_variant".into(),
+                                int_arg: 1,
+                                ..Default::default()
+                            });
+                            cx.notify();
+                        }),
+                    ));
+            } else {
+                top_ctrl = top_ctrl
+                    .child(gpill(s.xq_variant_normal.into(), "xq-v-0", st.variant == 0).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest {
+                                action: "set_variant".into(),
+                                int_arg: 0,
+                                ..Default::default()
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(gpill(s.xq_variant_semiblind.into(), "xq-v-1", st.variant == 1).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest {
+                                action: "set_variant".into(),
+                                int_arg: 1,
+                                ..Default::default()
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(gpill(s.xq_variant_fullblind.into(), "xq-v-2", st.variant == 2).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest {
+                                action: "set_variant".into(),
+                                int_arg: 2,
+                                ..Default::default()
+                            });
+                            cx.notify();
+                        }),
+                    ));
+            }
+
+            let cur_side = st.human_side;
+            let cur_lv = st.ai_level;
+            let cur_auto = st.auto_assist;
+            top_ctrl = top_ctrl
+                .child(gpill(side_lbl.into(), "gm-side", false).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        v.send_game_action(ipc::GameActionRequest {
+                            action: "set_human_side".into(),
+                            int_arg: if cur_side >= 0 { -1 } else { 1 },
+                            ..Default::default()
+                        });
+                        cx.notify();
+                    },
+                )))
+                .child(gpill("-".into(), "gm-lv-m", false).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        v.send_game_action(ipc::GameActionRequest {
+                            action: "set_ai_level".into(),
+                            int_arg: (cur_lv - 1).max(1),
+                            ..Default::default()
+                        });
+                        cx.notify();
+                    },
+                )))
+                .child(div().text_size(px(11.0)).text_color(rgb(theme.text_primary_rgb)).child(format!("Lv.{cur_lv}")))
+                .child(gpill("+".into(), "gm-lv-p", false).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        v.send_game_action(ipc::GameActionRequest {
+                            action: "set_ai_level".into(),
+                            int_arg: (cur_lv + 1).min(10),
+                            ..Default::default()
+                        });
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    gpill(s.game_auto_assist.into(), "gm-auto", cur_auto && st.assist_allowed)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest {
+                                action: "set_auto_assist".into(),
+                                bool_arg: !cur_auto,
+                                ..Default::default()
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(999.0))
+                        .bg(rgb(theme.bg_l3_rgb))
+                        .text_size(px(11.0))
+                        .text_color(if st.is_over || st.in_check || st.self_exposed {
+                            rgb(SEMANTIC_WARNING)
+                        } else {
+                            rgb(theme.accent_text_rgb)
+                        })
+                        .child(turn_txt),
+                )
+                .child(gpill(s.game_toggle_panel.into(), "gm-tog-panel", self.game_panel_open).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        v.game_panel_open = !v.game_panel_open;
+                        cx.notify();
+                    }),
+                ))
+                .child(gpill(s.game_toggle_chat.into(), "gm-tog-chat", self.game_chat_open).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        v.game_chat_open = !v.game_chat_open;
+                        cx.notify();
+                    }),
+                ));
+
+            let mut left_stage = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .bg(rgb(theme.bg_l2_rgb))
+                .child(top_ctrl);
+
+            if st.play_mode == 2 || !st.channel_rooms.is_empty() {
+                let tgt_lbl = self
+                    .game_target_peer
+                    .as_ref()
+                    .map(|(_, n)| n.as_str())
+                    .unwrap_or(s.game_online_all_channel);
+                let mut ol_bar = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .bg(rgb(theme.bg_l1_rgb))
+                    .child(gpill(format!("🎯 {tgt_lbl}"), "gm-ol-tgt", false).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            let remote: Vec<(Vec<u8>, String)> = v
+                                .peers
+                                .iter()
+                                .filter(|p| !p.is_self && p.online)
+                                .map(|p| (p.node_id.clone(), p.display_name.clone()))
+                                .collect();
+                            if remote.is_empty() {
+                                v.game_target_peer = None;
+                            } else if let Some((ref cur_id, _)) = v.game_target_peer {
+                                let pos = remote.iter().position(|(id, _)| id == cur_id);
+                                v.game_target_peer = match pos {
+                                    Some(i) if i + 1 < remote.len() => Some(remote[i + 1].clone()),
+                                    _ => None,
+                                };
+                            } else {
+                                v.game_target_peer = Some(remote[0].clone());
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(gpill(s.game_online_invite.into(), "gm-ol-create", true).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            let tid = v
+                                .game_target_peer
+                                .as_ref()
+                                .map(|(id, _)| id.clone())
+                                .unwrap_or_default();
+                            v.send_game_action(ipc::GameActionRequest {
+                                action: "create_online_room".into(),
+                                int_arg: v.game_state.human_side,
+                                target_node_id: tid,
+                                ..Default::default()
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(gpill(s.game_send_to_chat.into(), "gm-ol-post", false).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest {
+                                action: "send_summary_to_chat".into(),
+                                ..Default::default()
+                            });
+                            cx.notify();
+                        }),
+                    ));
+                if !st.active_room_id.is_empty() {
+                    let rid = st.active_room_id.clone();
+                    ol_bar = ol_bar.child(gpill(s.game_online_leave.into(), "gm-ol-leave", false).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest {
+                                action: "leave_online_room".into(),
+                                text_arg: rid.clone(),
+                                ..Default::default()
+                            });
+                            cx.notify();
+                        }),
+                    ));
+                }
+                for (ridx, rm) in st.channel_rooms.iter().take(4).enumerate() {
+                    let rid1 = rm.room_id.clone();
+                    let rid2 = rm.room_id.clone();
+                    let tag = format!(
+                        "{} {} vs {} ({})",
+                        if rm.game_id == "gomoku" { "五子棋" } else { "象棋" },
+                        if rm.first_player_name.is_empty() { "?" } else { &rm.first_player_name },
+                        if rm.second_player_name.is_empty() { "?" } else { &rm.second_player_name },
+                        rm.status_text
+                    );
+                    ol_bar = ol_bar.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(theme.bg_l3_rgb))
+                            .text_size(px(10.5))
+                            .child(tag)
+                            .child(
+                                div()
+                                    .id(("gm-rm-join", ridx))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(theme.accent_rgb))
+                                    .text_color(rgb(accent_fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.send_game_action(ipc::GameActionRequest {
+                                            action: "join_online_room".into(),
+                                            text_arg: rid1.clone(),
+                                            int_arg: 1,
+                                            ..Default::default()
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(s.game_online_join),
+                            )
+                            .child(
+                                div()
+                                    .id(("gm-rm-watch", ridx))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(theme.bg_l2_rgb))
+                                    .text_color(rgb(theme.badge_text_rgb))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.send_game_action(ipc::GameActionRequest {
+                                            action: "join_online_room".into(),
+                                            text_arg: rid2.clone(),
+                                            int_arg: 0,
+                                            ..Default::default()
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(s.game_online_spectate),
+                            ),
+                    );
+                }
+                left_stage = left_stage.child(ol_bar);
+            }
+
+            let (top_info, bot_info) = if is_gomoku {
+                let b = format!("● {} ({})", st.first_player_name, st.gomoku_black_count);
+                let w = format!("○ {} ({})", st.second_player_name, st.gomoku_white_count);
+                if st.flipped { (b, w) } else { (w, b) }
+            } else {
+                let r = format!(
+                    "红方 {} · 明 {} / 暗 {}",
+                    st.first_player_name, st.xiangqi_red_revealed, st.xiangqi_red_hidden
+                );
+                let b = format!(
+                    "黑方 {} · 明 {} / 暗 {}",
+                    st.second_player_name, st.xiangqi_black_revealed, st.xiangqi_black_hidden
+                );
+                if st.flipped { (r, b) } else { (b, r) }
+            };
+
+            let board_widget = div()
+                .id("gm-board-hit")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, ev: &MouseDownEvent, _, cx| {
+                        if v.game_state.is_over || v.game_state.thinking {
+                            return;
+                        }
+                        let bounds = v.game_board_bounds.lock().map(|b| *b).unwrap_or_default();
+                        let Some(hit) = games_view::hit_test_board(&v.game_state, bounds, ev.position) else {
+                            return;
+                        };
+                        if v.game_state.active_game == "gomoku" {
+                            if v.game_state.gomoku_board.get(hit as usize).copied().unwrap_or(1) == 0 {
+                                v.send_game_action(ipc::GameActionRequest {
+                                    action: "make_move".into(),
+                                    from_sq: hit,
+                                    to_sq: hit,
+                                    ..Default::default()
+                                });
+                                cx.notify();
+                            }
+                        } else {
+                            let pc = v.game_state.xiangqi_board.get(hit as usize).copied().unwrap_or(0);
+                            let turn = v.game_state.side_to_move;
+                            if let Some(from) = v.game_selected_sq {
+                                if from == hit {
+                                    v.game_selected_sq = None;
+                                } else if pc != 0 && ((pc > 0 && turn > 0) || (pc < 0 && turn < 0)) {
+                                    v.game_selected_sq = Some(hit);
+                                } else {
+                                    v.game_selected_sq = None;
+                                    v.send_game_action(ipc::GameActionRequest {
+                                        action: "make_move".into(),
+                                        from_sq: from,
+                                        to_sq: hit,
+                                        ..Default::default()
+                                    });
+                                }
+                            } else if pc != 0 && ((pc > 0 && turn > 0) || (pc < 0 && turn < 0)) {
+                                v.game_selected_sq = Some(hit);
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(games_view::render_board_view(
+                    st.clone(),
+                    self.game_selected_sq,
+                    theme.accent_rgb,
+                    self.game_board_bounds.clone(),
+                ));
+
+            let board_col = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .child(div().text_size(px(11.5)).text_color(rgb(theme.text_secondary_rgb)).child(top_info))
+                        .child(div().text_size(px(11.0)).text_color(rgb(SEMANTIC_WARNING)).child(st.notice.clone())),
+                )
+                .child(board_widget)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(div().text_size(px(11.5)).text_color(rgb(theme.text_primary_rgb)).child(bot_info))
+                        .child(div().flex_1())
+                        .child(gpill(s.game_new.into(), "gm-act-new", false).on_click(cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest { action: "new_game".into(), ..Default::default() });
+                            cx.notify();
+                        })))
+                        .child(gpill(s.game_flip.into(), "gm-act-flip", false).on_click(cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest { action: "flip_board".into(), ..Default::default() });
+                            cx.notify();
+                        })))
+                        .child(gpill(s.game_undo.into(), "gm-act-undo", false).on_click(cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest { action: "undo".into(), ..Default::default() });
+                            cx.notify();
+                        })))
+                        .child(gpill(s.game_hint.into(), "gm-act-hint", st.assist_allowed).on_click(cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest { action: "request_hint".into(), ..Default::default() });
+                            cx.notify();
+                        })))
+                        .child(gpill(s.game_save.into(), "gm-act-save", false).on_click(cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest { action: "save_game".into(), ..Default::default() });
+                            cx.notify();
+                        })))
+                        .child(gpill(s.game_draw.into(), "gm-act-draw", false).on_click(cx.listener(|v, _, _, cx| {
+                            v.send_game_action(ipc::GameActionRequest { action: "offer_draw".into(), ..Default::default() });
+                            cx.notify();
+                        })))
+                        .child(
+                            div()
+                                .id("gm-act-resign")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(0x451A1A))
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xFCA5A5))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.send_game_action(ipc::GameActionRequest { action: "resign".into(), ..Default::default() });
+                                    cx.notify();
+                                }))
+                                .child(s.game_resign),
+                        ),
+                );
+
+            let mut play_row = div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(board_col);
+
+            if self.game_panel_open {
+                let mut tab_bar = div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(3.0))
+                    .p(px(6.0))
+                    .child(gpill(s.game_tab_assist.into(), "gm-t-as", self.game_panel_tab == GamesPanelTab::Assist).on_click(cx.listener(|v, _, _, cx| { v.game_panel_tab = GamesPanelTab::Assist; cx.notify(); })))
+                    .child(gpill(s.game_tab_moves.into(), "gm-t-mv", self.game_panel_tab == GamesPanelTab::Moves).on_click(cx.listener(|v, _, _, cx| { v.game_panel_tab = GamesPanelTab::Moves; cx.notify(); })))
+                    .child(gpill(s.game_tab_review.into(), "gm-t-rv", self.game_panel_tab == GamesPanelTab::Review).on_click(cx.listener(|v, _, _, cx| { v.game_panel_tab = GamesPanelTab::Review; cx.notify(); })))
+                    .child(gpill(s.game_tab_saves.into(), "gm-t-sv", self.game_panel_tab == GamesPanelTab::Saves).on_click(cx.listener(|v, _, _, cx| { v.game_panel_tab = GamesPanelTab::Saves; cx.notify(); })));
+                if narrow {
+                    tab_bar = tab_bar.child(gpill(s.game_tab_chat.into(), "gm-t-ch", self.game_panel_tab == GamesPanelTab::Chat).on_click(cx.listener(|v, _, _, cx| { v.game_panel_tab = GamesPanelTab::Chat; cx.notify(); })));
+                }
+
+                let panel_body: gpui::Div = if narrow && self.game_panel_tab == GamesPanelTab::Chat {
+                    div().flex().flex_col().flex_1().min_h_0().w_full().child(center_chat.take().unwrap_or_else(div))
+                } else {
+                    let mut list = div()
+                        .id("games-side-scroll")
+                        .track_scroll(&self.games_side_scroll_handle)
+                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .overflow_y_scroll()
+                        .pl(px(8.0))
+                        .pr(px(14.0))
+                        .pb(px(10.0))
+                        .gap(px(6.0));
+
+                    match self.game_panel_tab {
+                        GamesPanelTab::Assist => {
+                            if !st.assist_allowed {
+                                list = list.child(div().text_size(px(11.5)).text_color(rgb(SEMANTIC_WARNING)).child(s.game_anti_cheat_locked));
+                            } else {
+                                let wr_pct = (st.first_win_rate.clamp(0.0, 1.0) * 100.0).round() as i32;
+                                let s1 = if is_gomoku { "黑方胜率" } else { "红方胜率" };
+                                list = list
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .text_size(px(12.0))
+                                            .child(format!("{s1} {wr_pct}%"))
+                                            .child(div().text_color(rgb(theme.accent_text_rgb)).child(st.advantage_text.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .w_full()
+                                            .h(px(8.0))
+                                            .rounded(px(4.0))
+                                            .overflow_hidden()
+                                            .bg(rgb(0xA3A3A3))
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui::relative(st.first_win_rate.clamp(0.05, 0.95) as f32))
+                                                    .bg(if is_gomoku { rgb(0x27272A) } else { rgb(0xB91C1C) }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme.text_secondary_rgb))
+                                            .child(format!(
+                                                "辅助 Lv.{} · 深度 {:.1} · 世界 {} · {}ms",
+                                                st.assist_level, st.eval_depth, st.eval_samples, st.eval_elapsed_ms
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(5.0))
+                                            .child(gpill(s.game_hint.into(), "gm-p-hint", true).on_click(cx.listener(|v, _, _, cx| {
+                                                v.send_game_action(ipc::GameActionRequest { action: "request_hint".into(), ..Default::default() });
+                                                cx.notify();
+                                            })))
+                                            .child(gpill(s.game_play_best.into(), "gm-p-best", false).on_click(cx.listener(|v, _, _, cx| {
+                                                v.send_game_action(ipc::GameActionRequest { action: "play_best_move".into(), ..Default::default() });
+                                                cx.notify();
+                                            }))),
+                                    );
+                                for (idx, c) in st.candidates.iter().take(5).enumerate() {
+                                    let fsq = c.from_sq;
+                                    let tsq = c.to_sq;
+                                    list = list.child(
+                                        div()
+                                            .id(("gm-cand", idx))
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(theme.bg_l3_rgb))
+                                            .text_size(px(11.5))
+                                            .cursor_pointer()
+                                            .hover(move |st| st.bg(rgb(theme.bg_l3_hover_rgb)))
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.send_game_action(ipc::GameActionRequest {
+                                                    action: "make_move".into(),
+                                                    from_sq: fsq,
+                                                    to_sq: tsq,
+                                                    ..Default::default()
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(format!("#{} {}", idx + 1, c.label))
+                                            .child(div().text_color(rgb(theme.accent_text_rgb)).child(format!("{:.0}%", c.win_rate * 100.0))),
+                                    );
+                                }
+                                if !st.principal_variation.is_empty() {
+                                    let pv_txt: String = st
+                                        .principal_variation
+                                        .iter()
+                                        .map(|p| if p.is_check { format!("{}⚡", p.label) } else { p.label.clone() })
+                                        .collect::<Vec<_>>()
+                                        .join(" → ");
+                                    list = list.child(
+                                        div()
+                                            .p(px(7.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(theme.bg_l3_rgb))
+                                            .text_size(px(11.0))
+                                            .child(format!("后续推演（盲棋防剧透）：\n{pv_txt}")),
+                                    );
+                                }
+                            }
+                        }
+                        GamesPanelTab::Moves => {
+                            if st.review_cursor >= 0 {
+                                list = list.child(gpill(s.game_live_board.into(), "gm-live", true).on_click(cx.listener(|v, _, _, cx| {
+                                    v.send_game_action(ipc::GameActionRequest { action: "set_review_cursor".into(), int_arg: -1, ..Default::default() });
+                                    cx.notify();
+                                })));
+                            }
+                            if is_gomoku {
+                                for (i, m) in st.gomoku_moves.iter().enumerate() {
+                                    let ply = (i + 1) as i32;
+                                    list = list.child(
+                                        div()
+                                            .id(("gm-mv", i))
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(if st.review_cursor == ply { rgb(theme.accent_soft_bg_rgb) } else { rgb(theme.bg_l3_rgb) })
+                                            .text_size(px(11.5))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.send_game_action(ipc::GameActionRequest { action: "set_review_cursor".into(), int_arg: ply, ..Default::default() });
+                                                cx.notify();
+                                            }))
+                                            .child(format!("{}. {} {}", ply, if m.side > 0 { "●" } else { "○" }, m.coord)),
+                                    );
+                                }
+                            } else {
+                                for (i, m) in st.xiangqi_moves.iter().enumerate() {
+                                    let ply = (i + 1) as i32;
+                                    list = list.child(
+                                        div()
+                                            .id(("xq-mv", i))
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(if st.review_cursor == ply { rgb(theme.accent_soft_bg_rgb) } else { rgb(theme.bg_l3_rgb) })
+                                            .text_size(px(11.5))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.send_game_action(ipc::GameActionRequest { action: "set_review_cursor".into(), int_arg: ply, ..Default::default() });
+                                                cx.notify();
+                                            }))
+                                            .child(format!("{}. {} {}", ply, if m.side > 0 { "红" } else { "黑" }, m.chinese_notation)),
+                                    );
+                                }
+                            }
+                        }
+                        GamesPanelTab::Review => {
+                            let running = st.review_running;
+                            list = list.child(
+                                gpill(
+                                    if running { s.game_cancel_review } else { s.game_start_review }.into(),
+                                    "gm-rev-btn",
+                                    true,
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.send_game_action(ipc::GameActionRequest {
+                                        action: if running { "cancel_review" } else { "start_review" }.into(),
+                                        ..Default::default()
+                                    });
+                                    cx.notify();
+                                })),
+                            );
+                            let curve = st
+                                .review_summary
+                                .as_ref()
+                                .map(|r| r.first_win_rate_curve.clone())
+                                .unwrap_or_else(|| st.win_rate_history.clone());
+                            list = list.child(games_view::render_winrate_spark(curve, theme.accent_rgb));
+                            if let Some(ref rev) = st.review_summary {
+                                list = list.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .child(format!(
+                                            "准确度 {}% · 好手 {} / 稳健 {} / 缓手 {} / 失误 {}",
+                                            rev.accuracy_percent, rev.good_count, rev.ok_count, rev.inaccuracy_count, rev.blunder_count
+                                        )),
+                                );
+                                for (idx, p) in rev.plies.iter().enumerate() {
+                                    let (badge, bcol) = wireloom_ui_common::games_ui::move_grade_badge(p.grade);
+                                    let ply = p.ply_index;
+                                    list = list.child(
+                                        div()
+                                            .id(("gm-rv-p", idx))
+                                            .flex()
+                                            .flex_row()
+                                            .justify_between()
+                                            .px(px(7.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(theme.bg_l3_rgb))
+                                            .text_size(px(11.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                v.send_game_action(ipc::GameActionRequest { action: "set_review_cursor".into(), int_arg: ply, ..Default::default() });
+                                                cx.notify();
+                                            }))
+                                            .child(format!("{}. {}", ply, p.move_label))
+                                            .child(div().text_color(rgb(bcol)).child(badge)),
+                                    );
+                                }
+                            }
+                        }
+                        GamesPanelTab::Saves | GamesPanelTab::Chat => {
+                            list = list.child(gpill(s.game_save.into(), "gm-sv-now", true).on_click(cx.listener(|v, _, _, cx| {
+                                v.send_game_action(ipc::GameActionRequest { action: "save_game".into(), ..Default::default() });
+                                cx.notify();
+                            })));
+                            for (idx, sv) in st.saves.iter().enumerate() {
+                                let id1 = sv.id.clone();
+                                let id2 = sv.id.clone();
+                                list = list.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(4.0))
+                                        .p(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(theme.bg_l3_rgb))
+                                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(11.0)).child(sv.title.clone()))
+                                        .child(
+                                            div()
+                                                .id(("gm-sv-l", idx))
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(theme.bg_l2_rgb))
+                                                .text_size(px(10.5))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    v.send_game_action(ipc::GameActionRequest { action: "load_save".into(), text_arg: id1.clone(), ..Default::default() });
+                                                    cx.notify();
+                                                }))
+                                                .child(s.game_load),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("gm-sv-d", idx))
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0x451A1A))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(0xFCA5A5))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    v.send_game_action(ipc::GameActionRequest { action: "delete_save".into(), text_arg: id2.clone(), ..Default::default() });
+                                                    cx.notify();
+                                                }))
+                                                .child(s.delete),
+                                        ),
+                                );
+                            }
+                        }
+                    }
+
+                    let sb = self.render_interactive_scrollbar("games-side-sb", ScrollbarTarget::GamesSide, theme, cx);
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(list)
+                        .when_some(sb, |el, s| el.child(s))
+                };
+
+                play_row = play_row.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(285.0))
+                        .flex_shrink_0()
+                        .h_full()
+                        .bg(rgb(theme.bg_l1_rgb))
+                        .child(tab_bar)
+                        .child(panel_body),
+                );
+            }
+
+            left_stage = left_stage.child(play_row);
+
+            let mut games_root = div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .child(left_stage);
+            if show_right_chat {
+                games_root = games_root.child(
+                    div()
+                        .flex()
+                        .w(px(330.0))
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(center_chat.take().unwrap_or_else(div)),
+                );
+            }
+            games_root
+        } else if is_forza {
             let avail_forza_w = (log_w - 52.0 - 22.0).max(880.0);
             let ratio = self
                 .ui_state
@@ -3933,9 +5036,7 @@ impl Render for WireLoomGpuiView {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .h_full()
-                .p(px(6.0))
-                .gap(px(2.0));
+                .h_full();
             if self.ui_state.forza_chat_mirrored {
                 row.child(forza_chat_wrap)
                     .child(forza_splitter)
@@ -3946,16 +5047,14 @@ impl Render for WireLoomGpuiView {
                     .child(forza_chat_wrap)
             }
         } else {
-            // DAILY 3-PANE RESIZABLE WORKSPACE
+            // DAILY 3-PANE RESIZABLE WORKSPACE (flush to right edge for Fitts's Law!)
             let mut daily_row = div()
                 .flex()
                 .flex_row()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .h_full()
-                .p(px(6.0))
-                .gap(px(2.0));
+                .h_full();
 
             // 1. Left Pane (Auto-sizing Channels capped at 40% + Peers guaranteed >= 60%; hidden in Settings/Files)
             if !self.ui_state.left_pane_collapsed && !is_full_pane {
@@ -4011,10 +5110,7 @@ impl Render for WireLoomGpuiView {
                     .overflow_hidden()
                     .p(px(8.0))
                     .gap(px(6.0))
-                    .rounded(px(6.0))
                     .bg(rgb(theme.bg_l1_rgb))
-                    .border_1()
-                    .border_color(rgba(0xffffff12))
                     // Top bar: sidebar filter + `+` modal button
                     .child(
                         div()
@@ -4068,14 +5164,21 @@ impl Render for WireLoomGpuiView {
                     )
                     .child(
                         div()
-                            .id("ch-scroll")
-                            .flex()
-                            .flex_col()
+                            .relative()
                             .flex_shrink_0()
                             .h(px(ch_list_h))
-                            .overflow_y_scroll()
-                            .gap(px(4.0))
-                            .children(filtered_channels.into_iter().enumerate().map(|(idx, c)| {
+                            .w_full()
+                            .child(
+                                div()
+                                    .id("ch-scroll")
+                                    .track_scroll(&self.channels_scroll_handle)
+                                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                                    .flex()
+                                    .flex_col()
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .gap(px(4.0))
+                                    .children(filtered_channels.into_iter().enumerate().map(|(idx, c)| {
                                 let is_active = c.id == self.active_channel;
                                 let cid = c.id.clone();
                                 let cid_r = c.id.clone();
@@ -4162,6 +5265,16 @@ impl Render for WireLoomGpuiView {
                                     }))
                                     .child(format!("# {}", c.name))
                             })),
+                            )
+                            .when_some(
+                                self.render_interactive_scrollbar(
+                                    "ch-scrollbar",
+                                    ScrollbarTarget::Channels,
+                                    theme,
+                                    cx,
+                                ),
+                                |el, sb| el.child(sb),
+                            ),
                     )
                     .child(div().flex_shrink_0().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                     .child(
@@ -4186,14 +5299,21 @@ impl Render for WireLoomGpuiView {
                     )
                     .child(
                         div()
-                            .id("peers-scroll")
-                            .flex()
-                            .flex_col()
+                            .relative()
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .gap(px(5.0))
-                            .children(filtered_peers.into_iter().enumerate().map(|(pidx, p)| {
+                            .w_full()
+                            .child(
+                                div()
+                                    .id("peers-scroll")
+                                    .track_scroll(&self.peers_scroll_handle)
+                                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                                    .flex()
+                                    .flex_col()
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .gap(px(5.0))
+                                    .children(filtered_peers.into_iter().enumerate().map(|(pidx, p)| {
                                 let display = if p.is_self {
                                     format!("{} {}", p.display_name, s.self_suffix)
                                 } else {
@@ -4297,6 +5417,16 @@ impl Render for WireLoomGpuiView {
                                             )),
                                     )
                             })),
+                            )
+                            .when_some(
+                                self.render_interactive_scrollbar(
+                                    "peers-scrollbar",
+                                    ScrollbarTarget::Peers,
+                                    theme,
+                                    cx,
+                                ),
+                                |el, sb| el.child(sb),
+                            ),
                     );
 
                 let left_sp_active = matches!(
@@ -4343,131 +5473,154 @@ impl Render for WireLoomGpuiView {
 
             // 2. Main Stage (Chat / Files / Settings; flex_1 min_w >= 380)
             let center_stage = match self.workspace {
-                ActiveWorkspace::Chat | ActiveWorkspace::Forza => center_chat.unwrap_or_else(div),
-                ActiveWorkspace::Files => div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(380.0))
-                    .h_full()
-                    .p(px(10.0))
-                    .gap(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(theme.bg_l2_rgb))
-                    .border_1()
-                    .border_color(rgba(0xffffff12))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_between()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().text_size(px(13.0)).child(s.files_header))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(btn(s.pick_file, "btn-files-pick").on_click(
-                                        cx.listener(|_v, _, _, cx| {
-                                            cx.spawn(async move |this, cx| {
-                                                let picked = cx
-                                                    .background_executor()
-                                                    .spawn(async move { pick_any_file() })
-                                                    .await;
-                                                if let Some(p) = picked {
-                                                    let _ = this.update(cx, |view, cx| {
-                                                        let _ = view.cmd_tx.send(DaemonCmd::PutFile {
-                                                            channel_id: view.active_channel.clone(),
-                                                            local_path: p,
+                ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games => {
+                    center_chat.unwrap_or_else(div)
+                }
+                ActiveWorkspace::Files => {
+                    let files_sb = self.render_interactive_scrollbar(
+                        "files-scrollbar",
+                        ScrollbarTarget::Files,
+                        theme,
+                        cx,
+                    );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(380.0))
+                        .h_full()
+                        .bg(rgb(theme.bg_l2_rgb))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .px(px(12.0))
+                                .pt(px(10.0))
+                                .pb(px(8.0))
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().text_size(px(13.0)).child(s.files_header))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .gap(px(6.0))
+                                                .child(btn(s.pick_file, "btn-files-pick").on_click(
+                                                    cx.listener(|_v, _, _, cx| {
+                                                        cx.spawn(async move |this, cx| {
+                                                            let picked = cx
+                                                                .background_executor()
+                                                                .spawn(async move { pick_any_file() })
+                                                                .await;
+                                                            if let Some(p) = picked {
+                                                                let _ = this.update(cx, |view, cx| {
+                                                                    let _ = view.cmd_tx.send(DaemonCmd::PutFile {
+                                                                        channel_id: view.active_channel.clone(),
+                                                                        local_path: p,
+                                                                    });
+                                                                    cx.notify();
+                                                                });
+                                                            }
+                                                        })
+                                                        .detach();
+                                                    }),
+                                                ))
+                                                .child(btn(s.refresh, "btn-files-ref").on_click(cx.listener(
+                                                    |v, _, _, cx| {
+                                                        let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                                            channel_id: v.active_channel.clone(),
+                                                            search_query: v.search_input.read(cx).text().to_string(),
+                                                            refresh_adapters: false,
                                                         });
                                                         cx.notify();
-                                                    });
-                                                }
-                                            })
-                                            .detach();
-                                        }),
-                                    ))
-                                    .child(btn(s.refresh, "btn-files-ref").on_click(cx.listener(
-                                        |v, _, _, cx| {
-                                            let _ = v.cmd_tx.send(DaemonCmd::Refresh {
-                                                channel_id: v.active_channel.clone(),
-                                                search_query: v.search_input.read(cx).text().to_string(),
-                                                refresh_adapters: false,
-                                            });
-                                            cx.notify();
-                                        },
-                                    ))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.0))
-                            .items_center()
-                            .child(div().flex_1().child(self.upload_path_input.clone()))
-                            .child(btn(s.upload, "btn-files-up").on_click(cx.listener(
-                                |v, _, win, cx| {
-                                    let p = v
-                                        .upload_path_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .trim_matches('"')
-                                        .to_string();
-                                    if !p.is_empty() {
-                                        let _ = v.cmd_tx.send(DaemonCmd::PutFile {
-                                            channel_id: v.active_channel.clone(),
-                                            local_path: p,
-                                        });
-                                        v.upload_path_input.update(cx, |i, cx| i.clear(win, cx));
-                                        cx.notify();
-                                    }
-                                },
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0x86efac))
-                            .child(self.chunk_progress.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("files-scroll")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .gap(px(6.0))
-                            .when(self.files.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(0x64748b))
-                                        .child(s.files_empty),
+                                                    },
+                                                ))),
+                                        ),
                                 )
-                            })
-                            .children(self.files.iter().enumerate().map(|(idx, f)| {
-                                let fid = f.file_id.clone();
-                                let fid_ctx = f.file_id.clone();
-                                let fname = f.filename.clone();
-                                let tx = self.cmd_tx.clone();
-                                div()
-                                    .id(("file-row", idx))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .p(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(0x111a29))
-                                    .border_1()
-                                    .border_color(rgb(0x1e2c40))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(6.0))
+                                        .items_center()
+                                        .child(div().flex_1().child(self.upload_path_input.clone()))
+                                        .child(btn(s.upload, "btn-files-up").on_click(cx.listener(
+                                            |v, _, win, cx| {
+                                                let p = v
+                                                    .upload_path_input
+                                                    .read(cx)
+                                                    .text()
+                                                    .trim()
+                                                    .trim_matches('"')
+                                                    .to_string();
+                                                if !p.is_empty() {
+                                                    let _ = v.cmd_tx.send(DaemonCmd::PutFile {
+                                                        channel_id: v.active_channel.clone(),
+                                                        local_path: p,
+                                                    });
+                                                    v.upload_path_input.update(cx, |i, cx| i.clear(win, cx));
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(0x86efac))
+                                        .child(self.chunk_progress.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .id("files-scroll")
+                                        .track_scroll(&self.files_scroll_handle)
+                                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                                        .flex()
+                                        .flex_col()
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .pl(px(12.0))
+                                        .pr(px(14.0))
+                                        .pb(px(12.0))
+                                        .gap(px(6.0))
+                                        .when(self.files.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(theme.text_muted_rgb))
+                                                    .child(s.files_empty),
+                                            )
+                                        })
+                                        .children(self.files.iter().enumerate().map(|(idx, f)| {
+                                            let fid = f.file_id.clone();
+                                            let fid_ctx = f.file_id.clone();
+                                            let fname = f.filename.clone();
+                                            let tx = self.cmd_tx.clone();
+                                            div()
+                                                .id(("file-row", idx))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .p(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(theme.bg_l3_rgb))
+                                                .border_1()
+                                                .border_color(rgba(0xffffff12))
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
                                         cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
                                             v.open_menu = None;
@@ -4520,7 +5673,10 @@ impl Render for WireLoomGpuiView {
                                             )),
                                     )
                             })),
-                    ),
+                                )
+                                .when_some(files_sb, |el, sb| el.child(sb)),
+                        )
+                }
                 ActiveWorkspace::Settings => {
                     let cur_lang = self.ui_state.language;
                     let lang_lbl = |pref: LanguagePref, txt: &str| -> String {
@@ -4560,25 +5716,33 @@ impl Render for WireLoomGpuiView {
                             .child(sender_initial(&self.local_display_name))
                     };
 
+                    let settings_sb = self.render_interactive_scrollbar(
+                        "settings-scrollbar",
+                        ScrollbarTarget::Settings,
+                        theme,
+                        cx,
+                    );
                     div()
+                        .relative()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_w(px(380.0))
                         .h_full()
-                        .rounded(px(6.0))
                         .bg(rgb(theme.bg_l2_rgb))
-                        .border_1()
-                        .border_color(rgba(0xffffff12))
                         .child(
                             div()
                                 .id("settings-scroll")
+                                .track_scroll(&self.settings_scroll_handle)
+                                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .p(px(12.0))
+                                .pl(px(14.0))
+                                .pr(px(16.0))
+                                .py(px(12.0))
                                 .gap(px(10.0))
                         .child(div().text_size(px(14.0)).child(s.settings_header))
                         .child(
@@ -5009,10 +6173,11 @@ impl Render for WireLoomGpuiView {
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .text_color(rgb(0x94a3b8))
+                                        .text_color(rgb(theme.text_muted_rgb))
                                         .child(s.settings_shortcuts_note),
                                 ),
                         )
+                        .when_some(settings_sb, |el, sb| el.child(sb))
                 }
             };
 
@@ -5094,20 +6259,33 @@ impl Render for WireLoomGpuiView {
                         }),
                     );
 
+                let inspector_sb = self.render_interactive_scrollbar(
+                    "inspector-scrollbar",
+                    ScrollbarTarget::Inspector,
+                    theme,
+                    cx,
+                );
                 let right_inspector = div()
-                    .id("inspector-scroll")
+                    .relative()
                     .flex()
                     .flex_col()
                     .w(px(rw))
                     .flex_shrink_0()
                     .h_full()
-                    .overflow_y_scroll()
-                    .p(px(10.0))
-                    .gap(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(theme.bg_l2_rgb))
-                    .border_1()
-                    .border_color(rgba(0xffffff12))
+                    .bg(rgb(theme.bg_l1_rgb))
+                    .child(
+                        div()
+                            .id("inspector-scroll")
+                            .track_scroll(&self.inspector_scroll_handle)
+                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                            .flex()
+                            .flex_col()
+                            .size_full()
+                            .overflow_y_scroll()
+                            .pl(px(10.0))
+                            .pr(px(14.0))
+                            .py(px(10.0))
+                            .gap(px(8.0))
                     .child(div().text_size(px(12.5)).child(s.voice_header))
                     .child(div().text_size(px(11.0)).text_color(rgb(0x86efac)).child(
                         format!(
@@ -5425,7 +6603,9 @@ impl Render for WireLoomGpuiView {
                             .child(btn(s.request_pli, "pm-pli").on_click(cx.listener(
                                 |v, _, _, _| v.send_screen("pli", None),
                             ))),
-                    );
+                    )
+                    )
+                    .when_some(inspector_sb, |el, sb| el.child(sb));
 
                 daily_row = daily_row.child(right_splitter).child(right_inspector);
             }
@@ -7543,7 +8723,8 @@ fn main() {
             KeyBinding::new("right", LightboxNext, Some("WlApp")),
             KeyBinding::new("ctrl-1", NavChat, Some("WlApp")),
             KeyBinding::new("ctrl-2", NavForza, Some("WlApp")),
-            KeyBinding::new("ctrl-3", NavFiles, Some("WlApp")),
+            KeyBinding::new("ctrl-3", NavGames, Some("WlApp")),
+            KeyBinding::new("ctrl-4", NavFiles, Some("WlApp")),
             KeyBinding::new("ctrl-,", NavSettings, Some("WlApp")),
             KeyBinding::new("ctrl-b", ToggleLeftPane, Some("WlApp")),
             KeyBinding::new("ctrl-shift-b", ToggleRightPane, Some("WlApp")),
@@ -8220,6 +9401,22 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
+                        DaemonCmd::GameAction(req) => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::GameAction(req)),
+                            }).await {
+                                if r.ok && let Some(response::Payload::GameAction(ga)) = r.payload {
+                                    if let Some(st) = ga.state {
+                                        let _ = upd_tx.send(DaemonUpdate::GameState(Box::new(st))).await;
+                                    }
+                                    if !ga.message.is_empty() {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(ga.message)).await;
+                                    }
+                                } else if let Some(e) = r.error {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("[{}] {}", e.code, e.message))).await;
+                                }
+                            }
+                        }
                         DaemonCmd::DiagnoseRoutes => {
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::DiagnoseRoutes(ipc::DiagnoseRoutesRequest::default())),
@@ -8362,6 +9559,11 @@ async fn ipc_worker_loop(
                                 screen_sharing: t.screen_sharing,
                                 screen_watching: t.screen_watching,
                             }).await;
+                        }
+                        Some(ipc_event::Payload::GameStateChanged(gs)) => {
+                            if let Some(st) = gs.state {
+                                let _ = upd_tx.send(DaemonUpdate::GameState(Box::new(st))).await;
+                            }
                         }
                         Some(ipc_event::Payload::ForzaStateChanged(fz)) => {
                             let _ = upd_tx.send(DaemonUpdate::ForzaState {

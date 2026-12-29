@@ -3,6 +3,7 @@
         xmlns:vm="using:WireLoom.Avalonia.ViewModels"
         xmlns:ui="using:WireLoom.Avalonia.Ui"
         xmlns:fz="using:WireLoom.Avalonia.Forza"
+        xmlns:views="using:WireLoom.Avalonia.Views"
         x:Class="WireLoom.Avalonia.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="WireLoom — Avalonia 12"
@@ -186,6 +187,19 @@
                 </StackPanel>
               </Button>
               <Button Classes="nav-rail-btn" Width="44" Height="46" HorizontalAlignment="Center"
+                      Background="{Binding NavGamesBg}" Foreground="{Binding NavGamesFg}"
+                      Command="{Binding SwitchWorkspaceCommand}" CommandParameter="games"
+                      ToolTip.Tip="{Binding Str.NavGames}">
+                <Grid>
+                  <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="1">
+                    <TextBlock Text="♟" FontSize="16" HorizontalAlignment="Center" Foreground="{Binding NavGamesFg}" />
+                    <TextBlock Text="{Binding Str.NavGames}" FontSize="9" HorizontalAlignment="Center" Foreground="{Binding NavGamesFg}" TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                  <Ellipse Width="7" Height="7" Fill="#F59E0B" HorizontalAlignment="Right" VerticalAlignment="Top"
+                           Margin="0,3,3,0" IsVisible="{Binding GameTurnAlert}" />
+                </Grid>
+              </Button>
+              <Button Classes="nav-rail-btn" Width="44" Height="46" HorizontalAlignment="Center"
                       Background="{Binding NavFilesBg}" Foreground="{Binding NavFilesFg}"
                       Command="{Binding SwitchWorkspaceCommand}" CommandParameter="files"
                       ToolTip.Tip="{Binding Str.NavFiles}">
@@ -290,8 +304,8 @@
                 <ContentControl x:Name="DailyChatHost" IsVisible="{Binding IsChatWorkspace}" />
 
                 <!-- Files Workspace -->
-                <DockPanel IsVisible="{Binding IsFilesWorkspace}" Margin="12">
-                  <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="0,0,0,8">
+                <DockPanel IsVisible="{Binding IsFilesWorkspace}" Margin="0">
+                  <StackPanel DockPanel.Dock="Top" Spacing="8" Margin="12,12,12,8">
                     <TextBlock Text="{Binding Str.FilesHeader}" FontSize="15" FontWeight="Bold" Foreground="#F1F5F9" />
                     <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
                       <TextBox x:Name="UploadPathBox" Grid.Column="0" FontSize="12"
@@ -302,7 +316,7 @@
                     <TextBlock Text="{Binding ChunkProgress}" FontSize="11" Foreground="#86EFAC" />
                   </StackPanel>
                   <ScrollViewer VerticalScrollBarVisibility="Auto">
-                    <ItemsControl ItemsSource="{Binding Files}">
+                    <ItemsControl ItemsSource="{Binding Files}" Margin="12,0,12,12">
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:FileRow">
                           <Border Background="{DynamicResource WlBgL3}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1" CornerRadius="6"
@@ -328,8 +342,8 @@
                 </DockPanel>
 
                 <!-- Settings Workspace (Scrollable) -->
-                <ScrollViewer IsVisible="{Binding IsSettingsWorkspace}" VerticalScrollBarVisibility="Auto" Padding="14">
-                  <StackPanel Spacing="10">
+                <ScrollViewer IsVisible="{Binding IsSettingsWorkspace}" VerticalScrollBarVisibility="Auto" Padding="0">
+                  <StackPanel Spacing="10" Margin="14,14,14,14">
                     <TextBlock Text="{Binding Str.SettingsHeader}" FontSize="16" FontWeight="Bold" Foreground="#F1F5F9" />
                     <Border Height="1" Background="#2D3748" />
 
@@ -444,8 +458,8 @@
 
             <!-- Right Inspector Drawer (Scrollable, Voice Fine-Tuning + Per-Peer Mix + Screen Params — ZERO duplicate P0 buttons) -->
             <Border x:Name="RightInspectorPane" Grid.Column="4" Background="{DynamicResource WlBgL1}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1,0,0,0">
-              <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="10">
-                <StackPanel Spacing="8">
+              <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0">
+                <StackPanel Spacing="8" Margin="10">
                   <TextBlock Text="{Binding Str.VoiceHeader}" FontWeight="Bold" FontSize="12.5" Foreground="#38BDF8" />
                   <TextBlock Text="{Binding VoiceStateText}" FontSize="11" Foreground="#86EFAC" TextWrapping="Wrap" />
 
@@ -665,6 +679,9 @@
               <ContentControl x:Name="ForzaChatHost" />
             </Border>
           </Grid>
+
+          <!-- GAMES 2-PANE FH6-STYLE WORKSPACE (Yijie Xiangqi + Gomoku 15x15 + Collapsible Chat) -->
+          <views:GamesWorkspaceView x:Name="GamesWorkspace" IsVisible="{Binding IsGamesWorkspace}" />
         </Grid>
       </Grid>
     </DockPanel>

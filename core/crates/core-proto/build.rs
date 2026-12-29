@@ -20,10 +20,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proto_root.join("ipc/v1/storage.proto"),
         proto_root.join("ipc/v1/media.proto"),
         proto_root.join("ipc/v1/forza.proto"),
+        proto_root.join("ipc/v1/games.proto"),
         proto_root.join("wire/v1/handshake.proto"),
         proto_root.join("wire/v1/pex.proto"),
         proto_root.join("wire/v1/sync.proto"),
         proto_root.join("wire/v1/media_ctl.proto"),
+        proto_root.join("wire/v1/games_wire.proto"),
     ];
 
     for proto in &protos {
