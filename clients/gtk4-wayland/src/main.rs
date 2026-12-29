@@ -4483,6 +4483,7 @@ mod wayland_app {
         let banner_ui = banner_lbl.clone();
         let name_entry_ui = name_entry.clone();
         let hz_btns_ui = hz_btns.clone();
+        let mut last_msg_render_locale: Option<Locale> = None;
 
         glib::MainContext::default().spawn_local(async move {
             while let Some(upd) = upd_rx.recv().await {
@@ -4615,11 +4616,13 @@ mod wayland_app {
                                 let fps_c = share_fps.clone();
                                 let ch_c = ch_for_ui.clone();
                                 let bl_c = banner_ui.clone();
-                                let row_c = row.clone();
-                                rclick.connect_pressed(move |_, _, x, y| {
+                                rclick.connect_pressed(move |gesture, _, x, y| {
+                                    let Some(parent_w) = gesture.widget() else {
+                                        return;
+                                    };
                                     let st = Strings::for_pref(ui_c.borrow().language);
                                     let pop = gtk4::Popover::new();
-                                    pop.set_parent(&row_c);
+                                    pop.set_parent(&parent_w);
                                     pop.set_pointing_to(Some(&gdk::Rectangle::new(
                                         x as i32, y as i32, 1, 1,
                                     )));
@@ -4668,8 +4671,7 @@ mod wayland_app {
                                             let cc = cache_c.clone();
                                             let txc = tx_c.clone();
                                             let chc = ch_c.clone();
-                                            let mb = mm.clone();
-                                            mm.connect_clicked(move |_| {
+                                            mm.connect_clicked(move |mb| {
                                                 let cur = cc.borrow().get(&nid).copied().unwrap_or((1.0, false));
                                                 let nm = !cur.1;
                                                 cc.borrow_mut().insert(nid.clone(), (cur.0, nm));
@@ -4696,13 +4698,15 @@ mod wayland_app {
                                         watch_p.set_sensitive(
                                             peer_clone.state == ipc::PeerConnectionState::Online as i32,
                                         );
-                                        let pop_c = pop.clone();
+                                        let pop_w = pop.downgrade();
                                         let nid = peer_clone.node_id.clone();
                                         let txc = tx_c.clone();
                                         let brv = br_c.get();
                                         let fpsv = fps_c.get();
                                         watch_p.connect_clicked(move |_| {
-                                            pop_c.popdown();
+                                            if let Some(p) = pop_w.upgrade() {
+                                                p.popdown();
+                                            }
                                             let _ = txc.send(DaemonCmd::ScreenShareAction {
                                                 action: "watch".into(),
                                                 target_node_id: nid.clone(),
@@ -4716,7 +4720,7 @@ mod wayland_app {
                                     let copy_p = gtk4::Button::with_label(st.copy_peer_info);
                                     copy_p.add_css_class("flat");
                                     {
-                                        let pop_c = pop.clone();
+                                        let pop_w = pop.downgrade();
                                         let win_cc = win_c.clone();
                                         let bl_cc = bl_c.clone();
                                         let info = format!(
@@ -4727,7 +4731,9 @@ mod wayland_app {
                                         );
                                         let copied = st.text_copied;
                                         copy_p.connect_clicked(move |_| {
-                                            pop_c.popdown();
+                                            if let Some(p) = pop_w.upgrade() {
+                                                p.popdown();
+                                            }
                                             win_cc.clipboard().set_text(&info);
                                             bl_cc.set_text(copied);
                                         });
@@ -4739,13 +4745,15 @@ mod wayland_app {
                                         let rm_p = gtk4::Button::with_label(st.remove_peer);
                                         rm_p.add_css_class("flat");
                                         rm_p.add_css_class("wl-danger-btn");
-                                        let pop_c = pop.clone();
+                                        let pop_w = pop.downgrade();
                                         let win_cc = win_c.clone();
                                         let txc = tx_c.clone();
                                         let nid = peer_clone.node_id.clone();
                                         let pname = peer_clone.display_name.clone();
                                         rm_p.connect_clicked(move |_| {
-                                            pop_c.popdown();
+                                            if let Some(p) = pop_w.upgrade() {
+                                                p.popdown();
+                                            }
                                             let txc2 = txc.clone();
                                             let nid2 = nid.clone();
                                             dialogs::confirm_danger(
@@ -4822,8 +4830,7 @@ mod wayland_app {
                                     let cache_c = peer_mix_cache.clone();
                                     let tx_c = cmd_for_ui.clone();
                                     let ch_c = ch_for_ui.clone();
-                                    let mb_c = mm_btn.clone();
-                                    mm_btn.connect_clicked(move |_| {
+                                    mm_btn.connect_clicked(move |mb_c| {
                                         let cur = cache_c
                                             .borrow()
                                             .get(&nid_c)
@@ -4858,30 +4865,38 @@ mod wayland_app {
                             peer_mix_list.append(&empty_lbl);
                         }
 
-                        // Chat messages
-                        *loaded_messages.borrow_mut() = messages.clone();
-                        has_older_messages.set(has_more_messages);
-                        rebuild_msg_list(
-                            &win_for_ui,
-                            &msg_list,
-                            &loaded_messages.borrow(),
-                            has_older_messages.get(),
-                            &cur_ch,
-                            &msg_timestamps,
-                            &msg_rows,
-                            &jump_to_reply,
-                            s,
-                            &cmd_for_ui,
-                            &edit_tgt_ui,
-                            &edit_bar_ui,
-                            &edit_lbl_ui,
-                            &reply_tgt_ui,
-                            &reply_bar_ui,
-                            &reply_lbl_ui,
-                            &send_btn_ui,
-                            &comp_ui,
-                            &banner_ui,
-                        );
+                        // Chat messages: skip costly DOM + image rebuild when unchanged (e.g. PeerPresenceChanged snapshots)
+                        let msgs_changed = messages != *loaded_messages.borrow()
+                            || has_more_messages != has_older_messages.get()
+                            || chat_needs_initial_scroll.get()
+                            || last_msg_render_locale != Some(s.locale)
+                            || msg_list.first_child().is_none();
+                        if msgs_changed {
+                            *loaded_messages.borrow_mut() = messages.clone();
+                            has_older_messages.set(has_more_messages);
+                            last_msg_render_locale = Some(s.locale);
+                            rebuild_msg_list(
+                                &win_for_ui,
+                                &msg_list,
+                                &loaded_messages.borrow(),
+                                has_older_messages.get(),
+                                &cur_ch,
+                                &msg_timestamps,
+                                &msg_rows,
+                                &jump_to_reply,
+                                s,
+                                &cmd_for_ui,
+                                &edit_tgt_ui,
+                                &edit_bar_ui,
+                                &edit_lbl_ui,
+                                &reply_tgt_ui,
+                                &reply_bar_ui,
+                                &reply_lbl_ui,
+                                &send_btn_ui,
+                                &comp_ui,
+                                &banner_ui,
+                            );
+                        }
 
                         if chat_needs_initial_scroll.get() {
                             chat_needs_initial_scroll.set(false);
@@ -4954,11 +4969,13 @@ mod wayland_app {
                                 let tx_c = cmd_for_ui.clone();
                                 let win_c = win_for_ui.clone();
                                 let ui_c = ui_state.clone();
-                                let row_c = row.clone();
-                                rclick.connect_pressed(move |_, _, x, y| {
+                                rclick.connect_pressed(move |gesture, _, x, y| {
+                                    let Some(parent_w) = gesture.widget() else {
+                                        return;
+                                    };
                                     let st = Strings::for_pref(ui_c.borrow().language);
                                     let pop = gtk4::Popover::new();
-                                    pop.set_parent(&row_c);
+                                    pop.set_parent(&parent_w);
                                     pop.set_pointing_to(Some(&gdk::Rectangle::new(
                                         x as i32, y as i32, 1, 1,
                                     )));
@@ -4967,12 +4984,14 @@ mod wayland_app {
                                     let b_fetch = gtk4::Button::with_label(st.fetch);
                                     b_fetch.add_css_class("flat");
                                     {
-                                        let pop_c = pop.clone();
+                                        let pop_w = pop.downgrade();
                                         let txc = tx_c.clone();
                                         let fid2 = fid_c.clone();
                                         let fn2 = fname_c.clone();
                                         b_fetch.connect_clicked(move |_| {
-                                            pop_c.popdown();
+                                            if let Some(p) = pop_w.upgrade() {
+                                                p.popdown();
+                                            }
                                             let _ = txc.send(DaemonCmd::FetchFile {
                                                 file_id: fid2.clone(),
                                                 filename: fn2.clone(),
@@ -4982,11 +5001,13 @@ mod wayland_app {
                                     let b_stat = gtk4::Button::with_label(st.inspect_file_status);
                                     b_stat.add_css_class("flat");
                                     {
-                                        let pop_c = pop.clone();
+                                        let pop_w = pop.downgrade();
                                         let txc = tx_c.clone();
                                         let fid2 = fid_c.clone();
                                         b_stat.connect_clicked(move |_| {
-                                            pop_c.popdown();
+                                            if let Some(p) = pop_w.upgrade() {
+                                                p.popdown();
+                                            }
                                             let _ = txc.send(DaemonCmd::GetFileStatus {
                                                 file_id: fid2.clone(),
                                             });
@@ -4996,13 +5017,15 @@ mod wayland_app {
                                     b_del.add_css_class("flat");
                                     b_del.add_css_class("wl-danger-btn");
                                     {
-                                        let pop_c = pop.clone();
+                                        let pop_w = pop.downgrade();
                                         let win_cc = win_c.clone();
                                         let txc = tx_c.clone();
                                         let fid2 = fid_c.clone();
                                         let fn2 = fname_c.clone();
                                         b_del.connect_clicked(move |_| {
-                                            pop_c.popdown();
+                                            if let Some(p) = pop_w.upgrade() {
+                                                p.popdown();
+                                            }
                                             let txc2 = txc.clone();
                                             let fid3 = fid2.clone();
                                             dialogs::confirm_danger(
@@ -5079,11 +5102,13 @@ mod wayland_app {
                                 let ad_clone = a.clone();
                                 let tx_c = cmd_for_ui.clone();
                                 let ui_c = ui_state.clone();
-                                let row_c = row.clone();
-                                rclick.connect_pressed(move |_, _, x, y| {
+                                rclick.connect_pressed(move |gesture, _, x, y| {
+                                    let Some(parent_w) = gesture.widget() else {
+                                        return;
+                                    };
                                     let st = Strings::for_pref(ui_c.borrow().language);
                                     let pop = gtk4::Popover::new();
-                                    pop.set_parent(&row_c);
+                                    pop.set_parent(&parent_w);
                                     pop.set_pointing_to(Some(&gdk::Rectangle::new(
                                         x as i32, y as i32, 1, 1,
                                     )));
@@ -5095,11 +5120,13 @@ mod wayland_app {
                                     {
                                         let b_bind = gtk4::Button::with_label(st.bind);
                                         b_bind.add_css_class("flat");
-                                        let pop_c = pop.clone();
+                                        let pop_w = pop.downgrade();
                                         let ip = ad_clone.ipv4_address.clone();
                                         let txc = tx_c.clone();
                                         b_bind.connect_clicked(move |_| {
-                                            pop_c.popdown();
+                                            if let Some(p) = pop_w.upgrade() {
+                                                p.popdown();
+                                            }
                                             let _ = txc.send(DaemonCmd::SelectBindAdapter(ip.clone()));
                                         });
                                         pbox.append(&b_bind);
@@ -5120,11 +5147,13 @@ mod wayland_app {
                                     ] {
                                         let b = gtk4::Button::with_label(lbl_txt);
                                         b.add_css_class("flat");
-                                        let pop_c = pop.clone();
+                                        let pop_w = pop.downgrade();
                                         let txc = tx_c.clone();
                                         let aname = ad_clone.name.clone();
                                         b.connect_clicked(move |_| {
-                                            pop_c.popdown();
+                                            if let Some(p) = pop_w.upgrade() {
+                                                p.popdown();
+                                            }
                                             let _ = txc.send(DaemonCmd::SetAdapterOverride {
                                                 adapter_id_or_name: aname.clone(),
                                                 kind: kind_val,
@@ -5592,13 +5621,15 @@ mod wayland_app {
         let expanded = Rc::new(Cell::new(false));
         let toggle_ts_fn = {
             let exp = expanded.clone();
-            let btn = ts_btn.clone();
+            let btn_w = ts_btn.downgrade();
             let s_ts = short_ts.clone();
             let f_ts = full_ts.clone();
             Rc::new(move || {
                 let next = !exp.get();
                 exp.set(next);
-                btn.set_label(if next { &f_ts } else { &s_ts });
+                if let Some(btn) = btn_w.upgrade() {
+                    btn.set_label(if next { &f_ts } else { &s_ts });
+                }
             })
         };
         {
@@ -5730,7 +5761,6 @@ mod wayland_app {
             let rclick = gtk4::GestureClick::new();
             rclick.set_button(3);
             let m_clone = m.clone();
-            let row_c = box_row.clone();
             let bl_c = banner_lbl.clone();
             let tx_c = cmd_tx.clone();
             let code_opt = first_code.clone();
@@ -5738,20 +5768,25 @@ mod wayland_app {
             let ef = start_edit_fn.clone();
             let df = confirm_delete_fn.clone();
             let tsf = toggle_ts_fn.clone();
-            rclick.connect_pressed(move |_, _, x, y| {
+            rclick.connect_pressed(move |gesture, _, x, y| {
+                let Some(parent_w) = gesture.widget() else {
+                    return;
+                };
                 let pop = gtk4::Popover::new();
-                pop.set_parent(&row_c);
+                pop.set_parent(&parent_w);
                 pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
                 let pbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
 
                 if !m_clone.is_deleted && !m_clone.body_text.trim().is_empty() {
                     let b_copy = gtk4::Button::with_label(s.menu_copy_message);
                     b_copy.add_css_class("flat");
-                    let pop_c = pop.clone();
+                    let pop_w = pop.downgrade();
                     let body = m_clone.body_text.clone();
                     let bl = bl_c.clone();
                     b_copy.connect_clicked(move |_| {
-                        pop_c.popdown();
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
                         if let Some(d) = gdk::Display::default() {
                             d.clipboard().set_text(&body);
                             bl.set_text(s.text_copied);
@@ -5762,11 +5797,13 @@ mod wayland_app {
                 if let Some(code) = &code_opt {
                     let b_code = gtk4::Button::with_label(s.menu_copy_code);
                     b_code.add_css_class("flat");
-                    let pop_c = pop.clone();
+                    let pop_w = pop.downgrade();
                     let c_str = code.clone();
                     let bl = bl_c.clone();
                     b_code.connect_clicked(move |_| {
-                        pop_c.popdown();
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
                         if let Some(d) = gdk::Display::default() {
                             d.clipboard().set_text(&c_str);
                             bl.set_text(s.code_copied);
@@ -5778,14 +5815,16 @@ mod wayland_app {
                 {
                     let b_img = gtk4::Button::with_label(s.open_image);
                     b_img.add_css_class("flat");
-                    let pop_c = pop.clone();
+                    let pop_w = pop.downgrade();
                     let ready = m_clone.attachment_ready;
                     let local_p = m_clone.attachment_local_path.clone();
                     let fid = m_clone.attachment_file_id.clone();
                     let fname = m_clone.attachment_filename.clone();
                     let txc = tx_c.clone();
                     b_img.connect_clicked(move |_| {
-                        pop_c.popdown();
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
                         if ready && !local_p.is_empty() {
                             open_file_native(&local_p);
                         } else if !fid.is_empty() {
@@ -5803,10 +5842,12 @@ mod wayland_app {
                 if !m_clone.is_deleted {
                     let b_rep = gtk4::Button::with_label(s.reply);
                     b_rep.add_css_class("flat");
-                    let pop_c = pop.clone();
+                    let pop_w = pop.downgrade();
                     let rf_c = rf.clone();
                     b_rep.connect_clicked(move |_| {
-                        pop_c.popdown();
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
                         rf_c();
                     });
                     pbox.append(&b_rep);
@@ -5814,10 +5855,12 @@ mod wayland_app {
                 let b_ts = gtk4::Button::with_label(s.menu_toggle_timestamp);
                 b_ts.add_css_class("flat");
                 {
-                    let pop_c = pop.clone();
+                    let pop_w = pop.downgrade();
                     let tsf_c = tsf.clone();
                     b_ts.connect_clicked(move |_| {
-                        pop_c.popdown();
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
                         tsf_c();
                     });
                 }
@@ -5826,10 +5869,12 @@ mod wayland_app {
                 if m_clone.is_self && !m_clone.is_deleted {
                     let b_edit = gtk4::Button::with_label(s.edit);
                     b_edit.add_css_class("flat");
-                    let pop_c = pop.clone();
+                    let pop_w = pop.downgrade();
                     let ef_c = ef.clone();
                     b_edit.connect_clicked(move |_| {
-                        pop_c.popdown();
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
                         ef_c();
                     });
                     pbox.append(&b_edit);
@@ -5839,10 +5884,12 @@ mod wayland_app {
                     let b_del = gtk4::Button::with_label(s.delete);
                     b_del.add_css_class("flat");
                     b_del.add_css_class("wl-danger-btn");
-                    let pop_c = pop.clone();
+                    let pop_w = pop.downgrade();
                     let df_c = df.clone();
                     b_del.connect_clicked(move |_| {
-                        pop_c.popdown();
+                        if let Some(p) = pop_w.upgrade() {
+                            p.popdown();
+                        }
                         df_c();
                     });
                     pbox.append(&b_del);
@@ -5910,7 +5957,31 @@ mod wayland_app {
                     && !m.attachment_local_path.is_empty()
                     && std::path::Path::new(&m.attachment_local_path).is_file();
                 if has_preview {
-                    let pic = gtk4::Picture::for_filename(&m.attachment_local_path);
+                    // Decode a bounded <=560x360 preview texture (<=800 KB RAM instead of 15-33 MB
+                    // uncompressed 2K/4K textures per message), falling back cleanly if needed.
+                    let pic = match gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
+                        &m.attachment_local_path,
+                        560,
+                        360,
+                        true,
+                    ) {
+                        Ok(pb) => {
+                            let fmt = if pb.has_alpha() {
+                                gdk::MemoryFormat::R8g8b8a8
+                            } else {
+                                gdk::MemoryFormat::R8g8b8
+                            };
+                            let tex = gdk::MemoryTexture::new(
+                                pb.width(),
+                                pb.height(),
+                                fmt,
+                                &pb.read_pixel_bytes(),
+                                pb.rowstride() as usize,
+                            );
+                            gtk4::Picture::for_paintable(&tex)
+                        }
+                        Err(_) => gtk4::Picture::for_filename(&m.attachment_local_path),
+                    };
                     pic.set_can_shrink(true);
                     pic.set_content_fit(gtk4::ContentFit::Contain);
                     pic.set_size_request(280, 180);

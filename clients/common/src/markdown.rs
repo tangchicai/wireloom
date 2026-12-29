@@ -287,9 +287,9 @@ pub fn spans_to_pango(spans: &[MdSpan]) -> String {
                 out.push_str("</s>");
             }
             MdSpan::Code(c) => {
-                out.push_str("<tt background=\"#1e293b\" foreground=\"#7dd3fc\"> ");
+                out.push_str("<span font_family=\"monospace\" background=\"#1e293b\" foreground=\"#7dd3fc\"> ");
                 out.push_str(&escape_pango(c));
-                out.push_str(" </tt>");
+                out.push_str(" </span>");
             }
             MdSpan::Link { label, url } => {
                 out.push_str("<a href=\"");
