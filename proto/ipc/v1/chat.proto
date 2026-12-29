@@ -7,6 +7,16 @@ message ChannelInfo {
   string topic = 3;
 }
 
+message MessageAttachment {
+  bytes file_id = 1;
+  string filename = 2;
+  string mime = 3;
+  uint64 bytes = 4;
+  string local_path = 5;
+  bool ready = 6;
+  bool is_image = 7;
+}
+
 message ChatMessage {
   bytes event_id = 1;
   string channel_id = 2;
@@ -29,6 +39,7 @@ message ChatMessage {
   uint64 attachment_bytes = 19;
   string attachment_local_path = 20;
   bool attachment_ready = 21;
+  repeated MessageAttachment attachments = 22;
 }
 
 message CreateChannelRequest {
@@ -41,9 +52,18 @@ message CreateChannelResponse {
   ChannelInfo channel = 1;
 }
 
+message RenameChannelRequest {
+  string channel_id = 1;
+  string name = 2;
+}
+
+message RenameChannelResponse {
+  ChannelInfo channel = 1;
+}
+
 message DeleteChannelRequest {
   string channel_id = 1;
-  bool move_messages_to_general = 2; // true = move messages to #general; false = delete messages
+  bool move_messages_to_general = 2; // true = move messages to default channel; false = delete messages
 }
 
 message DeleteChannelResponse {
@@ -63,6 +83,8 @@ message SendMessageRequest {
   bytes attachment_file_id = 3;
   bytes reply_to_event_id = 4;
   string local_image_path = 5;
+  repeated string local_attachment_paths = 6;
+  repeated bytes attachment_file_ids = 7;
 }
 
 message SendMessageResponse {

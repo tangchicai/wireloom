@@ -28,7 +28,9 @@ use wireloom_proto::ipc::v1::{
     self as ipc, ErrorInfo, Event, Request, Response, event, request, response,
 };
 use wireloom_proto::wire::v1::{InvitePayload, MediaSessionControl, WireNodeRole};
-use wireloom_store::{CoreStore, FileStatusSummary, StoreError, StoredChannel, StoredMessage};
+use wireloom_store::{
+    CoreStore, FileStatusSummary, StoreError, StoredAttachment, StoredChannel, StoredMessage,
+};
 use wireloom_video::{
     COMPACT_SLOT_CAPACITY_BYTES, DEFAULT_SLOT_CAPACITY_BYTES, ShareParams, VideoConfig,
     VideoEngine, VideoError, VideoSourceMode, default_frame_shm_path,
@@ -643,15 +645,15 @@ impl WireLoomCore {
                 {
                     let core_cache = core_img.clone();
                     let updated_for_cache = updated.clone();
-                    let path = tokio::task::spawn_blocking(move || {
-                        core_cache.ensure_cached_image_path(&updated_for_cache)
+                    let att_paths = tokio::task::spawn_blocking(move || {
+                        core_cache.resolve_message_attachment_paths(&updated_for_cache, true)
                     })
                     .await
                     .unwrap_or_default();
                     let lid = core_img.local_node_id();
                     core_img.emit_event(event::Payload::ChatMessageReceived(
                         ipc::ChatMessageReceived {
-                            message: Some(message_to_proto(&updated, true, lid, path)),
+                            message: Some(message_to_proto(&updated, true, lid, &att_paths)),
                         },
                     ));
                 }
@@ -810,24 +812,25 @@ impl WireLoomCore {
                                 if let Ok(Some(msg)) = core.store.get_message(&mid) {
                                     let core_cache = core.clone();
                                     let msg_for_cache = msg.clone();
-                                    let local_img = tokio::task::spawn_blocking(move || {
-                                        core_cache.ensure_cached_image_path(&msg_for_cache)
+                                    let att_paths = tokio::task::spawn_blocking(move || {
+                                        core_cache.resolve_message_attachment_paths(&msg_for_cache, true)
                                     })
                                     .await
                                     .unwrap_or_default();
                                     core.emit_event(event::Payload::ChatMessageReceived(
                                         ipc::ChatMessageReceived {
-                                            message: Some(message_to_proto(&msg, true, local_id, local_img)),
+                                            message: Some(message_to_proto(&msg, true, local_id, &att_paths)),
                                         },
                                     ));
-                                    // If this is a live remote image message whose chunks aren't local yet (<= 20 MiB),
+                                    // If any remote image attachment chunks aren't local yet (<= 20 MiB),
                                     // auto-fetch chunks via bounded/deduplicated background worker.
-                                    if !msg.attachment_ready
-                                        && let Some(fid) = msg.attachment_file_id
-                                        && is_image_attachment(&msg.attachment_mime, &msg.attachment_filename)
-                                        && msg.attachment_bytes <= AUTO_FETCH_IMAGE_MAX_BYTES
-                                    {
-                                        core.schedule_image_autofetch(mid, fid);
+                                    for att in &msg.attachments {
+                                        if !att.ready
+                                            && is_image_attachment(&att.mime, &att.filename)
+                                            && att.bytes <= AUTO_FETCH_IMAGE_MAX_BYTES
+                                        {
+                                            core.schedule_image_autofetch(mid, att.file_id);
+                                        }
                                     }
                                 }
                             }
@@ -1513,6 +1516,20 @@ impl WireLoomCore {
         Ok(ipc::ListChannelsResponse { channels })
     }
 
+    pub async fn rename_channel(
+        &self,
+        req: ipc::RenameChannelRequest,
+    ) -> Result<ipc::RenameChannelResponse, CoreError> {
+        let (entry, ch) = self
+            .store
+            .append_rename_channel(&req.channel_id, &req.name)?;
+        self.mesh.broadcast_oplog_entries(vec![entry], None).await;
+        self.emit_cluster_state_changed();
+        Ok(ipc::RenameChannelResponse {
+            channel: Some(channel_to_proto(&ch)),
+        })
+    }
+
     pub async fn delete_channel(
         &self,
         req: ipc::DeleteChannelRequest,
@@ -1532,22 +1549,57 @@ impl WireLoomCore {
         self.store.load_local_state().ok().map(|s| s.identity.node_id())
     }
 
-    fn ensure_cached_image_path(&self, msg: &StoredMessage) -> String {
-        if !msg.attachment_ready {
+    /// Resolves cached local preview paths for all attachments of a message.
+    /// When `allow_blocking_transcode` is false (e.g. `list_messages`), already-cached paths
+    /// are returned immediately while uncached JXL/HEIC previews are scheduled asynchronously
+    /// so UI listing never blocks.
+    fn resolve_message_attachment_paths(
+        &self,
+        msg: &StoredMessage,
+        allow_blocking_transcode: bool,
+    ) -> Vec<String> {
+        msg.attachments
+            .iter()
+            .map(|att| {
+                self.ensure_cached_image_path_for_att(
+                    msg.event_id,
+                    att,
+                    allow_blocking_transcode,
+                )
+            })
+            .collect()
+    }
+
+    fn ensure_cached_image_path_for_att(
+        &self,
+        mid: [u8; 32],
+        att: &StoredAttachment,
+        allow_blocking_transcode: bool,
+    ) -> String {
+        if !att.ready || !is_image_attachment(&att.mime, &att.filename) {
             return String::new();
         }
-        let Some(fid) = msg.attachment_file_id else {
-            return String::new();
-        };
-        if !is_image_attachment(&msg.attachment_mime, &msg.attachment_filename) {
-            return String::new();
-        }
-        let ext = image_extension_for(&msg.attachment_mime, &msg.attachment_filename);
-        let hex = wireloom_crypto::encode_hex(&fid);
+        let ext = image_extension_for(&att.mime, &att.filename);
+        let hex = wireloom_crypto::encode_hex(&att.file_id);
         let raw_dest = self.image_cache_dir.join(format!("{hex}.{ext}"));
+        let preview_dest = self.image_cache_dir.join(format!("{hex}.preview.png"));
+
+        // Fast-path: check already-cached modern preview PNG first (zero I/O overhead).
+        if preview_dest.is_file()
+            && std::fs::metadata(&preview_dest)
+                .map(|m| m.len() > 8)
+                .unwrap_or(false)
+        {
+            return preview_dest.to_string_lossy().into_owned();
+        }
+
         if !raw_dest.is_file() {
+            if !allow_blocking_transcode {
+                self.schedule_attachment_preview_prepare(mid, att.clone());
+                return String::new();
+            }
             if std::fs::create_dir_all(&self.image_cache_dir).is_err()
-                || self.chunks.export_file(&fid, &raw_dest).is_err()
+                || self.chunks.export_file(&att.file_id, &raw_dest).is_err()
             {
                 return String::new();
             }
@@ -1559,11 +1611,9 @@ impl WireLoomCore {
                 raw_dest.to_string_lossy().into_owned()
             }
             "image/jxl" | "image/heic" | "image/heif" | "image/avif" => {
-                let preview_dest = self.image_cache_dir.join(format!("{hex}.preview.png"));
-                if preview_dest.is_file()
-                    && std::fs::metadata(&preview_dest).map(|m| m.len() > 8).unwrap_or(false)
-                {
-                    return preview_dest.to_string_lossy().into_owned();
+                if !allow_blocking_transcode {
+                    self.schedule_attachment_preview_prepare(mid, att.clone());
+                    return String::new();
                 }
                 if transcode_modern_image_to_png(&raw_dest, &preview_dest, detected) {
                     preview_dest.to_string_lossy().into_owned()
@@ -1576,18 +1626,99 @@ impl WireLoomCore {
         }
     }
 
+    fn schedule_attachment_preview_prepare(&self, mid: [u8; 32], att: StoredAttachment) {
+        let fid = att.file_id;
+        {
+            let mut inflight = self
+                .image_fetch_inflight
+                .lock()
+                .expect("image_fetch_inflight mutex");
+            if !inflight.insert(fid) {
+                return;
+            }
+        }
+        let core_img = self.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _permit = core_img.image_fetch_sem.acquire().await.ok();
+                let core_cache = core_img.clone();
+                let path = tokio::task::spawn_blocking(move || {
+                    core_cache.ensure_cached_image_path_for_att(mid, &att, true)
+                })
+                .await
+                .unwrap_or_default();
+                if !path.is_empty()
+                    && let Ok(Some(updated)) = core_img.store.get_message(&mid)
+                {
+                    let core_cache2 = core_img.clone();
+                    let updated_clone = updated.clone();
+                    let paths = tokio::task::spawn_blocking(move || {
+                        core_cache2.resolve_message_attachment_paths(&updated_clone, false)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let lid = core_img.local_node_id();
+                    core_img.emit_event(event::Payload::ChatMessageReceived(
+                        ipc::ChatMessageReceived {
+                            message: Some(message_to_proto(&updated, true, lid, &paths)),
+                        },
+                    ));
+                }
+                core_img
+                    .image_fetch_inflight
+                    .lock()
+                    .expect("image_fetch_inflight mutex")
+                    .remove(&fid);
+            });
+        } else {
+            self.image_fetch_inflight
+                .lock()
+                .expect("image_fetch_inflight mutex")
+                .remove(&fid);
+        }
+    }
+
     pub async fn send_message(
         &self,
         req: ipc::SendMessageRequest,
     ) -> Result<ipc::SendMessageResponse, CoreError> {
-        let mut att = parse_opt_32(&req.attachment_file_id)?;
         let reply_to = parse_opt_32(&req.reply_to_event_id)?;
+        let mut att_ids: Vec<[u8; 32]> = Vec::new();
+        if let Some(id) = parse_opt_32(&req.attachment_file_id)? {
+            att_ids.push(id);
+        }
+        for raw_id in &req.attachment_file_ids {
+            if let Some(id) = parse_opt_32(raw_id)?
+                && !att_ids.contains(&id)
+            {
+                att_ids.push(id);
+            }
+        }
 
-        // Unified Telegram-style attachment flow: `local_image_path` accepts ANY file (image or generic file).
-        // Core detects real MIME via magic header + extension, chunks the untouched original via Mini ChunkStore,
-        // and generates an auto-preview if it is a decodable image (including JXL/HEIC).
-        let att_path_str = req.local_image_path.trim().to_string();
-        if att.is_none() && !att_path_str.is_empty() {
+        // Collect all local paths from multi-attachment field + legacy single field.
+        let mut local_paths: Vec<String> = Vec::new();
+        for p in &req.local_attachment_paths {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                local_paths.push(trimmed.to_string());
+            }
+        }
+        let legacy_path = req.local_image_path.trim();
+        if !legacy_path.is_empty() && !local_paths.iter().any(|p| p == legacy_path) {
+            local_paths.push(legacy_path.to_string());
+        }
+
+        if att_ids.len() + local_paths.len() > wireloom_store::oplog::MAX_ATTACHMENTS_PER_MESSAGE {
+            return Err(CoreError::InvalidArgument(format!(
+                "too many attachments (max {})",
+                wireloom_store::oplog::MAX_ATTACHMENTS_PER_MESSAGE
+            )));
+        }
+
+        // Unified Telegram-style attachment flow: accepts ANY files (images including JXL/HEIC or generic files).
+        // Core detects real MIME via magic header + extension, chunks untouched originals via Mini ChunkStore,
+        // and generates auto-previews for decodable images.
+        for att_path_str in local_paths {
             let p = PathBuf::from(&att_path_str);
             if !p.is_file() {
                 return Err(CoreError::InvalidArgument(format!(
@@ -1602,28 +1733,36 @@ impl WireLoomCore {
                     mime_type: mime,
                 })
                 .await?;
-            if let Some(mf) = put_resp.manifest {
-                att = parse_opt_32(&mf.file_id)?;
+            if let Some(mf) = put_resp.manifest
+                && let Some(id) = parse_opt_32(&mf.file_id)?
+            {
+                att_ids.push(id);
             }
         }
 
-        if req.body_text.trim().is_empty() && att.is_none() {
+        if req.body_text.trim().is_empty() && att_ids.is_empty() {
             return Err(CoreError::InvalidArgument(
                 "message body_text or attachment is required".into(),
             ));
         }
 
-        let (entry, msg) = self.store.append_send_message_with_reply(
+        let (entry, msg) = self.store.append_send_message_multi(
             &req.channel_id,
             &req.body_text,
-            att,
+            &att_ids,
             reply_to,
         )?;
         let synced = !self.mesh.live_peer_snapshots().await.is_empty();
         self.mesh.broadcast_oplog_entries(vec![entry], None).await;
 
-        let local_img = self.ensure_cached_image_path(&msg);
-        let proto = message_to_proto(&msg, synced, self.local_node_id(), local_img);
+        let core_cache = self.clone();
+        let msg_for_cache = msg.clone();
+        let att_paths = tokio::task::spawn_blocking(move || {
+            core_cache.resolve_message_attachment_paths(&msg_for_cache, true)
+        })
+        .await
+        .unwrap_or_default();
+        let proto = message_to_proto(&msg, synced, self.local_node_id(), &att_paths);
         self.emit_event(event::Payload::ChatMessageReceived(
             ipc::ChatMessageReceived {
                 message: Some(proto.clone()),
@@ -1645,8 +1784,8 @@ impl WireLoomCore {
 
         let local_id = self.local_node_id();
         let proto = msg_opt.map(|m| {
-            let local_img = self.ensure_cached_image_path(&m);
-            message_to_proto(&m, synced, local_id, local_img)
+            let att_paths = self.resolve_message_attachment_paths(&m, false);
+            message_to_proto(&m, synced, local_id, &att_paths)
         });
         if let Some(p) = &proto {
             self.emit_event(event::Payload::ChatMessageReceived(
@@ -1671,7 +1810,7 @@ impl WireLoomCore {
         if let Ok(Some(msg)) = self.store.get_message(&target) {
             self.emit_event(event::Payload::ChatMessageReceived(
                 ipc::ChatMessageReceived {
-                    message: Some(message_to_proto(&msg, synced, local_id, String::new())),
+                    message: Some(message_to_proto(&msg, synced, local_id, &[])),
                 },
             ));
         }
@@ -1698,16 +1837,16 @@ impl WireLoomCore {
         let msgs = rows
             .iter()
             .map(|m| {
-                let local_img = self.ensure_cached_image_path(m);
-                if local_img.is_empty()
-                    && !m.attachment_ready
-                    && let Some(fid) = m.attachment_file_id
-                    && is_image_attachment(&m.attachment_mime, &m.attachment_filename)
-                    && m.attachment_bytes <= AUTO_FETCH_IMAGE_MAX_BYTES
-                {
-                    self.schedule_image_autofetch(m.event_id, fid);
+                let att_paths = self.resolve_message_attachment_paths(m, false);
+                for att in &m.attachments {
+                    if !att.ready
+                        && is_image_attachment(&att.mime, &att.filename)
+                        && att.bytes <= AUTO_FETCH_IMAGE_MAX_BYTES
+                    {
+                        self.schedule_image_autofetch(m.event_id, att.file_id);
+                    }
                 }
-                message_to_proto(m, true, local_id, local_img)
+                message_to_proto(m, true, local_id, &att_paths)
             })
             .collect();
         Ok(ipc::ListMessagesResponse {
@@ -2396,6 +2535,10 @@ impl WireLoomCore {
                 .delete_channel(r)
                 .await
                 .map(response::Payload::DeleteChannel),
+            request::Payload::RenameChannel(r) => self
+                .rename_channel(r)
+                .await
+                .map(response::Payload::RenameChannel),
             request::Payload::SendMessage(r) => self
                 .send_message(r)
                 .await
@@ -2863,8 +3006,34 @@ fn message_to_proto(
     msg: &StoredMessage,
     synced: bool,
     local_node_id: Option<NodeId>,
-    attachment_local_path: String,
+    attachment_local_paths: &[String],
 ) -> ipc::ChatMessage {
+    let attachments: Vec<ipc::MessageAttachment> = msg
+        .attachments
+        .iter()
+        .enumerate()
+        .map(|(idx, att)| {
+            let local_path = attachment_local_paths
+                .get(idx)
+                .cloned()
+                .unwrap_or_default();
+            let is_img = is_image_attachment(&att.mime, &att.filename) && !local_path.is_empty();
+            ipc::MessageAttachment {
+                file_id: att.file_id.to_vec(),
+                filename: att.filename.clone(),
+                mime: att.mime.clone(),
+                bytes: att.bytes,
+                local_path,
+                ready: att.ready,
+                is_image: is_img,
+            }
+        })
+        .collect();
+    let first_local_path = attachment_local_paths
+        .first()
+        .cloned()
+        .unwrap_or_default();
+
     ipc::ChatMessage {
         event_id: msg.event_id.to_vec(),
         channel_id: msg.channel_id.clone(),
@@ -2891,8 +3060,9 @@ fn message_to_proto(
         attachment_filename: msg.attachment_filename.clone(),
         attachment_mime: msg.attachment_mime.clone(),
         attachment_bytes: msg.attachment_bytes,
-        attachment_local_path,
+        attachment_local_path: first_local_path,
         attachment_ready: msg.attachment_ready,
+        attachments,
     }
 }
 
@@ -4067,5 +4237,165 @@ mod tests {
         assert!(is_image_attachment("image/jxl", "photo.jxl"));
         assert!(is_image_attachment("image/heic", "photo.heic"));
         assert!(!is_image_attachment("application/pdf", "report.pdf"));
+    }
+
+    #[tokio::test]
+    async fn rename_default_channel_and_merge_deleted_channel_fts5() {
+        let core = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "tester".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Rename default channel ("general") -> display name changes, channel_id stays "general"
+        let ren = core
+            .rename_channel(ipc::RenameChannelRequest {
+                channel_id: "general".into(),
+                name: "#大厅".into(),
+            })
+            .await
+            .unwrap();
+        let ch = ren.channel.unwrap();
+        assert_eq!(ch.channel_id, "general");
+        assert_eq!(ch.name, "大厅");
+
+        // Default channel remains strictly non-deletable even after rename
+        assert!(
+            core.delete_channel(ipc::DeleteChannelRequest {
+                channel_id: "general".into(),
+                move_messages_to_general: false,
+            })
+            .await
+            .is_err()
+        );
+
+        // Create a secondary channel, post a message, delete with merge -> lands in "general" & FTS5 searchable!
+        core.create_channel(ipc::CreateChannelRequest {
+            channel_id: "race-day".into(),
+            name: "赛道讨论".into(),
+            topic: String::new(),
+        })
+        .await
+        .unwrap();
+        core.send_message(ipc::SendMessageRequest {
+            channel_id: "race-day".into(),
+            body_text: "合并测试 纽博格林圈速记录".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let del = core
+            .delete_channel(ipc::DeleteChannelRequest {
+                channel_id: "race-day".into(),
+                move_messages_to_general: true,
+            })
+            .await
+            .unwrap();
+        assert!(del.deleted);
+        assert_eq!(del.affected_messages, 1);
+
+        // Default channel should be listed first with renamed label
+        let channels = core.list_channels().unwrap().channels;
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].channel_id, "general");
+        assert_eq!(channels[0].name, "大厅");
+
+        // FTS5 search inside "general" must find the merged message!
+        let found = core
+            .list_messages(ipc::ListMessagesRequest {
+                channel_id: "general".into(),
+                limit: 50,
+                search_query: "纽博格林".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(found.messages.len(), 1);
+        assert!(found.messages[0].body_text.contains("纽博格林圈速记录"));
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_and_list_multi_attachment_message_with_legacy_compat() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Minimal valid 1x1 PNG bytes
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+            0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T',
+            0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+            0x0D, 0x0A, 0x2D, 0xB4,
+            0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D',
+            0xAE, 0x42, 0x60, 0x82,
+        ];
+        let p1 = tmp.path().join("shot1.png");
+        let p2 = tmp.path().join("shot2.png");
+        let p3 = tmp.path().join("report.pdf");
+        std::fs::write(&p1, png_bytes).unwrap();
+        let mut png2 = png_bytes.to_vec();
+        png2.push(0x00); // distinct file_id
+        std::fs::write(&p2, &png2).unwrap();
+        std::fs::write(&p3, b"%PDF-1.7\nhello").unwrap();
+
+        let core = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "album-tester".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let sent = core
+            .send_message(ipc::SendMessageRequest {
+                channel_id: "general".into(),
+                body_text: "多图加文档测试".into(),
+                local_attachment_paths: vec![
+                    p1.to_string_lossy().into_owned(),
+                    p2.to_string_lossy().into_owned(),
+                    p3.to_string_lossy().into_owned(),
+                ],
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .message
+            .unwrap();
+
+        assert_eq!(sent.attachments.len(), 3);
+        assert!(sent.attachments[0].is_image);
+        assert!(!sent.attachments[0].local_path.is_empty());
+        assert!(sent.attachments[1].is_image);
+        assert!(!sent.attachments[1].local_path.is_empty());
+        assert!(!sent.attachments[2].is_image);
+        assert_eq!(sent.attachments[2].mime, "application/pdf");
+        // Legacy single-attachment fields stay populated from attachments[0]
+        assert_eq!(sent.attachment_filename, "shot1.png");
+        assert_eq!(sent.attachment_file_id, sent.attachments[0].file_id);
+
+        let listed = core
+            .list_messages(ipc::ListMessagesRequest {
+                channel_id: "general".into(),
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(listed.messages.len(), 1);
+        assert_eq!(listed.messages[0].attachments.len(), 3);
+        assert!(listed.messages[0].attachments[0].is_image);
+        assert!(listed.messages[0].attachments[1].is_image);
+        assert!(!listed.messages[0].attachments[2].is_image);
+
+        core.shutdown().await;
     }
 }

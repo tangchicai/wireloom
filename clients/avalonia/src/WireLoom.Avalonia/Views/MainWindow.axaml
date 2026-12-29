@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="using:WireLoom.Avalonia.ViewModels"
+        xmlns:ui="using:WireLoom.Avalonia.Ui"
         xmlns:fz="using:WireLoom.Avalonia.Forza"
         x:Class="WireLoom.Avalonia.Views.MainWindow"
         x:DataType="vm:MainWindowViewModel"
@@ -9,43 +10,38 @@
         WindowDecorations="BorderOnly"
         ExtendClientAreaToDecorationsHint="True"
         ExtendClientAreaTitleBarHeightHint="-1"
-        Background="#090D16"
+        Background="{DynamicResource WlBgL0}"
         Width="1360" Height="880"
         MinWidth="980" MinHeight="640">
   <Grid>
     <!-- GPUI-aligned 5-zone frameless CSD layout:
          [Full-width Custom CSD Top Bar]
-         [52px Nav Rail | Main Workspace]
+         [56px Nav Rail | Main Workspace]
          [Full-width Bottom Media & Telemetry Bar] -->
     <DockPanel>
-      <!-- Zone 1: Full-width 40px Custom CSD Title & Header Bar -->
+      <!-- Zone 1: Full-width 40px Custom CSD Title & Header Bar (28px uniform controls, vector icons, no Channel button) -->
       <Border x:Name="TitleBarBorder" DockPanel.Dock="Top" Height="40" Padding="10,0,6,0"
-              Background="#101624" BorderBrush="#1E293B" BorderThickness="0,0,0,1"
+              Background="{DynamicResource WlBgL0}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="0,0,0,1"
               PointerPressed="OnTitleBarPointerPressed" DoubleTapped="OnTitleBarDoubleTapped">
         <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="10">
-          <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center" IsHitTestVisible="False">
-            <Image Source="avares://WireLoom.Avalonia/Assets/wireloom.ico" Width="18" Height="18" />
-            <TextBlock Text="WireLoom — Avalonia 12" FontWeight="Bold" FontSize="12.5" Foreground="#F1F5F9" VerticalAlignment="Center" />
+          <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" IsHitTestVisible="False">
+            <Image Source="avares://WireLoom.Avalonia/Assets/wireloom.ico" Width="18" Height="18" VerticalAlignment="Center" />
+            <TextBlock Text="WireLoom — Avalonia 12" FontWeight="SemiBold" FontSize="13" Foreground="{DynamicResource WlTextPrimary}" VerticalAlignment="Center" />
           </StackPanel>
-          <TextBlock Grid.Column="1" Text="{Binding ConnectionStatus}" FontWeight="Bold" FontSize="11.5"
-                     Foreground="{Binding ConnectionStatusColor}" VerticalAlignment="Center" IsHitTestVisible="False" />
-          <TextBlock Grid.Column="2" Text="{Binding NodeSummary}" FontSize="11" Foreground="#94A3B8"
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" IsHitTestVisible="False">
+            <Ellipse Width="7" Height="7" Fill="{Binding ConnectionStatusColor}" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding ConnectionStatus}" FontWeight="SemiBold" FontSize="12"
+                       Foreground="{Binding ConnectionStatusColor}" VerticalAlignment="Center" />
+          </StackPanel>
+          <TextBlock Grid.Column="2" Text="{Binding NodeSummary}" FontSize="12" Foreground="{DynamicResource WlTextSecondary}"
                      VerticalAlignment="Center" TextTrimming="CharacterEllipsis" IsHitTestVisible="False" />
-          <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-            <Button Content="{Binding MenuChannelLabel}" FontSize="11" Padding="8,4">
-              <Button.Flyout>
-                <MenuFlyout>
-                  <MenuItem Header="{Binding Str.NewChannelPlaceholder}" Command="{Binding OpenPromptCommand}" CommandParameter="create_channel" />
-                  <MenuItem Header="{Binding Str.LoadOlderMessages}" Command="{Binding LoadOlderMessagesCommand}" />
-                  <MenuItem Header="{Binding Str.Refresh}" Command="{Binding RefreshAllCommand}" />
-                  <Separator IsVisible="{Binding CanDeleteChannel}" />
-                  <MenuItem Header="{Binding Str.DeleteChannelBtn}" IsVisible="{Binding CanDeleteChannel}" Foreground="#FCA5A5"
-                            Command="{Binding RequestDeleteCurrentChannelCommand}" />
-                </MenuFlyout>
-              </Button.Flyout>
-            </Button>
-
-            <Button Content="{Binding MenuClusterLabel}" FontSize="11" Padding="8,4">
+          <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <Button Height="28" CornerRadius="6" Padding="10,0">
+              <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                <TextBlock Text="{Binding MenuClusterLabel}" FontSize="12" Foreground="{DynamicResource WlTextPrimary}" VerticalAlignment="Center" />
+                <Path Data="M 1,2.5 L 4.5,6.2 L 8,2.5" Stroke="#C8CBD3" StrokeThickness="1.35"
+                      StrokeLineCap="Round" StrokeJoin="Round" Width="9" Height="9" Stretch="None" VerticalAlignment="Center" />
+              </StackPanel>
               <Button.Flyout>
                 <MenuFlyout>
                   <MenuItem Header="{Binding Str.NewInvite}" Command="{Binding CreateInviteCommand}" />
@@ -60,12 +56,27 @@
               </Button.Flyout>
             </Button>
 
-            <Button Content="◧" FontSize="12" Padding="7,4" IsVisible="{Binding IsChatWorkspace}"
-                    ToolTip.Tip="{Binding Str.ToggleLeftPane}" Command="{Binding ToggleLeftPaneCommand}" />
-            <Button Content="◨" FontSize="12" Padding="7,4" IsVisible="{Binding IsChatWorkspace}"
-                    ToolTip.Tip="{Binding Str.ToggleRightPane}" Command="{Binding ToggleRightPaneCommand}" />
+            <Button Width="28" Height="28" CornerRadius="6" Padding="0" IsVisible="{Binding IsChatWorkspace}"
+                    ToolTip.Tip="{Binding Str.ToggleLeftPane}" Command="{Binding ToggleLeftPaneCommand}">
+              <Canvas Width="14" Height="14">
+                <Rectangle Canvas.Left="1" Canvas.Top="2" Width="12" Height="10" Stroke="#C8CBD3" StrokeThickness="1.2" RadiusX="1.5" RadiusY="1.5" />
+                <Rectangle Canvas.Left="1" Canvas.Top="2" Width="4" Height="10" Fill="#C8CBD3" />
+              </Canvas>
+            </Button>
+            <Button Width="28" Height="28" CornerRadius="6" Padding="0" IsVisible="{Binding IsChatWorkspace}"
+                    ToolTip.Tip="{Binding Str.ToggleRightPane}" Command="{Binding ToggleRightPaneCommand}">
+              <Canvas Width="14" Height="14">
+                <Rectangle Canvas.Left="1" Canvas.Top="2" Width="12" Height="10" Stroke="#C8CBD3" StrokeThickness="1.2" RadiusX="1.5" RadiusY="1.5" />
+                <Rectangle Canvas.Left="9" Canvas.Top="2" Width="4" Height="10" Fill="#C8CBD3" />
+              </Canvas>
+            </Button>
 
-            <Button Content="⋯" FontSize="12" Padding="8,4">
+            <Button Width="28" Height="28" CornerRadius="6" Padding="0" ToolTip.Tip="{Binding Str.MenuMore}">
+              <Canvas Width="14" Height="14">
+                <Ellipse Canvas.Left="1.5" Canvas.Top="5.8" Width="2.4" Height="2.4" Fill="#C8CBD3" />
+                <Ellipse Canvas.Left="5.8" Canvas.Top="5.8" Width="2.4" Height="2.4" Fill="#C8CBD3" />
+                <Ellipse Canvas.Left="10.1" Canvas.Top="5.8" Width="2.4" Height="2.4" Fill="#C8CBD3" />
+              </Canvas>
               <Button.Flyout>
                 <MenuFlyout>
                   <MenuItem Header="{Binding Str.Reconnect}" Command="{Binding ReconnectCommand}" />
@@ -77,17 +88,30 @@
               </Button.Flyout>
             </Button>
 
-            <!-- Custom CSD Window Controls (neutral at rest, danger-red hover on Close, never accent-tinted) -->
-            <Border Width="1" Height="18" Background="#283140" Margin="3,0" />
-            <Button Classes="win-ctrl" Content="─" Width="32" Height="28" Click="OnMinimizeClicked" />
-            <Button Classes="win-ctrl" x:Name="MaxRestoreBtn" Content="□" Width="32" Height="28" Click="OnMaximizeRestoreClicked" />
-            <Button Classes="win-close" Content="✕" Width="32" Height="28" Click="OnCloseClicked" />
+            <!-- Custom Vector CSD Window Controls (exact centered Path geometry, never font glyphs; neutral at rest, danger-red hover on Close) -->
+            <Border Width="1" Height="18" Background="{DynamicResource WlBorderHi}" Margin="2,0" />
+            <Button Classes="win-ctrl" Width="32" Height="28" Click="OnMinimizeClicked">
+              <Path Data="M 1,5.5 L 11,5.5" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1.3"
+                    StrokeLineCap="Round" Width="12" Height="11" Stretch="None" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Button>
+            <Button Classes="win-ctrl" x:Name="MaxRestoreBtn" Width="32" Height="28" Click="OnMaximizeRestoreClicked">
+              <Grid Width="12" Height="12" HorizontalAlignment="Center" VerticalAlignment="Center">
+                <Path x:Name="MaxIconNormal" Data="M 2,2 H 10 V 10 H 2 Z" Stroke="{Binding $parent[Button].Foreground}"
+                      StrokeThickness="1.25" Stretch="None" />
+                <Path x:Name="MaxIconRestore" IsVisible="False" Data="M 4,1.5 H 10.5 V 8 M 1.5,4 H 8 V 10.5 H 1.5 Z"
+                      Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1.25" Stretch="None" />
+              </Grid>
+            </Button>
+            <Button Classes="win-close" Width="32" Height="28" Click="OnCloseClicked">
+              <Path Data="M 2,2 L 10,10 M 10,2 L 2,10" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1.35"
+                    StrokeLineCap="Round" Width="12" Height="12" Stretch="None" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Button>
           </StackPanel>
         </Grid>
       </Border>
 
       <!-- Zone 5: Full-width 42px Bottom Media Bar (GPUI grouping order) -->
-      <Border DockPanel.Dock="Bottom" Height="42" Padding="10,0" Background="#101624" BorderBrush="#1E293B" BorderThickness="0,1,0,0">
+      <Border DockPanel.Dock="Bottom" Height="42" Padding="10,0" Background="{DynamicResource WlBgL0}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="0,1,0,0">
         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
           <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
             <Button Content="{Binding VoiceJoinLabel}" FontSize="11" Padding="8,4"
@@ -131,7 +155,7 @@
 
       <!-- Middle Row: Zone 2 (56px Left Nav Rail with 5-6px horizontal breathing room) + Main Workspace Host -->
       <Grid ColumnDefinitions="56,*">
-        <Border Grid.Column="0" Background="#0B101B" BorderBrush="#1E293B" BorderThickness="0,0,1,0" Padding="5,10,6,10">
+        <Border Grid.Column="0" Background="{DynamicResource WlBgL0}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="0,0,1,0" Padding="5,10,6,10">
           <DockPanel>
             <Button DockPanel.Dock="Bottom" Width="44" Height="46" Padding="2" HorizontalAlignment="Center"
                     Background="{Binding NavSettingsBg}" Foreground="White" CornerRadius="8"
@@ -187,7 +211,7 @@
             </Grid.ColumnDefinitions>
 
             <!-- Left Sidebar: Top Filter + `+` Modal, Auto-Sizing Channels (40% cap) + Peers (>=60%) -->
-            <Border x:Name="LeftSidebarPane" Grid.Column="0" Background="#0F1420" BorderBrush="#1E293B" BorderThickness="0,0,1,0" Padding="8">
+            <Border x:Name="LeftSidebarPane" Grid.Column="0" Background="{DynamicResource WlBgL1}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="0,0,1,0" Padding="8">
               <DockPanel LastChildFill="True">
                 <!-- Channels Top Block (grows naturally at 38px/item up to 40% of sidebar height) -->
                 <StackPanel DockPanel.Dock="Top" Spacing="6">
@@ -199,7 +223,7 @@
                             Command="{Binding OpenPromptCommand}" CommandParameter="create_channel" />
                   </Grid>
                   <TextBlock Text="{Binding Str.Channels}" FontWeight="SemiBold" FontSize="11.5"
-                             Foreground="#94A3B8" Margin="2,0,0,0" />
+                             Foreground="{DynamicResource WlTextSecondary}" Margin="2,0,0,0" />
                   <ScrollViewer x:Name="ChannelsScrollViewer" VerticalScrollBarVisibility="Auto" MaxHeight="260">
                     <ItemsControl ItemsSource="{Binding Channels}">
                       <ItemsControl.ItemTemplate>
@@ -210,41 +234,42 @@
                                   FontSize="12"
                                   Background="{Binding RowBackground}" BorderBrush="{Binding RowBorder}"
                                   BorderThickness="1" Foreground="{Binding RowForeground}"
+                                  Loaded="OnChannelRowLoaded" DataContextChanged="OnChannelRowDataContextChanged"
                                   Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SelectChannelCommand}"
                                   CommandParameter="{Binding Id}" />
                         </DataTemplate>
                       </ItemsControl.ItemTemplate>
                     </ItemsControl>
                   </ScrollViewer>
-                  <Border Height="1" Background="#1E293B" Margin="0,2,0,4" />
+                  <Border Height="1" Background="{DynamicResource WlBorderRest}" Margin="0,2,0,4" />
                 </StackPanel>
 
                 <!-- Peers (guaranteed >= 60% of sidebar height; moves up seamlessly when channels are few) -->
                 <DockPanel>
                   <DockPanel DockPanel.Dock="Top" Margin="2,0,2,5">
-                    <TextBlock DockPanel.Dock="Right" Text="{Binding Peers.Count}" FontSize="11" Foreground="#64748B" />
-                    <TextBlock Text="{Binding Str.PeersHeader}" FontWeight="SemiBold" FontSize="11.5" Foreground="#94A3B8" />
+                    <TextBlock DockPanel.Dock="Right" Text="{Binding Peers.Count}" FontSize="11" Foreground="{DynamicResource WlTextMuted}" />
+                    <TextBlock Text="{Binding Str.PeersHeader}" FontWeight="SemiBold" FontSize="11.5" Foreground="{DynamicResource WlTextSecondary}" />
                   </DockPanel>
                   <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <ItemsControl ItemsSource="{Binding Peers}">
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:PeerRow">
-                          <Border Background="#111A29" BorderBrush="#1F3649" BorderThickness="1" CornerRadius="6"
+                          <Border Background="{DynamicResource WlBgL3}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1" CornerRadius="6"
                                   Padding="8,6" Margin="0,0,0,5" Cursor="Hand"
                                   Loaded="OnPeerCardLoaded" DataContextChanged="OnPeerCardDataContextChanged"
                                   PointerPressed="OnPeerCardPointerPressed">
                             <StackPanel Spacing="3">
                               <DockPanel>
-                                <Border DockPanel.Dock="Right" Background="#17253B" CornerRadius="4" Padding="5,1" VerticalAlignment="Center">
-                                  <TextBlock Text="{Binding RoleText}" FontSize="9.5" Foreground="#93C5FD" />
+                                <Border DockPanel.Dock="Right" Background="{DynamicResource WlBadgeBg}" CornerRadius="4" Padding="5,1" VerticalAlignment="Center">
+                                  <TextBlock Text="{Binding RoleText}" FontSize="9.5" Foreground="{DynamicResource WlBadgeText}" />
                                 </Border>
                                 <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
                                   <TextBlock Text="●" FontSize="10" Foreground="#22C55E" IsVisible="{Binding IsOnline}" VerticalAlignment="Center" />
-                                  <TextBlock Text="○" FontSize="10" Foreground="#64748B" IsVisible="{Binding !IsOnline}" VerticalAlignment="Center" />
-                                  <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="12" Foreground="#F8FAFC" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                  <TextBlock Text="○" FontSize="10" Foreground="{DynamicResource WlTextMuted}" IsVisible="{Binding !IsOnline}" VerticalAlignment="Center" />
+                                  <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="12" Foreground="{DynamicResource WlTextPrimary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                 </StackPanel>
                               </DockPanel>
-                              <TextBlock Text="{Binding MetricsText}" FontSize="10.5" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" />
+                              <TextBlock Text="{Binding MetricsText}" FontSize="10.5" Foreground="{DynamicResource WlTextSecondary}" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                           </Border>
                         </DataTemplate>
@@ -255,11 +280,11 @@
               </DockPanel>
             </Border>
 
-            <GridSplitter x:Name="DailyLeftSplitter" Grid.Column="1" Width="6" Background="#1A2333"
+            <GridSplitter x:Name="DailyLeftSplitter" Grid.Column="1" Width="6" Background="{DynamicResource WlBgL0}"
                           ResizeDirection="Columns" DragCompleted="OnSplitterDragCompleted" DoubleTapped="OnDailyLeftSplitterDoubleTapped" />
 
             <!-- Center Workspace: Chat / Files / Settings -->
-            <Border Grid.Column="2" Background="#111724">
+            <Border Grid.Column="2" Background="{DynamicResource WlBgL2}">
               <Grid>
                 <!-- Chat Host -->
                 <ContentControl x:Name="DailyChatHost" IsVisible="{Binding IsChatWorkspace}" />
@@ -280,7 +305,7 @@
                     <ItemsControl ItemsSource="{Binding Files}">
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:FileRow">
-                          <Border Background="#151D2E" BorderBrush="#223047" BorderThickness="1" CornerRadius="6"
+                          <Border Background="{DynamicResource WlBgL3}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1" CornerRadius="6"
                                   Padding="8,6" Margin="0,3"
                                   Loaded="OnFileCardLoaded" DataContextChanged="OnFileCardDataContextChanged">
                             <DockPanel>
@@ -315,19 +340,25 @@
                       <Button Grid.Column="1" Content="{Binding Str.SaveDisplayName}" Command="{Binding SaveDisplayNameCommand}" />
                     </Grid>
 
-                    <Border Height="1" Background="#2D3748" />
-                    <TextBlock Text="{Binding Str.AccentColorHeader}" FontSize="12.5" Foreground="#CBD5E1" />
-                    <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6">
-                      <Button Content="Blue" Background="#2563EB" Foreground="White" Padding="10,4" Command="{Binding SetAccentColorCommand}" CommandParameter="#2563EB" />
-                      <Button Content="Cyan" Background="#0EA5E9" Foreground="White" Padding="10,4" Command="{Binding SetAccentColorCommand}" CommandParameter="#0EA5E9" />
-                      <Button Content="Emerald" Background="#10B981" Foreground="White" Padding="10,4" Command="{Binding SetAccentColorCommand}" CommandParameter="#10B981" />
-                      <Button Content="Violet" Background="#8B5CF6" Foreground="White" Padding="10,4" Command="{Binding SetAccentColorCommand}" CommandParameter="#8B5CF6" />
-                      <Button Content="Rose" Background="#F43F5E" Foreground="White" Padding="10,4" Command="{Binding SetAccentColorCommand}" CommandParameter="#F43F5E" />
-                      <Button Content="Amber" Background="#F59E0B" Foreground="White" Padding="10,4" Command="{Binding SetAccentColorCommand}" CommandParameter="#F59E0B" />
-                    </WrapPanel>
+                    <Border Height="1" Background="{DynamicResource WlBorderRest}" />
+                    <TextBlock Text="{Binding Str.AccentColorHeader}" FontSize="12.5" Foreground="{DynamicResource WlTextPrimary}" />
+                    <ItemsControl ItemsSource="{Binding AccentPresets}">
+                      <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                          <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6" />
+                        </ItemsPanelTemplate>
+                      </ItemsControl.ItemsPanel>
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="ui:AccentPresetItem">
+                          <Button Content="{Binding Label}" Background="{Binding Hex}" Foreground="White" BorderThickness="0" Padding="10,4"
+                                  Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SetAccentColorCommand}"
+                                  CommandParameter="{Binding Hex}" />
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
                     <StackPanel Orientation="Horizontal" Spacing="6">
                       <TextBox Width="150" Text="{Binding AccentColorInput}" PlaceholderText="{Binding Str.AccentCustomPlaceholder}" />
-                      <Button Content="{Binding Str.AccentApply}" Background="{Binding AccentColor}" Foreground="White" Command="{Binding ApplyCustomAccentColorCommand}" />
+                      <Button Content="{Binding Str.AccentApply}" Background="{Binding Theme.AccentPrimary}" Foreground="White" BorderThickness="0" Command="{Binding ApplyCustomAccentColorCommand}" />
                     </StackPanel>
 
                     <Border Height="1" Background="#2D3748" />
@@ -352,7 +383,7 @@
                     <ItemsControl ItemsSource="{Binding Adapters}">
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:AdapterRow">
-                          <Border Background="#151D2E" BorderBrush="#223047" BorderThickness="1" CornerRadius="6"
+                          <Border Background="{DynamicResource WlBgL3}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1" CornerRadius="6"
                                   Padding="8,6" Margin="0,2"
                                   Loaded="OnAdapterCardLoaded" DataContextChanged="OnAdapterCardDataContextChanged">
                             <DockPanel>
@@ -397,11 +428,11 @@
               </Grid>
             </Border>
 
-            <GridSplitter x:Name="DailyRightSplitter" Grid.Column="3" Width="6" Background="#1A2333"
+            <GridSplitter x:Name="DailyRightSplitter" Grid.Column="3" Width="6" Background="{DynamicResource WlBgL0}"
                           ResizeDirection="Columns" DragCompleted="OnSplitterDragCompleted" DoubleTapped="OnDailyRightSplitterDoubleTapped" />
 
             <!-- Right Inspector Drawer (Scrollable, Voice Fine-Tuning + Per-Peer Mix + Screen Params — ZERO duplicate P0 buttons) -->
-            <Border x:Name="RightInspectorPane" Grid.Column="4" Background="#0F1420" BorderBrush="#1E293B" BorderThickness="1,0,0,0">
+            <Border x:Name="RightInspectorPane" Grid.Column="4" Background="{DynamicResource WlBgL1}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1,0,0,0">
               <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="10">
                 <StackPanel Spacing="8">
                   <TextBlock Text="{Binding Str.VoiceHeader}" FontWeight="Bold" FontSize="12.5" Foreground="#38BDF8" />
@@ -616,10 +647,10 @@
               <fz:ForzaDashboardView x:Name="ForzaDashControl" />
             </DockPanel>
 
-            <GridSplitter x:Name="ForzaSplitter" Grid.Column="1" Width="6" Background="#1A2333"
+            <GridSplitter x:Name="ForzaSplitter" Grid.Column="1" Width="6" Background="{DynamicResource WlBgL0}"
                           ResizeDirection="Columns" DragCompleted="OnSplitterDragCompleted" DoubleTapped="OnForzaSplitterDoubleTapped" />
 
-            <Border x:Name="ForzaChatHostBorder" Grid.Column="2" Background="#111724">
+            <Border x:Name="ForzaChatHostBorder" Grid.Column="2" Background="{DynamicResource WlBgL2}">
               <ContentControl x:Name="ForzaChatHost" />
             </Border>
           </Grid>
@@ -629,36 +660,61 @@
 
     <!-- Modal Text Prompt Overlay -->
     <Border IsVisible="{Binding IsPromptOpen}" Background="#99000000">
-      <Border Width="420" Padding="16" CornerRadius="10" Background="#111827" BorderBrush="#3B4F6E" BorderThickness="1"
+      <Border Width="420" Padding="16" CornerRadius="10" Background="{DynamicResource WlBgL3}" BorderBrush="{DynamicResource WlBorderHi}" BorderThickness="1"
               HorizontalAlignment="Center" VerticalAlignment="Center">
-        <StackPanel Spacing="10">
-          <TextBlock Text="{Binding PromptTitle}" FontSize="14" FontWeight="Bold" Foreground="#F8FAFC" />
+        <StackPanel Spacing="12">
+          <TextBlock Text="{Binding PromptTitle}" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource WlTextPrimary}" />
           <TextBox x:Name="PromptInputBox" Text="{Binding PromptInput}" PlaceholderText="{Binding PromptHint}" />
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
-            <Button Content="{Binding Str.Cancel}" Background="#1E293B" Foreground="#E2E8F0" Padding="14,6" Command="{Binding CancelPromptCommand}" />
-            <Button Content="{Binding PromptConfirmLabel}" Background="{Binding AccentColor}" Foreground="White" Padding="14,6" Command="{Binding SubmitPromptCommand}" />
+            <Button Content="{Binding Str.Cancel}" Background="{DynamicResource WlBadgeBg}" Foreground="{DynamicResource WlBadgeText}" Padding="14,6" Command="{Binding CancelPromptCommand}" />
+            <Button Content="{Binding PromptConfirmLabel}" Background="{Binding Theme.AccentPrimary}" Foreground="White" BorderThickness="0" Padding="14,6" Command="{Binding SubmitPromptCommand}" />
           </StackPanel>
         </StackPanel>
       </Border>
     </Border>
 
-    <!-- Modal 6-Danger Confirmation Overlay -->
+    <!-- Modal 6-Danger Confirmation Overlay (with default-checked merge checkbox for delete_channel) -->
     <Border IsVisible="{Binding IsDangerOpen}" Background="#A6000000">
-      <Border Width="440" Padding="16" CornerRadius="10" Background="#1B1016" BorderBrush="#EF4444" BorderThickness="1.2"
+      <Border Width="460" Padding="18" CornerRadius="10" Background="{DynamicResource WlBgL3}" BorderBrush="#DC2626" BorderThickness="1.2"
               HorizontalAlignment="Center" VerticalAlignment="Center">
         <StackPanel Spacing="14">
-          <TextBlock Text="{Binding DangerText}" FontSize="13.5" Foreground="#FECACA" TextWrapping="Wrap" />
-          <DockPanel>
-            <Button DockPanel.Dock="Left" Content="{Binding Str.Cancel}" Command="{Binding CancelDangerCommand}" />
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8">
-              <Button IsVisible="{Binding IsDangerDeleteChannel}" Content="{Binding Str.KeepMessagesGeneral}"
-                      Command="{Binding ConfirmDangerCommand}" CommandParameter="keep" />
-              <Button Content="{Binding DangerConfirmButtonLabel}" Background="#991B1B" Foreground="White"
-                      Command="{Binding ConfirmDangerCommand}" CommandParameter="delete" />
-            </StackPanel>
-          </DockPanel>
+          <TextBlock Text="{Binding DangerText}" FontSize="13.5" Foreground="{DynamicResource WlTextPrimary}" TextWrapping="Wrap" />
+          <CheckBox IsVisible="{Binding IsDangerDeleteChannel}"
+                    IsChecked="{Binding DeleteChannelMergeChecked}"
+                    Content="{Binding DeleteChannelMergeCheckboxText}"
+                    Foreground="{DynamicResource WlTextPrimary}" FontSize="12" />
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+            <Button Content="{Binding Str.Cancel}" Background="{DynamicResource WlBadgeBg}" Foreground="{DynamicResource WlBadgeText}" Padding="14,6" Command="{Binding CancelDangerCommand}" />
+            <Button Content="{Binding DangerConfirmButtonLabel}" Background="#DC2626" Foreground="White" BorderThickness="0" Padding="14,6"
+                    Command="{Binding ConfirmDangerCommand}" CommandParameter="confirm" />
+          </StackPanel>
         </StackPanel>
       </Border>
+    </Border>
+
+    <!-- Full-Window In-App Lightbox Gallery Overlay (← / →, Esc, 2 / 6, Save Original, Open Externally) -->
+    <Border IsVisible="{Binding IsLightboxOpen}" Background="#E809090B" ZIndex="999" PointerPressed="OnLightboxBackdropPressed">
+      <DockPanel Margin="20">
+        <Grid DockPanel.Dock="Top" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Margin="0,0,0,12">
+          <TextBlock Grid.Column="0" Text="{Binding LightboxCounterText}" FontSize="14" FontWeight="Bold"
+                     Foreground="White" VerticalAlignment="Center" />
+          <TextBlock Grid.Column="1" Text="{Binding LightboxCaptionText}" FontSize="12"
+                     Foreground="{DynamicResource WlTextSecondary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Button Content="{Binding Str.LightboxSaveOriginal}" FontSize="12" Padding="12,5" Click="OnLightboxSaveOriginalClicked" />
+            <Button Content="{Binding Str.LightboxOpenExternal}" FontSize="12" Padding="12,5" Command="{Binding OpenCurrentLightboxExternalCommand}" />
+            <Button Content="{Binding Str.LightboxClose}" FontSize="12" Padding="12,5" Background="#DC2626" Foreground="White" BorderThickness="0" Command="{Binding CloseLightboxCommand}" />
+          </StackPanel>
+        </Grid>
+
+        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+          <Button Grid.Column="0" IsVisible="{Binding HasMultipleLightboxImages}" Content="‹" Width="44" Height="64" FontSize="24"
+                  VerticalAlignment="Center" Background="{DynamicResource WlBgL3}" Foreground="White" Command="{Binding LightboxPrevCommand}" />
+          <Image Grid.Column="1" Source="{Binding LightboxBitmap}" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" />
+          <Button Grid.Column="2" IsVisible="{Binding HasMultipleLightboxImages}" Content="›" Width="44" Height="64" FontSize="24"
+                  VerticalAlignment="Center" Background="{DynamicResource WlBgL3}" Foreground="White" Command="{Binding LightboxNextCommand}" />
+        </Grid>
+      </DockPanel>
     </Border>
     <!-- Linux Wayland CSD 8-way resize edge grips (hidden on Windows/macOS where native BorderOnly handles resize) -->
     <Grid x:Name="LinuxResizeGrips" IsVisible="False">

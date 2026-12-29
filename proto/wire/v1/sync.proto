@@ -70,6 +70,7 @@ message OpSendMessage {
   string body_text = 2;
   bytes attachment_file_id = 3;
   bytes reply_to_event_id = 4;
+  repeated bytes attachment_file_ids = 5;
 }
 
 message OpEditMessage {

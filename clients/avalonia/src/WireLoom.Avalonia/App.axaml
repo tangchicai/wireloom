@@ -3,52 +3,96 @@
              x:Class="WireLoom.Avalonia.App"
              RequestedThemeVariant="Dark">
   <Application.Resources>
-    <SolidColorBrush x:Key="WlAccentBrush" Color="#2563EB" />
-    <SolidColorBrush x:Key="TextControlBackground" Color="#0F1726" />
-    <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="#152033" />
-    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="#131D2E" />
-    <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="#0B111C" />
-    <SolidColorBrush x:Key="TextControlForeground" Color="#E2E8F0" />
-    <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#F8FAFC" />
-    <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#F8FAFC" />
-    <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#64748B" />
-    <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="#94A3B8" />
-    <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#94A3B8" />
-    <SolidColorBrush x:Key="TextControlBorderBrush" Color="#263449" />
-    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#3B5374" />
-    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#64748B" />
-    <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#3B82F6" />
+    <!-- Pure Neutral Obsidian base tokens (dynamically updated by ThemeTokens.ApplyToApplicationResources) -->
+    <SolidColorBrush x:Key="WlBgL0" Color="#0D0D0F" />
+    <SolidColorBrush x:Key="WlBgL1" Color="#121215" />
+    <SolidColorBrush x:Key="WlBgL2" Color="#17171B" />
+    <SolidColorBrush x:Key="WlBgL3" Color="#1E1E24" />
+    <SolidColorBrush x:Key="WlBgL3Hover" Color="#25252D" />
+    <SolidColorBrush x:Key="WlBadgeBg" Color="#26262E" />
+    <SolidColorBrush x:Key="WlBadgeText" Color="#C8CBD3" />
+    <SolidColorBrush x:Key="WlBorderRest" Color="#12FFFFFF" />
+    <SolidColorBrush x:Key="WlBorderHi" Color="#24FFFFFF" />
+    <SolidColorBrush x:Key="WlFocusBorder" Color="#71717A" />
+    <SolidColorBrush x:Key="WlAccentBrush" Color="#52525B" />
+    <SolidColorBrush x:Key="WlAccentHover" Color="#63636E" />
+    <SolidColorBrush x:Key="WlAccentSoftBg" Color="#27272F" />
+    <SolidColorBrush x:Key="WlAccentBorder" Color="#52525B" />
+    <SolidColorBrush x:Key="WlBubbleSelf" Color="#23232A" />
+    <SolidColorBrush x:Key="WlBubbleSelfBorder" Color="#1FFFFFFF" />
+    <SolidColorBrush x:Key="WlTextPrimary" Color="#ECEEF2" />
+    <SolidColorBrush x:Key="WlTextSecondary" Color="#8E929B" />
+    <SolidColorBrush x:Key="WlTextMuted" Color="#5C606A" />
+    <SolidColorBrush x:Key="WlCodeBg" Color="#111114" />
+    <SolidColorBrush x:Key="WlCodeBorder" Color="#14FFFFFF" />
+
+    <SolidColorBrush x:Key="TextControlBackground" Color="#1E1E24" />
+    <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="#25252D" />
+    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="#1E1E24" />
+    <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="#121215" />
+    <SolidColorBrush x:Key="TextControlForeground" Color="#ECEEF2" />
+    <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#ECEEF2" />
+    <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#ECEEF2" />
+    <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="#5C606A" />
+    <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="#8E929B" />
+    <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="#8E929B" />
+    <SolidColorBrush x:Key="TextControlBorderBrush" Color="#12FFFFFF" />
+    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#24FFFFFF" />
+    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#71717A" />
+    <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#52525B" />
   </Application.Resources>
   <Application.Styles>
     <FluentTheme />
-    <!-- Center text & icons cleanly inside all Buttons globally (individual controls may still override Left) -->
+    <!-- Neutral Obsidian default Button styling (centered text & icons, zero default blue) -->
     <Style Selector="Button">
       <Setter Property="HorizontalContentAlignment" Value="Center" />
       <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Background" Value="{DynamicResource WlBadgeBg}" />
+      <Setter Property="Foreground" Value="{DynamicResource WlTextPrimary}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource WlBorderRest}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="6" />
     </Style>
-    <!-- Custom CSD Window Controls: neutral at rest, slate hover for Min/Max, danger-red hover for Close (never accent-tinted) -->
+    <Style Selector="Button:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource WlBgL3Hover}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource WlBorderHi}" />
+    </Style>
+    <!-- Unified L3 surface for all Flyout / MenuFlyout / ContextMenu popups (eliminates color-temperature split!) -->
+    <Style Selector="MenuFlyoutPresenter, FlyoutPresenter, ContextMenu">
+      <Setter Property="Background" Value="{DynamicResource WlBgL3}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource WlBorderHi}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
+    </Style>
+    <Style Selector="MenuItem">
+      <Setter Property="Foreground" Value="{DynamicResource WlTextPrimary}" />
+    </Style>
+    <Style Selector="MenuItem:pointerover /template/ Border#PART_LayoutRoot">
+      <Setter Property="Background" Value="{DynamicResource WlBgL3Hover}" />
+    </Style>
+    <!-- Custom CSD Window Controls: neutral at rest, subtle hover for Min/Max, danger-red hover for Close (never accent-tinted) -->
     <Style Selector="Button.win-ctrl">
       <Setter Property="Background" Value="Transparent" />
-      <Setter Property="Foreground" Value="#CBD5E1" />
+      <Setter Property="Foreground" Value="#C8CBD3" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="CornerRadius" Value="6" />
       <Setter Property="Padding" Value="0" />
       <Setter Property="HorizontalContentAlignment" Value="Center" />
       <Setter Property="VerticalContentAlignment" Value="Center" />
     </Style>
     <Style Selector="Button.win-ctrl:pointerover /template/ ContentPresenter#PART_ContentPresenter">
-      <Setter Property="Background" Value="#1E293B" />
+      <Setter Property="Background" Value="{DynamicResource WlBadgeBg}" />
       <Setter Property="Foreground" Value="#FFFFFF" />
     </Style>
     <Style Selector="Button.win-ctrl:pressed /template/ ContentPresenter#PART_ContentPresenter">
-      <Setter Property="Background" Value="#334155" />
+      <Setter Property="Background" Value="{DynamicResource WlBgL3Hover}" />
       <Setter Property="Foreground" Value="#FFFFFF" />
     </Style>
     <Style Selector="Button.win-close">
       <Setter Property="Background" Value="Transparent" />
-      <Setter Property="Foreground" Value="#CBD5E1" />
+      <Setter Property="Foreground" Value="#C8CBD3" />
       <Setter Property="BorderThickness" Value="0" />
-      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="CornerRadius" Value="6" />
       <Setter Property="Padding" Value="0" />
       <Setter Property="HorizontalContentAlignment" Value="Center" />
       <Setter Property="VerticalContentAlignment" Value="Center" />
@@ -61,24 +105,24 @@
       <Setter Property="Background" Value="#B91C1C" />
       <Setter Property="Foreground" Value="#FFFFFF" />
     </Style>
-    <!-- Keep all TextBox states strictly dark-themed (never flash white on hover/focus/selection) -->
+    <!-- Keep all TextBox states strictly Obsidian-themed with soft focus border (never flash white!) -->
     <Style Selector="TextBox">
-      <Setter Property="Background" Value="#0F1726" />
-      <Setter Property="Foreground" Value="#E2E8F0" />
-      <Setter Property="CaretBrush" Value="#F8FAFC" />
-      <Setter Property="BorderBrush" Value="#263449" />
+      <Setter Property="Background" Value="{DynamicResource WlBgL3}" />
+      <Setter Property="Foreground" Value="{DynamicResource WlTextPrimary}" />
+      <Setter Property="CaretBrush" Value="#ECEEF2" />
+      <Setter Property="BorderBrush" Value="{DynamicResource WlBorderRest}" />
       <Setter Property="BorderThickness" Value="1" />
       <Setter Property="CornerRadius" Value="6" />
       <Setter Property="SelectionBrush" Value="{DynamicResource WlAccentBrush}" />
       <Setter Property="SelectionForegroundBrush" Value="#FFFFFF" />
     </Style>
     <Style Selector="TextBox:pointerover /template/ Border#PART_BorderElement">
-      <Setter Property="Background" Value="#152033" />
-      <Setter Property="BorderBrush" Value="#3B5374" />
+      <Setter Property="Background" Value="{DynamicResource WlBgL3Hover}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource WlBorderHi}" />
     </Style>
     <Style Selector="TextBox:focus /template/ Border#PART_BorderElement">
-      <Setter Property="Background" Value="#131D2E" />
-      <Setter Property="BorderBrush" Value="#64748B" />
+      <Setter Property="Background" Value="{DynamicResource WlBgL3}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource WlFocusBorder}" />
       <Setter Property="BorderThickness" Value="1.2" />
     </Style>
   </Application.Styles>

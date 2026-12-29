@@ -71,7 +71,7 @@ public sealed class UiStateModel
     public bool ForzaHudLocked { get; set; }
 
     [JsonPropertyName("accent_color")]
-    public string AccentColor { get; set; } = "#2563EB";
+    public string AccentColor { get; set; } = "#52525B";
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
@@ -94,11 +94,11 @@ public sealed class UiStateModel
 
     public static string NormalizeAccentHex(string? input)
     {
-        if (string.IsNullOrWhiteSpace(input)) return "#2563EB";
+        if (string.IsNullOrWhiteSpace(input)) return "#52525B";
         string raw = input.Trim().TrimStart('#');
         if (raw.Length == 6 && uint.TryParse(raw, System.Globalization.NumberStyles.HexNumber, null, out _))
             return "#" + raw.ToUpperInvariant();
-        return "#2563EB";
+        return "#52525B";
     }
 
     public void ResetLayout()

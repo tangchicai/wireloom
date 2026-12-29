@@ -13,41 +13,61 @@
                 Command="{Binding RefreshMessagesCommand}" />
       </StackPanel>
       <TextBlock Text="{Binding ActiveChannelTitle}" FontSize="14.5" FontWeight="Bold"
-                 Foreground="#F1F5F9" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                 Foreground="{DynamicResource WlTextPrimary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
     </DockPanel>
 
     <!-- Bottom Composer Stack -->
     <StackPanel DockPanel.Dock="Bottom" Spacing="5" Margin="0,6,0,0">
-      <Border IsVisible="{Binding IsEditing}" Background="#1E293B" CornerRadius="6" Padding="8,4">
+      <Border IsVisible="{Binding IsEditing}" Background="{DynamicResource WlBgL3}" BorderBrush="{DynamicResource WlBorderHi}" BorderThickness="1" CornerRadius="6" Padding="8,4">
         <DockPanel>
           <Button DockPanel.Dock="Right" Content="{Binding Str.CancelEdit}" FontSize="11" Padding="6,2"
                   Command="{Binding CancelEditCommand}" />
-          <TextBlock Text="{Binding EditingBanner}" Foreground="#FBBF24" FontSize="11.5" VerticalAlignment="Center" />
+          <TextBlock Text="{Binding EditingBanner}" Foreground="#F59E0B" FontSize="11.5" VerticalAlignment="Center" />
         </DockPanel>
       </Border>
 
-      <Border IsVisible="{Binding IsReplying}" Background="#132238" CornerRadius="6" Padding="8,4">
+      <Border IsVisible="{Binding IsReplying}" Background="{DynamicResource WlBgL3}" BorderBrush="{DynamicResource WlBorderHi}" BorderThickness="1" CornerRadius="6" Padding="8,4">
         <DockPanel>
           <Button DockPanel.Dock="Right" Content="{Binding Str.CancelReply}" FontSize="11" Padding="6,2"
                   Command="{Binding CancelReplyCommand}" />
-          <TextBlock Text="{Binding ReplyBanner}" Foreground="#38BDF8" FontSize="11.5"
+          <TextBlock Text="{Binding ReplyBanner}" Foreground="{DynamicResource WlTextPrimary}" FontSize="11.5"
                      TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
         </DockPanel>
       </Border>
 
-      <Border IsVisible="{Binding HasPendingImage}" Background="#10291D" CornerRadius="6" Padding="8,4">
-        <DockPanel>
-          <Button DockPanel.Dock="Right" Content="✕" FontSize="11" Padding="6,2"
-                  Command="{Binding ClearPendingImageCommand}" />
-          <TextBlock Text="{Binding PendingImageBanner}" Foreground="#86EFAC" FontSize="11.5"
-                     TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-        </DockPanel>
-      </Border>
+      <!-- Multi-Attachment Pending Preview Strip (thumbnails with × remove + compact file chips) -->
+      <ScrollViewer IsVisible="{Binding HasPendingAttachments}" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+        <ItemsControl ItemsSource="{Binding PendingAttachments}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <StackPanel Orientation="Horizontal" Spacing="8" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:PendingAttachmentItem">
+              <Border CornerRadius="8" Background="{DynamicResource WlBgL3}" BorderBrush="{DynamicResource WlBorderHi}" BorderThickness="1" ClipToBounds="True">
+                <Grid>
+                  <Image IsVisible="{Binding IsImage}" Source="{Binding Thumbnail}" Width="58" Height="58" Stretch="UniformToFill" />
+                  <Border IsVisible="{Binding IsFile}" Padding="8,0,26,0" Height="58" MaxWidth="200">
+                    <TextBlock Text="{Binding ChipLabel}" FontSize="11" Foreground="{DynamicResource WlTextPrimary}"
+                               VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                  </Border>
+                  <Button HorizontalAlignment="Right" VerticalAlignment="Top" Margin="3"
+                          Width="18" Height="18" CornerRadius="9" Padding="0" BorderThickness="0"
+                          Background="#CC09090B" Foreground="White" FontSize="11" Content="×"
+                          Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).RemovePendingAttachmentCommand}"
+                          CommandParameter="{Binding}" />
+                </Grid>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </ScrollViewer>
 
       <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
         <Button Grid.Column="0" Content="{Binding SendImageLabel}" FontSize="11.5" FontWeight="SemiBold"
-                Padding="12,0" Height="36" VerticalAlignment="Bottom" Background="#162438" BorderBrush="#2A3F5C" BorderThickness="1"
-                Foreground="#E2E8F0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                Padding="12,0" Height="36" VerticalAlignment="Bottom" Background="{DynamicResource WlBadgeBg}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1"
+                Foreground="{DynamicResource WlTextPrimary}" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                 ToolTip.Tip="{Binding Str.PasteImageHint}" Click="OnPickImageClicked" />
         <Grid Grid.Column="1" VerticalAlignment="Bottom">
           <TextBox x:Name="ComposerBox" AcceptsReturn="True" TextWrapping="Wrap"
@@ -57,12 +77,12 @@
           <Button x:Name="ComposerExpandBtn" IsVisible="False"
                   HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,5,6,0"
                   Width="24" Height="22" Padding="0" FontSize="11" CornerRadius="5"
-                  Background="#D9162235" BorderBrush="#2D4261" BorderThickness="1" Foreground="#CBD5E1"
+                  Background="{DynamicResource WlBgL3Hover}" BorderBrush="{DynamicResource WlBorderHi}" BorderThickness="1" Foreground="{DynamicResource WlBadgeText}"
                   HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                   Content="⤢" Click="OnToggleComposerExpandClicked" />
         </Grid>
         <Button Grid.Column="2" Content="{Binding SubmitButtonLabel}" Width="74" Height="36" VerticalAlignment="Bottom" Padding="8,0"
-                Background="{Binding AccentColor}" Foreground="White" FontWeight="SemiBold"
+                Background="{Binding Theme.AccentPrimary}" BorderThickness="0" Foreground="White" FontWeight="SemiBold"
                 HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                 Command="{Binding SendMessageCommand}" />
       </Grid>
@@ -113,45 +133,82 @@
 
                     <Button IsVisible="{Binding HasReplyQuote}" HorizontalAlignment="Stretch"
                             HorizontalContentAlignment="Left" Padding="6,3"
-                            Background="#132035" BorderBrush="#38BDF8" BorderThickness="1"
+                            Background="{DynamicResource WlBgL1}" BorderBrush="{DynamicResource WlBorderHi}" BorderThickness="1"
                             Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).JumpToReplyCommand}"
                             CommandParameter="{Binding ReplyToEventIdHex}">
-                      <TextBlock Text="{Binding ReplyQuoteText}" FontSize="11" Foreground="#93C5FD"
+                      <TextBlock Text="{Binding ReplyQuoteText}" FontSize="11" Foreground="{DynamicResource WlTextSecondary}"
                                  TextTrimming="CharacterEllipsis" />
                     </Button>
 
-                    <StackPanel IsVisible="{Binding ShowInlineImage}" Spacing="4">
-                      <Button Padding="0" Background="Transparent"
-                              Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).OpenImageCommand}"
-                              CommandParameter="{Binding AttachmentLocalPath}">
-                        <Image Source="{Binding AttachmentBitmap}" MaxWidth="300" MaxHeight="200" Stretch="Uniform" />
-                      </Button>
-                      <StackPanel Orientation="Horizontal" Spacing="6">
-                        <TextBlock Text="{Binding ImageCaptionText}" Foreground="#94A3B8" FontSize="10.5" VerticalAlignment="Center" />
-                        <Button Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.SaveFile}"
-                                FontSize="10" Padding="6,1"
-                                Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).FetchMessageAttachmentCommand}"
-                                CommandParameter="{Binding}" />
-                      </StackPanel>
-                    </StackPanel>
-
-                    <!-- Smooth fallback: standard Telegram-style File Attachment Card -->
-                    <Border IsVisible="{Binding ShowFileCard}" MaxWidth="380" HorizontalAlignment="Left"
-                            Background="#0F1726" BorderBrush="#273549" BorderThickness="1" CornerRadius="8" Padding="10,7">
-                      <DockPanel>
-                        <Button DockPanel.Dock="Right" Margin="10,0,0,0" VerticalAlignment="Center"
-                                Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.SaveFile}"
-                                FontSize="11" Padding="8,3"
-                                Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).FetchMessageAttachmentCommand}"
-                                CommandParameter="{Binding}" />
-                        <StackPanel Spacing="2">
-                          <TextBlock Text="{Binding AttachmentCardTitle}" FontSize="12" Foreground="#E2E8F0" TextTrimming="CharacterEllipsis" />
-                          <TextBlock Text="{Binding AttachmentCardSub}" FontSize="10.5" Foreground="#94A3B8" TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
-                      </DockPanel>
+                    <!-- Adaptive Telegram/Discord Media Album Grid (1..9+ borderless Cover tiles, +N overlay, opens Lightbox) -->
+                    <Border IsVisible="{Binding HasAlbum}" MaxWidth="440" HorizontalAlignment="Left"
+                            CornerRadius="10" ClipToBounds="True" Background="Transparent">
+                      <ItemsControl ItemsSource="{Binding AlbumRows}">
+                        <ItemsControl.ItemsPanel>
+                          <ItemsPanelTemplate>
+                            <StackPanel Spacing="3" />
+                          </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate x:DataType="vm:AlbumRowViewModel">
+                            <ItemsControl ItemsSource="{Binding Tiles}">
+                              <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                  <StackPanel Orientation="Horizontal" Spacing="3" />
+                                </ItemsPanelTemplate>
+                              </ItemsControl.ItemsPanel>
+                              <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:MessageAttachmentTile">
+                                  <Button Padding="0" Margin="0" BorderThickness="0" CornerRadius="0" Background="Transparent" Cursor="Hand"
+                                          Width="{Binding TileWidth}" Height="{Binding TileHeight}"
+                                          Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).OpenLightboxTileCommand}"
+                                          CommandParameter="{Binding}">
+                                    <Grid Width="{Binding TileWidth}" Height="{Binding TileHeight}">
+                                      <Image Source="{Binding Bitmap}" Stretch="{Binding ImageStretch}"
+                                             HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
+                                      <Border IsVisible="{Binding HasOverflowBadge}" Background="#A609090B">
+                                        <TextBlock Text="{Binding OverflowBadge}" FontSize="22" FontWeight="Bold"
+                                                   Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                      </Border>
+                                    </Grid>
+                                  </Button>
+                                </DataTemplate>
+                              </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
                     </Border>
 
-                    <StackPanel x:Name="MarkdownBodyHost" Spacing="4"
+                    <!-- Non-image or downloading attachments rendered cleanly below the album -->
+                    <ItemsControl IsVisible="{Binding HasFileCards}" ItemsSource="{Binding FileCards}">
+                      <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                          <StackPanel Spacing="4" />
+                        </ItemsPanelTemplate>
+                      </ItemsControl.ItemsPanel>
+                      <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:MessageFileCardItem">
+                          <Border MaxWidth="420" HorizontalAlignment="Left"
+                                  Background="{DynamicResource WlBgL1}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1" CornerRadius="8" Padding="10,7">
+                            <DockPanel>
+                              <Button DockPanel.Dock="Right" Margin="10,0,0,0" VerticalAlignment="Center"
+                                      IsVisible="{Binding CanSave}"
+                                      Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.SaveFile}"
+                                      FontSize="11" Padding="8,3"
+                                      Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).FetchFileCardAttachmentCommand}"
+                                      CommandParameter="{Binding}" />
+                              <StackPanel Spacing="2">
+                                <TextBlock Text="{Binding CardTitle}" FontSize="12" Foreground="{DynamicResource WlTextPrimary}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Text="{Binding CardSub}" FontSize="10.5" Foreground="{DynamicResource WlTextSecondary}" TextTrimming="CharacterEllipsis" />
+                              </StackPanel>
+                            </DockPanel>
+                          </Border>
+                        </DataTemplate>
+                      </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <StackPanel x:Name="MarkdownBodyHost" IsVisible="{Binding HasBodyText}" Spacing="4"
                                 Loaded="OnMarkdownBodyLoaded" DataContextChanged="OnMarkdownBodyDataContextChanged" />
                   </StackPanel>
                 </Border>
@@ -163,15 +220,15 @@
 
       <!-- Top-Center Sticky Date Pill -->
       <Border IsVisible="{Binding ShowStickyDatePill}" HorizontalAlignment="Center" VerticalAlignment="Top"
-              Margin="0,8,0,0" CornerRadius="12" Background="#E6131D2F" BorderBrush="#38BDF8" BorderThickness="1"
+              Margin="0,8,0,0" CornerRadius="12" Background="{DynamicResource WlBgL3}" BorderBrush="{DynamicResource WlBorderHi}" BorderThickness="1"
               Padding="12,3" IsHitTestVisible="False">
-        <TextBlock Text="{Binding StickyDateText}" FontSize="11.5" FontWeight="Bold" Foreground="#E2E8F0" />
+        <TextBlock Text="{Binding StickyDateText}" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource WlTextPrimary}" />
       </Border>
 
       <!-- Bottom-Right Unread Jump-to-Bottom Button -->
       <Button IsVisible="{Binding ShowJumpToBottom}" HorizontalAlignment="Right" VerticalAlignment="Bottom"
               Margin="0,0,14,14" Padding="10,6" CornerRadius="16"
-              Background="{Binding AccentColor}" Foreground="White" FontWeight="Bold"
+              Background="{Binding Theme.AccentPrimary}" BorderThickness="0" Foreground="White" FontWeight="Bold"
               Content="{Binding JumpToBottomLabel}" Command="{Binding JumpToBottomCommand}" />
     </Grid>
   </DockPanel>

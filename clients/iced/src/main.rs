@@ -16,12 +16,12 @@ use iced::advanced::text::highlighter::{Format, Highlighter};
 use iced::keyboard::{self, Key, key::Named};
 use iced::mouse;
 use iced::widget::{
-    button, canvas, column, container, image as iced_image, mouse_area, operation, row, rule,
-    scrollable, stack, text, text_editor, text_input, tooltip,
+    button, canvas, checkbox, column, container, image as iced_image, mouse_area, operation, row,
+    rule, scrollable, stack, text, text_editor, text_input, tooltip,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Event as IcedEvent, Fill, Font, Length, Padding,
-    Point, Size, Subscription, Task, Theme, font, window,
+    Alignment, Background, Border, Color, ContentFit, Element, Event as IcedEvent, Fill, Font,
+    Length, Padding, Point, Size, Subscription, Task, Theme, font, window,
 };
 use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
@@ -30,17 +30,20 @@ use wireloom_proto::ipc::v1::{
     DeleteFileRequest, DeleteMessageRequest, EditMessageRequest, FetchFileRequest,
     GetFileStatusRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
     ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
-    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, RemovePeerRequest, Request,
-    ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest,
-    SetAdapterOverrideRequest, UpdateLocalEndpointsRequest, VoiceActionRequest, event as ipc_event,
-    request, response,
+    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, RemovePeerRequest,
+    RenameChannelRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
+    SendMessageRequest, SetAdapterOverrideRequest, UpdateLocalEndpointsRequest, VoiceActionRequest,
+    event as ipc_event, request, response,
 };
 use wireloom_ui_common::{
-    ACCENT_PRESETS, APP_ICON_DIM, APP_ICON_PNG_64, APP_ICON_RGBA_64, ChannelScrollState,
-    ForzaHudLaunchOptions, LanguagePref, Locale, MdBlock, MdSpan, OsNotifier, Strings,
-    ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, extract_file_path_from_text,
-    format_date_pill, format_full_time, format_short_time, normalize_accent_hex, open_file_native,
-    open_url_native, parse_markdown, pick_any_file, read_clipboard_image_to_file,
+    ACCENT_PRESETS, ALBUM_GAP_PX, ALBUM_MAX_VISIBLE_TILES, ALBUM_MAX_WIDTH_PX, ALBUM_RADIUS_PX,
+    APP_ICON_DIM, APP_ICON_PNG_64, APP_ICON_RGBA_64, ChannelScrollState, ForzaHudLaunchOptions,
+    LanguagePref, Locale, MAX_PENDING_ATTACHMENTS, MdBlock, MdSpan, OsNotifier, SEMANTIC_CONNECTED,
+    SEMANTIC_DANGER, SEMANTIC_DANGER_HOVER, SEMANTIC_DISCONNECTED, SEMANTIC_WARNING, Strings,
+    ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, compute_album_rows,
+    extract_file_paths_from_text, format_date_pill, format_full_time, format_short_time,
+    is_likely_image_path, normalize_accent_hex, open_file_native, open_url_native, parse_markdown,
+    pick_any_file, pick_any_files, read_clipboard_image_to_file, save_file_as_native,
     spawn_forza_hud_process_with_options, spawn_screen_viewer_process, spans_to_plain,
 };
 
@@ -232,7 +235,6 @@ enum SplitterKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMenu {
-    Channel,
     Cluster,
     Voice,
     Screen,
@@ -247,6 +249,7 @@ enum ContextMenuTarget {
     Upload,
     SidebarFilter,
     DisplayName,
+    Channel { channel_id: String, name: String },
     Message { event_id: Vec<u8> },
     Peer { node_id: Vec<u8> },
     File { file_id: Vec<u8>, filename: String },
@@ -255,7 +258,7 @@ enum ContextMenuTarget {
 
 #[derive(Clone, Debug)]
 enum DangerAction {
-    DeleteChannel { channel_id: String },
+    DeleteChannel { channel_id: String, name: String },
     DeleteMessage { event_id: Vec<u8> },
     DeleteFile { file_id: Vec<u8>, filename: String },
     RemovePeer { node_id: Vec<u8>, display_name: String },
@@ -266,6 +269,7 @@ enum DangerAction {
 #[derive(Clone, Debug)]
 enum PromptKind {
     CreateChannel,
+    RenameChannel { channel_id: String, current_name: String },
     JoinCluster,
     AddPeer,
     UpdateEndpoints,
@@ -275,6 +279,150 @@ enum PromptKind {
     ForzaSelectDrivers,
     ForzaHudOptions,
     AdapterOverride { name: String, ipv4: String },
+}
+
+#[derive(Clone, Debug)]
+struct LightboxItem {
+    local_path: String,
+    filename: String,
+    bytes: u64,
+    file_id: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct LightboxState {
+    items: Vec<LightboxItem>,
+    index: usize,
+}
+
+#[derive(Clone, Debug)]
+struct MessageAttachmentView {
+    file_id: Vec<u8>,
+    filename: String,
+    mime: String,
+    bytes: u64,
+    local_path: String,
+    ready: bool,
+    is_image: bool,
+    preview_handle: Option<iced_image::Handle>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum VectorGlyph {
+    Minimize,
+    Maximize,
+    Close,
+    ChevronDown,
+    MoreDots,
+    PaneLeft,
+    PaneRight,
+}
+
+struct VectorIcon {
+    glyph: VectorGlyph,
+    color: Color,
+}
+
+impl canvas::Program<Message> for VectorIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: iced::Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let stroke = canvas::Stroke::default()
+            .with_color(self.color)
+            .with_width(1.35)
+            .with_line_cap(canvas::LineCap::Round)
+            .with_line_join(canvas::LineJoin::Round);
+        match self.glyph {
+            VectorGlyph::Minimize => {
+                let p = canvas::Path::line(Point::new(cx - 4.5, cy), Point::new(cx + 4.5, cy));
+                frame.stroke(&p, stroke);
+            }
+            VectorGlyph::Maximize => {
+                let p = canvas::Path::rectangle(
+                    Point::new(cx - 4.25, cy - 4.25),
+                    Size::new(8.5, 8.5),
+                );
+                frame.stroke(&p, stroke);
+            }
+            VectorGlyph::Close => {
+                let p1 = canvas::Path::line(
+                    Point::new(cx - 4.0, cy - 4.0),
+                    Point::new(cx + 4.0, cy + 4.0),
+                );
+                let p2 = canvas::Path::line(
+                    Point::new(cx + 4.0, cy - 4.0),
+                    Point::new(cx - 4.0, cy + 4.0),
+                );
+                frame.stroke(&p1, stroke);
+                frame.stroke(&p2, stroke);
+            }
+            VectorGlyph::ChevronDown => {
+                let mut b = canvas::path::Builder::new();
+                b.move_to(Point::new(cx - 3.0, cy - 1.5));
+                b.line_to(Point::new(cx, cy + 1.7));
+                b.line_to(Point::new(cx + 3.0, cy - 1.5));
+                frame.stroke(&b.build(), stroke);
+            }
+            VectorGlyph::MoreDots => {
+                for dx in [-4.0_f32, 0.0, 4.0] {
+                    let c = canvas::Path::circle(Point::new(cx + dx, cy), 1.25);
+                    frame.fill(&c, self.color);
+                }
+            }
+            VectorGlyph::PaneLeft => {
+                let rect = canvas::Path::rectangle(
+                    Point::new(cx - 5.5, cy - 4.75),
+                    Size::new(11.0, 9.5),
+                );
+                let div = canvas::Path::line(
+                    Point::new(cx - 1.8, cy - 4.5),
+                    Point::new(cx - 1.8, cy + 4.5),
+                );
+                frame.stroke(&rect, stroke);
+                frame.stroke(&div, stroke);
+            }
+            VectorGlyph::PaneRight => {
+                let rect = canvas::Path::rectangle(
+                    Point::new(cx - 5.5, cy - 4.75),
+                    Size::new(11.0, 9.5),
+                );
+                let div = canvas::Path::line(
+                    Point::new(cx + 1.8, cy - 4.5),
+                    Point::new(cx + 1.8, cy + 4.5),
+                );
+                frame.stroke(&rect, stroke);
+                frame.stroke(&div, stroke);
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+fn vec_icon<'a>(glyph: VectorGlyph, size: f32, color: Color) -> Element<'a, Message> {
+    canvas(VectorIcon { glyph, color })
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
+}
+
+fn rgb_col(rgb: u32) -> Color {
+    Color::from_rgb8(
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -322,14 +470,7 @@ struct MessageView {
     is_edited: bool,
     is_deleted: bool,
     is_self: bool,
-    attachment_file_id: Vec<u8>,
-    attachment_short: String,
-    attachment_filename: String,
-    attachment_mime: String,
-    attachment_bytes: u64,
-    attachment_local_path: String,
-    attachment_ready: bool,
-    preview_handle: Option<iced_image::Handle>,
+    attachments: Vec<MessageAttachmentView>,
     reply_to_event_id: Vec<u8>,
     reply_to_sender: String,
     reply_to_preview: String,
@@ -340,37 +481,81 @@ struct MessageView {
 impl MessageView {
     fn matches_proto(&self, m: &ipc::ChatMessage) -> bool {
         let next_body = if m.is_deleted { "" } else { m.body_text.as_str() };
+        let att_match = if !m.attachments.is_empty() {
+            self.attachments.len() == m.attachments.len()
+                && self.attachments.iter().zip(m.attachments.iter()).all(|(a, b)| {
+                    a.file_id == b.file_id && a.ready == b.ready && a.local_path == b.local_path
+                })
+        } else if !m.attachment_file_id.is_empty() || !m.attachment_filename.is_empty() {
+            self.attachments.len() == 1
+                && self.attachments[0].file_id == m.attachment_file_id
+                && self.attachments[0].ready == m.attachment_ready
+                && self.attachments[0].local_path == m.attachment_local_path
+        } else {
+            self.attachments.is_empty()
+        };
         self.event_id == m.event_id
             && self.sender == m.sender_name
             && self.body == next_body
             && self.is_edited == m.is_edited
             && self.is_deleted == m.is_deleted
-            && self.attachment_ready == m.attachment_ready
-            && self.attachment_local_path == m.attachment_local_path
+            && att_match
     }
 
     fn from_proto(m: &ipc::ChatMessage) -> Self {
         let hex = encode_hex(&m.event_id);
         let short_id: String = hex.chars().take(12).collect();
-        let attachment_short = if m.attachment_file_id.len() == 32 {
-            encode_hex(&m.attachment_file_id).chars().take(8).collect()
-        } else {
-            String::new()
-        };
         let body = if m.is_deleted {
             String::new()
         } else {
             m.body_text.clone()
         };
         let (blocks, links) = build_rendered_blocks(&body);
-        let preview_handle = if m.attachment_ready
-            && !m.attachment_local_path.is_empty()
-            && Path::new(&m.attachment_local_path).is_file()
-        {
-            Some(iced_image::Handle::from_path(&m.attachment_local_path))
-        } else {
-            None
-        };
+        let mut attachments: Vec<MessageAttachmentView> = Vec::new();
+        if !m.attachments.is_empty() {
+            for att in &m.attachments {
+                let handle = if att.ready
+                    && att.is_image
+                    && !att.local_path.is_empty()
+                    && Path::new(&att.local_path).is_file()
+                {
+                    Some(iced_image::Handle::from_path(&att.local_path))
+                } else {
+                    None
+                };
+                attachments.push(MessageAttachmentView {
+                    file_id: att.file_id.clone(),
+                    filename: att.filename.clone(),
+                    mime: att.mime.clone(),
+                    bytes: att.bytes,
+                    local_path: att.local_path.clone(),
+                    ready: att.ready,
+                    is_image: att.is_image,
+                    preview_handle: handle,
+                });
+            }
+        } else if !m.attachment_file_id.is_empty() || !m.attachment_filename.is_empty() {
+            let is_img = is_likely_image_path(&m.attachment_filename)
+                || m.attachment_mime.to_ascii_lowercase().starts_with("image/");
+            let handle = if m.attachment_ready
+                && !m.attachment_local_path.is_empty()
+                && Path::new(&m.attachment_local_path).is_file()
+            {
+                Some(iced_image::Handle::from_path(&m.attachment_local_path))
+            } else {
+                None
+            };
+            attachments.push(MessageAttachmentView {
+                file_id: m.attachment_file_id.clone(),
+                filename: m.attachment_filename.clone(),
+                mime: m.attachment_mime.clone(),
+                bytes: m.attachment_bytes,
+                local_path: m.attachment_local_path.clone(),
+                ready: m.attachment_ready,
+                is_image: is_img && handle.is_some(),
+                preview_handle: handle,
+            });
+        }
         Self {
             event_id: m.event_id.clone(),
             short_id,
@@ -382,38 +567,13 @@ impl MessageView {
             is_edited: m.is_edited,
             is_deleted: m.is_deleted,
             is_self: m.is_self,
-            attachment_file_id: m.attachment_file_id.clone(),
-            attachment_short,
-            attachment_filename: m.attachment_filename.clone(),
-            attachment_mime: m.attachment_mime.clone(),
-            attachment_bytes: m.attachment_bytes,
-            attachment_local_path: m.attachment_local_path.clone(),
-            attachment_ready: m.attachment_ready,
-            preview_handle,
+            attachments,
             reply_to_event_id: m.reply_to_event_id.clone(),
             reply_to_sender: m.reply_to_sender.clone(),
             reply_to_preview: m.reply_to_preview.clone(),
             blocks,
             links,
         }
-    }
-
-    fn is_image(&self) -> bool {
-        let m = self.attachment_mime.to_ascii_lowercase();
-        if m.starts_with("image/") && m != "image/svg+xml" {
-            return true;
-        }
-        let n = self.attachment_filename.to_ascii_lowercase();
-        n.ends_with(".png")
-            || n.ends_with(".jpg")
-            || n.ends_with(".jpeg")
-            || n.ends_with(".webp")
-            || n.ends_with(".gif")
-            || n.ends_with(".bmp")
-            || n.ends_with(".jxl")
-            || n.ends_with(".heic")
-            || n.ends_with(".heif")
-            || n.ends_with(".avif")
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -628,6 +788,10 @@ enum DaemonCmd {
     CreateChannel {
         channel_id: String,
     },
+    RenameChannel {
+        channel_id: String,
+        name: String,
+    },
     DeleteChannel {
         channel_id: String,
         move_messages_to_general: bool,
@@ -636,7 +800,7 @@ enum DaemonCmd {
         channel_id: String,
         body: String,
         reply_to_event_id: Vec<u8>,
-        local_image_path: String,
+        local_attachment_paths: Vec<String>,
     },
     LoadOlderMessages {
         channel_id: String,
@@ -743,8 +907,12 @@ enum Message {
     PromptInputChanged(String),
     PromptSubmit,
     RequestDanger(DangerAction),
+    ToggleDeleteMerge(bool),
     ConfirmDanger { move_messages_to_general: bool },
     CancelDanger,
+    ToggleChannelManageSubmenu,
+    LoadOlderForChannel(String),
+    RefreshChannel(String),
     SearchChanged(String),
     SearchSubmit,
     ComposerAction(text_editor::Action),
@@ -766,8 +934,17 @@ enum Message {
     },
     CancelReply,
     PickImage,
-    ImagePicked(Option<String>),
-    ClearPendingImage,
+    FilesPicked(Vec<String>),
+    RemovePendingAttachment(usize),
+    ClearPendingAttachments,
+    OpenLightbox {
+        items: Vec<LightboxItem>,
+        index: usize,
+    },
+    LightboxNav(i32),
+    LightboxClose,
+    LightboxSaveOriginal(String, String),
+    LightboxSaved(Option<String>),
     OpenImage(String),
     PickAnyFile,
     AnyFilePicked(Option<String>),
@@ -879,6 +1056,9 @@ struct App {
     last_titlebar_click: Option<Instant>,
     accent_input: String,
     danger_dialog: Option<DangerAction>,
+    delete_channel_merge_checked: bool,
+    channel_manage_expanded: bool,
+    lightbox: Option<LightboxState>,
     prompt_dialog: Option<PromptKind>,
     prompt_input: String,
     dragging_splitter: Option<SplitterKind>,
@@ -913,7 +1093,8 @@ struct App {
     composer_last_was_delete: bool,
     editing_target: Option<(Vec<u8>, String)>,
     reply_target: Option<(Vec<u8>, String, String)>,
-    pending_image_path: Option<String>,
+    pending_attachments: Vec<String>,
+    pending_thumb_handles: HashMap<String, iced_image::Handle>,
     display_name_input: String,
     local_display_name: String,
     forza_udp_ports: Vec<u32>,
@@ -949,15 +1130,15 @@ struct App {
     ime_preedit_active: bool,
 }
 
-fn iced_win_ctrl_btn(is_close: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn iced_win_ctrl_btn(is_close: bool, tok: ThemeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: if hovered {
                 Some(Background::Color(if is_close {
-                    Color::from_rgb(0.86, 0.15, 0.15)
+                    rgb_col(SEMANTIC_DANGER_HOVER)
                 } else {
-                    Color::from_rgb(0.12, 0.18, 0.27)
+                    rgb_col(tok.bg_l3_hover_rgb)
                 }))
             } else {
                 None
@@ -965,10 +1146,10 @@ fn iced_win_ctrl_btn(is_close: bool) -> impl Fn(&Theme, button::Status) -> butto
             text_color: if hovered {
                 Color::WHITE
             } else {
-                Color::from_rgb(0.80, 0.85, 0.92)
+                rgb_col(tok.text_secondary_rgb)
             },
             border: Border {
-                radius: 5.0.into(),
+                radius: 6.0.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -976,28 +1157,28 @@ fn iced_win_ctrl_btn(is_close: bool) -> impl Fn(&Theme, button::Status) -> butto
     }
 }
 
-fn iced_ghost_btn(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn iced_ghost_btn(danger: bool, tok: ThemeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: if hovered {
                 Some(Background::Color(if danger {
-                    Color::from_rgb(0.28, 0.08, 0.12)
+                    Color::from_rgba(0.86, 0.15, 0.15, 0.18)
                 } else {
-                    Color::from_rgb(0.12, 0.18, 0.27)
+                    rgb_col(tok.bg_l3_hover_rgb)
                 }))
             } else {
                 None
             },
             text_color: if danger {
-                Color::from_rgb(0.99, 0.56, 0.58)
+                rgb_col(SEMANTIC_DISCONNECTED)
             } else if hovered {
-                Color::from_rgb(0.95, 0.97, 1.0)
+                rgb_col(tok.text_primary_rgb)
             } else {
-                Color::from_rgb(0.72, 0.78, 0.88)
+                rgb_col(tok.badge_text_rgb)
             },
             border: Border {
-                radius: 5.0.into(),
+                radius: 6.0.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -1005,33 +1186,31 @@ fn iced_ghost_btn(danger: bool) -> impl Fn(&Theme, button::Status) -> button::St
     }
 }
 
-fn iced_neutral_btn(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn iced_neutral_btn(active: bool, tok: ThemeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if active {
                 if hovered {
-                    Color::from_rgb8(0x28, 0x36, 0x4d)
+                    rgb_col(tok.bg_l3_hover_rgb)
                 } else {
-                    Color::from_rgb8(0x20, 0x2c, 0x40)
+                    rgb_col(tok.badge_bg_rgb)
                 }
             } else if hovered {
-                Color::from_rgb8(0x22, 0x30, 0x47)
+                rgb_col(tok.bg_l3_hover_rgb)
             } else {
-                Color::from_rgb8(0x16, 0x1f, 0x30)
+                rgb_col(tok.bg_l3_rgb)
             })),
             text_color: if active || hovered {
-                Color::from_rgb8(0xf1, 0xf5, 0xf9)
+                rgb_col(tok.text_primary_rgb)
             } else {
-                Color::from_rgb8(0xcb, 0xd5, 0xe1)
+                rgb_col(tok.badge_text_rgb)
             },
             border: Border {
-                color: if active {
-                    Color::from_rgb8(0x52, 0x65, 0x80)
-                } else if hovered {
-                    Color::from_rgb8(0x3b, 0x4f, 0x6e)
+                color: if active || hovered {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
                 } else {
-                    Color::from_rgb8(0x26, 0x34, 0x4a)
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.07)
                 },
                 width: 1.0,
                 radius: 6.0.into(),
@@ -1041,20 +1220,15 @@ fn iced_neutral_btn(active: bool) -> impl Fn(&Theme, button::Status) -> button::
     }
 }
 
-fn iced_primary_btn(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
+fn iced_danger_btn() -> impl Fn(&Theme, button::Status) -> button::Style {
+    |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let bg = if hovered {
-            Color::from_rgb(
-                (accent.r + 0.08).min(1.0),
-                (accent.g + 0.08).min(1.0),
-                (accent.b + 0.08).min(1.0),
-            )
-        } else {
-            accent
-        };
         button::Style {
-            background: Some(Background::Color(bg)),
+            background: Some(Background::Color(if hovered {
+                rgb_col(SEMANTIC_DANGER_HOVER)
+            } else {
+                rgb_col(SEMANTIC_DANGER)
+            })),
             text_color: Color::WHITE,
             border: Border {
                 color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
@@ -1066,45 +1240,65 @@ fn iced_primary_btn(accent: Color) -> impl Fn(&Theme, button::Status) -> button:
     }
 }
 
-fn iced_input_style() -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
-    |_, status| {
+fn iced_primary_btn(tok: ThemeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if hovered {
+                rgb_col(tok.accent_hover_rgb)
+            } else {
+                rgb_col(tok.accent_rgb)
+            })),
+            text_color: Color::WHITE,
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn iced_input_style(tok: ThemeTokens) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |_, status| {
         let border_col = match status {
-            text_input::Status::Focused { .. } => Color::from_rgb8(0x64, 0x74, 0x8b),
-            text_input::Status::Hovered => Color::from_rgb8(0x3b, 0x4c, 0x66),
-            _ => Color::from_rgb8(0x23, 0x31, 0x47),
+            text_input::Status::Focused { .. } => rgb_col(tok.focus_border_rgb),
+            text_input::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            _ => Color::from_rgba(1.0, 1.0, 1.0, 0.07),
         };
         text_input::Style {
-            background: Background::Color(Color::from_rgb8(0x0b, 0x10, 0x19)),
+            background: Background::Color(rgb_col(tok.bg_l3_rgb)),
             border: Border {
                 color: border_col,
                 width: 1.0,
                 radius: 6.0.into(),
             },
-            icon: Color::from_rgb8(0x64, 0x74, 0x8b),
-            placeholder: Color::from_rgb8(0x64, 0x74, 0x8b),
-            value: Color::from_rgb8(0xf1, 0xf5, 0xf9),
-            selection: Color::from_rgba8(0x38, 0xbd, 0xf8, 0.30),
+            icon: rgb_col(tok.text_muted_rgb),
+            placeholder: rgb_col(tok.text_muted_rgb),
+            value: rgb_col(tok.text_primary_rgb),
+            selection: Color::from_rgba8(tok.r, tok.g, tok.b, 0.35),
         }
     }
 }
 
-fn iced_editor_style() -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
-    |_, status| {
+fn iced_editor_style(tok: ThemeTokens) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |_, status| {
         let border_col = match status {
-            text_editor::Status::Focused { .. } => Color::from_rgb8(0x64, 0x74, 0x8b),
-            text_editor::Status::Hovered => Color::from_rgb8(0x3b, 0x4c, 0x66),
-            _ => Color::from_rgb8(0x23, 0x31, 0x47),
+            text_editor::Status::Focused { .. } => rgb_col(tok.focus_border_rgb),
+            text_editor::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            _ => Color::from_rgba(1.0, 1.0, 1.0, 0.07),
         };
         text_editor::Style {
-            background: Background::Color(Color::from_rgb8(0x0b, 0x10, 0x19)),
+            background: Background::Color(rgb_col(tok.bg_l3_rgb)),
             border: Border {
                 color: border_col,
                 width: 1.0,
                 radius: 8.0.into(),
             },
-            placeholder: Color::from_rgb8(0x64, 0x74, 0x8b),
-            value: Color::from_rgb8(0xf1, 0xf5, 0xf9),
-            selection: Color::from_rgba8(0x38, 0xbd, 0xf8, 0.30),
+            placeholder: rgb_col(tok.text_muted_rgb),
+            value: rgb_col(tok.text_primary_rgb),
+            selection: Color::from_rgba8(tok.r, tok.g, tok.b, 0.35),
         }
     }
 }
@@ -1117,29 +1311,61 @@ fn sender_initial(name: &str) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-fn pill_btn(active: bool, accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn pill_btn(active: bool, accent: Color, tok: ThemeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if active {
-                Color::from_rgba(accent.r, accent.g, accent.b, 0.24)
+                Color::from_rgba(accent.r, accent.g, accent.b, 0.22)
             } else if hovered {
-                Color::from_rgb(0.14, 0.20, 0.30)
+                rgb_col(tok.bg_l3_hover_rgb)
             } else {
-                Color::from_rgb(0.09, 0.13, 0.20)
+                rgb_col(tok.bg_l3_rgb)
             })),
-            text_color: if active {
-                Color::from_rgb(0.96, 0.99, 1.0)
+            text_color: if active || hovered {
+                rgb_col(tok.text_primary_rgb)
             } else {
-                Color::from_rgb(0.80, 0.86, 0.94)
+                rgb_col(tok.badge_text_rgb)
             },
             border: Border {
                 color: if active {
-                    accent
+                    Color::from_rgba(accent.r, accent.g, accent.b, 0.65)
+                } else if hovered {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
                 } else {
-                    Color::from_rgb(0.18, 0.24, 0.34)
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.07)
                 },
                 width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn channel_row_btn(active: bool, tok: ThemeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if active {
+                rgb_col(tok.accent_soft_bg_rgb)
+            } else if hovered {
+                rgb_col(tok.bg_l3_hover_rgb)
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: if active || hovered {
+                rgb_col(tok.text_primary_rgb)
+            } else {
+                rgb_col(tok.text_secondary_rgb)
+            },
+            border: Border {
+                color: if active {
+                    rgb_col(tok.accent_border_rgb)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if active { 1.0 } else { 0.0 },
                 radius: 6.0.into(),
             },
             ..Default::default()
@@ -1210,6 +1436,9 @@ impl App {
             last_titlebar_click: None,
             accent_input: ui_state_accent_init,
             danger_dialog: None,
+            delete_channel_merge_checked: true,
+            channel_manage_expanded: false,
+            lightbox: None,
             prompt_dialog: None,
             prompt_input: String::new(),
             dragging_splitter: None,
@@ -1247,7 +1476,8 @@ impl App {
             composer_last_was_delete: false,
             editing_target: None,
             reply_target: None,
-            pending_image_path: None,
+            pending_attachments: Vec::new(),
+            pending_thumb_handles: HashMap::new(),
             display_name_input: String::new(),
             local_display_name: String::new(),
             forza_udp_ports: vec![5300, 5555],
@@ -1782,8 +2012,10 @@ impl App {
             Message::CloseOverlays => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.channel_manage_expanded = false;
                 self.prompt_dialog = None;
                 self.danger_dialog = None;
+                self.lightbox = None;
                 if self.composer_expanded && !self.ime_preedit_active {
                     self.composer_expanded = false;
                 }
@@ -1808,6 +2040,7 @@ impl App {
                 self.open_menu = None;
                 self.context_menu = None;
                 self.prompt_input = match &kind {
+                    PromptKind::RenameChannel { current_name, .. } => current_name.clone(),
                     PromptKind::ForzaUdpPorts => self
                         .forza_udp_ports
                         .iter()
@@ -1841,6 +2074,15 @@ impl App {
                             self.active_channel = id.clone();
                             self.chat_needs_initial_scroll = true;
                             self.send_cmd(DaemonCmd::CreateChannel { channel_id: id });
+                        }
+                    }
+                    PromptKind::RenameChannel { channel_id, .. } => {
+                        let cleaned = raw.trim().trim_start_matches('#').trim().to_string();
+                        if !cleaned.is_empty() {
+                            self.send_cmd(DaemonCmd::RenameChannel {
+                                channel_id,
+                                name: cleaned,
+                            });
                         }
                     }
                     PromptKind::JoinCluster => {
@@ -1951,7 +2193,45 @@ impl App {
             Message::RequestDanger(action) => {
                 self.open_menu = None;
                 self.context_menu = None;
+                self.channel_manage_expanded = false;
+                if matches!(action, DangerAction::DeleteChannel { .. }) {
+                    self.delete_channel_merge_checked = true;
+                }
                 self.danger_dialog = Some(action);
+            }
+            Message::ToggleDeleteMerge(v) => self.delete_channel_merge_checked = v,
+            Message::ToggleChannelManageSubmenu => {
+                self.channel_manage_expanded = !self.channel_manage_expanded;
+            }
+            Message::LoadOlderForChannel(ch_id) => {
+                self.context_menu = None;
+                self.channel_manage_expanded = false;
+                if ch_id != self.active_channel {
+                    self.save_current_channel_scroll();
+                    self.active_channel = ch_id;
+                    self.chat_needs_initial_scroll = true;
+                    self.refresh_now(false);
+                } else if !self.loading_older
+                    && let Some(oldest) = self.messages.first()
+                {
+                    self.loading_older = true;
+                    self.send_cmd(DaemonCmd::LoadOlderMessages {
+                        channel_id: self.active_channel.clone(),
+                        before_hlc_physical_ms: oldest.hlc_physical_ms,
+                        before_hlc_logical: oldest.hlc_logical,
+                        before_event_id: oldest.event_id.clone(),
+                    });
+                }
+            }
+            Message::RefreshChannel(ch_id) => {
+                self.context_menu = None;
+                self.channel_manage_expanded = false;
+                if ch_id != self.active_channel {
+                    self.save_current_channel_scroll();
+                    self.active_channel = ch_id;
+                    self.chat_needs_initial_scroll = true;
+                }
+                self.refresh_now(false);
             }
             Message::CancelDanger => self.danger_dialog = None,
             Message::ConfirmDanger {
@@ -1961,13 +2241,15 @@ impl App {
                     return Task::none();
                 };
                 match act {
-                    DangerAction::DeleteChannel { channel_id } => {
+                    DangerAction::DeleteChannel { channel_id, .. } => {
                         if channel_id != "general" {
-                            self.save_current_channel_scroll();
-                            self.active_channel = "general".into();
-                            self.editing_target = None;
-                            self.reply_target = None;
-                            self.chat_needs_initial_scroll = true;
+                            if self.active_channel == channel_id {
+                                self.save_current_channel_scroll();
+                                self.active_channel = "general".into();
+                                self.editing_target = None;
+                                self.reply_target = None;
+                                self.chat_needs_initial_scroll = true;
+                            }
                             self.send_cmd(DaemonCmd::DeleteChannel {
                                 channel_id,
                                 move_messages_to_general,
@@ -2012,11 +2294,12 @@ impl App {
                 } else {
                     (None, false, false)
                 };
-                if let text_editor::Action::Edit(text_editor::Edit::Paste(ref clip)) = action
-                    && let Some(img_path) = extract_file_path_from_text(clip)
-                {
-                    self.pending_image_path = Some(img_path);
-                    return Task::none();
+                if let text_editor::Action::Edit(text_editor::Edit::Paste(ref clip)) = action {
+                    let paths = extract_file_paths_from_text(clip);
+                    if !paths.is_empty() {
+                        self.add_pending_attachments(paths);
+                        return Task::none();
+                    }
                 }
                 self.composer_content.perform(action);
                 if let Some(prev) = prev_text
@@ -2061,8 +2344,9 @@ impl App {
                 }
                 let raw = self.composer_content.text();
                 let trimmed = raw.trim().to_string();
-                let img = self.pending_image_path.take().unwrap_or_default();
-                if trimmed.is_empty() && img.is_empty() {
+                let atts = std::mem::take(&mut self.pending_attachments);
+                self.pending_thumb_handles.clear();
+                if trimmed.is_empty() && atts.is_empty() {
                     return Task::none();
                 }
                 if let Some((target_id, _)) = self.editing_target.take() {
@@ -2081,7 +2365,7 @@ impl App {
                         channel_id: self.active_channel.clone(),
                         body: trimmed,
                         reply_to_event_id: reply_id,
-                        local_image_path: img,
+                        local_attachment_paths: atts,
                     });
                 }
                 self.composer_content = text_editor::Content::new();
@@ -2122,18 +2406,55 @@ impl App {
             Message::CancelReply => self.reply_target = None,
             Message::PickImage => {
                 self.context_menu = None;
-                return Task::perform(tokio::task::spawn_blocking(pick_any_file), |res| {
-                    Message::ImagePicked(res.ok().flatten())
+                return Task::perform(tokio::task::spawn_blocking(pick_any_files), |res| {
+                    Message::FilesPicked(res.unwrap_or_default())
                 });
             }
-            Message::ImagePicked(path_opt) => {
-                if let Some(p) = path_opt
-                    && !p.trim().is_empty()
-                {
-                    self.pending_image_path = Some(p);
+            Message::FilesPicked(paths) => {
+                self.add_pending_attachments(paths);
+            }
+            Message::RemovePendingAttachment(idx) => {
+                if idx < self.pending_attachments.len() {
+                    let removed = self.pending_attachments.remove(idx);
+                    self.pending_thumb_handles.remove(&removed);
                 }
             }
-            Message::ClearPendingImage => self.pending_image_path = None,
+            Message::ClearPendingAttachments => {
+                self.pending_attachments.clear();
+                self.pending_thumb_handles.clear();
+            }
+            Message::OpenLightbox { items, index } => {
+                if !items.is_empty() {
+                    self.open_menu = None;
+                    self.context_menu = None;
+                    self.lightbox = Some(LightboxState {
+                        index: index.min(items.len() - 1),
+                        items,
+                    });
+                }
+            }
+            Message::LightboxNav(delta) => {
+                if let Some(lb) = &mut self.lightbox
+                    && !lb.items.is_empty()
+                {
+                    let len = lb.items.len() as isize;
+                    let next = (lb.index as isize + delta as isize).rem_euclid(len) as usize;
+                    lb.index = next;
+                }
+            }
+            Message::LightboxClose => self.lightbox = None,
+            Message::LightboxSaveOriginal(src, name) => {
+                return Task::perform(
+                    tokio::task::spawn_blocking(move || save_file_as_native(&src, &name)),
+                    |res| Message::LightboxSaved(res.ok().flatten()),
+                );
+            }
+            Message::LightboxSaved(dest_opt) => {
+                if let Some(dest) = dest_opt {
+                    self.action_banner =
+                        format!("{} {}", self.strings().lightbox_saved_prefix, dest);
+                }
+            }
             Message::OpenImage(path) => open_file_native(&path),
             Message::PickAnyFile => {
                 self.context_menu = None;
@@ -2277,7 +2598,9 @@ impl App {
                     |res| Message::ClipboardImageChecked(res.ok().flatten()),
                 );
             }
-            Message::ClipboardImageChecked(Some(path)) => self.pending_image_path = Some(path),
+            Message::ClipboardImageChecked(Some(path)) => {
+                self.add_pending_attachments(vec![path]);
+            }
             Message::ClipboardImageChecked(None) => {
                 return iced::clipboard::read().map(|text| Message::ClipboardPasted {
                     target: ContextMenuTarget::Composer,
@@ -2302,8 +2625,9 @@ impl App {
                 {
                     match target {
                         ContextMenuTarget::Composer => {
-                            if let Some(att_path) = extract_file_path_from_text(&clip) {
-                                self.pending_image_path = Some(att_path);
+                            let paths = extract_file_paths_from_text(&clip);
+                            if !paths.is_empty() {
+                                self.add_pending_attachments(paths);
                             } else {
                                 let prev = self.composer_content.text();
                                 self.composer_content.perform(text_editor::Action::Edit(
@@ -2745,7 +3069,7 @@ impl App {
                 }
                 IcedEvent::Window(window::Event::FileDropped(path)) => {
                     if path.is_file() {
-                        self.pending_image_path = Some(path.to_string_lossy().into_owned());
+                        self.add_pending_attachments(vec![path.to_string_lossy().into_owned()]);
                     }
                 }
                 IcedEvent::Window(window::Event::CloseRequested) => {
@@ -2762,10 +3086,27 @@ impl App {
                 }
                 IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     if key == Key::Named(Named::Escape) {
-                        self.open_menu = None;
-                        self.context_menu = None;
-                        self.prompt_dialog = None;
-                        self.danger_dialog = None;
+                        if self.lightbox.is_some() {
+                            self.lightbox = None;
+                        } else {
+                            self.open_menu = None;
+                            self.context_menu = None;
+                            self.channel_manage_expanded = false;
+                            self.prompt_dialog = None;
+                            self.danger_dialog = None;
+                        }
+                    } else if self.lightbox.is_some() && key == Key::Named(Named::ArrowLeft) {
+                        if let Some(lb) = &mut self.lightbox
+                            && !lb.items.is_empty()
+                        {
+                            lb.index = (lb.index + lb.items.len() - 1) % lb.items.len();
+                        }
+                    } else if self.lightbox.is_some() && key == Key::Named(Named::ArrowRight) {
+                        if let Some(lb) = &mut self.lightbox
+                            && !lb.items.is_empty()
+                        {
+                            lb.index = (lb.index + 1) % lb.items.len();
+                        }
                     } else if key == Key::Named(Named::F5) {
                         self.refresh_now(false);
                     } else if modifiers.command() {
@@ -2823,6 +3164,8 @@ impl App {
                 modifiers,
                 ..
             }) if *key == Key::Named(Named::Escape)
+                || *key == Key::Named(Named::ArrowLeft)
+                || *key == Key::Named(Named::ArrowRight)
                 || *key == Key::Named(Named::F5)
                 || modifiers.command() =>
             {
@@ -2849,9 +3192,58 @@ impl App {
         Subscription::batch(subs)
     }
 
+    fn theme_tokens(&self) -> ThemeTokens {
+        ThemeTokens::from_hex(&self.ui_state.accent_color)
+    }
+
     fn accent_color(&self) -> Color {
-        let tok = ThemeTokens::from_hex(&self.ui_state.accent_color);
+        let tok = self.theme_tokens();
         Color::from_rgb8(tok.r, tok.g, tok.b)
+    }
+
+    fn active_channel_display_name(&self) -> &str {
+        self.channels
+            .iter()
+            .find(|c| c.id == self.active_channel)
+            .map(|c| c.name.as_str())
+            .unwrap_or(self.active_channel.as_str())
+    }
+
+    fn default_channel_display_name(&self) -> &str {
+        self.channels
+            .iter()
+            .find(|c| c.id == "general")
+            .map(|c| c.name.as_str())
+            .unwrap_or("general")
+    }
+
+    fn add_pending_attachments(&mut self, paths: Vec<String>) {
+        let s = self.strings();
+        for raw in paths {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() || !Path::new(&trimmed).is_file() {
+                continue;
+            }
+            if self.pending_attachments.len() >= MAX_PENDING_ATTACHMENTS {
+                self.action_banner = s.max_attachments_reached.to_string();
+                break;
+            }
+            if !self.pending_attachments.contains(&trimmed) {
+                if is_likely_image_path(&trimmed) {
+                    let ext = Path::new(&trimmed)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+                        self.pending_thumb_handles
+                            .entry(trimmed.clone())
+                            .or_insert_with(|| iced_image::Handle::from_path(&trimmed));
+                    }
+                }
+                self.pending_attachments.push(trimmed);
+            }
+        }
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -2930,12 +3322,15 @@ impl App {
         if let Some(danger) = &self.danger_dialog {
             layers.push(self.view_danger_overlay(danger, s));
         }
+        if let Some(lb) = &self.lightbox {
+            layers.push(self.view_lightbox_overlay(lb, s));
+        }
 
         stack(layers).width(Fill).height(Fill).into()
     }
 
     fn view_nav_rail<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
-        let accent = self.accent_color();
+        let tok = self.theme_tokens();
         let nav_btn = |icon: &'static str, lbl: &'static str, ws: ActiveWorkspace| {
             let active = self.workspace == ws;
             button(
@@ -2963,9 +3358,9 @@ impl App {
             .height(Length::Fixed(46.0))
             .padding([2, 2])
             .style(if active {
-                Box::new(iced_primary_btn(accent)) as Box<dyn Fn(&Theme, button::Status) -> button::Style>
+                Box::new(iced_primary_btn(tok)) as Box<dyn Fn(&Theme, button::Status) -> button::Style>
             } else {
-                Box::new(iced_neutral_btn(false))
+                Box::new(iced_ghost_btn(false, tok))
             })
             .on_press(Message::SwitchWorkspace(ws))
         };
@@ -2987,10 +3382,10 @@ impl App {
         .height(Fill)
         .center_x(Length::Fixed(54.0))
         .padding([10, 5])
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(0x0b, 0x10, 0x1b))),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgb_col(tok.bg_l0_rgb))),
             border: Border {
-                color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                 width: 1.0,
                 ..Default::default()
             },
@@ -3000,32 +3395,37 @@ impl App {
     }
 
     fn view_top_bar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
         // Fixed 3-color semantic connection status (NEVER accent-colored):
-        // Connected = Green, Offline/Disconnected = Red, Connecting/Intermediate = Yellow
+        // Connected = #22C55E, Offline = #EF4444, Connecting/Warning = #F59E0B
         let (conn_col, conn_txt) = if let Some(ver) = &self.connected_version {
-            (
-                Color::from_rgb8(0x22, 0xc5, 0x5e),
-                format!("● {} (v{ver})", s.connected),
-            )
+            (rgb_col(SEMANTIC_CONNECTED), format!("{} (v{ver})", s.connected))
         } else if self.offline_reason.is_some() {
-            (
-                Color::from_rgb8(0xf8, 0x71, 0x71),
-                format!("● {}", s.offline),
-            )
+            (rgb_col(SEMANTIC_DISCONNECTED), s.offline.to_string())
         } else {
-            (
-                Color::from_rgb8(0xfa, 0xcc, 0x15),
-                format!("● {}", s.connecting_daemon),
-            )
+            (rgb_col(SEMANTIC_WARNING), s.connecting_daemon.to_string())
         };
         let node_txt = if self.node_summary.is_empty() {
             s.not_connected.to_string()
         } else {
-            truncate_chars(&self.node_summary, 58)
+            truncate_chars(&self.node_summary, 62)
         };
 
         let left_toggle_active = !self.ui_state.left_pane_collapsed;
         let right_toggle_active = !self.ui_state.right_pane_collapsed;
+
+        // Optically centered 7px status dot
+        let status_dot = container(iced::widget::space::horizontal())
+            .width(Length::Fixed(7.0))
+            .height(Length::Fixed(7.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(conn_col)),
+                border: Border {
+                    radius: 3.5.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
 
         // Full-height, full-width drag hotzone covering icon, title, status, node summary & empty space
         let drag_region = mouse_area(
@@ -3035,15 +3435,21 @@ impl App {
                         .width(Length::Fixed(18.0))
                         .height(Length::Fixed(18.0)),
                     text("WireLoom — iced 0.14")
-                        .size(12.5)
-                        .color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
-                    text(conn_txt).size(11.5).color(conn_col),
+                        .size(13)
+                        .font(Font {
+                            weight: font::Weight::Semibold,
+                            ..Font::DEFAULT
+                        })
+                        .color(rgb_col(tok.text_primary_rgb)),
+                    row![status_dot, text(conn_txt).size(12).color(conn_col)]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
                     text(node_txt)
-                        .size(11)
-                        .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                        .size(12)
+                        .color(rgb_col(tok.text_secondary_rgb)),
                     iced::widget::space::horizontal(),
                 ]
-                .spacing(8)
+                .spacing(9)
                 .align_y(Alignment::Center)
                 .width(Fill),
             )
@@ -3059,61 +3465,65 @@ impl App {
         )
         .on_press(Message::WindowDrag);
 
+        let icon_col = rgb_col(tok.badge_text_rgb);
         let win_controls = row![
             button(
-                text("─")
-                    .size(12)
+                container(vec_icon(VectorGlyph::Minimize, 14.0, icon_col))
                     .width(Fill)
                     .height(Fill)
-                    .align_x(iced::alignment::Horizontal::Center)
-                    .align_y(iced::alignment::Vertical::Center),
+                    .center_x(Fill)
+                    .center_y(Fill),
             )
             .width(Length::Fixed(32.0))
             .height(Length::Fixed(28.0))
             .padding(0)
-            .style(iced_win_ctrl_btn(false))
+            .style(iced_win_ctrl_btn(false, tok))
             .on_press(Message::WindowMinimize),
             button(
-                text("□")
-                    .size(12)
+                container(vec_icon(VectorGlyph::Maximize, 14.0, icon_col))
                     .width(Fill)
                     .height(Fill)
-                    .align_x(iced::alignment::Horizontal::Center)
-                    .align_y(iced::alignment::Vertical::Center),
+                    .center_x(Fill)
+                    .center_y(Fill),
             )
             .width(Length::Fixed(32.0))
             .height(Length::Fixed(28.0))
             .padding(0)
-            .style(iced_win_ctrl_btn(false))
+            .style(iced_win_ctrl_btn(false, tok))
             .on_press(Message::WindowToggleMaximize),
             button(
-                text("✕")
-                    .size(12)
+                container(vec_icon(VectorGlyph::Close, 14.0, icon_col))
                     .width(Fill)
                     .height(Fill)
-                    .align_x(iced::alignment::Horizontal::Center)
-                    .align_y(iced::alignment::Vertical::Center),
+                    .center_x(Fill)
+                    .center_y(Fill),
             )
             .width(Length::Fixed(32.0))
             .height(Length::Fixed(28.0))
             .padding(0)
-            .style(iced_win_ctrl_btn(true))
+            .style(iced_win_ctrl_btn(true, tok))
             .on_press(Message::WindowClose),
         ]
         .spacing(2)
         .align_y(Alignment::Center);
 
         let show_pane_toggles = self.workspace == ActiveWorkspace::Chat;
+        // Top-right Channel dropdown removed (moved to left-sidebar channel right-click context menu).
+        // All controls locked to exact 28px height & 6px radius!
         let mut top_row = row![
             drag_region,
-            button(text(format!("{} ▾", s.menu_channel)).size(11))
-                .padding([4, 8])
-                .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Channel)))
-                .on_press(Message::ToggleMenu(OpenMenu::Channel)),
-            button(text(format!("{} ▾", s.menu_cluster)).size(11))
-                .padding([4, 8])
-                .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Cluster)))
-                .on_press(Message::ToggleMenu(OpenMenu::Cluster)),
+            button(
+                row![
+                    text(s.menu_cluster).size(12),
+                    vec_icon(VectorGlyph::ChevronDown, 10.0, icon_col),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .height(Length::Fixed(28.0))
+            .padding([0, 9])
+            .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Cluster), tok))
+            .on_press(Message::ToggleMenu(OpenMenu::Cluster)),
         ]
         .spacing(5)
         .height(Fill)
@@ -3122,32 +3532,56 @@ impl App {
         if show_pane_toggles {
             top_row = top_row
                 .push(
-                    button(text("◧").size(12))
-                        .padding([4, 7])
-                        .style(iced_neutral_btn(left_toggle_active))
-                        .on_press(Message::ToggleLeftPane),
+                    button(
+                        container(vec_icon(VectorGlyph::PaneLeft, 15.0, icon_col))
+                            .width(Fill)
+                            .height(Fill)
+                            .center_x(Fill)
+                            .center_y(Fill),
+                    )
+                    .width(Length::Fixed(28.0))
+                    .height(Length::Fixed(28.0))
+                    .padding(0)
+                    .style(iced_neutral_btn(left_toggle_active, tok))
+                    .on_press(Message::ToggleLeftPane),
                 )
                 .push(
-                    button(text("◨").size(12))
-                        .padding([4, 7])
-                        .style(iced_neutral_btn(right_toggle_active))
-                        .on_press(Message::ToggleRightPane),
+                    button(
+                        container(vec_icon(VectorGlyph::PaneRight, 15.0, icon_col))
+                            .width(Fill)
+                            .height(Fill)
+                            .center_x(Fill)
+                            .center_y(Fill),
+                    )
+                    .width(Length::Fixed(28.0))
+                    .height(Length::Fixed(28.0))
+                    .padding(0)
+                    .style(iced_neutral_btn(right_toggle_active, tok))
+                    .on_press(Message::ToggleRightPane),
                 );
         }
 
         top_row = top_row
             .push(
-                button(text("⋯").size(12))
-                    .padding([4, 8])
-                    .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::More)))
-                    .on_press(Message::ToggleMenu(OpenMenu::More)),
+                button(
+                    container(vec_icon(VectorGlyph::MoreDots, 15.0, icon_col))
+                        .width(Fill)
+                        .height(Fill)
+                        .center_x(Fill)
+                        .center_y(Fill),
+                )
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(28.0))
+                .padding(0)
+                .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::More), tok))
+                .on_press(Message::ToggleMenu(OpenMenu::More)),
             )
             .push(
                 container(iced::widget::space::vertical())
                     .width(Length::Fixed(1.0))
                     .height(Length::Fixed(18.0))
                     .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb8(0x28, 0x31, 0x40))),
+                        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.09))),
                         ..Default::default()
                     }),
             )
@@ -3162,10 +3596,10 @@ impl App {
                 bottom: 0.0,
                 left: 0.0,
             })
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb8(0x10, 0x16, 0x24))),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(tok.bg_l0_rgb))),
                 border: Border {
-                    color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                     width: 1.0,
                     ..Default::default()
                 },
@@ -3175,34 +3609,39 @@ impl App {
     }
 
     fn view_bottom_bar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
+        let icon_col = rgb_col(tok.badge_text_rgb);
         let (info, info_col) = if !self.action_banner.is_empty() {
             (
                 truncate_chars(&self.action_banner, 52),
-                Color::from_rgb8(0xfd, 0xe0, 0x47),
+                rgb_col(SEMANTIC_WARNING),
             )
         } else if let Some(t) = &self.telemetry_summary {
-            (truncate_chars(t, 58), Color::from_rgb8(0x86, 0xef, 0xac))
+            (truncate_chars(t, 58), rgb_col(SEMANTIC_CONNECTED))
         } else {
             (
                 s.telemetry_idle.to_string(),
-                Color::from_rgb8(0x86, 0xef, 0xac),
+                rgb_col(tok.text_secondary_rgb),
             )
         };
 
         // Unified GPUI grouping order: Immediate controls | divider | Dropdown menus
         container(
             row![
-                button(text(if self.voice_active { s.leave_voice } else { s.join_voice }).size(11))
-                    .padding([4, 8])
-                    .style(pill_btn(self.voice_active, Color::from_rgb(0.14, 0.90, 0.52)))
+                button(text(if self.voice_active { s.leave_voice } else { s.join_voice }).size(11.5))
+                    .height(Length::Fixed(28.0))
+                    .padding([0, 9])
+                    .style(pill_btn(self.voice_active, rgb_col(SEMANTIC_CONNECTED), tok))
                     .on_press(Message::VoiceAction("toggle_join".into())),
-                button(text(if self.voice_muted { s.unmute } else { s.mute }).size(11))
-                    .padding([4, 8])
-                    .style(pill_btn(self.voice_muted, Color::from_rgb(1.0, 0.40, 0.36)))
+                button(text(if self.voice_muted { s.unmute } else { s.mute }).size(11.5))
+                    .height(Length::Fixed(28.0))
+                    .padding([0, 9])
+                    .style(pill_btn(self.voice_muted, rgb_col(SEMANTIC_DISCONNECTED), tok))
                     .on_press(Message::VoiceAction("toggle_mute".into())),
-                button(text(if self.voice_deafened { s.undeafen } else { s.deafen }).size(11))
-                    .padding([4, 8])
-                    .style(pill_btn(self.voice_deafened, Color::from_rgb(1.0, 0.72, 0.14)))
+                button(text(if self.voice_deafened { s.undeafen } else { s.deafen }).size(11.5))
+                    .height(Length::Fixed(28.0))
+                    .padding([0, 9])
+                    .style(pill_btn(self.voice_deafened, rgb_col(SEMANTIC_WARNING), tok))
                     .on_press(Message::VoiceAction("toggle_deafen".into())),
                 button(
                     text(if self.screen_sharing {
@@ -3210,10 +3649,11 @@ impl App {
                     } else {
                         s.start_share_short
                     })
-                    .size(11),
+                    .size(11.5),
                 )
-                .padding([4, 8])
-                .style(pill_btn(self.screen_sharing, Color::from_rgb(0.22, 0.74, 0.97)))
+                .height(Length::Fixed(28.0))
+                .padding([0, 9])
+                .style(pill_btn(self.screen_sharing, rgb_col(tok.accent_rgb), tok))
                 .on_press(Message::ScreenShareAction("toggle_share".into())),
                 button(
                     text(if self.screen_watching {
@@ -3221,39 +3661,57 @@ impl App {
                     } else {
                         s.watch_viewer
                     })
-                    .size(11),
+                    .size(11.5),
                 )
-                .padding([4, 8])
-                .style(pill_btn(self.screen_watching, Color::from_rgb(0.56, 0.45, 0.98)))
+                .height(Length::Fixed(28.0))
+                .padding([0, 9])
+                .style(pill_btn(self.screen_watching, rgb_col(tok.accent_rgb), tok))
                 .on_press(Message::ScreenShareAction("toggle_watch".into())),
                 container(iced::widget::space::vertical())
                     .width(Length::Fixed(1.0))
-                    .height(Length::Fixed(20.0))
+                    .height(Length::Fixed(18.0))
                     .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb8(0x28, 0x31, 0x40))),
+                        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.09))),
                         ..Default::default()
                     }),
-                button(text(format!("{} ▾", s.menu_voice)).size(11))
-                    .padding([4, 7])
-                    .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Voice)))
-                    .on_press(Message::ToggleMenu(OpenMenu::Voice)),
-                button(text(format!("{} ▾", s.menu_screen)).size(11))
-                    .padding([4, 7])
-                    .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Screen)))
-                    .on_press(Message::ToggleMenu(OpenMenu::Screen)),
+                button(
+                    row![
+                        text(s.menu_voice).size(11.5),
+                        vec_icon(VectorGlyph::ChevronDown, 10.0, icon_col),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fixed(28.0))
+                .padding([0, 8])
+                .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Voice), tok))
+                .on_press(Message::ToggleMenu(OpenMenu::Voice)),
+                button(
+                    row![
+                        text(s.menu_screen).size(11.5),
+                        vec_icon(VectorGlyph::ChevronDown, 10.0, icon_col),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fixed(28.0))
+                .padding([0, 8])
+                .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Screen), tok))
+                .on_press(Message::ToggleMenu(OpenMenu::Screen)),
                 iced::widget::space::horizontal(),
-                text(info).size(11).color(info_col),
+                text(info).size(11.5).color(info_col),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .height(Length::Fixed(42.0))
+        .height(Length::Fixed(40.0))
         .width(Fill)
-        .padding([5, 10])
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(0x10, 0x16, 0x24))),
+        .padding([0, 10])
+        .align_y(iced::alignment::Vertical::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgb_col(tok.bg_l0_rgb))),
             border: Border {
-                color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                 width: 1.0,
                 ..Default::default()
             },
@@ -3263,16 +3721,17 @@ impl App {
     }
 
     fn view_v_splitter<'a>(&'a self, kind: SplitterKind) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
         let active = self.dragging_splitter == Some(kind);
         mouse_area(
             container(iced::widget::space::vertical())
-                .width(Length::Fixed(6.0))
+                .width(Length::Fixed(5.0))
                 .height(Fill)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(if active {
-                        Color::from_rgb(0.22, 0.74, 0.97)
+                        rgb_col(tok.accent_rgb)
                     } else {
-                        Color::from_rgb(0.11, 0.16, 0.24)
+                        rgb_col(tok.bg_l0_rgb)
                     })),
                     ..Default::default()
                 }),
@@ -3283,16 +3742,17 @@ impl App {
     }
 
     fn view_h_splitter<'a>(&'a self, kind: SplitterKind) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
         let active = self.dragging_splitter == Some(kind);
         mouse_area(
             container(iced::widget::space::horizontal())
                 .width(Fill)
-                .height(Length::Fixed(6.0))
+                .height(Length::Fixed(5.0))
                 .style(move |_| container::Style {
                     background: Some(Background::Color(if active {
-                        Color::from_rgb(0.22, 0.74, 0.97)
+                        rgb_col(tok.accent_rgb)
                     } else {
-                        Color::from_rgb(0.11, 0.16, 0.24)
+                        rgb_col(tok.bg_l0_rgb)
                     })),
                     ..Default::default()
                 }),
@@ -3338,7 +3798,7 @@ impl App {
     }
 
     fn view_left_sidebar<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
-        let accent = self.accent_color();
+        let tok = self.theme_tokens();
         let needle = self.sidebar_filter.trim().to_ascii_lowercase();
 
         let filtered_channels: Vec<&ChannelView> = self
@@ -3352,28 +3812,35 @@ impl App {
             .collect();
 
         // Fixed 34px channel rows, 6px radius, [0, 10] padding, 4px vertical gap (38px per channel).
-        // Grows naturally up to 40% of sidebar height, then scrolls internally so Peers keeps >= 60%.
+        // Right-click any channel opens Channel context menu (Load older, Refresh, Rename, Manage -> Delete).
         let mut ch_list = column![].spacing(4);
         for ch in &filtered_channels {
             let active = ch.id == self.active_channel;
+            let row_btn = button(
+                text(format!("# {}", ch.name))
+                    .size(12.5)
+                    .height(Fill)
+                    .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Fill)
+            .height(Length::Fixed(34.0))
+            .padding([0, 10])
+            .style(channel_row_btn(active, tok))
+            .on_press(Message::SelectChannel(ch.id.clone()));
+
             ch_list = ch_list.push(
-                button(
-                    text(format!("# {}", ch.name))
-                        .size(12)
-                        .height(Fill)
-                        .align_y(iced::alignment::Vertical::Center),
-                )
-                .width(Fill)
-                .height(Length::Fixed(34.0))
-                .padding([0, 10])
-                .style(pill_btn(active, accent))
-                .on_press(Message::SelectChannel(ch.id.clone())),
+                mouse_area(row_btn).on_right_press(Message::OpenContextMenu(
+                    ContextMenuTarget::Channel {
+                        channel_id: ch.id.clone(),
+                        name: ch.name.clone(),
+                    },
+                )),
             );
         }
 
-        let avail_sidebar_h = (self.logical_size.height - 40.0 - 42.0 - 16.0).max(240.0);
+        let avail_sidebar_h = (self.logical_size.height - 40.0 - 40.0 - 16.0).max(240.0);
         let max_ch_section_h = (avail_sidebar_h * 0.40).max(110.0);
-        let ch_header_overhead = 58.0; // filter bar (32) + label (18) + spacing (8)
+        let ch_header_overhead = 58.0;
         let natural_ch_list_h = if filtered_channels.is_empty() {
             34.0
         } else {
@@ -3386,7 +3853,7 @@ impl App {
                 .on_input(Message::SidebarFilterChanged)
                 .padding([5, 8])
                 .size(11.5)
-                .style(iced_input_style()),
+                .style(iced_input_style(tok)),
         )
         .on_right_press(Message::OpenContextMenu(ContextMenuTarget::SidebarFilter));
 
@@ -3404,14 +3871,14 @@ impl App {
                 .width(Length::Fixed(28.0))
                 .height(Length::Fixed(28.0))
                 .padding(0)
-                .style(iced_neutral_btn(false))
+                .style(iced_neutral_btn(false, tok))
                 .on_press(Message::OpenPrompt(PromptKind::CreateChannel)),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
             text(s.channels)
                 .size(11.5)
-                .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                .color(rgb_col(tok.text_secondary_rgb)),
             scrollable(ch_list).height(Length::Fixed(capped_ch_list_h)),
         ]
         .spacing(5)
@@ -3430,11 +3897,10 @@ impl App {
 
         let mut peer_list = column![].spacing(5);
         for p in &filtered_peers {
-            let dot = if p.online { "●" } else { "○" };
             let dot_col = if p.online {
-                Color::from_rgb8(0x22, 0xc5, 0x5e)
+                rgb_col(SEMANTIC_CONNECTED)
             } else {
-                Color::from_rgb8(0x64, 0x74, 0x8b)
+                rgb_col(tok.text_muted_rgb)
             };
             let display = if p.is_self {
                 format!("{} {}", p.display_name, s.self_suffix)
@@ -3442,23 +3908,33 @@ impl App {
                 p.display_name.clone()
             };
             let role_txt = if p.is_light { s.role_light } else { s.role_full };
-            let is_online = p.online;
+            let dot = container(iced::widget::space::horizontal())
+                .width(Length::Fixed(7.0))
+                .height(Length::Fixed(7.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(dot_col)),
+                    border: Border {
+                        radius: 3.5.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
             let card = container(
                 column![
                     row![
-                        text(dot).size(11).color(dot_col),
+                        dot,
                         text(truncate_chars(&display, 20))
-                            .size(12)
-                            .color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
+                            .size(12.5)
+                            .color(rgb_col(tok.text_primary_rgb)),
                         iced::widget::space::horizontal(),
                         container(
                             text(role_txt)
                                 .size(9.5)
-                                .color(Color::from_rgb8(0x93, 0xc5, 0xfd)),
+                                .color(rgb_col(tok.badge_text_rgb)),
                         )
-                        .padding([2, 5])
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgb8(0x17, 0x25, 0x3b))),
+                        .padding([2, 6])
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(rgb_col(tok.badge_bg_rgb))),
                             border: Border {
                                 radius: 4.0.into(),
                                 ..Default::default()
@@ -3466,26 +3942,22 @@ impl App {
                             ..Default::default()
                         }),
                     ]
-                    .spacing(5)
+                    .spacing(6)
                     .align_y(Alignment::Center),
-                    text(format!("{}ms | MTU {}", p.rtt_ms, p.effective_mtu))
-                        .size(10.5)
-                        .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                    text(format!("{}ms · MTU {}", p.rtt_ms, p.effective_mtu))
+                        .size(11)
+                        .color(rgb_col(tok.text_secondary_rgb)),
                 ]
                 .spacing(3),
             )
             .width(Fill)
-            .padding([6, 8])
+            .padding([7, 9])
             .style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgb8(0x11, 0x1a, 0x29))),
+                background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
                 border: Border {
-                    color: if is_online {
-                        Color::from_rgb8(0x1f, 0x36, 0x49)
-                    } else {
-                        Color::from_rgb8(0x1c, 0x25, 0x36)
-                    },
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                     width: 1.0,
-                    radius: 6.0.into(),
+                    radius: 7.0.into(),
                 },
                 ..Default::default()
             });
@@ -3508,11 +3980,11 @@ impl App {
             row![
                 text(s.peers_header)
                     .size(11.5)
-                    .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                    .color(rgb_col(tok.text_secondary_rgb)),
                 iced::widget::space::horizontal(),
                 text(format!("{}", filtered_peers.len()))
                     .size(11)
-                    .color(Color::from_rgb8(0x64, 0x74, 0x8b)),
+                    .color(rgb_col(tok.text_muted_rgb)),
             ],
             scrollable(peer_list).height(Fill),
         ]
@@ -3531,10 +4003,10 @@ impl App {
         .width(Length::Fixed(self.ui_state.left_pane_width))
         .height(Fill)
         .padding(8)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(0x0f, 0x14, 0x20))),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgb_col(tok.bg_l1_rgb))),
             border: Border {
-                color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                 width: 1.0,
                 ..Default::default()
             },
@@ -3544,25 +4016,31 @@ impl App {
     }
 
     fn view_chat_pane<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
         let locale = self.ui_state.language.resolve();
         let search_input = mouse_area(
             text_input(s.search_placeholder, &self.search_query)
                 .on_input(Message::SearchChanged)
                 .on_submit(Message::SearchSubmit)
                 .size(12)
-                .style(iced_input_style()),
+                .style(iced_input_style(tok)),
         )
         .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Search));
 
         let header = row![
-            text(format!("#{}", self.active_channel))
+            text(format!("#{}", self.active_channel_display_name()))
                 .size(15)
-                .color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
+                .font(Font {
+                    weight: font::Weight::Semibold,
+                    ..Font::DEFAULT
+                })
+                .color(rgb_col(tok.text_primary_rgb)),
             iced::widget::space::horizontal(),
             container(search_input).width(Length::Fixed(210.0)),
-            button(text(s.search).size(11))
-                .padding([5, 10])
-                .style(iced_neutral_btn(false))
+            button(text(s.search).size(11.5))
+                .height(Length::Fixed(28.0))
+                .padding([0, 10])
+                .style(iced_neutral_btn(false, tok))
                 .on_press(Message::SearchSubmit),
         ]
         .spacing(6)
@@ -3572,9 +4050,9 @@ impl App {
         if self.has_older_messages {
             msg_col = msg_col.push(
                 container(
-                    button(text(s.load_older_messages).size(11))
+                    button(text(s.load_older_messages).size(11.5))
                         .padding([4, 12])
-                        .style(iced_neutral_btn(false))
+                        .style(iced_neutral_btn(false, tok))
                         .on_press(Message::LoadOlderMessages),
                 )
                 .width(Fill)
@@ -3599,13 +4077,13 @@ impl App {
             };
             let is_hl = highlight_id == Some(msg.event_id.as_slice());
 
-            let mut card_col = column![].spacing(4);
+            let mut card_col = column![].spacing(5);
 
             let is_self_av = msg.is_self;
             let avatar = container(
                 text(sender_initial(&msg.sender))
                     .size(11)
-                    .color(Color::from_rgb8(0xf0, 0xf9, 0xff))
+                    .color(Color::WHITE)
                     .align_x(iced::alignment::Horizontal::Center)
                     .align_y(iced::alignment::Vertical::Center),
             )
@@ -3615,9 +4093,9 @@ impl App {
             .center_y(Length::Fixed(22.0))
             .style(move |_| container::Style {
                 background: Some(Background::Color(if is_self_av {
-                    Color::from_rgb8(0x03, 0x69, 0xa1)
+                    rgb_col(tok.accent_rgb)
                 } else {
-                    Color::from_rgb8(0x24, 0x32, 0x47)
+                    rgb_col(tok.badge_bg_rgb)
                 })),
                 border: Border {
                     radius: 11.0.into(),
@@ -3630,18 +4108,22 @@ impl App {
                 avatar,
                 text(&msg.sender)
                     .size(12.5)
+                    .font(Font {
+                        weight: font::Weight::Semibold,
+                        ..Font::DEFAULT
+                    })
                     .color(if msg.is_self {
-                        Color::from_rgb(0.35, 0.85, 1.0)
+                        rgb_col(tok.accent_text_rgb)
                     } else {
-                        Color::from_rgb(0.85, 0.92, 1.0)
+                        rgb_col(tok.text_primary_rgb)
                     }),
                 button(
                     text(ts)
-                        .size(10.5)
-                        .color(Color::from_rgb(0.55, 0.64, 0.76)),
+                        .size(11)
+                        .color(rgb_col(tok.text_secondary_rgb)),
                 )
                 .padding([0, 4])
-                .style(iced_ghost_btn(false))
+                .style(iced_ghost_btn(false, tok))
                 .on_press(Message::ToggleTimestamp(msg.event_id.clone())),
             ]
             .spacing(6)
@@ -3650,24 +4132,24 @@ impl App {
             if msg.is_edited {
                 hdr_row = hdr_row.push(
                     text(s.tag_edited)
-                        .size(10)
-                        .color(Color::from_rgb(0.55, 0.64, 0.76)),
+                        .size(10.5)
+                        .color(rgb_col(tok.text_muted_rgb)),
                 );
             }
             if msg.is_deleted {
                 hdr_row = hdr_row.push(
                     text(s.tag_deleted)
-                        .size(10)
-                        .color(Color::from_rgb(0.95, 0.45, 0.45)),
+                        .size(10.5)
+                        .color(rgb_col(SEMANTIC_DISCONNECTED)),
                 );
             }
             hdr_row = hdr_row.push(iced::widget::space::horizontal());
             if !msg.is_deleted {
                 let preview = truncate_chars(&msg.body, 48);
                 hdr_row = hdr_row.push(
-                    button(text(s.reply).size(10))
-                        .padding([1, 5])
-                        .style(iced_ghost_btn(false))
+                    button(text(s.reply).size(10.5))
+                        .padding([2, 6])
+                        .style(iced_ghost_btn(false, tok))
                         .on_press(Message::StartReply {
                             event_id: msg.event_id.clone(),
                             sender: msg.sender.clone(),
@@ -3676,9 +4158,9 @@ impl App {
                 );
                 if msg.is_self {
                     hdr_row = hdr_row.push(
-                        button(text(s.edit).size(10))
-                            .padding([1, 5])
-                            .style(iced_ghost_btn(false))
+                        button(text(s.edit).size(10.5))
+                            .padding([2, 6])
+                            .style(iced_ghost_btn(false, tok))
                             .on_press(Message::StartEdit {
                                 event_id: msg.event_id.clone(),
                                 short_id: msg.short_id.clone(),
@@ -3698,11 +4180,11 @@ impl App {
                 card_col = card_col.push(
                     button(
                         text(quote_txt)
-                            .size(11)
-                            .color(Color::from_rgb(0.60, 0.78, 0.96)),
+                            .size(11.5)
+                            .color(rgb_col(tok.accent_text_rgb)),
                     )
                     .padding([3, 7])
-                    .style(iced_ghost_btn(false))
+                    .style(iced_ghost_btn(false, tok))
                     .on_press(Message::JumpToMessage(msg.reply_to_event_id.clone())),
                 );
             }
@@ -3711,7 +4193,7 @@ impl App {
                 card_col = card_col.push(
                     text(s.msg_deleted)
                         .size(12)
-                        .color(Color::from_rgb(0.55, 0.60, 0.68)),
+                        .color(rgb_col(tok.text_muted_rgb)),
                 );
             } else {
                 for blk in &msg.blocks {
@@ -3733,14 +4215,12 @@ impl App {
                             let wrapped: Element<'_, Message> = if *is_quote {
                                 container(ed)
                                     .padding([4, 8])
-                                    .style(|_| container::Style {
-                                        background: Some(Background::Color(Color::from_rgb(
-                                            0.08, 0.12, 0.18,
-                                        ))),
+                                    .style(move |_| container::Style {
+                                        background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
                                         border: Border {
-                                            color: Color::from_rgb(0.22, 0.74, 0.97),
+                                            color: rgb_col(tok.accent_border_rgb),
                                             width: 1.5,
-                                            radius: 4.0.into(),
+                                            radius: 5.0.into(),
                                         },
                                         ..Default::default()
                                     })
@@ -3759,18 +4239,18 @@ impl App {
                                 .font(Font::MONOSPACE)
                                 .size(12)
                                 .padding(6)
-                                .color(Color::from_rgb(0.86, 0.92, 0.99))
+                                .color(rgb_col(tok.text_primary_rgb))
                                 .into();
                             let code_box = container(
                                 column![
                                     row![
                                         text(if lang.is_empty() { "code" } else { lang.as_str() })
-                                            .size(10)
-                                            .color(Color::from_rgb(0.55, 0.70, 0.85)),
+                                            .size(10.5)
+                                            .color(rgb_col(tok.text_secondary_rgb)),
                                         iced::widget::space::horizontal(),
-                                        button(text(s.menu_copy_code).size(10))
-                                            .padding([1, 6])
-                                            .style(iced_ghost_btn(false))
+                                        button(text(s.menu_copy_code).size(10.5))
+                                            .padding([2, 6])
+                                            .style(iced_ghost_btn(false, tok))
                                             .on_press(Message::CopyText(raw_code.clone(), true)),
                                     ]
                                     .align_y(Alignment::Center),
@@ -3780,12 +4260,10 @@ impl App {
                             )
                             .width(Fill)
                             .padding(6)
-                            .style(|_| container::Style {
-                                background: Some(Background::Color(Color::from_rgb(
-                                    0.04, 0.06, 0.10,
-                                ))),
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(rgb_col(tok.bg_l0_rgb))),
                                 border: Border {
-                                    color: Color::from_rgb(0.16, 0.24, 0.35),
+                                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                                     width: 1.0,
                                     radius: 6.0.into(),
                                 },
@@ -3802,121 +4280,214 @@ impl App {
                         lr = lr.push(
                             button(
                                 text(format!("↗ {}", truncate_chars(lbl, 28)))
-                                    .size(10.5)
-                                    .color(Color::from_rgb(0.38, 0.65, 0.98)),
+                                    .size(11)
+                                    .color(rgb_col(tok.accent_text_rgb)),
                             )
                             .padding([2, 6])
-                            .style(iced_ghost_btn(false))
+                            .style(iced_ghost_btn(false, tok))
                             .on_press(Message::OpenUrl(url.clone())),
                         );
                     }
                     card_col = card_col.push(lr);
                 }
 
-                if !msg.attachment_file_id.is_empty() || !msg.attachment_filename.is_empty() {
-                    if let Some(handle) = &msg.preview_handle {
-                        let p = msg.attachment_local_path.clone();
-                        card_col = card_col.push(
-                            column![
+                // Media Album Grid (Telegram / Discord style) + Non-Image File Cards below
+                let img_atts: Vec<&MessageAttachmentView> = msg
+                    .attachments
+                    .iter()
+                    .filter(|a| a.is_image && a.preview_handle.is_some())
+                    .collect();
+                let file_atts: Vec<&MessageAttachmentView> = msg
+                    .attachments
+                    .iter()
+                    .filter(|a| !(a.is_image && a.preview_handle.is_some()))
+                    .collect();
+
+                if !img_atts.is_empty() {
+                    let lb_items: Vec<LightboxItem> = img_atts
+                        .iter()
+                        .map(|a| LightboxItem {
+                            local_path: a.local_path.clone(),
+                            filename: a.filename.clone(),
+                            bytes: a.bytes,
+                            file_id: a.file_id.clone(),
+                        })
+                        .collect();
+
+                    if img_atts.len() == 1 {
+                        let a = img_atts[0];
+                        if let Some(handle) = &a.preview_handle {
+                            let img_el = container(
                                 iced_image(handle.clone())
+                                    .content_fit(ContentFit::Contain)
                                     .width(Length::Shrink)
-                                    .height(Length::Fixed(180.0)),
-                                row![
-                                    text(format!(
-                                        "{} ({})",
-                                        msg.attachment_filename,
-                                        format_bytes(msg.attachment_bytes)
-                                    ))
-                                    .size(10.5)
-                                    .color(Color::from_rgb(0.62, 0.72, 0.84)),
-                                    button(text(s.open_image).size(10.5))
-                                        .padding([2, 6])
-                                        .style(iced_ghost_btn(false))
-                                        .on_press(Message::OpenImage(p)),
-                                    button(text(s.save_file).size(10.5))
-                                        .padding([2, 6])
-                                        .style(iced_ghost_btn(false))
-                                        .on_press(Message::FetchFile {
-                                            file_id: msg.attachment_file_id.clone(),
-                                            filename: msg.attachment_filename.clone(),
-                                        }),
-                                ]
-                                .spacing(6)
-                                .align_y(Alignment::Center),
-                            ]
-                            .spacing(4),
-                        );
-                    } else {
-                        // Smooth fallback: standard Telegram-style File Attachment Card
-                        let mime_tag = if msg.attachment_mime.is_empty() {
-                            "file"
-                        } else {
-                            msg.attachment_mime.as_str()
-                        };
-                        let extra = if msg.is_image() && !msg.attachment_ready {
-                            format!(" · {}", s.attachment_downloading)
-                        } else {
-                            String::new()
-                        };
-                        let file_card = container(
-                            row![
-                                column![
-                                    text(format!("📎 {}", msg.attachment_filename))
-                                        .size(12)
-                                        .color(Color::from_rgb(0.92, 0.96, 1.0)),
-                                    text(format!(
-                                        "{} · {mime_tag}{extra}",
-                                        format_bytes(msg.attachment_bytes)
-                                    ))
-                                    .size(10.5)
-                                    .color(Color::from_rgb(0.58, 0.68, 0.80)),
-                                ]
-                                .spacing(2),
-                                iced::widget::space::horizontal(),
-                                button(text(s.save_file).size(11))
-                                    .padding([4, 10])
-                                    .style(pill_btn(false, self.accent_color()))
-                                    .on_press(Message::FetchFile {
-                                        file_id: msg.attachment_file_id.clone(),
-                                        filename: msg.attachment_filename.clone(),
+                                    .height(Length::Fixed(240.0)),
+                            )
+                            .max_width(ALBUM_MAX_WIDTH_PX)
+                            .clip(true)
+                            .style(|_| container::Style {
+                                border: Border {
+                                    radius: ALBUM_RADIUS_PX.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            });
+                            card_col = card_col.push(
+                                mouse_area(img_el)
+                                    .interaction(mouse::Interaction::Pointer)
+                                    .on_press(Message::OpenLightbox {
+                                        items: lb_items.clone(),
+                                        index: 0,
                                     }),
-                            ]
-                            .spacing(10)
-                            .align_y(Alignment::Center),
-                        )
-                        .max_width(380.0)
-                        .padding([7, 10])
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgb(0.06, 0.09, 0.15))),
-                            border: Border {
-                                color: Color::from_rgb(0.16, 0.22, 0.32),
-                                width: 1.0,
-                                radius: 8.0.into(),
-                            },
-                            ..Default::default()
-                        });
-                        card_col = card_col.push(file_card);
+                            );
+                        }
+                    } else {
+                        let (rows_spec, overflow) = compute_album_rows(img_atts.len());
+                        let mut grid_col = column![].spacing(ALBUM_GAP_PX);
+                        for rspec in rows_spec {
+                            let mut r = row![].spacing(ALBUM_GAP_PX).width(Fill);
+                            for col_i in 0..rspec.cols {
+                                let idx = rspec.start_idx + col_i;
+                                let Some(a) = img_atts.get(idx) else {
+                                    continue;
+                                };
+                                let Some(handle) = &a.preview_handle else {
+                                    continue;
+                                };
+                                let tile_img = iced_image(handle.clone())
+                                    .content_fit(ContentFit::Cover)
+                                    .width(Fill)
+                                    .height(Length::Fixed(rspec.row_height_px));
+                                let tile_content: Element<'_, Message> = if overflow > 0
+                                    && idx == ALBUM_MAX_VISIBLE_TILES - 1
+                                {
+                                    stack![
+                                        tile_img,
+                                        container(
+                                            text(format!("+{overflow}"))
+                                                .size(22)
+                                                .font(Font {
+                                                    weight: font::Weight::Bold,
+                                                    ..Font::DEFAULT
+                                                })
+                                                .color(Color::WHITE),
+                                        )
+                                        .width(Fill)
+                                        .height(Length::Fixed(rspec.row_height_px))
+                                        .center_x(Fill)
+                                        .center_y(Fill)
+                                        .style(|_| container::Style {
+                                            background: Some(Background::Color(Color::from_rgba(
+                                                0.0, 0.0, 0.0, 0.56,
+                                            ))),
+                                            ..Default::default()
+                                        }),
+                                    ]
+                                    .width(Fill)
+                                    .height(Length::Fixed(rspec.row_height_px))
+                                    .into()
+                                } else {
+                                    tile_img.into()
+                                };
+                                r = r.push(
+                                    mouse_area(
+                                        container(tile_content)
+                                            .width(Fill)
+                                            .height(Length::Fixed(rspec.row_height_px))
+                                            .clip(true),
+                                    )
+                                    .interaction(mouse::Interaction::Pointer)
+                                    .on_press(Message::OpenLightbox {
+                                        items: lb_items.clone(),
+                                        index: idx,
+                                    }),
+                                );
+                            }
+                            grid_col = grid_col.push(r);
+                        }
+                        let album_box = container(grid_col)
+                            .width(Length::Fixed(ALBUM_MAX_WIDTH_PX))
+                            .clip(true)
+                            .style(|_| container::Style {
+                                border: Border {
+                                    radius: ALBUM_RADIUS_PX.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            });
+                        card_col = card_col.push(album_box);
                     }
+                }
+
+                for a in file_atts {
+                    let mime_tag = if a.mime.is_empty() {
+                        "file"
+                    } else {
+                        a.mime.as_str()
+                    };
+                    let extra = if is_likely_image_path(&a.filename) && !a.ready {
+                        format!(" · {}", s.attachment_downloading)
+                    } else {
+                        String::new()
+                    };
+                    let file_card = container(
+                        row![
+                            column![
+                                text(format!("📎 {}", a.filename))
+                                    .size(12)
+                                    .color(rgb_col(tok.text_primary_rgb)),
+                                text(format!(
+                                    "{} · {mime_tag}{extra}",
+                                    format_bytes(a.bytes)
+                                ))
+                                .size(10.5)
+                                .color(rgb_col(tok.text_secondary_rgb)),
+                            ]
+                            .spacing(2),
+                            iced::widget::space::horizontal(),
+                            button(text(s.save_file).size(11))
+                                .padding([4, 10])
+                                .style(iced_neutral_btn(false, tok))
+                                .on_press(Message::FetchFile {
+                                    file_id: a.file_id.clone(),
+                                    filename: a.filename.clone(),
+                                }),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .max_width(400.0)
+                    .padding([7, 10])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
+                        border: Border {
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                            width: 1.0,
+                            radius: 8.0.into(),
+                        },
+                        ..Default::default()
+                    });
+                    card_col = card_col.push(file_card);
                 }
             }
 
             let is_self = msg.is_self;
             let card = container(card_col)
                 .width(Fill)
-                .padding([7, 10])
+                .padding([8, 11])
                 .style(move |_| container::Style {
                     background: Some(Background::Color(if is_hl {
-                        Color::from_rgb(0.14, 0.24, 0.36)
+                        rgb_col(tok.accent_soft_bg_rgb)
                     } else if is_self {
-                        Color::from_rgb(0.08, 0.13, 0.20)
+                        rgb_col(tok.bg_l3_hover_rgb)
                     } else {
-                        Color::from_rgb(0.075, 0.10, 0.155)
+                        rgb_col(tok.bg_l3_rgb)
                     })),
                     border: Border {
                         color: if is_hl {
-                            Color::from_rgb(0.22, 0.74, 0.97)
+                            rgb_col(tok.accent_border_rgb)
                         } else {
-                            Color::from_rgb(0.13, 0.18, 0.27)
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.07)
                         },
                         width: 1.0,
                         radius: 8.0.into(),
@@ -3942,14 +4513,12 @@ impl App {
         let mut list_layers: Vec<Element<'_, Message>> = vec![scroll_list.into()];
         if !self.sticky_date_label.is_empty() {
             let pill = container(
-                container(text(&self.sticky_date_label).size(11).color(Color::WHITE))
+                container(text(&self.sticky_date_label).size(11).color(rgb_col(tok.text_primary_rgb)))
                     .padding([3, 10])
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(
-                            0.08, 0.13, 0.22, 0.92,
-                        ))),
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
                         border: Border {
-                            color: Color::from_rgb(0.22, 0.74, 0.97),
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
                             width: 1.0,
                             radius: 12.0.into(),
                         },
@@ -3970,7 +4539,11 @@ impl App {
             let jump = container(
                 button(text(lbl).size(11.5))
                     .padding([5, 11])
-                    .style(pill_btn(true, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .style(if self.unread_below > 0 {
+                        Box::new(iced_primary_btn(tok)) as Box<dyn Fn(&Theme, button::Status) -> button::Style>
+                    } else {
+                        Box::new(iced_neutral_btn(true, tok))
+                    })
                     .on_press(Message::JumpToBottom),
             )
             .width(Fill)
@@ -3981,17 +4554,17 @@ impl App {
             list_layers.push(jump.into());
         }
 
-        let mut composer_col = column![].spacing(4);
+        let mut composer_col = column![].spacing(5);
         if let Some((_, short_id)) = &self.editing_target {
             composer_col = composer_col.push(
                 row![
                     text(format!("{} #{short_id}", s.editing_prefix))
-                        .size(11)
-                        .color(Color::from_rgb(1.0, 0.75, 0.20)),
+                        .size(11.5)
+                        .color(rgb_col(SEMANTIC_WARNING)),
                     iced::widget::space::horizontal(),
-                    button(text(s.cancel_edit).size(10.5))
+                    button(text(s.cancel_edit).size(11))
                         .padding([2, 6])
-                        .style(iced_ghost_btn(false))
+                        .style(iced_ghost_btn(false, tok))
                         .on_press(Message::CancelEdit),
                 ]
                 .align_y(Alignment::Center),
@@ -4001,57 +4574,150 @@ impl App {
             composer_col = composer_col.push(
                 row![
                     text(format!("{}: {sender} — {}", s.replying_to, truncate_chars(preview, 40)))
-                        .size(11)
-                        .color(Color::from_rgb(0.35, 0.80, 1.0)),
+                        .size(11.5)
+                        .color(rgb_col(tok.accent_text_rgb)),
                     iced::widget::space::horizontal(),
-                    button(text(s.cancel_reply).size(10.5))
+                    button(text(s.cancel_reply).size(11))
                         .padding([2, 6])
-                        .style(iced_ghost_btn(false))
+                        .style(iced_ghost_btn(false, tok))
                         .on_press(Message::CancelReply),
                 ]
                 .align_y(Alignment::Center),
             );
         }
-        if let Some(img_path) = &self.pending_image_path {
+        // Compact Pending Multi-Attachment Preview Strip (thumbnails + removable chips)
+        if !self.pending_attachments.is_empty() {
+            let mut strip = row![].spacing(6).align_y(Alignment::Center);
+            for (idx, p) in self.pending_attachments.iter().enumerate() {
+                let fname = Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let item_el: Element<'_, Message> = if let Some(handle) =
+                    self.pending_thumb_handles.get(p)
+                {
+                    let thumb = container(
+                        iced_image(handle.clone())
+                            .content_fit(ContentFit::Cover)
+                            .width(Length::Fixed(52.0))
+                            .height(Length::Fixed(52.0)),
+                    )
+                    .width(Length::Fixed(52.0))
+                    .height(Length::Fixed(52.0))
+                    .clip(true)
+                    .style(|_| container::Style {
+                        border: Border {
+                            radius: 7.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                    let rm_btn = button(
+                        text("×")
+                            .size(11)
+                            .color(Color::WHITE)
+                            .align_x(iced::alignment::Horizontal::Center)
+                            .align_y(iced::alignment::Vertical::Center),
+                    )
+                    .width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0))
+                    .padding(0)
+                    .style(|_, status| {
+                        let hov = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: Some(Background::Color(if hov {
+                                rgb_col(SEMANTIC_DANGER_HOVER)
+                            } else {
+                                Color::from_rgba(0.0, 0.0, 0.0, 0.72)
+                            })),
+                            text_color: Color::WHITE,
+                            border: Border {
+                                radius: 9.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    })
+                    .on_press(Message::RemovePendingAttachment(idx));
+                    stack![
+                        thumb,
+                        container(rm_btn)
+                            .width(Length::Fixed(52.0))
+                            .height(Length::Fixed(52.0))
+                            .align_x(iced::alignment::Horizontal::Right)
+                            .align_y(iced::alignment::Vertical::Top)
+                            .padding(2),
+                    ]
+                    .width(Length::Fixed(52.0))
+                    .height(Length::Fixed(52.0))
+                    .into()
+                } else {
+                    container(
+                        row![
+                            text(format!("📎 {}", truncate_chars(&fname, 18)))
+                                .size(11)
+                                .color(rgb_col(tok.text_primary_rgb)),
+                            button(text("×").size(11))
+                                .padding([0, 4])
+                                .style(iced_ghost_btn(true, tok))
+                                .on_press(Message::RemovePendingAttachment(idx)),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .height(Length::Fixed(32.0))
+                    .padding([0, 8])
+                    .align_y(iced::alignment::Vertical::Center)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
+                        border: Border {
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    })
+                    .into()
+                };
+                strip = strip.push(item_el);
+            }
             composer_col = composer_col.push(
                 row![
-                    text(format!(
-                        "📎 {}: {}",
-                        s.file_attached_prefix,
-                        truncate_chars(img_path, 48)
-                    ))
-                    .size(11)
-                    .color(Color::from_rgb(0.14, 0.90, 0.52)),
-                    iced::widget::space::horizontal(),
-                    button(text(s.cancel).size(10.5))
-                        .padding([2, 6])
-                        .style(iced_ghost_btn(true))
-                        .on_press(Message::ClearPendingImage),
+                    scrollable(strip)
+                        .direction(scrollable::Direction::Horizontal(
+                            scrollable::Scrollbar::new().width(4).scroller_width(4),
+                        ))
+                        .width(Fill),
+                    button(text(s.cancel).size(11))
+                        .padding([3, 7])
+                        .style(iced_ghost_btn(true, tok))
+                        .on_press(Message::ClearPendingAttachments),
                 ]
+                .spacing(6)
                 .align_y(Alignment::Center),
             );
         }
 
         let ime_active = self.ime_preedit_active;
         let composer_expanded = self.composer_expanded;
-        let chat_pane_h = (self.logical_size.height - 44.0 - 42.0 - 52.0).max(200.0);
+        let chat_pane_h = (self.logical_size.height - 40.0 - 40.0 - 52.0).max(200.0);
         let auto_max_h = (chat_pane_h * 0.25).min(150.0).max(36.0);
         let expanded_h = (chat_pane_h * 0.50).max(160.0);
-        // Estimate whether composer has grown beyond 1 visual line (explicit newline OR word-wrap)
         let chat_pane_w = if self.workspace == ActiveWorkspace::Forza {
             ((self.logical_size.width - 68.0) * (1.0 - self.ui_state.forza_split_ratio)).max(260.0)
         } else {
             let lw = if self.ui_state.left_pane_collapsed {
                 0.0
             } else {
-                self.ui_state.left_pane_width + 6.0
+                self.ui_state.left_pane_width + 5.0
             };
             let rw = if self.ui_state.right_pane_collapsed {
                 0.0
             } else {
-                self.ui_state.right_pane_width + 6.0
+                self.ui_state.right_pane_width + 5.0
             };
-            (self.logical_size.width - 52.0 - lw - rw).max(260.0)
+            (self.logical_size.width - 54.0 - lw - rw).max(260.0)
         };
         let editor_inner_w = (chat_pane_w - 190.0).max(120.0);
         let est_chars_per_line = (editor_inner_w / 7.5).max(12.0);
@@ -4073,7 +4739,7 @@ impl App {
         let mut editor = text_editor(&self.composer_content)
             .placeholder(s.composer_placeholder)
             .size(13)
-            .style(iced_editor_style())
+            .style(iced_editor_style(tok))
             .padding(Padding {
                 top: 7.0,
                 right: if show_expand_btn { 30.0 } else { 10.0 },
@@ -4144,14 +4810,14 @@ impl App {
                 .width(Length::Fixed(24.0))
                 .height(Length::Fixed(22.0))
                 .padding(0)
-                .style(iced_ghost_btn(false))
+                .style(iced_ghost_btn(false, tok))
                 .on_press(Message::ToggleComposerExpand),
-                container(text(tip).size(11))
+                container(text(tip).size(11).color(rgb_col(tok.text_primary_rgb)))
                     .padding([3, 7])
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb(0.08, 0.12, 0.19))),
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
                         border: Border {
-                            color: Color::from_rgb(0.22, 0.30, 0.44),
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
                             width: 1.0,
                             radius: 5.0.into(),
                         },
@@ -4177,8 +4843,6 @@ impl App {
                 .into()
         };
 
-        let accent = self.accent_color();
-        // Unified 36px single-line baseline, bottom-aligned buttons, 1→6 line auto-grow & 50% expand
         let composer_row = row![
             button(
                 text(format!("+ {}", s.attach_file))
@@ -4189,7 +4853,7 @@ impl App {
             )
             .height(Length::Fixed(36.0))
             .padding([0, 12])
-            .style(iced_neutral_btn(false))
+            .style(iced_neutral_btn(false, tok))
             .on_press(Message::PickImage),
             container(editor_area).width(Fill),
             button(
@@ -4203,7 +4867,7 @@ impl App {
             .width(Length::Fixed(72.0))
             .height(Length::Fixed(36.0))
             .padding([0, 10])
-            .style(iced_primary_btn(accent))
+            .style(iced_primary_btn(tok))
             .on_press(Message::SubmitChat),
         ]
         .spacing(6)
@@ -4226,21 +4890,21 @@ impl App {
         .padding(8)
         .width(Fill)
         .height(Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(0x11, 0x17, 0x24))),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
             ..Default::default()
         })
         .into()
     }
 
     fn view_files_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
-        let accent = self.accent_color();
+        let tok = self.theme_tokens();
         let upload_input = mouse_area(
             text_input(s.upload_placeholder, &self.upload_path_input)
                 .on_input(Message::UploadPathChanged)
                 .on_submit(Message::UploadFile)
                 .size(12)
-                .style(iced_input_style()),
+                .style(iced_input_style(tok)),
         )
         .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Upload));
 
@@ -4249,33 +4913,35 @@ impl App {
             list = list.push(
                 text(s.files_empty)
                     .size(12)
-                    .color(Color::from_rgb(0.55, 0.65, 0.76)),
+                    .color(rgb_col(tok.text_secondary_rgb)),
             );
         } else {
             for f in &self.files {
                 let card = container(
                     row![
                         column![
-                            text(format!("{} ({})", f.filename, f.size_label)).size(12.5),
+                            text(format!("{} ({})", f.filename, f.size_label))
+                                .size(12.5)
+                                .color(rgb_col(tok.text_primary_rgb)),
                             text(format!(
                                 "[{}] chunks {}/{} · RF={}",
                                 f.short_id, f.chunks_present, f.total_chunks, f.replicas
                             ))
                             .size(10.5)
-                            .color(Color::from_rgb(0.58, 0.68, 0.80)),
+                            .color(rgb_col(tok.text_secondary_rgb)),
                         ]
                         .spacing(2),
                         iced::widget::space::horizontal(),
                         button(text(s.fetch).size(11))
                             .padding([4, 8])
-                            .style(iced_neutral_btn(false))
+                            .style(iced_neutral_btn(false, tok))
                             .on_press(Message::FetchFile {
                                 file_id: f.file_id.clone(),
                                 filename: f.filename.clone(),
                             }),
                         button(text(s.delete_file).size(11))
                             .padding([4, 8])
-                            .style(iced_ghost_btn(true))
+                            .style(iced_ghost_btn(true, tok))
                             .on_press(Message::RequestDanger(DangerAction::DeleteFile {
                                 file_id: f.file_id.clone(),
                                 filename: f.filename.clone(),
@@ -4286,10 +4952,10 @@ impl App {
                 )
                 .width(Fill)
                 .padding([8, 10])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgb8(0x15, 0x1d, 0x2e))),
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
                     border: Border {
-                        color: Color::from_rgb8(0x22, 0x30, 0x47),
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                         width: 1.0,
                         radius: 6.0.into(),
                     },
@@ -4306,23 +4972,23 @@ impl App {
 
         container(
             column![
-                text(s.files_header).size(15).color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
+                text(s.files_header).size(15).color(rgb_col(tok.text_primary_rgb)),
                 row![
                     upload_input,
                     button(text(s.pick_file).size(11.5))
                         .padding([5, 10])
-                        .style(iced_neutral_btn(false))
+                        .style(iced_neutral_btn(false, tok))
                         .on_press(Message::PickAnyFile),
                     button(text(s.upload).size(11.5))
                         .padding([5, 12])
-                        .style(iced_primary_btn(accent))
+                        .style(iced_primary_btn(tok))
                         .on_press(Message::UploadFile),
                 ]
                 .spacing(6),
                 if !self.chunk_progress.is_empty() {
                     text(&self.chunk_progress)
                         .size(11)
-                        .color(Color::from_rgb(0.22, 0.74, 0.97))
+                        .color(rgb_col(tok.accent_text_rgb))
                 } else {
                     text("").size(1)
                 },
@@ -4335,20 +5001,22 @@ impl App {
         .padding(12)
         .width(Fill)
         .height(Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(0x11, 0x17, 0x24))),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
             ..Default::default()
         })
         .into()
     }
 
     fn view_settings_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
+        let accent = self.accent_color();
         let name_input = mouse_area(
             text_input(s.display_name_placeholder, &self.display_name_input)
                 .on_input(Message::DisplayNameInputChanged)
                 .on_submit(Message::SaveDisplayName)
                 .size(12)
-                .style(iced_input_style()),
+                .style(iced_input_style(tok)),
         )
         .on_right_press(Message::OpenContextMenu(ContextMenuTarget::DisplayName));
 
@@ -4357,21 +5025,24 @@ impl App {
                 .padding([5, 10])
                 .style(pill_btn(
                     self.ui_state.language == LanguagePref::Auto,
-                    Color::from_rgb(0.22, 0.74, 0.97),
+                    accent,
+                    tok,
                 ))
                 .on_press(Message::SetLanguage(LanguagePref::Auto)),
             button(text(s.lang_en_us).size(11))
                 .padding([5, 10])
                 .style(pill_btn(
                     self.ui_state.language == LanguagePref::EnUs,
-                    Color::from_rgb(0.22, 0.74, 0.97),
+                    accent,
+                    tok,
                 ))
                 .on_press(Message::SetLanguage(LanguagePref::EnUs)),
             button(text(s.lang_zh_hans).size(11))
                 .padding([5, 10])
                 .style(pill_btn(
                     self.ui_state.language == LanguagePref::ZhHans,
-                    Color::from_rgb(0.22, 0.74, 0.97),
+                    accent,
+                    tok,
                 ))
                 .on_press(Message::SetLanguage(LanguagePref::ZhHans)),
         ]
@@ -4387,16 +5058,18 @@ impl App {
             let up_txt = if a.is_up { s.adapter_up } else { s.adapter_down };
             let mut r = row![
                 column![
-                    text(&a.display_name).size(12),
+                    text(&a.display_name)
+                        .size(12)
+                        .color(rgb_col(tok.text_primary_rgb)),
                     text(format!(
                         "{}/{} · MTU {} · {} · {}",
                         a.ipv4, a.prefix_len, a.mtu, kind_txt, up_txt
                     ))
                     .size(10.5)
                     .color(if a.is_proxy {
-                        Color::from_rgb(1.0, 0.45, 0.40)
+                        rgb_col(SEMANTIC_DISCONNECTED)
                     } else {
-                        Color::from_rgb(0.58, 0.68, 0.80)
+                        rgb_col(tok.text_secondary_rgb)
                     }),
                 ]
                 .spacing(2),
@@ -4409,14 +5082,14 @@ impl App {
                 r = r.push(
                     button(text(s.bind).size(11))
                         .padding([4, 8])
-                        .style(pill_btn(a.is_selected, Color::from_rgb(0.14, 0.90, 0.52)))
+                        .style(pill_btn(a.is_selected, rgb_col(SEMANTIC_CONNECTED), tok))
                         .on_press(Message::SelectBindAdapter(a.ipv4.clone())),
                 );
             }
-            let card = container(r).width(Fill).padding([6, 8]).style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.075, 0.10, 0.155))),
+            let card = container(r).width(Fill).padding([7, 9]).style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
                 border: Border {
-                    color: Color::from_rgb(0.14, 0.20, 0.30),
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
                     width: 1.0,
                     radius: 6.0.into(),
                 },
@@ -4437,42 +5110,51 @@ impl App {
                 text(line)
                     .size(11)
                     .color(if self.route_has_hijack {
-                        Color::from_rgb(1.0, 0.55, 0.40)
+                        rgb_col(SEMANTIC_WARNING)
                     } else {
-                        Color::from_rgb(0.72, 0.84, 0.94)
+                        rgb_col(tok.text_secondary_rgb)
                     }),
             );
         }
 
-        let accent = self.accent_color();
         let locale = self.ui_state.language.resolve();
-        let mut accent_presets_row = row![].spacing(6).align_y(Alignment::Center);
-        for pr in ACCENT_PRESETS {
-            let tok = ThemeTokens::from_hex(pr.hex);
-            let col = Color::from_rgb8(tok.r, tok.g, tok.b);
-            let active = self.ui_state.accent_color.eq_ignore_ascii_case(pr.hex);
-            let lbl = if locale == Locale::ZhHans {
-                format!("● {}", pr.name_zh)
-            } else {
-                format!("● {}", pr.name_en)
-            };
-            accent_presets_row = accent_presets_row.push(
-                button(text(lbl).size(11))
-                    .padding([5, 9])
-                    .style(pill_btn(active, col))
-                    .on_press(Message::SetAccentColor(pr.hex.to_string())),
-            );
-        }
+        let mk_preset_row = |slice: &[wireloom_ui_common::AccentPreset]| {
+            let mut r = row![].spacing(6).align_y(Alignment::Center);
+            for pr in slice {
+                let p_tok = ThemeTokens::from_hex(pr.hex);
+                let col = Color::from_rgb8(p_tok.r, p_tok.g, p_tok.b);
+                let active = self.ui_state.accent_color.eq_ignore_ascii_case(pr.hex);
+                let lbl = if locale == Locale::ZhHans {
+                    format!("● {}", pr.name_zh)
+                } else {
+                    format!("● {}", pr.name_en)
+                };
+                r = r.push(
+                    button(text(lbl).size(11.5))
+                        .padding([5, 10])
+                        .style(pill_btn(active, col, tok))
+                        .on_press(Message::SetAccentColor(pr.hex.to_string())),
+                );
+            }
+            r
+        };
+        let split_at = ACCENT_PRESETS.len().min(4);
+        let accent_presets_col = column![
+            mk_preset_row(&ACCENT_PRESETS[..split_at]),
+            mk_preset_row(&ACCENT_PRESETS[split_at..]),
+        ]
+        .spacing(6);
+
         let accent_custom_row = row![
             text_input(s.accent_custom_placeholder, &self.accent_input)
                 .on_input(Message::AccentInputChanged)
                 .on_submit(Message::ApplyAccentInput)
                 .width(Length::Fixed(150.0))
                 .size(12)
-                .style(iced_input_style()),
+                .style(iced_input_style(tok)),
             button(text(s.accent_apply).size(11.5))
                 .padding([5, 10])
-                .style(iced_primary_btn(accent))
+                .style(iced_primary_btn(tok))
                 .on_press(Message::ApplyAccentInput),
         ]
         .spacing(6)
@@ -4480,45 +5162,45 @@ impl App {
 
         let core_ver = self.connected_version.as_deref().unwrap_or(s.offline);
         let content = column![
-            text(s.settings_header).size(16).color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
+            text(s.settings_header).size(16).color(rgb_col(tok.text_primary_rgb)),
             rule::horizontal(1),
-            text(s.display_name_label).size(12.5),
+            text(s.display_name_label).size(12.5).color(rgb_col(tok.text_primary_rgb)),
             row![
                 name_input,
                 button(text(s.save_display_name).size(11.5))
                     .padding([5, 10])
-                    .style(iced_primary_btn(accent))
+                    .style(iced_primary_btn(tok))
                     .on_press(Message::SaveDisplayName),
             ]
             .spacing(6),
             rule::horizontal(1),
-            text(s.accent_color_header).size(12.5),
-            accent_presets_row,
+            text(s.accent_color_header).size(12.5).color(rgb_col(tok.text_primary_rgb)),
+            accent_presets_col,
             accent_custom_row,
             rule::horizontal(1),
-            text(s.language_label).size(12.5),
+            text(s.language_label).size(12.5).color(rgb_col(tok.text_primary_rgb)),
             lang_row,
             text(s.settings_notifications_note)
                 .size(11)
-                .color(Color::from_rgb(0.58, 0.68, 0.80)),
+                .color(rgb_col(tok.text_secondary_rgb)),
             text(s.settings_shortcuts_note)
                 .size(11)
-                .color(Color::from_rgb(0.58, 0.68, 0.80)),
+                .color(rgb_col(tok.text_secondary_rgb)),
             rule::horizontal(1),
             row![
-                text(s.network_header).size(13),
+                text(s.network_header).size(13).color(rgb_col(tok.text_primary_rgb)),
                 iced::widget::space::horizontal(),
                 button(text(s.auto_bind).size(11))
                     .padding([4, 8])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::SelectBindAdapter(String::new())),
                 button(text(s.update_endpoints).size(11))
                     .padding([4, 8])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::OpenPrompt(PromptKind::UpdateEndpoints)),
                 button(text(s.refresh).size(11))
                     .padding([4, 8])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::RefreshAdapters),
             ]
             .spacing(6)
@@ -4526,19 +5208,19 @@ impl App {
             adapter_list,
             rule::horizontal(1),
             row![
-                text(s.route_diag_header).size(13),
+                text(s.route_diag_header).size(13).color(rgb_col(tok.text_primary_rgb)),
                 iced::widget::space::horizontal(),
                 button(text(s.diagnose_routes).size(11))
                     .padding([4, 10])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::DiagnoseRoutes),
                 if !self.route_diag_json.is_empty() {
                     button(text(s.copy_snippet).size(11))
                         .padding([4, 8])
-                        .style(iced_neutral_btn(false))
+                        .style(iced_neutral_btn(false, tok))
                         .on_press(Message::CopyText(self.route_diag_json.clone(), true))
                 } else {
-                    button(text("").size(1)).padding(0).style(iced_ghost_btn(false))
+                    button(text("").size(1)).padding(0).style(iced_ghost_btn(false, tok))
                 },
             ]
             .spacing(6)
@@ -4546,25 +5228,25 @@ impl App {
             diag_col,
             rule::horizontal(1),
             row![
-                text(s.version_header).size(13),
+                text(s.version_header).size(13).color(rgb_col(tok.text_primary_rgb)),
                 iced::widget::space::horizontal(),
                 button(text(s.about_copy_version).size(11))
                     .padding([4, 8])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::CopyVersionInfo),
                 button(text(s.reset_layout).size(11))
                     .padding([4, 8])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::ResetLayout),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
             text(format!(
-                "{}: v{UI_BUILD_VERSION} ({UI_GIT_SHA})  |  {}: v{core_ver}",
+                "{}: v{UI_BUILD_VERSION} ({UI_GIT_SHA})  ·  {}: v{core_ver}",
                 s.gui_version_label, s.core_version_label
             ))
             .size(11.5)
-            .color(Color::from_rgb(0.68, 0.78, 0.90)),
+            .color(rgb_col(tok.text_secondary_rgb)),
         ]
         .spacing(8)
         .padding(12);
@@ -4572,14 +5254,16 @@ impl App {
         container(scrollable(content).width(Fill).height(Fill))
             .width(Fill)
             .height(Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb8(0x11, 0x17, 0x24))),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
                 ..Default::default()
             })
             .into()
     }
 
     fn view_right_inspector<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
+        let accent = self.accent_color();
         // Right Inspector Drawer: Voice fine-tuning, Per-Peer Mix, Screen params.
         // ZERO duplicate P0 buttons (those live exclusively in bottom_bar)!
         let ptt_hold = mouse_area(
@@ -4591,14 +5275,18 @@ impl App {
             .width(Fill)
             .center_x(Fill)
             .padding([6, 10])
-            .style(|_| container::Style {
+            .style(move |_| container::Style {
                 background: Some(Background::Color(if self.voice_ptt_pressed {
-                    Color::from_rgb(0.14, 0.70, 0.42)
+                    rgb_col(SEMANTIC_CONNECTED)
                 } else {
-                    Color::from_rgb(0.12, 0.18, 0.28)
+                    rgb_col(tok.bg_l3_rgb)
                 })),
                 border: Border {
-                    color: Color::from_rgb(0.22, 0.74, 0.97),
+                    color: if self.voice_ptt_pressed {
+                        rgb_col(SEMANTIC_CONNECTED)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                    },
                     width: 1.0,
                     radius: 6.0.into(),
                 },
@@ -4629,7 +5317,7 @@ impl App {
             mix_col = mix_col.push(
                 text(s.peer_mix_empty)
                     .size(11)
-                    .color(Color::from_rgb(0.55, 0.65, 0.75)),
+                    .color(rgb_col(tok.text_secondary_rgb)),
             );
         } else {
             for p in remote_peers {
@@ -4637,20 +5325,24 @@ impl App {
                 let nid = p.node_id.clone();
                 mix_col = mix_col.push(
                     row![
-                        text(truncate_chars(&p.display_name, 14)).size(11),
+                        text(truncate_chars(&p.display_name, 14))
+                            .size(11)
+                            .color(rgb_col(tok.text_primary_rgb)),
                         iced::widget::space::horizontal(),
                         button(text("-").size(10))
                             .padding([2, 6])
-                            .style(iced_neutral_btn(false))
+                            .style(iced_neutral_btn(false, tok))
                             .on_press(Message::SetPeerMix {
                                 node_id: nid.clone(),
                                 volume: (vol - 0.1).max(0.0),
                                 muted,
                             }),
-                        text(format!("{:.0}%", vol * 100.0)).size(10.5),
+                        text(format!("{:.0}%", vol * 100.0))
+                            .size(10.5)
+                            .color(rgb_col(tok.text_secondary_rgb)),
                         button(text("+").size(10))
                             .padding([2, 6])
-                            .style(iced_neutral_btn(false))
+                            .style(iced_neutral_btn(false, tok))
                             .on_press(Message::SetPeerMix {
                                 node_id: nid.clone(),
                                 volume: (vol + 0.1).min(2.0),
@@ -4658,7 +5350,7 @@ impl App {
                             }),
                         button(text(if muted { s.unmute } else { s.mute }).size(10))
                             .padding([2, 6])
-                            .style(pill_btn(muted, Color::from_rgb(1.0, 0.40, 0.36)))
+                            .style(pill_btn(muted, rgb_col(SEMANTIC_DISCONNECTED), tok))
                             .on_press(Message::SetPeerMix {
                                 node_id: nid,
                                 volume: vol,
@@ -4684,60 +5376,64 @@ impl App {
         };
 
         let body = column![
-            text(s.voice_header).size(12.5).color(Color::from_rgb(0.35, 0.85, 1.0)),
+            text(s.voice_header).size(12.5).color(rgb_col(tok.text_primary_rgb)),
             text(format!(
-                "{}: {}  |  {}: {}",
+                "{}: {}  ·  {}: {}",
                 s.voice_state_prefix,
                 if self.voice_active { s.voice_in_room } else { s.voice_off },
                 s.mic_prefix,
                 if self.voice_muted { s.mic_muted } else { s.mic_live }
             ))
             .size(11)
-            .color(Color::from_rgb(0.68, 0.78, 0.88)),
+            .color(rgb_col(tok.text_secondary_rgb)),
             row![
                 button(text(format!("{}: {}", s.ptt_mode, if self.voice_ptt_mode { "ON" } else { "OFF" })).size(11))
                     .padding([4, 8])
-                    .style(pill_btn(self.voice_ptt_mode, Color::from_rgb(0.22, 0.74, 0.97)))
+                    .style(pill_btn(self.voice_ptt_mode, accent, tok))
                     .on_press(Message::VoiceAction("set_ptt_mode".into())),
             ]
             .spacing(6),
             ptt_hold,
             row![
-                text(format!("{}: {:.0}%", s.master_volume, self.voice_master_vol * 100.0)).size(11),
+                text(format!("{}: {:.0}%", s.master_volume, self.voice_master_vol * 100.0))
+                    .size(11)
+                    .color(rgb_col(tok.text_primary_rgb)),
                 iced::widget::space::horizontal(),
                 button(text("-10%").size(10))
                     .padding([2, 6])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::SetVoiceMasterVol(self.voice_master_vol - 0.1)),
                 button(text("+10%").size(10))
                     .padding([2, 6])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::SetVoiceMasterVol(self.voice_master_vol + 0.1)),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
             row![
-                text(format!("{}: {:.0} dB", s.vad_threshold, self.voice_vad_db)).size(11),
+                text(format!("{}: {:.0} dB", s.vad_threshold, self.voice_vad_db))
+                    .size(11)
+                    .color(rgb_col(tok.text_primary_rgb)),
                 iced::widget::space::horizontal(),
                 button(text("-5").size(10))
                     .padding([2, 6])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::SetVoiceVad(self.voice_vad_db - 5.0)),
                 button(text("+5").size(10))
                     .padding([2, 6])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::SetVoiceVad(self.voice_vad_db + 5.0)),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
-            text(s.voice_quality).size(11).color(Color::from_rgb(0.68, 0.78, 0.88)),
+            text(s.voice_quality).size(11).color(rgb_col(tok.text_secondary_rgb)),
             q_row1,
             q_row2,
             rule::horizontal(1),
-            text(s.peer_mix_header).size(12).color(Color::from_rgb(0.78, 0.88, 0.98)),
+            text(s.peer_mix_header).size(12).color(rgb_col(tok.text_primary_rgb)),
             mix_col,
             rule::horizontal(1),
-            text(s.screen_header).size(12.5).color(Color::from_rgb(0.35, 0.85, 1.0)),
+            text(s.screen_header).size(12.5).color(rgb_col(tok.text_primary_rgb)),
             text(format!(
                 "{screen_status} · {} · MTU {} · ZC {}",
                 if self.screen_codec.is_empty() { "-" } else { self.screen_codec.as_str() },
@@ -4745,18 +5441,20 @@ impl App {
                 if self.screen_zero_copy { "ON" } else { "OFF" }
             ))
             .size(10.5)
-            .color(Color::from_rgb(0.66, 0.76, 0.86)),
+            .color(rgb_col(tok.text_secondary_rgb)),
             row![
-                text(format!("{}: {}", s.target_prefix, truncate_chars(target_label, 18))).size(11),
+                text(format!("{}: {}", s.target_prefix, truncate_chars(target_label, 18)))
+                    .size(11)
+                    .color(rgb_col(tok.text_primary_rgb)),
                 iced::widget::space::horizontal(),
                 button(text(s.switch_target).size(10.5))
                     .padding([3, 7])
-                    .style(iced_neutral_btn(false))
+                    .style(iced_neutral_btn(false, tok))
                     .on_press(Message::CycleMediaTarget),
             ]
             .align_y(Alignment::Center),
             row![
-                text(s.bitrate_label).size(11),
+                text(s.bitrate_label).size(11).color(rgb_col(tok.text_secondary_rgb)),
                 self.bitrate_btn(20),
                 self.bitrate_btn(35),
                 self.bitrate_btn(50),
@@ -4765,7 +5463,7 @@ impl App {
             .spacing(4)
             .align_y(Alignment::Center),
             row![
-                text(s.fps_label).size(11),
+                text(s.fps_label).size(11).color(rgb_col(tok.text_secondary_rgb)),
                 self.fps_btn(30),
                 self.fps_btn(60),
                 self.fps_btn(120),
@@ -4775,7 +5473,7 @@ impl App {
             button(text(s.request_pli).size(11))
                 .width(Fill)
                 .padding([5, 8])
-                .style(iced_neutral_btn(false))
+                .style(iced_neutral_btn(false, tok))
                 .on_press(Message::ScreenShareAction("pli".into())),
         ]
         .spacing(7)
@@ -4784,54 +5482,47 @@ impl App {
         container(scrollable(body).height(Fill))
             .width(Length::Fixed(self.ui_state.right_pane_width))
             .height(Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.06, 0.08, 0.125))),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(tok.bg_l1_rgb))),
                 ..Default::default()
             })
             .into()
     }
 
     fn quality_btn<'a>(&'a self, id: &'static str, lbl: &'static str) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
         button(text(lbl).size(10))
             .padding([3, 6])
-            .style(pill_btn(
-                self.voice_quality == id,
-                Color::from_rgb(0.22, 0.74, 0.97),
-            ))
+            .style(pill_btn(self.voice_quality == id, self.accent_color(), tok))
             .on_press(Message::SetVoiceQuality(id.into()))
             .into()
     }
 
     fn bitrate_btn<'a>(&'a self, mbps: u32) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
         button(text(format!("{mbps}M")).size(10))
             .padding([3, 6])
-            .style(pill_btn(
-                self.share_bitrate_mbps == mbps,
-                Color::from_rgb(0.22, 0.74, 0.97),
-            ))
+            .style(pill_btn(self.share_bitrate_mbps == mbps, self.accent_color(), tok))
             .on_press(Message::SetBitrate(mbps))
             .into()
     }
 
     fn fps_btn<'a>(&'a self, fps: u32) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
         button(text(format!("{fps}")).size(10))
             .padding([3, 6])
-            .style(pill_btn(
-                self.share_fps == fps,
-                Color::from_rgb(0.22, 0.74, 0.97),
-            ))
+            .style(pill_btn(self.share_fps == fps, self.accent_color(), tok))
             .on_press(Message::SetFps(fps))
             .into()
     }
 
     fn view_forza_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
+        let accent = self.accent_color();
         let panel_btn = |lbl: &'static str, mode: ForzaPanelMode| {
             button(text(lbl).size(10.5))
                 .padding([3, 7])
-                .style(pill_btn(
-                    self.forza.panel_mode == mode,
-                    Color::from_rgb(0.0, 0.85, 0.96),
-                ))
+                .style(pill_btn(self.forza.panel_mode == mode, accent, tok))
                 .on_press(Message::ForzaSetPanelMode(mode))
         };
 
@@ -4846,7 +5537,7 @@ impl App {
                     .size(11),
                 )
                 .padding([4, 8])
-                .style(pill_btn(self.forza.udp_listening, Color::from_rgb(0.14, 0.90, 0.52)))
+                .style(pill_btn(self.forza.udp_listening, rgb_col(SEMANTIC_CONNECTED), tok))
                 .on_press(Message::ForzaCmd(
                     if self.forza.udp_listening {
                         "stop_udp".into()
@@ -4866,7 +5557,8 @@ impl App {
                 .padding([4, 8])
                 .style(pill_btn(
                     self.forza.demo_active && !self.forza.demo_dual,
-                    Color::from_rgb(0.22, 0.74, 0.97),
+                    accent,
+                    tok,
                 ))
                 .on_press(Message::ForzaCmd(
                     if self.forza.demo_active && !self.forza.demo_dual {
@@ -4887,7 +5579,8 @@ impl App {
                 .padding([4, 8])
                 .style(pill_btn(
                     self.forza.demo_active && self.forza.demo_dual,
-                    Color::from_rgb(1.0, 0.72, 0.14),
+                    rgb_col(SEMANTIC_WARNING),
+                    tok,
                 ))
                 .on_press(Message::ForzaCmd(
                     if self.forza.demo_active && self.forza.demo_dual {
@@ -4906,7 +5599,7 @@ impl App {
                     .size(11),
                 )
                 .padding([4, 8])
-                .style(pill_btn(self.forza.dual_pk_mode, Color::from_rgb(1.0, 0.30, 0.36)))
+                .style(pill_btn(self.forza.dual_pk_mode, rgb_col(SEMANTIC_DISCONNECTED), tok))
                 .on_press(Message::ToggleForzaDualPk),
                 panel_btn(s.forza_panel_split, ForzaPanelMode::Split),
                 panel_btn(s.forza_panel_map, ForzaPanelMode::Map),
@@ -4914,29 +5607,33 @@ impl App {
                 panel_btn(s.forza_panel_pro, ForzaPanelMode::Pro),
                 iced::widget::space::horizontal(),
                 text(format!(
-                    "{} | {:.0}/{:.0}Hz | {} pkt",
+                    "{} · {:.0}/{:.0}Hz · {} pkt",
                     self.forza.current_car_badge(),
                     self.forza.rate.draw_hz,
                     self.forza.rate.vsync_hz,
                     self.forza_packets_total
                 ))
                 .size(10.5)
-                .color(Color::from_rgb(0.66, 0.78, 0.90)),
-                button(text(format!("{} ▾", s.menu_forza)).size(11))
-                    .padding([4, 8])
-                    .style(pill_btn(
-                        self.open_menu == Some(OpenMenu::Forza),
-                        Color::from_rgb(0.0, 0.85, 0.96),
-                    ))
-                    .on_press(Message::ToggleMenu(OpenMenu::Forza)),
+                .color(rgb_col(tok.text_secondary_rgb)),
+                button(
+                    row![
+                        text(s.menu_forza).size(11),
+                        vec_icon(VectorGlyph::ChevronDown, 10.0, rgb_col(tok.badge_text_rgb)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 8])
+                .style(iced_neutral_btn(self.open_menu == Some(OpenMenu::Forza), tok))
+                .on_press(Message::ToggleMenu(OpenMenu::Forza)),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
         )
         .padding([6, 8])
         .width(Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.055, 0.075, 0.115))),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgb_col(tok.bg_l0_rgb))),
             ..Default::default()
         });
 
@@ -4972,44 +5669,20 @@ impl App {
     }
 
     fn menu_item_btn<'a>(&'a self, label: String, msg: Message, danger: bool) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
         button(text(label).size(12))
             .width(Fill)
             .padding([6, 10])
-            .style(iced_ghost_btn(danger))
+            .style(iced_ghost_btn(danger, tok))
             .on_press(msg)
             .into()
     }
 
     fn view_menu_overlay<'a>(&'a self, menu: OpenMenu, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
+        let accent = self.accent_color();
         let mut items = column![].spacing(3).width(Length::Fixed(248.0));
         match menu {
-            OpenMenu::Channel => {
-                items = items.push(self.menu_item_btn(
-                    format!("+ {}", s.new_channel_placeholder),
-                    Message::OpenPrompt(PromptKind::CreateChannel),
-                    false,
-                ));
-                items = items.push(self.menu_item_btn(
-                    s.load_older_messages.to_string(),
-                    Message::LoadOlderMessages,
-                    false,
-                ));
-                items = items.push(self.menu_item_btn(
-                    s.refresh.to_string(),
-                    Message::Refresh,
-                    false,
-                ));
-                if self.active_channel != "general" {
-                    items = items.push(rule::horizontal(1));
-                    items = items.push(self.menu_item_btn(
-                        format!("{} #{}", s.delete_channel_btn, self.active_channel),
-                        Message::RequestDanger(DangerAction::DeleteChannel {
-                            channel_id: self.active_channel.clone(),
-                        }),
-                        true,
-                    ));
-                }
-            }
             OpenMenu::Cluster => {
                 items = items.push(self.menu_item_btn(
                     s.new_invite.to_string(),
@@ -5101,22 +5774,22 @@ impl App {
             OpenMenu::Forza => {
                 items = items.push(
                     row![
-                        text("Hz:").size(11),
+                        text("Hz:").size(11).color(rgb_col(tok.text_secondary_rgb)),
                         button(text("60").size(10))
                             .padding([2, 6])
-                            .style(pill_btn(self.forza.demo_hz == 60, Color::from_rgb(0.0, 0.85, 0.96)))
+                            .style(pill_btn(self.forza.demo_hz == 60, accent, tok))
                             .on_press(Message::ForzaSetDemoHz(60)),
                         button(text("120").size(10))
                             .padding([2, 6])
-                            .style(pill_btn(self.forza.demo_hz == 120, Color::from_rgb(0.0, 0.85, 0.96)))
+                            .style(pill_btn(self.forza.demo_hz == 120, accent, tok))
                             .on_press(Message::ForzaSetDemoHz(120)),
                         button(text("144").size(10))
                             .padding([2, 6])
-                            .style(pill_btn(self.forza.demo_hz == 144, Color::from_rgb(0.0, 0.85, 0.96)))
+                            .style(pill_btn(self.forza.demo_hz == 144, accent, tok))
                             .on_press(Message::ForzaSetDemoHz(144)),
                         button(text("240").size(10))
                             .padding([2, 6])
-                            .style(pill_btn(self.forza.demo_hz == 240, Color::from_rgb(0.0, 0.85, 0.96)))
+                            .style(pill_btn(self.forza.demo_hz == 240, accent, tok))
                             .on_press(Message::ForzaSetDemoHz(240)),
                     ]
                     .spacing(4)
@@ -5247,10 +5920,10 @@ impl App {
         let panel = container(scrollable(items).height(Length::Shrink))
             .padding(6)
             .max_height(520.0)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.08, 0.115, 0.18))),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
                 border: Border {
-                    color: Color::from_rgb(0.22, 0.34, 0.50),
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
                     width: 1.0,
                     radius: 8.0.into(),
                 },
@@ -5303,8 +5976,76 @@ impl App {
         ctx: &ContextMenuTarget,
         s: &'static Strings,
     ) -> Element<'a, Message> {
-        let mut items = column![].spacing(3).width(Length::Fixed(230.0));
+        let tok = self.theme_tokens();
+        let mut items = column![].spacing(3).width(Length::Fixed(236.0));
         match ctx {
+            ContextMenuTarget::Channel { channel_id, name } => {
+                let is_default = channel_id == "general";
+                items = items.push(self.menu_item_btn(
+                    s.load_older_messages.to_string(),
+                    Message::LoadOlderForChannel(channel_id.clone()),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.refresh.to_string(),
+                    Message::RefreshChannel(channel_id.clone()),
+                    false,
+                ));
+                items = items.push(self.menu_item_btn(
+                    s.rename_channel.to_string(),
+                    Message::OpenPrompt(PromptKind::RenameChannel {
+                        channel_id: channel_id.clone(),
+                        current_name: name.clone(),
+                    }),
+                    false,
+                ));
+                items = items.push(rule::horizontal(1));
+                let chevron = if self.channel_manage_expanded { "▾" } else { "▸" };
+                items = items.push(self.menu_item_btn(
+                    format!("{}  {chevron}", s.channel_manage_submenu),
+                    Message::ToggleChannelManageSubmenu,
+                    false,
+                ));
+                if self.channel_manage_expanded {
+                    if is_default {
+                        let disabled_row = container(
+                            text(format!("   {}", s.delete_channel_btn))
+                                .size(12)
+                                .color(rgb_col(tok.text_muted_rgb)),
+                        )
+                        .width(Fill)
+                        .padding([6, 10]);
+                        items = items.push(tooltip(
+                            disabled_row,
+                            container(
+                                text(s.default_channel_no_delete_tip)
+                                    .size(11)
+                                    .color(rgb_col(tok.text_primary_rgb)),
+                            )
+                            .padding([4, 8])
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
+                                border: Border {
+                                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                                    width: 1.0,
+                                    radius: 6.0.into(),
+                                },
+                                ..Default::default()
+                            }),
+                            tooltip::Position::Right,
+                        ));
+                    } else {
+                        items = items.push(self.menu_item_btn(
+                            format!("   {} #{name}", s.delete_channel_btn),
+                            Message::RequestDanger(DangerAction::DeleteChannel {
+                                channel_id: channel_id.clone(),
+                                name: name.clone(),
+                            }),
+                            true,
+                        ));
+                    }
+                }
+            }
             ContextMenuTarget::Composer => {
                 items = items.push(self.menu_item_btn(
                     s.menu_cut.to_string(),
@@ -5437,17 +6178,17 @@ impl App {
                                 text(if p.online { "●" } else { "○" })
                                     .size(10)
                                     .color(if p.online {
-                                        Color::from_rgb8(0x22, 0xc5, 0x5e)
+                                        rgb_col(SEMANTIC_CONNECTED)
                                     } else {
-                                        Color::from_rgb8(0x64, 0x74, 0x8b)
+                                        rgb_col(tok.text_muted_rgb)
                                     }),
                                 text(truncate_chars(&p.display_name, 18))
                                     .size(12)
-                                    .color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
+                                    .color(rgb_col(tok.text_primary_rgb)),
                                 iced::widget::space::horizontal(),
                                 text(state_lbl)
                                     .size(10)
-                                    .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                                    .color(rgb_col(tok.text_secondary_rgb)),
                             ]
                             .spacing(5)
                             .align_y(Alignment::Center),
@@ -5456,26 +6197,26 @@ impl App {
                                 s.peer_detail_link, link_lbl, p.rtt_ms, p.effective_mtu
                             ))
                             .size(10.5)
-                            .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                            .color(rgb_col(tok.text_secondary_rgb)),
                             text(format!(
                                 "{}: {}",
                                 s.peer_detail_endpoint,
                                 truncate_chars(ep_display, 28)
                             ))
                             .size(10.5)
-                            .color(Color::from_rgb8(0x94, 0xa3, 0xb8)),
+                            .color(rgb_col(tok.text_secondary_rgb)),
                             text(format!("{}: {}", s.peer_detail_fingerprint, p.fingerprint))
                                 .size(10.5)
-                                .color(Color::from_rgb8(0x64, 0x74, 0x8b)),
+                                .color(rgb_col(tok.text_muted_rgb)),
                         ]
                         .spacing(3),
                     )
                     .width(Fill)
                     .padding([6, 8])
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgb8(0x0b, 0x10, 0x19))),
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
                         border: Border {
-                            color: Color::from_rgb8(0x1e, 0x29, 0x3b),
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
                             width: 1.0,
                             radius: 6.0.into(),
                         },
@@ -5581,10 +6322,10 @@ impl App {
             }
         }
 
-        let panel = container(items).padding(6).style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.08, 0.115, 0.18))),
+        let panel = container(items).padding(6).style(move |_| container::Style {
+            background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
             border: Border {
-                color: Color::from_rgb(0.24, 0.36, 0.52),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
                 width: 1.0,
                 radius: 8.0.into(),
             },
@@ -5616,10 +6357,12 @@ impl App {
     }
 
     fn view_prompt_overlay<'a>(&'a self, kind: &PromptKind, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
+        let accent = self.accent_color();
         let content: Element<'a, Message> = match kind {
             PromptKind::ForzaSelectDrivers => {
                 let mut col = column![
-                    text(s.forza_drivers_select).size(14),
+                    text(s.forza_drivers_select).size(14).color(rgb_col(tok.text_primary_rgb)),
                     rule::horizontal(1),
                 ]
                 .spacing(6);
@@ -5627,13 +6370,15 @@ impl App {
                 for (id, name) in &self.forza_drivers {
                     col = col.push(
                         row![
-                            text(format!("{name} ({id})")).size(12),
+                            text(format!("{name} ({id})")).size(12).color(rgb_col(tok.text_primary_rgb)),
                             iced::widget::space::horizontal(),
                             button(text("A").size(11))
                                 .padding([3, 8])
+                                .style(iced_neutral_btn(false, tok))
                                 .on_press(Message::ForzaSelectDriverPair(id.clone(), cur_b.clone())),
                             button(text("B").size(11))
                                 .padding([3, 8])
+                                .style(iced_neutral_btn(false, tok))
                                 .on_press(Message::ForzaSelectDriverPair(
                                     self.forza.primary_driver_id(),
                                     id.clone(),
@@ -5646,45 +6391,46 @@ impl App {
                 col = col.push(
                     button(text(s.cancel).size(11.5))
                         .padding([5, 12])
-                        .style(iced_neutral_btn(false))
+                        .style(iced_neutral_btn(false, tok))
                         .on_press(Message::CloseOverlays),
                 );
                 col.into()
             }
             PromptKind::ForzaHudOptions => {
                 let lay = &self.ui_state.forza_hud_layout;
-                let accent = self.accent_color();
                 column![
-                    text(s.forza_hud_config).size(14),
+                    text(s.forza_hud_config).size(14).color(rgb_col(tok.text_primary_rgb)),
                     rule::horizontal(1),
                     row![
-                        text(s.forza_hud_layout).size(12),
+                        text(s.forza_hud_layout).size(12).color(rgb_col(tok.text_primary_rgb)),
                         iced::widget::space::horizontal(),
                         button(text("Standard").size(11))
                             .padding([4, 8])
-                            .style(pill_btn(lay == "standard", accent))
+                            .style(pill_btn(lay == "standard", accent, tok))
                             .on_press(Message::ForzaSetHudLayout("standard".into())),
                         button(text("Compact").size(11))
                             .padding([4, 8])
-                            .style(pill_btn(lay == "compact", accent))
+                            .style(pill_btn(lay == "compact", accent, tok))
                             .on_press(Message::ForzaSetHudLayout("compact".into())),
                         button(text("Dual").size(11))
                             .padding([4, 8])
-                            .style(pill_btn(lay == "dual", accent))
+                            .style(pill_btn(lay == "dual", accent, tok))
                             .on_press(Message::ForzaSetHudLayout("dual".into())),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
                     row![
-                        text(format!("{}: {:.0}%", s.forza_hud_opacity, self.ui_state.forza_hud_opacity * 100.0)).size(12),
+                        text(format!("{}: {:.0}%", s.forza_hud_opacity, self.ui_state.forza_hud_opacity * 100.0))
+                            .size(12)
+                            .color(rgb_col(tok.text_primary_rgb)),
                         iced::widget::space::horizontal(),
                         button(text("-10%").size(11))
                             .padding([3, 8])
-                            .style(iced_neutral_btn(false))
+                            .style(iced_neutral_btn(false, tok))
                             .on_press(Message::ForzaSetHudOpacity(self.ui_state.forza_hud_opacity - 0.1)),
                         button(text("+10%").size(11))
                             .padding([3, 8])
-                            .style(iced_neutral_btn(false))
+                            .style(iced_neutral_btn(false, tok))
                             .on_press(Message::ForzaSetHudOpacity(self.ui_state.forza_hud_opacity + 0.1)),
                     ]
                     .spacing(6)
@@ -5701,17 +6447,18 @@ impl App {
                         .padding([5, 10])
                         .style(pill_btn(
                             self.ui_state.forza_hud_locked,
-                            Color::from_rgb(1.0, 0.72, 0.14),
+                            rgb_col(SEMANTIC_WARNING),
+                            tok,
                         ))
                         .on_press(Message::ForzaToggleHudLocked),
                         iced::widget::space::horizontal(),
                         button(text(s.cancel).size(11.5))
                             .padding([5, 10])
-                            .style(iced_neutral_btn(false))
+                            .style(iced_neutral_btn(false, tok))
                             .on_press(Message::CloseOverlays),
                         button(text(s.forza_hud).size(11.5))
                             .padding([5, 12])
-                            .style(iced_primary_btn(accent))
+                            .style(iced_primary_btn(tok))
                             .on_press(Message::ForzaLaunchHud),
                     ]
                     .spacing(6),
@@ -5725,7 +6472,7 @@ impl App {
                     button(text(lbl).size(11.5))
                         .width(Fill)
                         .padding([5, 10])
-                        .style(iced_neutral_btn(false))
+                        .style(iced_neutral_btn(false, tok))
                         .on_press(Message::SetAdapterOverride {
                             target: target.clone(),
                             kind: k as i32,
@@ -5733,7 +6480,9 @@ impl App {
                         })
                 };
                 column![
-                    text(format!("{} ({target})", s.override_adapter)).size(13.5),
+                    text(format!("{} ({target})", s.override_adapter))
+                        .size(13.5)
+                        .color(rgb_col(tok.text_primary_rgb)),
                     rule::horizontal(1),
                     mk(s.adapter_kind_wireguard, ipc::AdapterKind::WireguardTun),
                     mk(s.adapter_kind_lan, ipc::AdapterKind::PhysicalLan),
@@ -5742,7 +6491,7 @@ impl App {
                     button(text(s.clear_override).size(11.5))
                         .width(Fill)
                         .padding([5, 10])
-                        .style(iced_neutral_btn(false))
+                        .style(iced_neutral_btn(false, tok))
                         .on_press(Message::SetAdapterOverride {
                             target,
                             kind: 0,
@@ -5750,17 +6499,19 @@ impl App {
                         }),
                     button(text(s.cancel).size(11.5))
                         .padding([5, 10])
-                        .style(iced_neutral_btn(false))
+                        .style(iced_neutral_btn(false, tok))
                         .on_press(Message::CloseOverlays),
                 ]
                 .spacing(6)
                 .into()
             }
             _ => {
-                let accent = self.accent_color();
                 let (title, hint, confirm_lbl) = match kind {
                     PromptKind::CreateChannel => {
                         (s.create_channel_title, s.new_channel_placeholder, s.create_btn)
+                    }
+                    PromptKind::RenameChannel { .. } => {
+                        (s.rename_channel_title, s.rename_channel_placeholder, s.save)
                     }
                     PromptKind::JoinCluster => (s.join, s.invite_paste_placeholder, s.confirm_action),
                     PromptKind::AddPeer => (s.add_peer, s.add_peer_hint, s.confirm_action),
@@ -5779,21 +6530,21 @@ impl App {
                     _ => ("", "", s.confirm_action),
                 };
                 column![
-                    text(title).size(14).color(Color::from_rgb8(0xf1, 0xf5, 0xf9)),
+                    text(title).size(14).color(rgb_col(tok.text_primary_rgb)),
                     text_input(hint, &self.prompt_input)
                         .on_input(Message::PromptInputChanged)
                         .on_submit(Message::PromptSubmit)
                         .size(12.5)
-                        .style(iced_input_style()),
+                        .style(iced_input_style(tok)),
                     row![
                         iced::widget::space::horizontal(),
                         button(text(s.cancel).size(11.5))
                             .padding([5, 14])
-                            .style(iced_neutral_btn(false))
+                            .style(iced_neutral_btn(false, tok))
                             .on_press(Message::CloseOverlays),
                         button(text(confirm_lbl).size(11.5))
                             .padding([5, 14])
-                            .style(iced_primary_btn(accent))
+                            .style(iced_primary_btn(tok))
                             .on_press(Message::PromptSubmit),
                     ]
                     .spacing(8),
@@ -5806,10 +6557,10 @@ impl App {
         let box_el = container(content)
             .width(Length::Fixed(420.0))
             .padding(16)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb(0.08, 0.115, 0.18))),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
                 border: Border {
-                    color: Color::from_rgb(0.24, 0.40, 0.60),
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
                     width: 1.0,
                     radius: 10.0.into(),
                 },
@@ -5822,16 +6573,17 @@ impl App {
             .center_x(Fill)
             .center_y(Fill)
             .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.58))),
                 ..Default::default()
             })
             .into()
     }
 
     fn view_danger_overlay<'a>(&'a self, act: &DangerAction, s: &'static Strings) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
         let body_txt = match act {
-            DangerAction::DeleteChannel { channel_id } => {
-                format!("{} #{channel_id}?", s.delete_channel_prompt_prefix)
+            DangerAction::DeleteChannel { name, .. } => {
+                format!("{} #{name}?", s.delete_channel_prompt_prefix)
             }
             DangerAction::DeleteMessage { .. } => s.confirm_delete_message.to_string(),
             DangerAction::DeleteFile { filename, .. } => {
@@ -5844,63 +6596,65 @@ impl App {
             DangerAction::ResetForza => s.confirm_reset_forza.to_string(),
         };
 
-        let buttons_row = match act {
-            DangerAction::DeleteChannel { .. } => row![
-                button(text(s.cancel).size(11.5))
-                    .padding([5, 12])
-                    .style(iced_neutral_btn(false))
-                    .on_press(Message::CancelDanger),
+        let mut col = column![
+            text(body_txt)
+                .size(14)
+                .color(rgb_col(tok.text_primary_rgb)),
+        ]
+        .spacing(12);
+
+        if matches!(act, DangerAction::DeleteChannel { .. }) {
+            let def_name = self.default_channel_display_name();
+            let merge_lbl = format!("{} (#{def_name})", s.delete_channel_merge_prefix);
+            col = col.push(
+                checkbox(self.delete_channel_merge_checked)
+                    .label(merge_lbl)
+                    .size(16)
+                    .text_size(12)
+                    .on_toggle(Message::ToggleDeleteMerge),
+            );
+        }
+
+        let confirm_lbl = if matches!(act, DangerAction::DeleteChannel { .. }) {
+            s.confirm_delete_channel_btn
+        } else {
+            s.confirm_action
+        };
+        let move_flag = if matches!(act, DangerAction::DeleteChannel { .. }) {
+            self.delete_channel_merge_checked
+        } else {
+            false
+        };
+
+        col = col.push(
+            row![
                 iced::widget::space::horizontal(),
-                button(text(s.keep_messages_general).size(11.5))
-                    .padding([5, 10])
-                    .style(iced_primary_btn(self.accent_color()))
-                    .on_press(Message::ConfirmDanger {
-                        move_messages_to_general: true,
-                    }),
-                button(text(s.delete_messages).size(11.5))
-                    .padding([5, 10])
-                    .style(pill_btn(true, Color::from_rgb(0.95, 0.30, 0.36)))
-                    .on_press(Message::ConfirmDanger {
-                        move_messages_to_general: false,
-                    }),
-            ]
-            .spacing(6),
-            _ => row![
-                iced::widget::space::horizontal(),
                 button(text(s.cancel).size(11.5))
-                    .padding([5, 12])
-                    .style(iced_neutral_btn(false))
-                    .on_press(Message::CancelDanger),
-                button(text(s.confirm_action).size(11.5))
                     .padding([5, 14])
-                    .style(pill_btn(true, Color::from_rgb(0.95, 0.30, 0.36)))
+                    .style(iced_neutral_btn(false, tok))
+                    .on_press(Message::CancelDanger),
+                button(text(confirm_lbl).size(11.5))
+                    .padding([5, 14])
+                    .style(iced_danger_btn())
                     .on_press(Message::ConfirmDanger {
-                        move_messages_to_general: false,
+                        move_messages_to_general: move_flag,
                     }),
             ]
             .spacing(8),
-        };
+        );
 
-        let card = container(
-            column![
-                text(body_txt)
-                    .size(13.5)
-                    .color(Color::from_rgb(0.98, 0.90, 0.90)),
-                buttons_row,
-            ]
-            .spacing(14),
-        )
-        .width(Length::Fixed(430.0))
-        .padding(16)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb(0.11, 0.08, 0.11))),
-            border: Border {
-                color: Color::from_rgb(0.92, 0.30, 0.36),
-                width: 1.2,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        });
+        let card = container(col)
+            .width(Length::Fixed(450.0))
+            .padding(18)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(tok.bg_l3_rgb))),
+                border: Border {
+                    color: Color::from_rgba(0.94, 0.27, 0.27, 0.45),
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                ..Default::default()
+            });
 
         container(card)
             .width(Fill)
@@ -5908,10 +6662,125 @@ impl App {
             .center_x(Fill)
             .center_y(Fill)
             .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.58))),
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.62))),
                 ..Default::default()
             })
             .into()
+    }
+
+    fn view_lightbox_overlay<'a>(
+        &'a self,
+        lb: &LightboxState,
+        s: &'static Strings,
+    ) -> Element<'a, Message> {
+        let tok = self.theme_tokens();
+        let total = lb.items.len().max(1);
+        let idx = lb.index.min(total - 1);
+        let item = &lb.items[idx];
+        let handle = iced_image::Handle::from_path(&item.local_path);
+
+        let top_bar = row![
+            text(format!("{} / {}", idx + 1, total))
+                .size(12.5)
+                .font(Font {
+                    weight: font::Weight::Semibold,
+                    ..Font::DEFAULT
+                })
+                .color(Color::WHITE),
+            text(format!("{} ({})", item.filename, format_bytes(item.bytes)))
+                .size(12)
+                .color(rgb_col(tok.text_secondary_rgb)),
+            iced::widget::space::horizontal(),
+            button(text(s.lightbox_save_original).size(11.5))
+                .height(Length::Fixed(28.0))
+                .padding([0, 10])
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::LightboxSaveOriginal(
+                    item.local_path.clone(),
+                    item.filename.clone(),
+                )),
+            button(text(s.lightbox_open_external).size(11.5))
+                .height(Length::Fixed(28.0))
+                .padding([0, 10])
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::OpenImage(item.local_path.clone())),
+            button(
+                container(vec_icon(VectorGlyph::Close, 14.0, Color::WHITE))
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill),
+            )
+            .width(Length::Fixed(28.0))
+            .height(Length::Fixed(28.0))
+            .padding(0)
+            .style(iced_win_ctrl_btn(true, tok))
+            .on_press(Message::LightboxClose),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let img_view = container(
+            iced_image(handle)
+                .content_fit(ContentFit::Contain)
+                .width(Fill)
+                .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .center_x(Fill)
+        .center_y(Fill)
+        .padding([12, 48]);
+
+        let center_area: Element<'_, Message> = if total > 1 {
+            row![
+                button(
+                    text("‹")
+                        .size(24)
+                        .color(Color::WHITE)
+                        .align_x(iced::alignment::Horizontal::Center)
+                        .align_y(iced::alignment::Vertical::Center),
+                )
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(56.0))
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::LightboxNav(-1)),
+                img_view,
+                button(
+                    text("›")
+                        .size(24)
+                        .color(Color::WHITE)
+                        .align_x(iced::alignment::Horizontal::Center)
+                        .align_y(iced::alignment::Vertical::Center),
+                )
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(56.0))
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::LightboxNav(1)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Fill)
+            .height(Fill)
+            .into()
+        } else {
+            img_view.into()
+        };
+
+        container(
+            column![top_bar, center_area]
+                .spacing(8)
+                .width(Fill)
+                .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .padding(16)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.03, 0.03, 0.04, 0.90))),
+            ..Default::default()
+        })
+        .into()
     }
 }
 
@@ -6112,9 +6981,9 @@ fn daemon_worker_stream(
                                         topic: String::new(),
                                     })),
                                 }).await {
-                                    if r.ok {
-                                        let _ = output.send(DaemonUpdate::Banner(format!("#{channel_id}"))).await;
-                                    } else if let Some(err) = r.error {
+                                    if !r.ok
+                                        && let Some(err) = r.error
+                                    {
                                         let _ = output.send(DaemonUpdate::Banner(err.message)).await;
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
@@ -6122,34 +6991,54 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
+                            DaemonCmd::RenameChannel { channel_id, name } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::RenameChannel(RenameChannelRequest {
+                                        channel_id: channel_id.clone(),
+                                        name,
+                                    })),
+                                }).await {
+                                    if !r.ok
+                                        && let Some(err) = r.error
+                                    {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                        let _ = output.send(snap).await;
+                                    }
+                                }
+                            }
                             DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
-                                current_channel = "general".into();
+                                if current_channel == channel_id {
+                                    current_channel = "general".into();
+                                }
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
                                         channel_id: channel_id.clone(),
                                         move_messages_to_general,
                                     })),
                                 }).await {
-                                    if r.ok && let Some(response::Payload::DeleteChannel(dc)) = r.payload {
-                                        let _ = output.send(DaemonUpdate::Banner(format!(
-                                            "-#{channel_id} ({})", dc.affected_messages
-                                        ))).await;
-                                    } else if let Some(err) = r.error {
+                                    if !r.ok
+                                        && let Some(err) = r.error
+                                    {
                                         let _ = output.send(DaemonUpdate::Banner(err.message)).await;
                                     }
-                                    if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                         let _ = output.send(snap).await;
                                     }
                                 }
                             }
-                            DaemonCmd::SendMessage { channel_id, body, reply_to_event_id, local_image_path } => {
+                            DaemonCmd::SendMessage { channel_id, body, reply_to_event_id, local_attachment_paths } => {
+                                let first_legacy = local_attachment_paths.first().cloned().unwrap_or_default();
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::SendMessage(SendMessageRequest {
                                         channel_id,
                                         body_text: body,
                                         attachment_file_id: vec![],
                                         reply_to_event_id,
-                                        local_image_path,
+                                        local_image_path: first_legacy,
+                                        local_attachment_paths,
+                                        attachment_file_ids: vec![],
                                     })),
                                 }).await && !r.ok {
                                     let msg = r.error.map(|e| e.message).unwrap_or_default();
@@ -6681,7 +7570,7 @@ async fn fetch_snapshot(
         "FULL"
     };
     let node_summary = format!(
-        "{} ({}) | {} | MTU {} | {}/{} | IPC: {}",
+        "{} ({}) · {} · MTU {} · {}/{} · IPC {}",
         status.display_name,
         status.fingerprint,
         role,

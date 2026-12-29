@@ -15,7 +15,7 @@ use wireloom_crypto::{
 use wireloom_proto::wire::v1::{OpKind, OpPayload, PexPeerCard, WireNodeRole, op_payload};
 
 pub use chunks_meta::{FileStatusSummary, StoredChunkRef, StoredFileManifest};
-pub use oplog::{OpLogApplyReport, StoredChannel, StoredMessage};
+pub use oplog::{OpLogApplyReport, StoredAttachment, StoredChannel, StoredMessage};
 
 const SCHEMA_VERSION_M1: i64 = 1;
 const SCHEMA_VERSION_M2: i64 = 2;
@@ -23,6 +23,7 @@ const SCHEMA_VERSION_M3: i64 = 3;
 const SCHEMA_VERSION_M4: i64 = 4;
 const SCHEMA_VERSION_M5: i64 = 5;
 const SCHEMA_VERSION_M6: i64 = 6;
+const SCHEMA_VERSION_M7: i64 = 7;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -439,6 +440,54 @@ impl CoreStore {
             conn.execute(
                 "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
                 params![SCHEMA_VERSION_M6, now_unix_ms() as i64],
+            )?;
+        }
+
+        if current_version < SCHEMA_VERSION_M7 {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS message_attachments (
+                    event_id    BLOB NOT NULL,
+                    ord         INTEGER NOT NULL,
+                    file_id     BLOB NOT NULL,
+                    PRIMARY KEY (event_id, ord)
+                );
+                CREATE INDEX IF NOT EXISTS idx_msg_att_event ON message_attachments(event_id, ord);
+                INSERT OR IGNORE INTO message_attachments (event_id, ord, file_id)
+                SELECT event_id, 0, attachment_file_id
+                FROM message_bases
+                WHERE attachment_file_id IS NOT NULL AND length(attachment_file_id) = 32;
+                "#,
+            )?;
+            // Backfill any OpSendMessage entries carrying multi-attachment lists
+            let multi_ops: Vec<(Vec<u8>, Vec<u8>)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT event_id, payload FROM oplog WHERE op_kind = ?1",
+                )?;
+                stmt.query_map(params![OpKind::SendMessage as i64], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?
+                .filter_map(Result::ok)
+                .collect()
+            };
+            for (eid, raw) in multi_ops {
+                if let Ok(payload) = OpPayload::decode(raw.as_slice())
+                    && let Some(op_payload::Body::SendMessage(sm)) = payload.body
+                    && !sm.attachment_file_ids.is_empty()
+                {
+                    for (ord, fid) in sm.attachment_file_ids.iter().enumerate() {
+                        if fid.len() == 32 {
+                            conn.execute(
+                                "INSERT OR IGNORE INTO message_attachments (event_id, ord, file_id) VALUES (?1, ?2, ?3)",
+                                params![eid.as_slice(), ord as i64, fid.as_slice()],
+                            )?;
+                        }
+                    }
+                }
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_M7, now_unix_ms() as i64],
             )?;
         }
 

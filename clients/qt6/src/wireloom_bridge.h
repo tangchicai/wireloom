@@ -31,6 +31,8 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(QString chunkProgress READ chunkProgress NOTIFY stateChanged)
     Q_PROPERTY(QString lastInvite READ lastInvite NOTIFY stateChanged)
     Q_PROPERTY(QString activeChannel READ activeChannel NOTIFY channelsChanged)
+    Q_PROPERTY(QString activeChannelName READ activeChannelName NOTIFY channelsChanged)
+    Q_PROPERTY(QString defaultChannelName READ defaultChannelName NOTIFY channelsChanged)
     Q_PROPERTY(QVariantList channels READ channels NOTIFY channelsChanged)
     Q_PROPERTY(QVariantList peers READ peers NOTIFY peersChanged)
     Q_PROPERTY(QVariantList messages READ messages NOTIFY messagesChanged)
@@ -84,6 +86,8 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(double forzaHudOpacity READ forzaHudOpacity WRITE setForzaHudOpacity NOTIFY layoutChanged)
     Q_PROPERTY(bool forzaHudLocked READ forzaHudLocked WRITE setForzaHudLocked NOTIFY layoutChanged)
     Q_PROPERTY(QString accentColor READ accentColor WRITE setAccentColor NOTIFY layoutChanged)
+    Q_PROPERTY(QVariantMap theme READ themeTokens NOTIFY layoutChanged)
+    Q_PROPERTY(QVariantList accentPresets READ accentPresets CONSTANT)
 
 public:
     explicit WireLoomBridge(const QString& socketPath, QObject* parent = nullptr);
@@ -97,6 +101,8 @@ public:
     QString chunkProgress() const { return m_chunkProgress; }
     QString lastInvite() const { return m_lastInvite; }
     QString activeChannel() const { return m_activeChannel; }
+    QString activeChannelName() const;
+    QString defaultChannelName() const;
     QVariantList channels() const { return m_channels; }
     QVariantList peers() const { return m_peers; }
     QVariantList messages() const { return m_messages; }
@@ -162,6 +168,8 @@ public:
     void setForzaHudLocked(bool l);
     QString accentColor() const { return m_accentColor; }
     void setAccentColor(const QString& hex);
+    QVariantMap themeTokens() const;
+    QVariantList accentPresets() const;
 
     Q_INVOKABLE void saveLayoutState() const;
     Q_INVOKABLE void resetLayout();
@@ -173,8 +181,14 @@ public:
     Q_INVOKABLE void refreshFiles();
     Q_INVOKABLE void selectChannel(const QString& channelId);
     Q_INVOKABLE void createChannel(const QString& rawName);
+    Q_INVOKABLE void renameChannel(const QString& channelId, const QString& newName);
     Q_INVOKABLE void deleteChannel(const QString& channelId, bool moveMessagesToGeneral);
     Q_INVOKABLE void sendMessage(const QString& text, const QString& replyToEventIdHex = QString(), const QString& localImagePath = QString());
+    Q_INVOKABLE void sendMessageMulti(const QString& text, const QString& replyToEventIdHex, const QStringList& localAttachmentPaths);
+    Q_INVOKABLE bool saveFileCopy(const QString& srcPath, const QString& destUrlOrPath);
+    Q_INVOKABLE bool isLikelyImagePath(const QString& path) const;
+    Q_INVOKABLE QString basenameOf(const QString& path) const;
+    Q_INVOKABLE QString toLocalFilePath(const QString& urlOrPath) const;
     Q_INVOKABLE void loadOlderMessages();
     Q_INVOKABLE void setDisplayName(const QString& displayName);
     Q_INVOKABLE void openLocalFile(const QString& path) const;
@@ -266,7 +280,7 @@ private:
     QString m_forzaHudLayout = QStringLiteral("standard");
     double m_forzaHudOpacity = 0.85;
     bool m_forzaHudLocked = false;
-    QString m_accentColor = QStringLiteral("#2563EB");
+    QString m_accentColor = QStringLiteral("#52525B");
 
     QString m_connectedVersion;
     QString m_offlineReason;

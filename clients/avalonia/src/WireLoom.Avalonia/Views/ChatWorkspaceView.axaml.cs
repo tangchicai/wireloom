@@ -43,15 +43,16 @@ public partial class ChatWorkspaceView : UserControl
         {
             if (e.DataTransfer.TryGetFiles() is { } items)
             {
+                bool addedAny = false;
                 foreach (IStorageItem item in items)
                 {
                     if (item.TryGetLocalPath() is { Length: > 0 } lp && File.Exists(lp))
                     {
-                        _boundVm.PendingImagePath = lp;
-                        e.Handled = true;
-                        return;
+                        _boundVm.AddPendingAttachment(lp);
+                        addedAny = true;
                     }
                 }
+                if (addedAny) e.Handled = true;
             }
         }
         catch { }
@@ -190,7 +191,7 @@ public partial class ChatWorkspaceView : UserControl
                 return;
             }
             string currentText = ComposerBox.Text ?? string.Empty;
-            if (currentText.Length > 0 || _boundVm.HasPendingImage)
+            if (currentText.Length > 0 || _boundVm.HasPendingAttachments || _boundVm.HasPendingImage)
             {
                 e.Handled = true;
                 if (!string.Equals(_boundVm.ComposerText, currentText, StringComparison.Ordinal))
@@ -218,7 +219,7 @@ public partial class ChatWorkspaceView : UserControl
                 string? saved = await ReadClipboardImageFileAsync(clipboard);
                 if (!string.IsNullOrEmpty(saved))
                 {
-                    _boundVm.PendingImagePath = saved;
+                    _boundVm.AddPendingAttachment(saved);
                     return;
                 }
             }
@@ -273,7 +274,7 @@ public partial class ChatWorkspaceView : UserControl
             IReadOnlyList<IStorageFile> files = await sp.OpenFilePickerAsync(new FilePickerOpenOptions
             {
                 Title = _boundVm.Str.PickFile,
-                AllowMultiple = false,
+                AllowMultiple = true,
                 FileTypeFilter =
                 [
                     FilePickerFileTypes.All,
@@ -283,9 +284,12 @@ public partial class ChatWorkspaceView : UserControl
                     }
                 ]
             });
-            if (files.Count > 0 && files[0].TryGetLocalPath() is { Length: > 0 } localPath)
+            foreach (IStorageFile file in files)
             {
-                _boundVm.PendingImagePath = localPath;
+                if (file.TryGetLocalPath() is { Length: > 0 } localPath)
+                {
+                    _boundVm.AddPendingAttachment(localPath);
+                }
             }
         }
         catch { }

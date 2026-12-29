@@ -420,6 +420,19 @@ pub struct Strings {
     pub peer_detail_endpoint: &'static str,
     pub peer_detail_fingerprint: &'static str,
     pub copy_peer_address: &'static str,
+    // Channel Context Menu, Rename & Merge Delete, Multi-Image Album & Lightbox
+    pub rename_channel: &'static str,
+    pub rename_channel_title: &'static str,
+    pub rename_channel_placeholder: &'static str,
+    pub channel_manage_submenu: &'static str,
+    pub default_channel_no_delete_tip: &'static str,
+    pub delete_channel_merge_prefix: &'static str,
+    pub confirm_delete_channel_btn: &'static str,
+    pub lightbox_save_original: &'static str,
+    pub lightbox_open_external: &'static str,
+    pub lightbox_close: &'static str,
+    pub lightbox_saved_prefix: &'static str,
+    pub max_attachments_reached: &'static str,
 }
 
 pub const EN_US: Strings = Strings {
@@ -712,6 +725,18 @@ pub const EN_US: Strings = Strings {
     peer_detail_endpoint: "Endpoint",
     peer_detail_fingerprint: "Fingerprint",
     copy_peer_address: "Copy Address",
+    rename_channel: "Rename Channel",
+    rename_channel_title: "Rename Channel",
+    rename_channel_placeholder: "Enter new channel name...",
+    channel_manage_submenu: "Manage",
+    default_channel_no_delete_tip: "Default channel cannot be deleted; rename only",
+    delete_channel_merge_prefix: "Before deleting, merge chat history into default channel",
+    confirm_delete_channel_btn: "Confirm Delete",
+    lightbox_save_original: "Save Original",
+    lightbox_open_external: "Open Externally",
+    lightbox_close: "Close",
+    lightbox_saved_prefix: "Saved to",
+    max_attachments_reached: "Up to 20 attachments per message",
 };
 
 pub const ZH_HANS: Strings = Strings {
@@ -1004,6 +1029,18 @@ pub const ZH_HANS: Strings = Strings {
     peer_detail_endpoint: "节点地址",
     peer_detail_fingerprint: "节点指纹",
     copy_peer_address: "复制地址",
+    rename_channel: "重命名频道",
+    rename_channel_title: "重命名频道",
+    rename_channel_placeholder: "输入新的频道名称...",
+    channel_manage_submenu: "更多管理",
+    default_channel_no_delete_tip: "默认频道不可删除，仅支持重命名",
+    delete_channel_merge_prefix: "删除前将该频道的聊天记录合并导入到默认频道",
+    confirm_delete_channel_btn: "确认删除",
+    lightbox_save_original: "保存原图",
+    lightbox_open_external: "系统打开",
+    lightbox_close: "关闭",
+    lightbox_saved_prefix: "已保存至",
+    max_attachments_reached: "单条消息最多附加 20 个文件",
 };
 
 impl Strings {

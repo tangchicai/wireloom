@@ -75,36 +75,138 @@ pub fn pick_image_file() -> Option<String> {
     }
 }
 
-/// Opens a native OS file picker dialog for any file (blocking — run on a background thread).
-pub fn pick_any_file() -> Option<String> {
+/// Shared Media Album / Grid geometry specification (Telegram / Discord style, unified across all 5 GUIs).
+pub const ALBUM_MAX_WIDTH_PX: f32 = 440.0;
+pub const ALBUM_GAP_PX: f32 = 3.0;
+pub const ALBUM_RADIUS_PX: f32 = 10.0;
+pub const ALBUM_MAX_VISIBLE_TILES: usize = 9;
+pub const MAX_PENDING_ATTACHMENTS: usize = 20;
+
+/// Describes one horizontal row in an adaptive 1..9+ media album collage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AlbumRowSpec {
+    pub start_idx: usize,
+    pub cols: usize,
+    pub row_height_px: f32,
+}
+
+/// Computes the deterministic Telegram/Discord collage layout for `total_images` previewable images:
+/// - 1: single natural-aspect photo (handled specially, height hint 280px)
+/// - 2: [2] (1x2 equal)
+/// - 3: [1, 2] (top 1 wide + bottom 2 equal)
+/// - 4: [2, 2] (2x2)
+/// - 5: [2, 3] (top 2 + bottom 3)
+/// - 6: [3, 3] (3x2)
+/// - 7: [2, 2, 3] (all rows full width)
+/// - 8: [2, 3, 3] (all rows full width)
+/// - 9+: [3, 3, 3] (9 visible cells; cell index 8 displays `+overflow` badge)
+pub fn compute_album_rows(total_images: usize) -> (Vec<AlbumRowSpec>, usize) {
+    let visible = total_images.min(ALBUM_MAX_VISIBLE_TILES);
+    let overflow = total_images.saturating_sub(ALBUM_MAX_VISIBLE_TILES);
+    let rows = match visible {
+        0 => vec![],
+        1 => vec![AlbumRowSpec { start_idx: 0, cols: 1, row_height_px: 280.0 }],
+        2 => vec![AlbumRowSpec { start_idx: 0, cols: 2, row_height_px: 200.0 }],
+        3 => vec![
+            AlbumRowSpec { start_idx: 0, cols: 1, row_height_px: 210.0 },
+            AlbumRowSpec { start_idx: 1, cols: 2, row_height_px: 150.0 },
+        ],
+        4 => vec![
+            AlbumRowSpec { start_idx: 0, cols: 2, row_height_px: 160.0 },
+            AlbumRowSpec { start_idx: 2, cols: 2, row_height_px: 160.0 },
+        ],
+        5 => vec![
+            AlbumRowSpec { start_idx: 0, cols: 2, row_height_px: 160.0 },
+            AlbumRowSpec { start_idx: 2, cols: 3, row_height_px: 126.0 },
+        ],
+        6 => vec![
+            AlbumRowSpec { start_idx: 0, cols: 3, row_height_px: 136.0 },
+            AlbumRowSpec { start_idx: 3, cols: 3, row_height_px: 136.0 },
+        ],
+        7 => vec![
+            AlbumRowSpec { start_idx: 0, cols: 2, row_height_px: 145.0 },
+            AlbumRowSpec { start_idx: 2, cols: 2, row_height_px: 145.0 },
+            AlbumRowSpec { start_idx: 4, cols: 3, row_height_px: 120.0 },
+        ],
+        8 => vec![
+            AlbumRowSpec { start_idx: 0, cols: 2, row_height_px: 145.0 },
+            AlbumRowSpec { start_idx: 2, cols: 3, row_height_px: 122.0 },
+            AlbumRowSpec { start_idx: 5, cols: 3, row_height_px: 122.0 },
+        ],
+        _ => vec![
+            AlbumRowSpec { start_idx: 0, cols: 3, row_height_px: 126.0 },
+            AlbumRowSpec { start_idx: 3, cols: 3, row_height_px: 126.0 },
+            AlbumRowSpec { start_idx: 6, cols: 3, row_height_px: 126.0 },
+        ],
+    };
+    (rows, overflow)
+}
+
+/// Checks if a local file path looks like a previewable image by extension (fast UI hint before Core upload).
+pub fn is_likely_image_path(path: &str) -> bool {
+    let ext = Path::new(path.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "jxl" | "heic" | "heif" | "avif"
+    )
+}
+
+/// Opens a native OS multi-select file picker dialog for any files (blocking — run on a background thread).
+pub fn pick_any_files() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
         #[cfg(feature = "dbus-notify")]
-        if let Some(p) = pick_file_portal(false) {
-            return Some(p);
+        {
+            let res = pick_files_portal(false, true);
+            if !res.is_empty() {
+                return res;
+            }
         }
 
         if let Ok(out) = Command::new("zenity")
-            .args(["--file-selection", "--title=Select File"])
+            .args([
+                "--file-selection",
+                "--multiple",
+                "--separator=\n",
+                "--title=Select Files",
+            ])
             .output()
             && out.status.success()
         {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(p);
+            let list: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !list.is_empty() {
+                return list;
             }
         }
         if let Ok(out) = Command::new("kdialog")
-            .args(["--getopenfilename", ".", "* | All Files"])
+            .args([
+                "--getopenfilename",
+                "--multiple",
+                "--separate-output",
+                ".",
+                "* | All Files",
+            ])
             .output()
             && out.status.success()
         {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(p);
+            let list: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !list.is_empty() {
+                return list;
             }
         }
-        None
+        Vec::new()
     }
 
     #[cfg(target_os = "windows")]
@@ -113,8 +215,9 @@ pub fn pick_any_file() -> Option<String> {
         let script = concat!(
             "Add-Type -AssemblyName System.Windows.Forms;",
             "$d = New-Object System.Windows.Forms.OpenFileDialog;",
+            "$d.Multiselect = $true;",
             "$d.Filter = 'All Files|*.*';",
-            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"
+            "if ($d.ShowDialog() -eq 'OK') { $d.FileNames | ForEach-Object { Write-Output $_ } }"
         );
         if let Ok(out) = Command::new("powershell")
             .args(["-NoProfile", "-STA", "-Command", script])
@@ -122,9 +225,97 @@ pub fn pick_any_file() -> Option<String> {
             .output()
             && out.status.success()
         {
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+        }
+        Vec::new()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Opens a native OS "Save As" dialog and copies `src_path` to the chosen destination (blocking).
+pub fn save_file_as_native(src_path: &str, suggested_name: &str) -> Option<String> {
+    let src = Path::new(src_path.trim());
+    if !src.is_file() {
+        return None;
+    }
+    let clean_name = if suggested_name.trim().is_empty() {
+        src.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.png")
+            .to_string()
+    } else {
+        suggested_name.trim().to_string()
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(feature = "dbus-notify")]
+        let mut dest: Option<String> = save_file_portal(&clean_name);
+        #[cfg(not(feature = "dbus-notify"))]
+        let mut dest: Option<String> = None;
+        if dest.is_none()
+            && let Ok(out) = Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    &format!("--filename={clean_name}"),
+                ])
+                .output()
+            && out.status.success()
+        {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !p.is_empty() {
-                return Some(p);
+                dest = Some(p);
+            }
+        }
+        if dest.is_none()
+            && let Ok(out) = Command::new("kdialog")
+                .args(["--getsavefilename", &clean_name])
+                .output()
+            && out.status.success()
+        {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                dest = Some(p);
+            }
+        }
+        if let Some(target) = dest
+            && std::fs::copy(src, &target).is_ok()
+        {
+            return Some(target);
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let esc = clean_name.replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.SaveFileDialog; \
+             $d.FileName = '{esc}'; \
+             $d.Filter = 'All Files|*.*'; \
+             if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}"
+        );
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .output()
+            && out.status.success()
+        {
+            let target = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !target.is_empty() && std::fs::copy(src, &target).is_ok() {
+                return Some(target);
             }
         }
         None
@@ -132,17 +323,123 @@ pub fn pick_any_file() -> Option<String> {
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
+        let _ = clean_name;
         None
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "dbus-notify"))]
-fn pick_image_file_portal() -> Option<String> {
-    pick_file_portal(true)
+/// Opens a native OS file picker dialog for any file (blocking — run on a background thread).
+pub fn pick_any_file() -> Option<String> {
+    pick_any_files().into_iter().next()
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus-notify"))]
-fn pick_file_portal(images_only: bool) -> Option<String> {
+fn pick_image_file_portal() -> Option<String> {
+    pick_files_portal(true, false).into_iter().next()
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus-notify"))]
+fn pick_files_portal(images_only: bool, multiple: bool) -> Vec<String> {
+    use std::collections::HashMap;
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    let Ok(conn) = Connection::session() else {
+        return Vec::new();
+    };
+    let Some(unique) = conn.unique_name().map(|u| u.as_str().to_string()) else {
+        return Vec::new();
+    };
+    let sender_token = unique.trim_start_matches(':').replace('.', "_");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let handle_token = format!("wl_file_{}_{}", std::process::id(), ts & 0xffff_ffff);
+    let req_path = format!("/org/freedesktop/portal/desktop/request/{sender_token}/{handle_token}");
+
+    let Ok(req_proxy) = Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        req_path.as_str(),
+        "org.freedesktop.portal.Request",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut responses) = req_proxy.receive_signal("Response") else {
+        return Vec::new();
+    };
+
+    let Ok(chooser_proxy) = Proxy::new(
+        &conn,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.FileChooser",
+    ) else {
+        return Vec::new();
+    };
+
+    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+    options.insert("handle_token", Value::from(handle_token.as_str()));
+    options.insert("multiple", Value::from(multiple));
+    let title = if images_only {
+        let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![(
+            "Images",
+            vec![
+                (0u32, "*.png"),
+                (0u32, "*.jpg"),
+                (0u32, "*.jpeg"),
+                (0u32, "*.webp"),
+                (0u32, "*.gif"),
+                (0u32, "*.bmp"),
+                (0u32, "*.jxl"),
+                (0u32, "*.heic"),
+                (0u32, "*.heif"),
+                (0u32, "*.avif"),
+                (0u32, "*.PNG"),
+                (0u32, "*.JPG"),
+                (0u32, "*.JPEG"),
+                (0u32, "*.WEBP"),
+                (0u32, "*.GIF"),
+                (1u32, "image/*"),
+            ],
+        )];
+        options.insert("filters", Value::from(filters));
+        "Select Image"
+    } else if multiple {
+        "Select Files"
+    } else {
+        "Select File"
+    };
+
+    let Ok(_returned_path): Result<OwnedObjectPath, _> =
+        chooser_proxy.call("OpenFile", &("", title, options))
+    else {
+        return Vec::new();
+    };
+
+    let Some(sig) = responses.next() else {
+        return Vec::new();
+    };
+    let Ok((response_code, results)): Result<(u32, HashMap<String, OwnedValue>), _> =
+        sig.body().deserialize()
+    else {
+        return Vec::new();
+    };
+    if response_code != 0 {
+        return Vec::new();
+    }
+    let Some(uris_val) = results.get("uris") else {
+        return Vec::new();
+    };
+    let Ok(uris): Result<Vec<String>, _> = uris_val.clone().try_into() else {
+        return Vec::new();
+    };
+    uris.iter().filter_map(|u| decode_file_uri(u)).collect()
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus-notify"))]
+fn save_file_portal(suggested_name: &str) -> Option<String> {
     use std::collections::HashMap;
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -154,7 +451,7 @@ fn pick_file_portal(images_only: bool) -> Option<String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let handle_token = format!("wl_file_{}_{}", std::process::id(), ts & 0xffff_ffff);
+    let handle_token = format!("wl_save_{}_{}", std::process::id(), ts & 0xffff_ffff);
     let req_path = format!("/org/freedesktop/portal/desktop/request/{sender_token}/{handle_token}");
 
     let req_proxy = Proxy::new(
@@ -165,7 +462,6 @@ fn pick_file_portal(images_only: bool) -> Option<String> {
     )
     .ok()?;
     let mut responses = req_proxy.receive_signal("Response").ok()?;
-
     let chooser_proxy = Proxy::new(
         &conn,
         "org.freedesktop.portal.Desktop",
@@ -176,35 +472,10 @@ fn pick_file_portal(images_only: bool) -> Option<String> {
 
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert("handle_token", Value::from(handle_token.as_str()));
-    options.insert("multiple", Value::from(false));
-    let title = if images_only {
-        let filters: Vec<(&str, Vec<(u32, &str)>)> = vec![(
-            "Images",
-            vec![
-                (0u32, "*.png"),
-                (0u32, "*.jpg"),
-                (0u32, "*.jpeg"),
-                (0u32, "*.webp"),
-                (0u32, "*.gif"),
-                (0u32, "*.bmp"),
-                (0u32, "*.PNG"),
-                (0u32, "*.JPG"),
-                (0u32, "*.JPEG"),
-                (0u32, "*.WEBP"),
-                (0u32, "*.GIF"),
-                (1u32, "image/*"),
-            ],
-        )];
-        options.insert("filters", Value::from(filters));
-        "Select Image"
-    } else {
-        "Select File"
-    };
-
+    options.insert("current_name", Value::from(suggested_name));
     let _returned_path: OwnedObjectPath = chooser_proxy
-        .call("OpenFile", &("", title, options))
+        .call("SaveFile", &("", "Save File", options))
         .ok()?;
-
     let sig = responses.next()?;
     let (response_code, results): (u32, HashMap<String, OwnedValue>) =
         sig.body().deserialize().ok()?;
@@ -213,8 +484,7 @@ fn pick_file_portal(images_only: bool) -> Option<String> {
     }
     let uris_val = results.get("uris")?;
     let uris: Vec<String> = uris_val.clone().try_into().ok()?;
-    let first = uris.first()?;
-    decode_file_uri(first)
+    decode_file_uri(uris.first()?)
 }
 
 pub fn decode_file_uri(uri: &str) -> Option<String> {
@@ -291,19 +561,32 @@ pub fn extract_image_path_from_text(text: &str) -> Option<String> {
     }
 }
 
+/// Extracts ALL existing local file paths from newline-separated `file://` URIs or file paths.
+pub fn extract_file_paths_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim().trim_matches('"').trim_matches('\'');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let candidate = if line.starts_with("file://") {
+            match decode_file_uri(line) {
+                Some(p) => p,
+                None => continue,
+            }
+        } else {
+            line.to_string()
+        };
+        if Path::new(&candidate).is_file() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 /// If clipboard text is ANY existing local file path or `file://` URI, returns that local path.
 pub fn extract_file_path_from_text(text: &str) -> Option<String> {
-    let first_line = text.lines().next()?.trim().trim_matches('"').trim_matches('\'');
-    if first_line.is_empty() {
-        return None;
-    }
-    let candidate = if first_line.starts_with("file://") {
-        decode_file_uri(first_line)?
-    } else {
-        first_line.to_string()
-    };
-    let p = Path::new(&candidate);
-    if p.is_file() { Some(candidate) } else { None }
+    extract_file_paths_from_text(text).into_iter().next()
 }
 
 /// Checks if the system clipboard currently holds an image or file URI (Wayland `wl-paste` / Windows Forms)

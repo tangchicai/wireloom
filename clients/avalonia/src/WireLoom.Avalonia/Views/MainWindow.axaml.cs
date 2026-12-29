@@ -138,13 +138,7 @@ public partial class MainWindow : Window
 
     private static void ApplyAccentBrushResource(string hex)
     {
-        if (Application.Current is null) return;
-        if (global::Avalonia.Media.Color.TryParse(hex, out var col))
-        {
-            var brush = new global::Avalonia.Media.SolidColorBrush(col);
-            Application.Current.Resources["WlAccentBrush"] = brush;
-            Application.Current.Resources["TextControlSelectionHighlightColor"] = brush;
-        }
+        ThemeTokens.FromHex(hex).ApplyToApplicationResources();
     }
 
     private void OnTitleBarPointerPressed(object? sender, PointerPressedEventArgs e)
@@ -170,7 +164,9 @@ public partial class MainWindow : Window
     private void ToggleMaximize()
     {
         WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
-        MaxRestoreBtn.Content = WindowState == WindowState.Maximized ? "❐" : "□";
+        bool isMax = WindowState == WindowState.Maximized;
+        MaxIconNormal.IsVisible = !isMax;
+        MaxIconRestore.IsVisible = isMax;
     }
 
     private void OnLanguageChanged()
@@ -307,6 +303,12 @@ public partial class MainWindow : Window
     private void OnGlobalKeyDown(object? sender, KeyEventArgs e)
     {
         if (_boundVm is null) return;
+        if (_boundVm.IsLightboxOpen)
+        {
+            if (e.Key == Key.Escape) { _boundVm.CloseLightboxCommand.Execute(null); e.Handled = true; return; }
+            if (e.Key == Key.Left) { _boundVm.LightboxPrevCommand.Execute(null); e.Handled = true; return; }
+            if (e.Key == Key.Right) { _boundVm.LightboxNextCommand.Execute(null); e.Handled = true; return; }
+        }
         if (e.Key == Key.Escape)
         {
             if (_boundVm.IsPromptOpen) { _boundVm.CancelPromptCommand.Execute(null); e.Handled = true; }
@@ -437,6 +439,97 @@ public partial class MainWindow : Window
             menu.Items.Add(selectAll);
         };
         box.ContextMenu = menu;
+    }
+
+    // Channel Right-Click Context Menu (Load older, Refresh, Rename, Manage -> Delete disabled on default channel)
+    private void OnChannelRowLoaded(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button b && b.DataContext is ChannelRow row) b.ContextMenu = BuildChannelMenu(row);
+    }
+
+    private void OnChannelRowDataContextChanged(object? sender, EventArgs e)
+    {
+        if (sender is Button b && b.DataContext is ChannelRow row) b.ContextMenu = BuildChannelMenu(row);
+    }
+
+    private ContextMenu BuildChannelMenu(ChannelRow ch)
+    {
+        var menu = new ContextMenu();
+        menu.Opening += (_, _) =>
+        {
+            UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
+            menu.Items.Clear();
+
+            var older = new MenuItem { Header = s.LoadOlderMessages };
+            older.Click += async (_, _) =>
+            {
+                if (_boundVm is null) return;
+                if (!string.Equals(_boundVm.ActiveChannel, ch.Id, StringComparison.Ordinal))
+                    await _boundVm.SelectChannelCommand.ExecuteAsync(ch.Id);
+                await _boundVm.LoadOlderMessagesCommand.ExecuteAsync(null);
+            };
+            menu.Items.Add(older);
+
+            var refresh = new MenuItem { Header = s.Refresh };
+            refresh.Click += (_, _) => _ = _boundVm?.RefreshAllCommand.ExecuteAsync(null);
+            menu.Items.Add(refresh);
+
+            var rename = new MenuItem { Header = s.RenameChannel };
+            rename.Click += (_, _) =>
+            {
+                _boundVm?.OpenRenameChannel(ch);
+                Dispatcher.UIThread.Post(() => PromptInputBox.Focus());
+            };
+            menu.Items.Add(rename);
+
+            menu.Items.Add(new Separator());
+
+            var manageSub = new MenuItem { Header = s.ChannelManageSubmenu };
+            var del = new MenuItem
+            {
+                Header = s.DeleteChannelBtn,
+                IsEnabled = !ch.IsDefault,
+                Foreground = ch.IsDefault ? null : global::Avalonia.Media.Brushes.LightCoral
+            };
+            if (ch.IsDefault)
+            {
+                ToolTip.SetTip(del, s.DefaultChannelNoDeleteTip);
+                ToolTip.SetShowOnDisabled(del, true);
+            }
+            else
+            {
+                del.Click += (_, _) => _boundVm?.RequestDeleteChannel(ch);
+            }
+            manageSub.Items.Add(del);
+            menu.Items.Add(manageSub);
+        };
+        return menu;
+    }
+
+    private void OnLightboxBackdropPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (ReferenceEquals(e.Source, sender))
+        {
+            _boundVm?.CloseLightboxCommand.Execute(null);
+        }
+    }
+
+    private async void OnLightboxSaveOriginalClicked(object? sender, RoutedEventArgs e)
+    {
+        if (_boundVm?.CurrentLightboxImage is not { } img || StorageProvider is null) return;
+        try
+        {
+            IStorageFile? dest = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = _boundVm.Str.LightboxSaveOriginal,
+                SuggestedFileName = img.Filename
+            });
+            if (dest?.TryGetLocalPath() is { Length: > 0 } localPath)
+            {
+                _boundVm.SaveCurrentLightboxCopy(localPath);
+            }
+        }
+        catch { }
     }
 
     // Peer Detail & Action Popover Menu (opens on BOTH left-click AND right-click)

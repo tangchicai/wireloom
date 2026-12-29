@@ -98,6 +98,10 @@ pub struct ImeInput {
     redo_stack: Vec<EditSnapshot>,
     last_edit_op: LastEditOp,
     last_edit_time: Option<Instant>,
+    theme_bg_rgb: u32,
+    theme_border_rgb: u32,
+    theme_focus_rgb: u32,
+    theme_code_bg_rgb: u32,
 }
 
 impl EventEmitter<ImeInputEvent> for ImeInput {}
@@ -152,7 +156,18 @@ impl ImeInput {
             redo_stack: Vec::new(),
             last_edit_op: LastEditOp::None,
             last_edit_time: None,
+            theme_bg_rgb: 0x1E1E24,
+            theme_border_rgb: 0x2A2A32,
+            theme_focus_rgb: 0x6A6E7A,
+            theme_code_bg_rgb: 0x0D0D0F,
         }
+    }
+
+    pub fn set_theme_colors(&mut self, bg: u32, border: u32, focus: u32, code_bg: u32) {
+        self.theme_bg_rgb = bg;
+        self.theme_border_rgb = border;
+        self.theme_focus_rgb = focus;
+        self.theme_code_bg_rgb = code_bg;
     }
 
     fn wrap_enabled(&self) -> bool {
@@ -1449,31 +1464,31 @@ impl Render for ImeInput {
                     .px(px(8.0))
                     .py(px(6.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x080d16))
+                    .bg(rgb(self.theme_code_bg_rgb))
                     .text_size(px(12.5))
                     .line_height(px(19.0))
-                    .text_color(rgb(0xdbeafe));
+                    .text_color(rgb(0xECEEF2));
             } else {
                 container = container
                     .text_size(px(13.5))
                     .line_height(px(21.0))
-                    .text_color(rgb(0xe6edf6));
+                    .text_color(rgb(0xECEEF2));
             }
         } else {
             container = container
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(8.0))
-                .bg(rgb(0x0b1019))
+                .bg(rgb(self.theme_bg_rgb))
                 .border_1()
                 .border_color(if focused {
-                    rgb(0x64748b)
+                    rgb(self.theme_focus_rgb)
                 } else {
-                    rgb(0x283548)
+                    rgb(self.theme_border_rgb)
                 })
                 .text_size(px(13.0))
                 .line_height(px(20.0))
-                .text_color(rgb(0xe6edf6));
+                .text_color(rgb(0xECEEF2));
         }
 
         if self.multiline && !self.read_only {

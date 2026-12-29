@@ -12,9 +12,9 @@ use clap::Parser;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Decorations, Entity, ExternalPaths, Image,
     ImageFormat, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Pixels, Point, Render, ResizeEdge, ScrollHandle, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, actions, div, img, prelude::*, px, rgb, rgba,
-    size,
+    PathBuilder, Pixels, Point, Render, ResizeEdge, ScrollHandle, SharedString, TitlebarOptions,
+    Window, WindowBounds, WindowControlArea, WindowOptions, actions, canvas, div, fill, img,
+    prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 use ime_input::{
@@ -28,19 +28,22 @@ use wireloom_proto::ipc::v1::{
     DeleteFileRequest, DeleteMessageRequest, EditMessageRequest, FetchFileRequest,
     GetFileStatusRequest, GetStatusRequest, InitClusterRequest, JoinClusterRequest,
     ListAdaptersRequest, ListChannelsRequest, ListFilesRequest, ListMessagesRequest,
-    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, RemovePeerRequest, Request,
-    ScreenShareActionRequest, SelectBindAdapterRequest, SendMessageRequest,
-    SetAdapterOverrideRequest, UpdateLocalEndpointsRequest, VoiceActionRequest, event as ipc_event,
-    request, response,
+    ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest, RemovePeerRequest,
+    RenameChannelRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
+    SendMessageRequest, SetAdapterOverrideRequest, UpdateLocalEndpointsRequest, VoiceActionRequest,
+    event as ipc_event, request, response,
 };
 use wireloom_ui_common::{
-    ACCENT_PRESETS, APP_ICON_PNG_64, ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO,
-    DEFAULT_LEFT_CHANNELS_HEIGHT, DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH,
-    ForzaHudLaunchOptions, LanguagePref, MAX_FORZA_SPLIT_RATIO, MAX_LEFT_CHANNELS_HEIGHT,
-    MAX_LEFT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH, MIN_FORZA_SPLIT_RATIO, MIN_LEFT_CHANNELS_HEIGHT,
-    MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH, MdBlock, MdSpan, OsNotifier, Strings, ThemeTokens,
-    UI_BUILD_VERSION, UI_GIT_SHA, UiState, format_date_pill, format_full_time, format_short_time,
-    normalize_accent_hex, open_file_native, open_url_native, parse_markdown, pick_any_file,
+    ACCENT_PRESETS, ALBUM_GAP_PX, ALBUM_MAX_VISIBLE_TILES, ALBUM_MAX_WIDTH_PX, ALBUM_RADIUS_PX,
+    APP_ICON_PNG_64, ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO, DEFAULT_LEFT_CHANNELS_HEIGHT,
+    DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH, ForzaHudLaunchOptions, LanguagePref,
+    MAX_FORZA_SPLIT_RATIO, MAX_LEFT_CHANNELS_HEIGHT, MAX_LEFT_PANE_WIDTH, MAX_PENDING_ATTACHMENTS,
+    MAX_RIGHT_PANE_WIDTH, MIN_FORZA_SPLIT_RATIO, MIN_LEFT_CHANNELS_HEIGHT, MIN_LEFT_PANE_WIDTH,
+    MIN_RIGHT_PANE_WIDTH, MdBlock, MdSpan, OsNotifier, SEMANTIC_CONNECTED, SEMANTIC_DANGER,
+    SEMANTIC_DANGER_HOVER, SEMANTIC_DISCONNECTED, SEMANTIC_WARNING, Strings, ThemeTokens,
+    UI_BUILD_VERSION, UI_GIT_SHA, UiState, compute_album_rows, format_date_pill, format_full_time,
+    format_short_time, is_likely_image_path, normalize_accent_hex, open_file_native,
+    open_url_native, parse_markdown, pick_any_file, pick_any_files, save_file_as_native,
     spawn_forza_hud_process_with_options, spawn_screen_viewer_process, spans_to_plain,
 };
 
@@ -50,6 +53,8 @@ actions!(
     wl_app,
     [
         DismissOverlay,
+        LightboxPrev,
+        LightboxNext,
         NavChat,
         NavForza,
         NavFiles,
@@ -83,7 +88,6 @@ enum ActiveWorkspace {
 enum OpenMenu {
     Voice,
     Screen,
-    Channel,
     Cluster,
     Forza,
     More,
@@ -111,6 +115,10 @@ enum ContextMenuKind {
         entity: Entity<ImeInput>,
         read_only: bool,
     },
+    Channel {
+        channel_id: String,
+        name: String,
+    },
     Message {
         event_id: Vec<u8>,
     },
@@ -133,7 +141,7 @@ struct FloatingContextMenu {
 
 #[derive(Clone, Debug)]
 enum ConfirmKind {
-    DeleteChannel { channel_id: String },
+    DeleteChannel { channel_id: String, name: String },
     DeleteMessage { event_id: Vec<u8> },
     DeleteFile { file_id: Vec<u8>, filename: String },
     RemovePeer { node_id: Vec<u8>, name: String },
@@ -144,6 +152,7 @@ enum ConfirmKind {
 #[derive(Clone, Debug)]
 enum PromptKind {
     NewChannel,
+    RenameChannel { channel_id: String },
     AddPeer,
     JoinCluster,
     EditDisplayName,
@@ -153,6 +162,30 @@ enum PromptKind {
     ForzaCarName { car_ordinal: i32 },
     ForzaUdpPorts,
     ForzaHudConfig,
+}
+
+#[derive(Clone, Debug)]
+struct LightboxItem {
+    local_path: String,
+    filename: String,
+    bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct LightboxState {
+    items: Vec<LightboxItem>,
+    index: usize,
+}
+
+#[derive(Clone, Debug)]
+struct MessageAttachmentView {
+    file_id: Vec<u8>,
+    filename: String,
+    mime: String,
+    bytes: u64,
+    local_path: String,
+    ready: bool,
+    is_image: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -211,12 +244,7 @@ struct MessageView {
     reply_to_event_id: Vec<u8>,
     reply_to_sender: String,
     reply_to_preview: String,
-    attachment_file_id: Vec<u8>,
-    attachment_filename: String,
-    attachment_mime: String,
-    attachment_bytes: u64,
-    attachment_local_path: String,
-    attachment_ready: bool,
+    attachments: Vec<MessageAttachmentView>,
     blocks: Vec<GpuiMdBlock>,
     links: Vec<(String, String)>,
 }
@@ -224,6 +252,19 @@ struct MessageView {
 impl MessageView {
     fn matches_proto(&self, m: &ipc::ChatMessage) -> bool {
         let next_body = if m.is_deleted { "" } else { m.body_text.as_str() };
+        let att_match = if !m.attachments.is_empty() {
+            self.attachments.len() == m.attachments.len()
+                && self.attachments.iter().zip(m.attachments.iter()).all(|(a, b)| {
+                    a.file_id == b.file_id && a.ready == b.ready && a.local_path == b.local_path
+                })
+        } else if !m.attachment_file_id.is_empty() || !m.attachment_filename.is_empty() {
+            self.attachments.len() == 1
+                && self.attachments[0].file_id == m.attachment_file_id
+                && self.attachments[0].ready == m.attachment_ready
+                && self.attachments[0].local_path == m.attachment_local_path
+        } else {
+            self.attachments.is_empty()
+        };
         self.event_id == m.event_id
             && self.sender == m.sender_name
             && self.body == next_body
@@ -231,8 +272,7 @@ impl MessageView {
             && self.is_deleted == m.is_deleted
             && self.is_self == m.is_self
             && self.reply_to_preview == m.reply_to_preview
-            && self.attachment_local_path == m.attachment_local_path
-            && self.attachment_ready == m.attachment_ready
+            && att_match
     }
 
     fn from_proto(m: &ipc::ChatMessage, cx: &mut Context<WireLoomGpuiView>) -> Self {
@@ -309,6 +349,33 @@ impl MessageView {
             flush_merged(&mut merged_lines, &mut blocks, cx);
         }
 
+        let mut attachments: Vec<MessageAttachmentView> = Vec::new();
+        if !m.attachments.is_empty() {
+            for att in &m.attachments {
+                attachments.push(MessageAttachmentView {
+                    file_id: att.file_id.clone(),
+                    filename: att.filename.clone(),
+                    mime: att.mime.clone(),
+                    bytes: att.bytes,
+                    local_path: att.local_path.clone(),
+                    ready: att.ready,
+                    is_image: att.is_image,
+                });
+            }
+        } else if !m.attachment_file_id.is_empty() || !m.attachment_filename.is_empty() {
+            let is_img = is_likely_image_path(&m.attachment_filename)
+                || m.attachment_mime.to_ascii_lowercase().starts_with("image/");
+            attachments.push(MessageAttachmentView {
+                file_id: m.attachment_file_id.clone(),
+                filename: m.attachment_filename.clone(),
+                mime: m.attachment_mime.clone(),
+                bytes: m.attachment_bytes,
+                local_path: m.attachment_local_path.clone(),
+                ready: m.attachment_ready,
+                is_image: is_img && !m.attachment_local_path.is_empty(),
+            });
+        }
+
         Self {
             event_id: m.event_id.clone(),
             short_id,
@@ -323,33 +390,10 @@ impl MessageView {
             reply_to_event_id: m.reply_to_event_id.clone(),
             reply_to_sender: m.reply_to_sender.clone(),
             reply_to_preview: m.reply_to_preview.clone(),
-            attachment_file_id: m.attachment_file_id.clone(),
-            attachment_filename: m.attachment_filename.clone(),
-            attachment_mime: m.attachment_mime.clone(),
-            attachment_bytes: m.attachment_bytes,
-            attachment_local_path: m.attachment_local_path.clone(),
-            attachment_ready: m.attachment_ready,
+            attachments,
             blocks,
             links,
         }
-    }
-
-    fn is_image(&self) -> bool {
-        let m = self.attachment_mime.to_ascii_lowercase();
-        if m.starts_with("image/") && m != "image/svg+xml" {
-            return true;
-        }
-        let n = self.attachment_filename.to_ascii_lowercase();
-        n.ends_with(".png")
-            || n.ends_with(".jpg")
-            || n.ends_with(".jpeg")
-            || n.ends_with(".webp")
-            || n.ends_with(".gif")
-            || n.ends_with(".bmp")
-            || n.ends_with(".jxl")
-            || n.ends_with(".heic")
-            || n.ends_with(".heif")
-            || n.ends_with(".avif")
     }
 
     fn selected_text(&self, cx: &App) -> Option<String> {
@@ -408,6 +452,10 @@ enum DaemonCmd {
     CreateChannel {
         channel_id: String,
     },
+    RenameChannel {
+        channel_id: String,
+        name: String,
+    },
     DeleteChannel {
         channel_id: String,
         move_messages_to_general: bool,
@@ -416,7 +464,7 @@ enum DaemonCmd {
         channel_id: String,
         body: String,
         reply_to_event_id: Vec<u8>,
-        local_image_path: String,
+        local_attachment_paths: Vec<String>,
     },
     LoadOlderMessages {
         channel_id: String,
@@ -585,6 +633,9 @@ struct WireLoomGpuiView {
     open_menu: Option<OpenMenu>,
     context_menu: Option<FloatingContextMenu>,
     confirm_dialog: Option<ConfirmKind>,
+    delete_channel_merge_checked: bool,
+    channel_manage_expanded: bool,
+    lightbox: Option<LightboxState>,
     prompt_dialog: Option<PromptDialog>,
     active_splitter: Option<ActiveSplitter>,
     active_channel: String,
@@ -608,7 +659,7 @@ struct WireLoomGpuiView {
     adapters: Vec<AdapterView>,
     editing_target: Option<(Vec<u8>, String)>,
     reply_target: Option<(Vec<u8>, String, String)>,
-    pending_image_path: Option<String>,
+    pending_attachments: Vec<String>,
     local_display_name: String,
     forza_udp_ports: Vec<u32>,
     forza_packets_total: u64,
@@ -649,6 +700,39 @@ struct WireLoomGpuiView {
 impl WireLoomGpuiView {
     fn strings(&self) -> &'static Strings {
         Strings::for_pref(self.ui_state.language)
+    }
+
+    fn active_channel_display_name(&self) -> String {
+        self.channels
+            .iter()
+            .find(|c| c.id == self.active_channel)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| self.active_channel.clone())
+    }
+
+    fn default_channel_display_name(&self) -> String {
+        self.channels
+            .iter()
+            .find(|c| c.id == "general")
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "general".to_string())
+    }
+
+    fn add_pending_attachments(&mut self, paths: Vec<String>) {
+        let s = self.strings();
+        for raw in paths {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() || !Path::new(&trimmed).is_file() {
+                continue;
+            }
+            if self.pending_attachments.len() >= MAX_PENDING_ATTACHMENTS {
+                self.action_banner = s.max_attachments_reached.into();
+                break;
+            }
+            if !self.pending_attachments.contains(&trimmed) {
+                self.pending_attachments.push(trimmed);
+            }
+        }
     }
 
     fn sync_shared_state(&self) {
@@ -728,8 +812,8 @@ impl WireLoomGpuiView {
                     this.context_menu = None;
                     this.open_menu = None;
                     let trimmed = text.trim().to_string();
-                    let img = this.pending_image_path.take().unwrap_or_default();
-                    if !trimmed.is_empty() || !img.is_empty() {
+                    let atts = std::mem::take(&mut this.pending_attachments);
+                    if !trimmed.is_empty() || !atts.is_empty() {
                         if let Some((eid, _)) = this.editing_target.take() {
                             let _ = this.cmd_tx.send(DaemonCmd::EditMessage {
                                 event_id: eid,
@@ -745,7 +829,7 @@ impl WireLoomGpuiView {
                                 channel_id: this.active_channel.clone(),
                                 body: trimmed,
                                 reply_to_event_id: reply_id,
-                                local_image_path: img,
+                                local_attachment_paths: atts,
                             });
                         }
                         this.composer_expanded = false;
@@ -768,7 +852,7 @@ impl WireLoomGpuiView {
                     cx.notify();
                 }
                 ImeInputEvent::PastedImage(path) => {
-                    this.pending_image_path = Some(path.clone());
+                    this.add_pending_attachments(vec![path.clone()]);
                     cx.notify();
                 }
                 _ => {}
@@ -924,6 +1008,9 @@ impl WireLoomGpuiView {
             open_menu: None,
             context_menu: None,
             confirm_dialog: None,
+            delete_channel_merge_checked: true,
+            channel_manage_expanded: false,
+            lightbox: None,
             prompt_dialog: None,
             active_splitter: None,
             active_channel: "general".into(),
@@ -950,7 +1037,7 @@ impl WireLoomGpuiView {
             adapters: Vec::new(),
             editing_target: None,
             reply_target: None,
-            pending_image_path: None,
+            pending_attachments: Vec::new(),
             local_display_name: String::new(),
             forza_udp_ports: vec![5300, 5555],
             forza_packets_total: 0,
@@ -1035,6 +1122,15 @@ impl WireLoomGpuiView {
                     self.active_channel = id.clone();
                     self.chat_needs_initial_scroll = true;
                     let _ = self.cmd_tx.send(DaemonCmd::CreateChannel { channel_id: id });
+                }
+            }
+            PromptKind::RenameChannel { channel_id } => {
+                let cleaned = raw.trim().trim_start_matches('#').trim().to_string();
+                if !cleaned.is_empty() {
+                    let _ = self.cmd_tx.send(DaemonCmd::RenameChannel {
+                        channel_id,
+                        name: cleaned,
+                    });
                 }
             }
             PromptKind::AddPeer => {
@@ -1611,21 +1707,163 @@ impl WireLoomGpuiView {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum GpuiGlyph {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+    ChevronDown,
+    MoreDots,
+    PaneLeft,
+    PaneRight,
+}
+
+fn gpui_vec_icon(glyph: GpuiGlyph, sz: f32, color_hex: u32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let cx: f32 = bounds.origin.x.into();
+            let cy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let mx = cx + w * 0.5;
+            let my = cy + h * 0.5;
+            let col = rgb(color_hex);
+            let stroke_path = |pts: &[(f32, f32)], width: f32, window: &mut Window| {
+                if pts.len() < 2 {
+                    return;
+                }
+                let mut b = PathBuilder::stroke(px(width));
+                b.move_to(Point::new(px(pts[0].0), px(pts[0].1)));
+                for &(x, y) in &pts[1..] {
+                    b.line_to(Point::new(px(x), px(y)));
+                }
+                if let Ok(path) = b.build() {
+                    window.paint_path(path, col);
+                }
+            };
+            match glyph {
+                GpuiGlyph::Minimize => {
+                    stroke_path(&[(mx - 4.5, my), (mx + 4.5, my)], 1.35, window);
+                }
+                GpuiGlyph::Maximize => {
+                    stroke_path(
+                        &[
+                            (mx - 4.2, my - 4.2),
+                            (mx + 4.2, my - 4.2),
+                            (mx + 4.2, my + 4.2),
+                            (mx - 4.2, my + 4.2),
+                            (mx - 4.2, my - 4.2),
+                        ],
+                        1.3,
+                        window,
+                    );
+                }
+                GpuiGlyph::Restore => {
+                    stroke_path(
+                        &[
+                            (mx - 4.5, my - 2.2),
+                            (mx + 2.2, my - 2.2),
+                            (mx + 2.2, my + 4.5),
+                            (mx - 4.5, my + 4.5),
+                            (mx - 4.5, my - 2.2),
+                        ],
+                        1.25,
+                        window,
+                    );
+                    stroke_path(
+                        &[
+                            (mx - 2.2, my - 2.2),
+                            (mx - 2.2, my - 4.5),
+                            (mx + 4.5, my - 4.5),
+                            (mx + 4.5, my + 2.2),
+                            (mx + 2.2, my + 2.2),
+                        ],
+                        1.25,
+                        window,
+                    );
+                }
+                GpuiGlyph::Close => {
+                    stroke_path(&[(mx - 4.0, my - 4.0), (mx + 4.0, my + 4.0)], 1.4, window);
+                    stroke_path(&[(mx + 4.0, my - 4.0), (mx - 4.0, my + 4.0)], 1.4, window);
+                }
+                GpuiGlyph::ChevronDown => {
+                    stroke_path(
+                        &[
+                            (mx - 3.0, my - 1.4),
+                            (mx, my + 1.8),
+                            (mx + 3.0, my - 1.4),
+                        ],
+                        1.35,
+                        window,
+                    );
+                }
+                GpuiGlyph::MoreDots => {
+                    for dx in [-4.0_f32, 0.0, 4.0] {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                Point::new(px(mx + dx - 1.2), px(my - 1.2)),
+                                size(px(2.4), px(2.4)),
+                            ),
+                            col,
+                        ));
+                    }
+                }
+                GpuiGlyph::PaneLeft => {
+                    stroke_path(
+                        &[
+                            (mx - 5.5, my - 4.5),
+                            (mx + 5.5, my - 4.5),
+                            (mx + 5.5, my + 4.5),
+                            (mx - 5.5, my + 4.5),
+                            (mx - 5.5, my - 4.5),
+                        ],
+                        1.25,
+                        window,
+                    );
+                    stroke_path(&[(mx - 1.8, my - 4.3), (mx - 1.8, my + 4.3)], 1.25, window);
+                }
+                GpuiGlyph::PaneRight => {
+                    stroke_path(
+                        &[
+                            (mx - 5.5, my - 4.5),
+                            (mx + 5.5, my - 4.5),
+                            (mx + 5.5, my + 4.5),
+                            (mx - 5.5, my + 4.5),
+                            (mx - 5.5, my - 4.5),
+                        ],
+                        1.25,
+                        window,
+                    );
+                    stroke_path(&[(mx + 1.8, my - 4.3), (mx + 1.8, my + 4.3)], 1.25, window);
+                }
+            }
+        },
+    )
+    .w(px(sz))
+    .h(px(sz))
+}
+
 fn btn(label: impl Into<SharedString>, id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
         .flex_shrink_0()
         .whitespace_nowrap()
-        .px(px(8.0))
-        .py(px(4.0))
+        .h(px(28.0))
+        .px(px(9.0))
         .rounded(px(6.0))
-        .bg(rgb(0x1a2333))
+        .bg(rgb(0x1E1E24))
         .border_1()
-        .border_color(rgb(0x2a384f))
-        .text_size(px(11.5))
-        .text_color(rgb(0xe2e8f0))
+        .border_color(rgba(0xffffff12))
+        .text_size(px(12.0))
+        .text_color(rgb(0xC8CBD3))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x25334a)).border_color(rgb(0x3b4f6e)))
+        .hover(|s| s.bg(rgb(0x25252D)).border_color(rgba(0xffffff24)).text_color(rgb(0xECEEF2)))
         .child(label.into())
 }
 
@@ -1641,17 +1879,17 @@ fn menu_item(
         .items_center()
         .w_full()
         .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(5.0))
-        .text_size(px(11.5))
-        .text_color(if danger { rgb(0xfca5a5) } else { rgb(0xe2e8f0) })
+        .py(px(6.0))
+        .rounded(px(6.0))
+        .text_size(px(12.0))
+        .text_color(if danger { rgb(SEMANTIC_DISCONNECTED) } else { rgb(0xECEEF2) })
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |s| {
             if danger {
-                s.bg(rgb(0x45121d)).text_color(rgb(0xfecaca))
+                s.bg(rgba(0xDC26262E)).text_color(rgb(0xfecaca))
             } else {
-                s.bg(rgb(0x1f2d42)).text_color(rgb(0xffffff))
+                s.bg(rgb(0x25252D)).text_color(rgb(0xffffff))
             }
         })
         .child(label.into())
@@ -1670,13 +1908,13 @@ fn btn_ghost(
         .py(px(2.0))
         .rounded(px(5.0))
         .text_size(px(10.5))
-        .text_color(rgb(0x8b9bb4))
+        .text_color(rgb(0x8E929B))
         .cursor_pointer()
         .hover(move |s| {
             if danger {
-                s.bg(rgb(0x3b1520)).text_color(rgb(0xfca5a5))
+                s.bg(rgba(0xDC26262E)).text_color(rgb(SEMANTIC_DISCONNECTED))
             } else {
-                s.bg(rgb(0x1f2d42)).text_color(rgb(0xf1f5f9))
+                s.bg(rgb(0x25252D)).text_color(rgb(0xECEEF2))
             }
         })
         .child(label.into())
@@ -1692,15 +1930,19 @@ fn btn_stateful(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
         .flex_shrink_0()
         .whitespace_nowrap()
+        .h(px(28.0))
         .px(px(9.0))
-        .py(px(4.5))
         .rounded(px(6.0))
         .bg(rgb(bg_hex))
         .border_1()
         .border_color(rgb(border_hex))
-        .text_size(px(11.5))
+        .text_size(px(12.0))
         .text_color(rgb(text_hex))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover_hex)))
@@ -1725,16 +1967,16 @@ fn nav_rail_btn(
         .w(px(44.0))
         .h(px(46.0))
         .rounded(px(8.0))
-        .bg(if active { rgb(theme.accent_rgb) } else { rgb(0x111827) })
+        .bg(if active { rgb(theme.accent_rgb) } else { rgba(0x00000000) })
         .border_1()
-        .border_color(if active { rgb(theme.accent_border_rgb) } else { rgb(0x1f2b3e) })
-        .text_color(if active { rgb(0xffffff) } else { rgb(0x94a3b8) })
+        .border_color(if active { rgba(0xffffff24) } else { rgba(0x00000000) })
+        .text_color(if active { rgb(0xffffff) } else { rgb(theme.text_secondary_rgb) })
         .cursor_pointer()
         .hover(move |s| {
             if active {
                 s.bg(rgb(theme.accent_hover_rgb))
             } else {
-                s.bg(rgb(0x1e293b)).text_color(rgb(0xf8fafc))
+                s.bg(rgb(theme.bg_l3_hover_rgb)).text_color(rgb(theme.text_primary_rgb))
             }
         })
         .child(
@@ -1761,7 +2003,7 @@ fn sender_initial(name: &str) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-fn csd_btn(label: &'static str, id: &'static str, is_close: bool) -> gpui::Stateful<gpui::Div> {
+fn csd_btn(glyph: GpuiGlyph, id: &'static str, is_close: bool, theme: ThemeTokens) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
@@ -1769,19 +2011,17 @@ fn csd_btn(label: &'static str, id: &'static str, is_close: bool) -> gpui::State
         .justify_center()
         .w(px(32.0))
         .h(px(28.0))
-        .rounded(px(5.0))
+        .rounded(px(6.0))
         .bg(rgba(0x00000000))
-        .text_size(px(12.0))
-        .text_color(rgb(0xcbd5e1))
         .cursor_pointer()
         .hover(move |s| {
             if is_close {
-                s.bg(rgb(0xdc2626)).text_color(rgb(0xffffff))
+                s.bg(rgb(SEMANTIC_DANGER_HOVER))
             } else {
-                s.bg(rgb(0x1e293b)).text_color(rgb(0xffffff))
+                s.bg(rgb(theme.bg_l3_hover_rgb))
             }
         })
-        .child(label)
+        .child(gpui_vec_icon(glyph, 14.0, theme.badge_text_rgb))
 }
 
 fn resize_handle(
@@ -1803,6 +2043,24 @@ impl Render for WireLoomGpuiView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.strings();
         let theme = ThemeTokens::from_hex(&self.ui_state.accent_color);
+        for inp in [
+            &self.search_input,
+            &self.composer_input,
+            &self.sidebar_filter_input,
+            &self.upload_path_input,
+            &self.display_name_input,
+            &self.accent_input,
+            &self.modal_input,
+        ] {
+            inp.update(cx, |i, _| {
+                i.set_theme_colors(
+                    theme.bg_l3_rgb,
+                    theme.border_rgb,
+                    theme.focus_border_rgb,
+                    theme.bg_l0_rgb,
+                );
+            });
+        }
         let locale = self.ui_state.language.resolve();
         // Sync isolated ForzaStageEntity (it drives its own adaptive VSync without re-rendering chat!)
         let forza_visible = self.workspace == ActiveWorkspace::Forza;
@@ -1878,7 +2136,7 @@ impl Render for WireLoomGpuiView {
             String::new()
         };
 
-        let cur_ch = self.active_channel.clone();
+        let cur_ch = self.active_channel_display_name();
         let cur_br = self.share_bitrate_mbps;
         let cur_fps = self.share_fps;
         let is_forza = self.workspace == ActiveWorkspace::Forza;
@@ -1889,9 +2147,9 @@ impl Render for WireLoomGpuiView {
         let chat_visible = matches!(self.workspace, ActiveWorkspace::Chat | ActiveWorkspace::Forza);
 
         let conn_status_text: SharedString = if let Some(ver) = &self.connected_version {
-            format!("● {} (v{ver})", s.connected).into()
+            format!("{} (v{ver})", s.connected).into()
         } else if let Some(reason) = &self.offline_reason {
-            format!("○ {}: {reason}", s.offline).into()
+            format!("{}: {reason}", s.offline).into()
         } else {
             s.connecting_daemon.into()
         };
@@ -1909,14 +2167,35 @@ impl Render for WireLoomGpuiView {
         let mut root = div()
             .key_context("WlApp")
             .on_action(cx.listener(|v, _: &DismissOverlay, _, cx| {
-                v.open_menu = None;
-                v.context_menu = None;
-                v.confirm_dialog = None;
-                v.prompt_dialog = None;
-                if v.composer_expanded && !v.composer_input.read(cx).is_composing() {
-                    v.composer_expanded = false;
+                if v.lightbox.is_some() {
+                    v.lightbox = None;
+                } else {
+                    v.open_menu = None;
+                    v.context_menu = None;
+                    v.channel_manage_expanded = false;
+                    v.confirm_dialog = None;
+                    v.prompt_dialog = None;
+                    if v.composer_expanded && !v.composer_input.read(cx).is_composing() {
+                        v.composer_expanded = false;
+                    }
                 }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &LightboxPrev, _, cx| {
+                if let Some(lb) = &mut v.lightbox
+                    && !lb.items.is_empty()
+                {
+                    lb.index = (lb.index + lb.items.len() - 1) % lb.items.len();
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|v, _: &LightboxNext, _, cx| {
+                if let Some(lb) = &mut v.lightbox
+                    && !lb.items.is_empty()
+                {
+                    lb.index = (lb.index + 1) % lb.items.len();
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|v, _: &NavChat, _, cx| v.set_workspace(ActiveWorkspace::Chat, cx)))
             .on_action(cx.listener(|v, _: &NavForza, _, cx| v.set_workspace(ActiveWorkspace::Forza, cx)))
@@ -2007,12 +2286,12 @@ impl Render for WireLoomGpuiView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x0b0f17))
-            .text_color(rgb(0xe2e8f0))
+            .bg(rgb(theme.bg_l0_rgb))
+            .text_color(rgb(theme.text_primary_rgb))
             .overflow_hidden();
 
         if show_resize_handles {
-            root = root.border_1().border_color(rgb(0x334155));
+            root = root.border_1().border_color(rgba(0xffffff18));
         }
 
         // =========================================================================
@@ -2106,15 +2385,23 @@ impl Render for WireLoomGpuiView {
                                     .w(px(22.0))
                                     .h(px(22.0))
                                     .rounded(px(11.0))
-                                    .bg(if m.is_self { rgb(0x0369a1) } else { rgb(0x243247) })
+                                    .bg(if m.is_self {
+                                        rgb(theme.accent_rgb)
+                                    } else {
+                                        rgb(theme.badge_bg_rgb)
+                                    })
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0xf0f9ff))
+                                    .text_color(rgb(0xffffff))
                                     .child(initial),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(if m.is_self { rgb(0x7dd3fc) } else { rgb(0x60a5fa) })
+                                    .text_size(px(12.5))
+                                    .text_color(if m.is_self {
+                                        rgb(theme.accent_text_rgb)
+                                    } else {
+                                        rgb(theme.text_primary_rgb)
+                                    })
                                     .child(m.sender.clone()),
                             )
                             .child(
@@ -2122,8 +2409,8 @@ impl Render for WireLoomGpuiView {
                                     .id(("msg-ts", idx))
                                     .cursor_pointer()
                                     .text_size(px(10.5))
-                                    .text_color(rgb(0x64748b))
-                                    .hover(|st| st.text_color(rgb(0x93c5fd)))
+                                    .text_color(rgb(theme.text_secondary_rgb))
+                                    .hover(move |st| st.text_color(rgb(theme.text_primary_rgb)))
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         if !v.expanded_timestamps.remove(&eid_ts) {
                                             v.expanded_timestamps.insert(eid_ts.clone());
@@ -2135,7 +2422,7 @@ impl Render for WireLoomGpuiView {
                             .child(
                                 div()
                                     .text_size(px(10.0))
-                                    .text_color(rgb(0xfbbf24))
+                                    .text_color(rgb(theme.text_muted_rgb))
                                     .child(tag_str),
                             ),
                     );
@@ -2145,8 +2432,8 @@ impl Render for WireLoomGpuiView {
                     let r_sender = m.sender.clone();
                     let r_prev: String = if !m.body.trim().is_empty() {
                         m.body.replace('\n', " ").chars().take(60).collect()
-                    } else if !m.attachment_filename.is_empty() {
-                        format!("[Image] {}", m.attachment_filename)
+                    } else if let Some(first) = m.attachments.first() {
+                        format!("[Attachment] {}", first.filename)
                     } else {
                         String::new()
                     };
@@ -2211,89 +2498,143 @@ impl Render for WireLoomGpuiView {
                             .child(format!("↩ {}: {}", m.reply_to_sender, m.reply_to_preview)),
                     );
                 }
-                if !m.is_deleted
-                    && (!m.attachment_file_id.is_empty()
-                        || !m.attachment_local_path.is_empty()
-                        || !m.attachment_filename.is_empty())
-                {
-                    let has_preview = m.is_image()
-                        && m.attachment_ready
-                        && !m.attachment_local_path.is_empty()
-                        && Path::new(&m.attachment_local_path).is_file();
-                    if has_preview {
-                        let open_p = m.attachment_local_path.clone();
-                        let tx_s = self.cmd_tx.clone();
-                        let fid_s = m.attachment_file_id.clone();
-                        let fname_s = m.attachment_filename.clone();
-                        body_col = body_col.child(
-                            div()
+                if !m.is_deleted && !m.attachments.is_empty() {
+                    let img_atts: Vec<&MessageAttachmentView> = m
+                        .attachments
+                        .iter()
+                        .filter(|a| {
+                            a.is_image
+                                && a.ready
+                                && !a.local_path.is_empty()
+                                && Path::new(&a.local_path).is_file()
+                        })
+                        .collect();
+                    let file_atts: Vec<&MessageAttachmentView> = m
+                        .attachments
+                        .iter()
+                        .filter(|a| {
+                            !(a.is_image
+                                && a.ready
+                                && !a.local_path.is_empty()
+                                && Path::new(&a.local_path).is_file())
+                        })
+                        .collect();
+
+                    if !img_atts.is_empty() {
+                        let lb_items: Vec<LightboxItem> = img_atts
+                            .iter()
+                            .map(|a| LightboxItem {
+                                local_path: a.local_path.clone(),
+                                filename: a.filename.clone(),
+                                bytes: a.bytes,
+                            })
+                            .collect();
+
+                        if img_atts.len() == 1 {
+                            let a = img_atts[0];
+                            let items_c = lb_items.clone();
+                            body_col = body_col.child(
+                                div()
+                                    .id(("msg-img", idx))
+                                    .cursor_pointer()
+                                    .rounded(px(ALBUM_RADIUS_PX))
+                                    .overflow_hidden()
+                                    .max_w(px(ALBUM_MAX_WIDTH_PX))
+                                    .max_h(px(300.0))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.lightbox = Some(LightboxState {
+                                            items: items_c.clone(),
+                                            index: 0,
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        img(PathBuf::from(&a.local_path))
+                                            .max_w(px(ALBUM_MAX_WIDTH_PX))
+                                            .max_h(px(300.0))
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                            );
+                        } else {
+                            let (rows_spec, overflow) = compute_album_rows(img_atts.len());
+                            let mut album = div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .id(("msg-img", idx))
-                                        .cursor_pointer()
-                                        .rounded(px(6.0))
+                                .w(px(ALBUM_MAX_WIDTH_PX))
+                                .max_w_full()
+                                .rounded(px(ALBUM_RADIUS_PX))
+                                .overflow_hidden()
+                                .gap(px(ALBUM_GAP_PX));
+                            for rspec in rows_spec {
+                                let mut row_el = div()
+                                    .flex()
+                                    .flex_row()
+                                    .w_full()
+                                    .h(px(rspec.row_height_px))
+                                    .gap(px(ALBUM_GAP_PX));
+                                for col_i in 0..rspec.cols {
+                                    let tile_idx = rspec.start_idx + col_i;
+                                    let Some(a) = img_atts.get(tile_idx) else {
+                                        continue;
+                                    };
+                                    let items_c = lb_items.clone();
+                                    let mut tile = div()
+                                        .id(SharedString::from(format!("alb-{idx}-{tile_idx}")))
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
                                         .overflow_hidden()
-                                        .max_w(px(320.0))
-                                        .max_h(px(240.0))
-                                        .on_click(move |_, _, _| open_file_native(&open_p))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.lightbox = Some(LightboxState {
+                                                items: items_c.clone(),
+                                                index: tile_idx,
+                                            });
+                                            cx.notify();
+                                        }))
                                         .child(
-                                            img(PathBuf::from(&m.attachment_local_path))
-                                                .max_w(px(320.0))
-                                                .max_h(px(240.0))
-                                                .object_fit(ObjectFit::Contain),
-                                        ),
-                                )
-                                .when(!fid_s.is_empty(), |el| {
-                                    let open_p2 = m.attachment_local_path.clone();
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .text_color(rgb(0x94a3b8))
-                                                    .child(format!(
-                                                        "{} ({})",
-                                                        m.attachment_filename,
-                                                        format_bytes(m.attachment_bytes)
-                                                    )),
-                                            )
-                                            .child(btn(s.open_image, ("msg-img-open", idx)).on_click(
-                                                move |_, _, _| open_file_native(&open_p2),
-                                            ))
-                                            .child(btn(s.save_file, ("msg-img-save", idx)).on_click(
-                                                move |_, _, _| {
-                                                    let _ = tx_s.send(DaemonCmd::FetchFile {
-                                                        file_id: fid_s.clone(),
-                                                        filename: fname_s.clone(),
-                                                    });
-                                                },
-                                            )),
-                                    )
-                                }),
-                        );
-                    } else {
-                        // Smooth fallback: standard Telegram-style File Message Card (for non-image or non-decodable formats)
+                                            img(PathBuf::from(&a.local_path))
+                                                .size_full()
+                                                .object_fit(ObjectFit::Cover),
+                                        );
+                                    if overflow > 0 && tile_idx == ALBUM_MAX_VISIBLE_TILES - 1 {
+                                        tile = tile.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(rgba(0x00000090))
+                                                .text_size(px(22.0))
+                                                .text_color(rgb(0xffffff))
+                                                .child(format!("+{overflow}")),
+                                        );
+                                    }
+                                    row_el = row_el.child(tile);
+                                }
+                                album = album.child(row_el);
+                            }
+                            body_col = body_col.child(album);
+                        }
+                    }
+
+                    for (fi, a) in file_atts.iter().enumerate() {
                         let tx_f = self.cmd_tx.clone();
-                        let fid = m.attachment_file_id.clone();
-                        let fname = if m.attachment_filename.is_empty() {
+                        let fid = a.file_id.clone();
+                        let fname = if a.filename.is_empty() {
                             "attachment".to_string()
                         } else {
-                            m.attachment_filename.clone()
+                            a.filename.clone()
                         };
-                        let mime_tag = if m.attachment_mime.is_empty() {
+                        let mime_tag = if a.mime.is_empty() {
                             "file".to_string()
                         } else {
-                            m.attachment_mime.clone()
+                            a.mime.clone()
                         };
-                        let size_str = format_bytes(m.attachment_bytes);
-                        let status_suffix = if m.is_image() && !m.attachment_ready {
+                        let size_str = format_bytes(a.bytes);
+                        let status_suffix = if is_likely_image_path(&fname) && !a.ready {
                             format!(" · {}", s.attachment_downloading)
                         } else {
                             String::new()
@@ -2305,13 +2646,13 @@ impl Render for WireLoomGpuiView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.0))
-                                .max_w(px(380.0))
+                                .max_w(px(400.0))
                                 .px(px(10.0))
                                 .py(px(8.0))
                                 .rounded(px(8.0))
-                                .bg(rgb(0x0f1726))
+                                .bg(rgb(theme.bg_l2_rgb))
                                 .border_1()
-                                .border_color(rgb(0x273549))
+                                .border_color(rgba(0xffffff14))
                                 .child(
                                     div()
                                         .flex()
@@ -2322,7 +2663,7 @@ impl Render for WireLoomGpuiView {
                                         .child(
                                             div()
                                                 .text_size(px(12.0))
-                                                .text_color(rgb(0xe2e8f0))
+                                                .text_color(rgb(theme.text_primary_rgb))
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .child(format!("📎 {fname}")),
@@ -2330,21 +2671,25 @@ impl Render for WireLoomGpuiView {
                                         .child(
                                             div()
                                                 .text_size(px(10.5))
-                                                .text_color(rgb(0x94a3b8))
+                                                .text_color(rgb(theme.text_secondary_rgb))
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .child(format!("{size_str} · {mime_tag}{status_suffix}")),
                                         ),
                                 )
                                 .when(!fid.is_empty(), |el| {
-                                    el.child(btn(s.save_file, ("msg-file-save", idx)).on_click(
-                                        move |_, _, _| {
+                                    el.child(
+                                        btn(
+                                            s.save_file,
+                                            SharedString::from(format!("msg-file-save-{idx}-{fi}")),
+                                        )
+                                        .on_click(move |_, _, _| {
                                             let _ = tx_f.send(DaemonCmd::FetchFile {
                                                 file_id: fid.clone(),
                                                 filename: fname.clone(),
                                             });
-                                        },
-                                    ))
+                                        }),
+                                    )
                                 }),
                         );
                     }
@@ -2373,9 +2718,9 @@ impl Render for WireLoomGpuiView {
                                         .gap(px(4.0))
                                         .p(px(6.0))
                                         .rounded(px(6.0))
-                                        .bg(rgb(0x0d1420))
+                                        .bg(rgb(theme.bg_l0_rgb))
                                         .border_1()
-                                        .border_color(rgb(0x2b3a52))
+                                        .border_color(rgba(0xffffff12))
                                         .child(
                                             div()
                                                 .flex()
@@ -2498,19 +2843,17 @@ impl Render for WireLoomGpuiView {
                     .py(px(8.0))
                     .rounded(px(9.0))
                     .bg(if is_highlighted {
-                        rgb(0x163459)
+                        rgb(theme.accent_soft_bg_rgb)
                     } else if m.is_self {
-                        rgb(0x0f213a)
+                        rgb(theme.bg_l3_hover_rgb)
                     } else {
-                        rgb(0x121a29)
+                        rgb(theme.bg_l3_rgb)
                     })
                     .border_1()
                     .border_color(if is_highlighted {
-                        rgb(0x38bdf8)
-                    } else if m.is_self {
-                        rgb(0x1e3d66)
+                        rgb(theme.accent_border_rgb)
                     } else {
-                        rgb(0x1e2b3f)
+                        rgba(0xffffff12)
                     })
                     .on_mouse_down(
                         MouseButton::Right,
@@ -2585,11 +2928,11 @@ impl Render for WireLoomGpuiView {
                             .px(px(12.0))
                             .py(px(4.0))
                             .rounded(px(14.0))
-                            .bg(rgb(0x131d2f))
+                            .bg(rgb(theme.bg_l3_rgb))
                             .border_1()
-                            .border_color(rgb(0x334155))
+                            .border_color(rgba(0xffffff24))
                             .text_size(px(11.5))
-                            .text_color(rgb(0xe2e8f0))
+                            .text_color(rgb(theme.text_primary_rgb))
                             .child(sticky_date),
                     ),
             );
@@ -2613,12 +2956,16 @@ impl Render for WireLoomGpuiView {
                     .py(px(6.0))
                     .rounded(px(18.0))
                     .bg(if unread > 0 {
-                        rgb(0x2563eb)
+                        rgb(theme.accent_rgb)
                     } else {
-                        rgb(0x334155)
+                        rgb(theme.badge_bg_rgb)
                     })
                     .border_1()
-                    .border_color(rgb(0x60a5fa))
+                    .border_color(if unread > 0 {
+                        rgb(theme.accent_border_rgb)
+                    } else {
+                        rgba(0xffffff24)
+                    })
                     .text_size(px(12.5))
                     .text_color(rgb(0xffffff))
                     .cursor_pointer()
@@ -2645,9 +2992,9 @@ impl Render for WireLoomGpuiView {
             .p(px(8.0))
             .gap(px(6.0))
             .rounded(px(6.0))
-            .bg(rgb(0x131720))
+            .bg(rgb(theme.bg_l2_rgb))
             .border_1()
-            .border_color(rgb(0x283140))
+            .border_color(rgba(0xffffff12))
             .child(
                 div()
                     .flex()
@@ -2734,26 +3081,109 @@ impl Render for WireLoomGpuiView {
                     ))),
             );
         }
-        if let Some(ref img_p) = self.pending_image_path {
-            let fname = std::path::Path::new(img_p)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(img_p)
-                .to_string();
+        if !self.pending_attachments.is_empty() {
+            let mut strip = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.0))
+                .overflow_hidden();
+            for (pi, p) in self.pending_attachments.iter().enumerate() {
+                let fname = Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let is_img_preview = is_likely_image_path(p)
+                    && Path::new(p)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+                            )
+                        });
+                if is_img_preview {
+                    strip = strip.child(
+                        div()
+                            .relative()
+                            .w(px(52.0))
+                            .h(px(52.0))
+                            .flex_shrink_0()
+                            .rounded(px(7.0))
+                            .overflow_hidden()
+                            .child(img(PathBuf::from(p)).size_full().object_fit(ObjectFit::Cover))
+                            .child(
+                                div()
+                                    .id(("rm-pend", pi))
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .right(px(2.0))
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(9.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgba(0x000000b8))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(rgb(SEMANTIC_DANGER_HOVER)))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if pi < v.pending_attachments.len() {
+                                            v.pending_attachments.remove(pi);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("×"),
+                            ),
+                    );
+                } else {
+                    strip = strip.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_shrink_0()
+                            .gap(px(5.0))
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(theme.bg_l3_rgb))
+                            .border_1()
+                            .border_color(rgba(0xffffff18))
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_primary_rgb))
+                            .child(format!("📎 {fname}"))
+                            .child(
+                                div()
+                                    .id(("rm-pend-f", pi))
+                                    .cursor_pointer()
+                                    .text_color(rgb(SEMANTIC_DISCONNECTED))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if pi < v.pending_attachments.len() {
+                                            v.pending_attachments.remove(pi);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("×"),
+                            ),
+                    );
+                }
+            }
             center_chat = center_chat.child(
                 div()
                     .flex()
                     .flex_row()
-                    .justify_between()
                     .items_center()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(0x86efac))
-                            .child(format!("🖼 {}: {fname}", s.image_attached_prefix)),
-                    )
-                    .child(btn("✕", "btn-clear-img").on_click(cx.listener(|v, _, _, cx| {
-                        v.pending_image_path = None;
+                    .gap(px(6.0))
+                    .child(strip)
+                    .child(btn(s.cancel, "btn-clear-img").on_click(cx.listener(|v, _, _, cx| {
+                        v.pending_attachments.clear();
                         cx.notify();
                     }))),
             );
@@ -2820,9 +3250,9 @@ impl Render for WireLoomGpuiView {
                 .gap(px(6.0))
                 .p(px(6.0))
                 .rounded(px(10.0))
-                .bg(rgb(0x0d1320))
+                .bg(rgb(theme.bg_l3_rgb))
                 .border_1()
-                .border_color(rgb(0x23324a))
+                .border_color(rgba(0xffffff14))
                 .child(
                     div()
                         .id("btn-pick-img")
@@ -2834,26 +3264,26 @@ impl Render for WireLoomGpuiView {
                         .h(px(36.0))
                         .px(px(12.0))
                         .rounded(px(8.0))
-                        .bg(rgb(theme.accent_soft_bg_rgb))
+                        .bg(rgb(theme.badge_bg_rgb))
                         .border_1()
-                        .border_color(rgb(theme.accent_border_rgb))
-                        .text_size(px(11.5))
-                        .text_color(rgb(theme.accent_text_rgb))
+                        .border_color(rgba(0xffffff16))
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme.badge_text_rgb))
                         .cursor_pointer()
                         .hover(move |st| {
-                            st.bg(rgb(theme.accent_rgb))
-                                .border_color(rgb(theme.accent_text_rgb))
-                                .text_color(rgb(0xffffff))
+                            st.bg(rgb(theme.bg_l3_hover_rgb))
+                                .border_color(rgba(0xffffff26))
+                                .text_color(rgb(theme.text_primary_rgb))
                         })
                         .on_click(cx.listener(|_v, _, _, cx| {
                             cx.spawn(async move |this, cx| {
                                 let picked = cx
                                     .background_executor()
-                                    .spawn(async move { pick_any_file() })
+                                    .spawn(async move { pick_any_files() })
                                     .await;
-                                if let Some(p) = picked {
+                                if !picked.is_empty() {
                                     let _ = this.update(cx, |view, cx| {
-                                        view.pending_image_path = Some(p);
+                                        view.add_pending_attachments(picked);
                                         cx.notify();
                                     });
                                 }
@@ -2877,15 +3307,15 @@ impl Render for WireLoomGpuiView {
                         .rounded(px(8.0))
                         .bg(rgb(theme.accent_rgb))
                         .border_1()
-                        .border_color(rgb(theme.accent_border_rgb))
+                        .border_color(rgba(0xffffff24))
                         .text_size(px(12.0))
                         .text_color(rgb(0xffffff))
                         .cursor_pointer()
                         .hover(move |st| st.bg(rgb(theme.accent_hover_rgb)))
                         .on_click(cx.listener(|v, _, win, cx| {
                             let trimmed = v.composer_input.read(cx).text().trim().to_string();
-                            let img = v.pending_image_path.take().unwrap_or_default();
-                            if !trimmed.is_empty() || !img.is_empty() {
+                            let atts = std::mem::take(&mut v.pending_attachments);
+                            if !trimmed.is_empty() || !atts.is_empty() {
                                 if let Some((eid, _)) = v.editing_target.take() {
                                     let _ = v.cmd_tx.send(DaemonCmd::EditMessage {
                                         event_id: eid,
@@ -2901,7 +3331,7 @@ impl Render for WireLoomGpuiView {
                                         channel_id: v.active_channel.clone(),
                                         body: trimmed,
                                         reply_to_event_id: reply_id,
-                                        local_image_path: img,
+                                        local_attachment_paths: atts,
                                     });
                                 }
                                 v.notifier.dismiss_channel(&v.active_channel);
@@ -2918,10 +3348,14 @@ impl Render for WireLoomGpuiView {
                 ),
         );
         Some(center_chat.on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-            if let Some(first) = paths.paths().first()
-                && first.is_file()
-            {
-                v.pending_image_path = Some(first.to_string_lossy().into_owned());
+            let list: Vec<String> = paths
+                .paths()
+                .iter()
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if !list.is_empty() {
+                v.add_pending_attachments(list);
                 cx.notify();
             }
         })))
@@ -2933,11 +3367,11 @@ impl Render for WireLoomGpuiView {
         // 1. UNIFIED SINGLE-ROW 40px CUSTOM CSD TITLE & HEADER BAR (Linux + Windows!)
         // =========================================================================
         let conn_status_color = if self.connected_version.is_some() {
-            rgb(0x22c55e) // Connected: Green (fixed semantic, never accent)
+            rgb(SEMANTIC_CONNECTED)
         } else if self.offline_reason.is_some() {
-            rgb(0xf87171) // Disconnected / Offline: Red
+            rgb(SEMANTIC_DISCONNECTED)
         } else {
-            rgb(0xfacc15) // Connecting / Intermediate: Yellow
+            rgb(SEMANTIC_WARNING)
         };
 
         #[allow(unused_mut)]
@@ -2967,8 +3401,9 @@ impl Render for WireLoomGpuiView {
                     )
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .text_color(rgb(0xf1f5f9))
+                            .text_size(px(13.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.text_primary_rgb))
                             .whitespace_nowrap()
                             .child("WireLoom — GPUI 0.3"),
                     ),
@@ -2976,10 +3411,24 @@ impl Render for WireLoomGpuiView {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(12.0))
-                    .text_color(conn_status_color)
-                    .whitespace_nowrap()
-                    .child(conn_status_text),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded(px(3.5))
+                            .bg(conn_status_color),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(conn_status_color)
+                            .whitespace_nowrap()
+                            .child(conn_status_text),
+                    ),
             )
             .child(
                 div()
@@ -2987,8 +3436,8 @@ impl Render for WireLoomGpuiView {
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_size(px(11.5))
-                    .text_color(rgb(0x94a3b8))
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme.text_secondary_rgb))
                     .child(node_text),
             );
 
@@ -3007,30 +3456,37 @@ impl Render for WireLoomGpuiView {
                 });
         }
 
+        // Top bar right controls: uniform 28px height, 6px radius, 28x28 square icon buttons,
+        // vector chevrons/dots/window-controls. Channel dropdown removed (moved to channel right-click menu).
         let mut right_bar = div()
             .flex()
             .flex_row()
             .items_center()
             .flex_shrink_0()
             .gap(px(5.0))
-            .when(chat_visible, |el| {
-                el.child(
-                    btn(format!("{} ▾", s.menu_channel), "trig-ch-menu").on_click(
-                        cx.listener(|v, _, _, cx| {
-                            v.context_menu = None;
-                            v.open_menu = if v.open_menu == Some(OpenMenu::Channel) {
-                                None
-                            } else {
-                                Some(OpenMenu::Channel)
-                            };
-                            cx.notify();
-                        }),
-                    ),
-                )
-            })
             .child(
-                btn(format!("{} ▾", s.menu_cluster), "trig-cl-menu").on_click(cx.listener(
-                    |v, _, _, cx| {
+                div()
+                    .id("trig-cl-menu")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(if self.open_menu == Some(OpenMenu::Cluster) {
+                        rgb(theme.badge_bg_rgb)
+                    } else {
+                        rgb(theme.bg_l3_rgb)
+                    })
+                    .border_1()
+                    .border_color(rgba(0xffffff14))
+                    .text_size(px(12.0))
+                    .text_color(rgb(theme.badge_text_rgb))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(rgb(theme.bg_l3_hover_rgb)).text_color(rgb(theme.text_primary_rgb)))
+                    .on_click(cx.listener(|v, _, _, cx| {
                         v.context_menu = None;
                         v.open_menu = if v.open_menu == Some(OpenMenu::Cluster) {
                             None
@@ -3038,71 +3494,126 @@ impl Render for WireLoomGpuiView {
                             Some(OpenMenu::Cluster)
                         };
                         cx.notify();
-                    },
-                )),
+                    }))
+                    .child(s.menu_cluster)
+                    .child(gpui_vec_icon(GpuiGlyph::ChevronDown, 10.0, theme.badge_text_rgb)),
             )
             .when(!is_forza && !is_full_pane, |el| {
                 let left_open = !self.ui_state.left_pane_collapsed;
                 let right_open = !self.ui_state.right_pane_collapsed;
                 el.child(
-                    btn_stateful(
-                        "◧",
-                        "btn-tog-left",
-                        if left_open { 0x202c40 } else { 0x161f30 },
-                        if left_open { 0x526580 } else { 0x26344a },
-                        if left_open { 0xf1f5f9 } else { 0x94a3b8 },
-                        0x28364d,
-                    )
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.ui_state.left_pane_collapsed = !v.ui_state.left_pane_collapsed;
-                        v.persist_ui_state();
-                        cx.notify();
-                    })),
+                    div()
+                        .id("btn-tog-left")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(6.0))
+                        .bg(if left_open {
+                            rgb(theme.badge_bg_rgb)
+                        } else {
+                            rgb(theme.bg_l3_rgb)
+                        })
+                        .border_1()
+                        .border_color(if left_open { rgba(0xffffff24) } else { rgba(0xffffff12) })
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(rgb(theme.bg_l3_hover_rgb)))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.ui_state.left_pane_collapsed = !v.ui_state.left_pane_collapsed;
+                            v.persist_ui_state();
+                            cx.notify();
+                        }))
+                        .child(gpui_vec_icon(
+                            GpuiGlyph::PaneLeft,
+                            15.0,
+                            if left_open { theme.text_primary_rgb } else { theme.text_secondary_rgb },
+                        )),
                 )
                 .child(
-                    btn_stateful(
-                        "◨",
-                        "btn-tog-right",
-                        if right_open { 0x202c40 } else { 0x161f30 },
-                        if right_open { 0x526580 } else { 0x26344a },
-                        if right_open { 0xf1f5f9 } else { 0x94a3b8 },
-                        0x28364d,
-                    )
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.ui_state.right_pane_collapsed = !v.ui_state.right_pane_collapsed;
-                        v.persist_ui_state();
-                        cx.notify();
-                    })),
+                    div()
+                        .id("btn-tog-right")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(6.0))
+                        .bg(if right_open {
+                            rgb(theme.badge_bg_rgb)
+                        } else {
+                            rgb(theme.bg_l3_rgb)
+                        })
+                        .border_1()
+                        .border_color(if right_open { rgba(0xffffff24) } else { rgba(0xffffff12) })
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(rgb(theme.bg_l3_hover_rgb)))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.ui_state.right_pane_collapsed = !v.ui_state.right_pane_collapsed;
+                            v.persist_ui_state();
+                            cx.notify();
+                        }))
+                        .child(gpui_vec_icon(
+                            GpuiGlyph::PaneRight,
+                            15.0,
+                            if right_open { theme.text_primary_rgb } else { theme.text_secondary_rgb },
+                        )),
                 )
             })
-            .child(btn("⋯", "trig-more-menu").on_click(cx.listener(|v, _, _, cx| {
-                v.context_menu = None;
-                v.open_menu = if v.open_menu == Some(OpenMenu::More) {
-                    None
-                } else {
-                    Some(OpenMenu::More)
-                };
-                cx.notify();
-            })));
+            .child(
+                div()
+                    .id("trig-more-menu")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(6.0))
+                    .bg(if self.open_menu == Some(OpenMenu::More) {
+                        rgb(theme.badge_bg_rgb)
+                    } else {
+                        rgb(theme.bg_l3_rgb)
+                    })
+                    .border_1()
+                    .border_color(rgba(0xffffff12))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(rgb(theme.bg_l3_hover_rgb)))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.context_menu = None;
+                        v.open_menu = if v.open_menu == Some(OpenMenu::More) {
+                            None
+                        } else {
+                            Some(OpenMenu::More)
+                        };
+                        cx.notify();
+                    }))
+                    .child(gpui_vec_icon(GpuiGlyph::MoreDots, 15.0, theme.badge_text_rgb)),
+            );
 
         if show_csd_controls {
-            let max_glyph = if is_maximized { "❐" } else { "□" };
+            let max_glyph = if is_maximized {
+                GpuiGlyph::Restore
+            } else {
+                GpuiGlyph::Maximize
+            };
             right_bar = right_bar
-                .child(div().w(px(1.0)).h(px(18.0)).mx(px(3.0)).bg(rgb(0x283140)))
+                .child(div().w(px(1.0)).h(px(18.0)).mx(px(3.0)).bg(rgba(0xffffff16)))
                 .child(
-                    csd_btn("─", "csd-min", false)
+                    csd_btn(GpuiGlyph::Minimize, "csd-min", false, theme)
                         .on_click(|_, window, _| window.minimize_window()),
                 )
                 .child(
-                    csd_btn(max_glyph, "csd-max", false)
+                    csd_btn(max_glyph, "csd-max", false, theme)
                         .on_click(|_, window, _| window.zoom_window()),
                 )
                 .child(
-                    csd_btn("✕", "csd-close", true).on_click(cx.listener(|v, _, window, _| {
-                        v.save_scroll_state();
-                        v.persist_ui_state();
-                        window.remove_window();
-                    })),
+                    csd_btn(GpuiGlyph::Close, "csd-close", true, theme).on_click(cx.listener(
+                        |v, _, window, _| {
+                            v.save_scroll_state();
+                            v.persist_ui_state();
+                            window.remove_window();
+                        },
+                    )),
                 );
         }
 
@@ -3115,14 +3626,14 @@ impl Render for WireLoomGpuiView {
             .pl(px(10.0))
             .pr(px(6.0))
             .gap(px(8.0))
-            .bg(rgb(0x101624))
+            .bg(rgb(theme.bg_l0_rgb))
             .border_b_1()
-            .border_color(rgb(0x1f2b3e))
+            .border_color(rgba(0xffffff12))
             .child(drag_region)
             .child(right_bar);
 
         // =========================================================================
-        // 2. FIXED 54px LEFT NAV RAIL (Icon + Label, 5px horizontal breathing room!)
+        // 2. FIXED 54px LEFT NAV RAIL (Icon + Label, Obsidian L0 surface)
         // =========================================================================
         let nav_rail = div()
             .flex()
@@ -3134,9 +3645,9 @@ impl Render for WireLoomGpuiView {
             .py(px(10.0))
             .px(px(5.0))
             .gap(px(8.0))
-            .bg(rgb(0x0b101b))
+            .bg(rgb(theme.bg_l0_rgb))
             .border_r_1()
-            .border_color(rgb(0x1f2b3e))
+            .border_color(rgba(0xffffff12))
             .child(
                 nav_rail_btn(
                     "💬",
@@ -3327,9 +3838,9 @@ impl Render for WireLoomGpuiView {
                 .h_full()
                 .flex_shrink_0()
                 .rounded(px(3.0))
-                .bg(rgb(0x1e2b3f))
+                .bg(rgb(theme.bg_l0_rgb))
                 .cursor(CursorStyle::ResizeLeftRight)
-                .hover(|st| st.bg(rgb(0x38bdf8)))
+                .hover(move |st| st.bg(rgb(theme.accent_rgb)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
@@ -3441,9 +3952,9 @@ impl Render for WireLoomGpuiView {
                     .p(px(8.0))
                     .gap(px(6.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x0f1420))
+                    .bg(rgb(theme.bg_l1_rgb))
                     .border_1()
-                    .border_color(rgb(0x1e293b))
+                    .border_color(rgba(0xffffff12))
                     // Top bar: sidebar filter + `+` modal button
                     .child(
                         div()
@@ -3463,13 +3974,17 @@ impl Render for WireLoomGpuiView {
                                     .w(px(30.0))
                                     .h(px(30.0))
                                     .rounded(px(6.0))
-                                    .bg(rgb(0x161f30))
+                                    .bg(rgb(theme.bg_l3_rgb))
                                     .border_1()
-                                    .border_color(rgb(0x26344a))
+                                    .border_color(rgba(0xffffff14))
                                     .text_size(px(15.0))
-                                    .text_color(rgb(0xe2e8f0))
+                                    .text_color(rgb(theme.badge_text_rgb))
                                     .cursor_pointer()
-                                    .hover(|st| st.bg(rgb(0x223047)).border_color(rgb(0x3b4f6e)))
+                                    .hover(move |st| {
+                                        st.bg(rgb(theme.bg_l3_hover_rgb))
+                                            .border_color(rgba(0xffffff24))
+                                            .text_color(rgb(theme.text_primary_rgb))
+                                    })
                                     .on_click(cx.listener(|v, _, win, cx| {
                                         let st = v.strings();
                                         v.open_prompt(
@@ -3488,7 +4003,7 @@ impl Render for WireLoomGpuiView {
                         div()
                             .flex_shrink_0()
                             .text_size(px(11.5))
-                            .text_color(rgb(0x94a3b8))
+                            .text_color(rgb(theme.text_secondary_rgb))
                             .child(s.channels),
                     )
                     .child(
@@ -3503,6 +4018,8 @@ impl Render for WireLoomGpuiView {
                             .children(filtered_channels.into_iter().enumerate().map(|(idx, c)| {
                                 let is_active = c.id == self.active_channel;
                                 let cid = c.id.clone();
+                                let cid_r = c.id.clone();
+                                let cname_r = c.name.clone();
                                 div()
                                     .id(("ch-btn", idx))
                                     .flex()
@@ -3519,28 +4036,45 @@ impl Render for WireLoomGpuiView {
                                     .bg(if is_active {
                                         rgb(theme.accent_soft_bg_rgb)
                                     } else {
-                                        rgb(0x111827)
+                                        rgba(0x00000000)
                                     })
                                     .border_1()
                                     .border_color(if is_active {
                                         rgb(theme.accent_border_rgb)
                                     } else {
-                                        rgb(0x1c2638)
+                                        rgba(0x00000000)
                                     })
-                                    .text_size(px(12.0))
+                                    .text_size(px(12.5))
                                     .text_color(if is_active {
-                                        rgb(theme.accent_text_rgb)
+                                        rgb(theme.text_primary_rgb)
                                     } else {
-                                        rgb(0xb8c5d6)
+                                        rgb(theme.text_secondary_rgb)
                                     })
                                     .cursor_pointer()
                                     .hover(move |st| {
                                         if is_active {
                                             st
                                         } else {
-                                            st.bg(rgb(0x1a2436))
+                                            st.bg(rgb(theme.bg_l3_hover_rgb))
+                                                .text_color(rgb(theme.text_primary_rgb))
                                         }
                                     })
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            v.open_menu = None;
+                                            v.channel_manage_expanded = false;
+                                            v.context_menu = Some(FloatingContextMenu {
+                                                pos: ev.position,
+                                                kind: ContextMenuKind::Channel {
+                                                    channel_id: cid_r.clone(),
+                                                    name: cname_r.clone(),
+                                                },
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         v.action_banner = "".into();
                                         if cid != v.active_channel {
@@ -3569,7 +4103,7 @@ impl Render for WireLoomGpuiView {
                                     .child(format!("# {}", c.name))
                             })),
                     )
-                    .child(div().flex_shrink_0().h(px(1.0)).w_full().bg(rgb(0x1e293b)))
+                    .child(div().flex_shrink_0().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -3580,13 +4114,13 @@ impl Render for WireLoomGpuiView {
                             .child(
                                 div()
                                     .text_size(px(11.5))
-                                    .text_color(rgb(0x94a3b8))
+                                    .text_color(rgb(theme.text_secondary_rgb))
                                     .child(s.peers_header),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(0x64748b))
+                                    .text_color(rgb(theme.text_muted_rgb))
                                     .child(format!("{}", filtered_peers.len())),
                             ),
                     )
@@ -3613,19 +4147,18 @@ impl Render for WireLoomGpuiView {
                                     .flex()
                                     .flex_col()
                                     .flex_shrink_0()
-                                    .gap(px(2.0))
-                                    .px(px(7.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(0x111a29))
+                                    .gap(px(3.0))
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(theme.bg_l3_rgb))
                                     .border_1()
-                                    .border_color(if p.online {
-                                        rgb(0x1f3649)
-                                    } else {
-                                        rgb(0x1c2536)
-                                    })
+                                    .border_color(rgba(0xffffff12))
                                     .cursor_pointer()
-                                    .hover(|st| st.bg(rgb(0x162235)).border_color(rgb(0x2d4261)))
+                                    .hover(move |st| {
+                                        st.bg(rgb(theme.bg_l3_hover_rgb))
+                                            .border_color(rgba(0xffffff24))
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
@@ -3659,17 +4192,19 @@ impl Render for WireLoomGpuiView {
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(5.0))
+                                            .gap(px(6.0))
                                             .min_w_0()
                                             .overflow_hidden()
                                             .child(
                                                 div()
-                                                    .text_color(if p.online {
-                                                        rgb(0x22c55e)
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded(px(3.5))
+                                                    .bg(if p.online {
+                                                        rgb(SEMANTIC_CONNECTED)
                                                     } else {
-                                                        rgb(0x64748b)
-                                                    })
-                                                    .child(if p.online { "●" } else { "○" }),
+                                                        rgb(theme.text_muted_rgb)
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -3677,25 +4212,27 @@ impl Render for WireLoomGpuiView {
                                                     .min_w_0()
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(theme.text_primary_rgb))
                                                     .child(display),
                                             )
                                             .child(
                                                 div()
-                                                    .px(px(4.0))
-                                                    .rounded(px(3.0))
-                                                    .bg(rgb(0x17253b))
+                                                    .px(px(5.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(theme.badge_bg_rgb))
                                                     .text_size(px(9.5))
-                                                    .text_color(rgb(0x93c5fd))
+                                                    .text_color(rgb(theme.badge_text_rgb))
                                                     .child(role),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(0x94a3b8))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme.text_secondary_rgb))
                                             .child(format!(
-                                                "{}ms | MTU {}",
+                                                "{}ms · MTU {}",
                                                 p.rtt_ms, p.effective_mtu
                                             )),
                                     )
@@ -3745,9 +4282,9 @@ impl Render for WireLoomGpuiView {
                     .p(px(10.0))
                     .gap(px(8.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x131720))
+                    .bg(rgb(theme.bg_l2_rgb))
                     .border_1()
-                    .border_color(rgb(0x283140))
+                    .border_color(rgba(0xffffff12))
                     .child(
                         div()
                             .flex()
@@ -4001,13 +4538,13 @@ impl Render for WireLoomGpuiView {
                                         .bg(if is_cur {
                                             rgb(pr_tok.accent_soft_bg_rgb)
                                         } else {
-                                            rgb(0x111827)
+                                            rgb(theme.bg_l3_rgb)
                                         })
                                         .border_1()
                                         .border_color(if is_cur {
                                             rgb(pr_tok.accent_rgb)
                                         } else {
-                                            rgb(0x283140)
+                                            rgba(0xffffff14)
                                         })
                                         .cursor_pointer()
                                         .text_size(px(11.5))
@@ -4419,9 +4956,9 @@ impl Render for WireLoomGpuiView {
                     .p(px(10.0))
                     .gap(px(8.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x131720))
+                    .bg(rgb(theme.bg_l2_rgb))
                     .border_1()
-                    .border_color(rgb(0x283140))
+                    .border_color(rgba(0xffffff12))
                     .child(div().text_size(px(12.5)).child(s.voice_header))
                     .child(div().text_size(px(11.0)).text_color(rgb(0x86efac)).child(
                         format!(
@@ -4758,9 +5295,9 @@ impl Render for WireLoomGpuiView {
             .h(px(42.0))
             .px(px(10.0))
             .gap(px(8.0))
-            .bg(rgb(0x161b26))
+            .bg(rgb(theme.bg_l0_rgb))
             .border_t_1()
-            .border_color(rgb(0x283140))
+            .border_color(rgba(0xffffff12))
             .child(
                 div()
                     .flex()
@@ -4932,55 +5469,14 @@ impl Render for WireLoomGpuiView {
                 .p(px(6.0))
                 .gap(px(3.0))
                 .rounded(px(8.0))
-                .bg(rgb(0x161f30))
+                .bg(rgb(theme.bg_l3_rgb))
                 .border_1()
-                .border_color(rgb(0x38bdf8))
+                .border_color(rgba(0xffffff22))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-            let div_sep = || div().h(px(1.0)).w_full().my(px(2.0)).bg(rgb(0x283548));
+            let div_sep = || div().h(px(1.0)).w_full().my(px(2.0)).bg(rgba(0xffffff14));
 
             match menu {
-                OpenMenu::Channel => {
-                    panel = panel
-                        .child(menu_item(s.new_channel_placeholder, "m-ch-new", false).on_click(
-                            cx.listener(|v, _, win, cx| {
-                                let st = v.strings();
-                                v.open_prompt(
-                                    st.channels,
-                                    st.new_channel_placeholder,
-                                    "",
-                                    PromptKind::NewChannel,
-                                    win,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(menu_item(s.refresh, "m-ch-ref", false).on_click(cx.listener(
-                            |v, _, _, cx| {
-                                v.open_menu = None;
-                                let _ = v.cmd_tx.send(DaemonCmd::Refresh {
-                                    channel_id: v.active_channel.clone(),
-                                    search_query: v.search_input.read(cx).text().to_string(),
-                                    refresh_adapters: false,
-                                });
-                                cx.notify();
-                            },
-                        )));
-                    if self.active_channel != "general" {
-                        let ch_del = self.active_channel.clone();
-                        panel = panel.child(div_sep()).child(
-                            menu_item(s.delete_channel_btn, "m-ch-del", true).on_click(
-                                cx.listener(move |v, _, _, cx| {
-                                    v.open_menu = None;
-                                    v.confirm_dialog = Some(ConfirmKind::DeleteChannel {
-                                        channel_id: ch_del.clone(),
-                                    });
-                                    cx.notify();
-                                }),
-                            ),
-                        );
-                    }
-                }
                 OpenMenu::Cluster => {
                     panel = panel
                         .child(menu_item(s.dial, "m-cl-dial", false).on_click(cx.listener(
@@ -5656,8 +6152,7 @@ impl Render for WireLoomGpuiView {
                 OpenMenu::Voice => panel.absolute().left(px(340.0)).bottom(px(48.0)),
                 OpenMenu::Screen => panel.absolute().left(px(410.0)).bottom(px(48.0)),
                 OpenMenu::Forza => panel.absolute().left(px(420.0)).top(px(100.0)),
-                OpenMenu::Channel => panel.absolute().right(px(260.0)).top(px(46.0)),
-                OpenMenu::Cluster => panel.absolute().right(px(190.0)).top(px(46.0)),
+                OpenMenu::Cluster => panel.absolute().right(px(190.0)).top(px(44.0)),
                 OpenMenu::More => panel.absolute().right(px(120.0)).top(px(46.0)),
             };
 
@@ -5696,12 +6191,141 @@ impl Render for WireLoomGpuiView {
                 .p(px(6.0))
                 .gap(px(2.0))
                 .rounded(px(8.0))
-                .bg(rgb(0x161f30))
+                .bg(rgb(theme.bg_l3_rgb))
                 .border_1()
-                .border_color(rgb(0x3b4f6e))
+                .border_color(rgba(0xffffff22))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
             match ctx.kind {
+                ContextMenuKind::Channel { channel_id, name } => {
+                    let is_default = channel_id == "general";
+                    let cid_old = channel_id.clone();
+                    let cid_ref = channel_id.clone();
+                    let cid_ren = channel_id.clone();
+                    let cname_ren = name.clone();
+                    let cid_del = channel_id.clone();
+                    let cname_del = name.clone();
+                    menu_box = menu_box
+                        .child(menu_item(s.load_older_messages, "ctx-ch-old", false).on_click(
+                            cx.listener(move |v, _, _, cx| {
+                                v.context_menu = None;
+                                v.channel_manage_expanded = false;
+                                if cid_old != v.active_channel {
+                                    v.save_scroll_state();
+                                    v.active_channel = cid_old.clone();
+                                    v.chat_needs_initial_scroll = true;
+                                    let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                        channel_id: cid_old.clone(),
+                                        search_query: String::new(),
+                                        refresh_adapters: false,
+                                    });
+                                } else if !v.loading_older
+                                    && let Some(oldest) = v.messages.first()
+                                {
+                                    v.loading_older = true;
+                                    let _ = v.cmd_tx.send(DaemonCmd::LoadOlderMessages {
+                                        channel_id: v.active_channel.clone(),
+                                        before_hlc_physical_ms: oldest.hlc_physical_ms,
+                                        before_hlc_logical: oldest.hlc_logical,
+                                        before_event_id: oldest.event_id.clone(),
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(menu_item(s.refresh, "ctx-ch-ref", false).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                v.context_menu = None;
+                                v.channel_manage_expanded = false;
+                                if cid_ref != v.active_channel {
+                                    v.save_scroll_state();
+                                    v.active_channel = cid_ref.clone();
+                                    v.chat_needs_initial_scroll = true;
+                                }
+                                let _ = v.cmd_tx.send(DaemonCmd::Refresh {
+                                    channel_id: cid_ref.clone(),
+                                    search_query: v.search_input.read(cx).text().to_string(),
+                                    refresh_adapters: false,
+                                });
+                                cx.notify();
+                            },
+                        )))
+                        .child(menu_item(s.rename_channel, "ctx-ch-ren", false).on_click(
+                            cx.listener(move |v, _, win, cx| {
+                                v.context_menu = None;
+                                v.channel_manage_expanded = false;
+                                let st = v.strings();
+                                v.open_prompt(
+                                    st.rename_channel_title,
+                                    st.rename_channel_placeholder,
+                                    &cname_ren,
+                                    PromptKind::RenameChannel {
+                                        channel_id: cid_ren.clone(),
+                                    },
+                                    win,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(div_sep())
+                        .child(
+                            menu_item(
+                                format!(
+                                    "{}  {}",
+                                    s.channel_manage_submenu,
+                                    if self.channel_manage_expanded { "▾" } else { "▸" }
+                                ),
+                                "ctx-ch-manage",
+                                false,
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.channel_manage_expanded = !v.channel_manage_expanded;
+                                cx.notify();
+                            })),
+                        );
+                    if self.channel_manage_expanded {
+                        if is_default {
+                            menu_box = menu_box.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(theme.text_muted_rgb))
+                                            .child(s.delete_channel_btn),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(theme.text_muted_rgb))
+                                            .child(s.default_channel_no_delete_tip),
+                                    ),
+                            );
+                        } else {
+                            menu_box = menu_box.child(
+                                menu_item(
+                                    format!("   {} #{cname_del}", s.delete_channel_btn),
+                                    "ctx-ch-del",
+                                    true,
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.context_menu = None;
+                                    v.channel_manage_expanded = false;
+                                    v.delete_channel_merge_checked = true;
+                                    v.confirm_dialog = Some(ConfirmKind::DeleteChannel {
+                                        channel_id: cid_del.clone(),
+                                        name: cname_del.clone(),
+                                    });
+                                    cx.notify();
+                                })),
+                            );
+                        }
+                    }
+                }
                 ContextMenuKind::TextInput { entity, read_only } => {
                     if !read_only {
                         let e1 = entity.clone();
@@ -5804,11 +6428,11 @@ impl Render for WireLoomGpuiView {
                                 ),
                             );
                         }
-                        if !m.attachment_file_id.is_empty() || !m.attachment_local_path.is_empty() {
-                            let ready = m.attachment_ready;
-                            let lp = m.attachment_local_path.clone();
-                            let fid = m.attachment_file_id.clone();
-                            let fname = m.attachment_filename.clone();
+                        if let Some(first_att) = m.attachments.first() {
+                            let ready = first_att.ready;
+                            let lp = first_att.local_path.clone();
+                            let fid = first_att.file_id.clone();
+                            let fname = first_att.filename.clone();
                             menu_box = menu_box.child(
                                 menu_item(s.open_image, "ctx-m-att", false).on_click(cx.listener(
                                     move |v, _, _, cx| {
@@ -6175,12 +6799,12 @@ impl Render for WireLoomGpuiView {
             );
         }
 
-        // Destructive Confirmation Modal (ALL 6 `danger: true` actions!)
+        // Destructive Confirmation Modal (Delete Channel with merge checkbox!)
         if let Some(conf) = self.confirm_dialog.clone() {
             let (title, body) = match &conf {
-                ConfirmKind::DeleteChannel { channel_id } => (
+                ConfirmKind::DeleteChannel { name, .. } => (
                     s.delete_channel_btn.to_string(),
-                    format!("{} #{channel_id}?", s.delete_channel_prompt_prefix),
+                    format!("{} #{name}?", s.delete_channel_prompt_prefix),
                 ),
                 ConfirmKind::DeleteMessage { .. } => {
                     (s.delete.to_string(), s.confirm_delete_message.to_string())
@@ -6207,55 +6831,44 @@ impl Render for WireLoomGpuiView {
                 v.confirm_dialog = None;
                 cx.notify();
             })));
+            let is_del_ch = matches!(conf, ConfirmKind::DeleteChannel { .. });
             match conf {
-                ConfirmKind::DeleteChannel { channel_id } => {
-                    let c1 = channel_id.clone();
-                    let c2 = channel_id;
-                    btns = btns
-                        .child(btn(s.keep_messages_general, "conf-keep").on_click(cx.listener(
-                            move |v, _, _, cx| {
+                ConfirmKind::DeleteChannel { channel_id, .. } => {
+                    let cid_del = channel_id;
+                    btns = btns.child(
+                        btn_stateful(
+                            s.confirm_delete_channel_btn,
+                            "conf-del-ch",
+                            SEMANTIC_DANGER,
+                            SEMANTIC_DANGER_HOVER,
+                            0xffffff,
+                            SEMANTIC_DANGER_HOVER,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let merge = v.delete_channel_merge_checked;
+                            if v.active_channel == cid_del {
                                 v.save_scroll_state();
-                                v.confirm_dialog = None;
                                 v.active_channel = "general".into();
                                 v.chat_needs_initial_scroll = true;
-                                let _ = v.cmd_tx.send(DaemonCmd::DeleteChannel {
-                                    channel_id: c1.clone(),
-                                    move_messages_to_general: true,
-                                });
-                                cx.notify();
-                            },
-                        )))
-                        .child(
-                            btn_stateful(
-                                s.delete_messages,
-                                "conf-purge",
-                                0x5c1421,
-                                0xef4444,
-                                0xfecaca,
-                                0x7f1d1d,
-                            )
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.save_scroll_state();
-                                v.confirm_dialog = None;
-                                v.active_channel = "general".into();
-                                v.chat_needs_initial_scroll = true;
-                                let _ = v.cmd_tx.send(DaemonCmd::DeleteChannel {
-                                    channel_id: c2.clone(),
-                                    move_messages_to_general: false,
-                                });
-                                cx.notify();
-                            })),
-                        );
+                            }
+                            v.confirm_dialog = None;
+                            let _ = v.cmd_tx.send(DaemonCmd::DeleteChannel {
+                                channel_id: cid_del.clone(),
+                                move_messages_to_general: merge,
+                            });
+                            cx.notify();
+                        })),
+                    );
                 }
                 other => {
                     btns = btns.child(
                         btn_stateful(
                             s.confirm_action,
                             "conf-ok",
-                            0x5c1421,
-                            0xef4444,
-                            0xfecaca,
-                            0x7f1d1d,
+                            SEMANTIC_DANGER,
+                            SEMANTIC_DANGER_HOVER,
+                            0xffffff,
+                            SEMANTIC_DANGER_HOVER,
                         )
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.confirm_dialog = None;
@@ -6301,6 +6914,82 @@ impl Render for WireLoomGpuiView {
                 }
             }
 
+            let def_ch_name = self.default_channel_display_name();
+            let merge_checked = self.delete_channel_merge_checked;
+            let mut modal_card = div()
+                .occlude()
+                .flex()
+                .flex_col()
+                .w(px(450.0))
+                .p(px(18.0))
+                .gap(px(12.0))
+                .rounded(px(10.0))
+                .bg(rgb(theme.bg_l3_rgb))
+                .border_1()
+                .border_color(rgba(0xEF444470))
+                .child(
+                    div()
+                        .text_size(px(14.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.text_primary_rgb))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(rgb(theme.text_secondary_rgb))
+                        .child(body),
+                );
+            if is_del_ch {
+                modal_card = modal_card.child(
+                    div()
+                        .id("conf-merge-chk")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.delete_channel_merge_checked = !v.delete_channel_merge_checked;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(4.0))
+                                .bg(if merge_checked {
+                                    rgb(theme.accent_rgb)
+                                } else {
+                                    rgb(theme.bg_l2_rgb)
+                                })
+                                .border_1()
+                                .border_color(if merge_checked {
+                                    rgb(theme.accent_rgb)
+                                } else {
+                                    rgba(0xffffff28)
+                                })
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xffffff))
+                                .child(if merge_checked { "✓" } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme.text_primary_rgb))
+                                .child(format!(
+                                    "{} (#{def_ch_name})",
+                                    s.delete_channel_merge_prefix
+                                )),
+                        ),
+                );
+            }
+            modal_card = modal_card.child(btns);
+
             root = root.child(
                 div()
                     .id("confirm-backdrop")
@@ -6309,32 +6998,17 @@ impl Render for WireLoomGpuiView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgba(0x00000099))
-                    .child(
-                        div()
-                            .occlude()
-                            .flex()
-                            .flex_col()
-                            .w(px(420.0))
-                            .p(px(16.0))
-                            .gap(px(12.0))
-                            .rounded(px(10.0))
-                            .bg(rgb(0x161f30))
-                            .border_1()
-                            .border_color(rgb(0xef4444))
-                            .child(div().text_size(px(14.0)).text_color(rgb(0xfca5a5)).child(title))
-                            .child(div().text_size(px(12.0)).text_color(rgb(0xe2e8f0)).child(body))
-                            .child(btns),
-                    ),
+                    .bg(rgba(0x000000a6))
+                    .child(modal_card),
             );
         }
 
-        // Input Prompt Modal (NewChannel, AddPeer, JoinCluster, UpdateEndpoints, Forza configs, etc.)
+        // Input Prompt Modal (NewChannel, RenameChannel, AddPeer, JoinCluster, etc.)
         if let Some(dlg) = &self.prompt_dialog {
-            let ok_lbl = if matches!(dlg.kind, PromptKind::NewChannel) {
-                s.create_btn
-            } else {
-                s.confirm_action
+            let ok_lbl = match dlg.kind {
+                PromptKind::NewChannel => s.create_btn,
+                PromptKind::RenameChannel { .. } => s.save,
+                _ => s.confirm_action,
             };
             root = root.child(
                 div()
@@ -6344,7 +7018,7 @@ impl Render for WireLoomGpuiView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgba(0x00000099))
+                    .bg(rgba(0x0000009e))
                     .child(
                         div()
                             .occlude()
@@ -6354,14 +7028,19 @@ impl Render for WireLoomGpuiView {
                             .p(px(16.0))
                             .gap(px(10.0))
                             .rounded(px(10.0))
-                            .bg(rgb(0x161f30))
+                            .bg(rgb(theme.bg_l3_rgb))
                             .border_1()
-                            .border_color(rgb(0x3b4f6e))
-                            .child(div().text_size(px(14.0)).child(dlg.title.clone()))
+                            .border_color(rgba(0xffffff22))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(0x94a3b8))
+                                    .text_size(px(14.0))
+                                    .text_color(rgb(theme.text_primary_rgb))
+                                    .child(dlg.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme.text_secondary_rgb))
                                     .child(dlg.hint.clone()),
                             )
                             .child(self.modal_input.clone())
@@ -6393,6 +7072,177 @@ impl Render for WireLoomGpuiView {
                                     ),
                             ),
                     ),
+            );
+        }
+
+        // In-App Album Gallery Lightbox Overlay (1..N images, ←/→, Esc, Save Original, Open External)
+        if let Some(lb) = self.lightbox.clone()
+            && !lb.items.is_empty()
+        {
+            let total = lb.items.len();
+            let idx = lb.index.min(total - 1);
+            let item = lb.items[idx].clone();
+            let save_src = item.local_path.clone();
+            let save_name = item.filename.clone();
+            let open_src = item.local_path.clone();
+            let saved_prefix = s.lightbox_saved_prefix;
+
+            let lb_top = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .child(format!("{} / {}", idx + 1, total)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme.text_secondary_rgb))
+                                .child(format!("{} ({})", item.filename, format_bytes(item.bytes))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(btn(s.lightbox_save_original, "lb-save").on_click(cx.listener(
+                            move |_v, _, _, cx| {
+                                let src = save_src.clone();
+                                let name = save_name.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move { save_file_as_native(&src, &name) })
+                                        .await;
+                                    if let Some(dest) = res {
+                                        let _ = this.update(cx, |v, cx| {
+                                            v.action_banner =
+                                                format!("{saved_prefix} {dest}").into();
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            },
+                        )))
+                        .child(btn(s.lightbox_open_external, "lb-open").on_click(move |_, _, _| {
+                            open_file_native(&open_src);
+                        }))
+                        .child(
+                            csd_btn(GpuiGlyph::Close, "lb-close", true, theme).on_click(
+                                cx.listener(|v, _, _, cx| {
+                                    v.lightbox = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                );
+
+            let mut lb_center = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap(px(12.0));
+            if total > 1 {
+                lb_center = lb_center.child(
+                    div()
+                        .id("lb-prev")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(40.0))
+                        .h(px(56.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(theme.bg_l3_rgb))
+                        .border_1()
+                        .border_color(rgba(0xffffff20))
+                        .text_size(px(22.0))
+                        .text_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(rgb(theme.bg_l3_hover_rgb)))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(st) = &mut v.lightbox {
+                                st.index = (st.index + st.items.len() - 1) % st.items.len();
+                            }
+                            cx.notify();
+                        }))
+                        .child("‹"),
+                );
+            }
+            lb_center = lb_center.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        img(PathBuf::from(&item.local_path))
+                            .max_w_full()
+                            .max_h_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            );
+            if total > 1 {
+                lb_center = lb_center.child(
+                    div()
+                        .id("lb-next")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(40.0))
+                        .h(px(56.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(theme.bg_l3_rgb))
+                        .border_1()
+                        .border_color(rgba(0xffffff20))
+                        .text_size(px(22.0))
+                        .text_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(rgb(theme.bg_l3_hover_rgb)))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(st) = &mut v.lightbox {
+                                st.index = (st.index + 1) % st.items.len();
+                            }
+                            cx.notify();
+                        }))
+                        .child("›"),
+                );
+            }
+
+            root = root.child(
+                div()
+                    .id("lightbox-backdrop")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .p(px(16.0))
+                    .gap(px(12.0))
+                    .bg(rgba(0x070709e8))
+                    .child(lb_top)
+                    .child(lb_center),
             );
         }
 
@@ -6528,6 +7378,8 @@ fn main() {
             KeyBinding::new("shift-enter", Newline, Some("WlInput")),
             KeyBinding::new("enter", Submit, Some("WlInput")),
             KeyBinding::new("escape", DismissOverlay, Some("WlApp")),
+            KeyBinding::new("left", LightboxPrev, Some("WlApp")),
+            KeyBinding::new("right", LightboxNext, Some("WlApp")),
             KeyBinding::new("ctrl-1", NavChat, Some("WlApp")),
             KeyBinding::new("ctrl-2", NavForza, Some("WlApp")),
             KeyBinding::new("ctrl-3", NavFiles, Some("WlApp")),
@@ -6765,9 +7617,9 @@ async fn ipc_worker_loop(
                                     topic: String::new(),
                                 })),
                             }).await {
-                                if r.ok {
-                                    let _ = upd_tx.send(DaemonUpdate::Banner(format!("#{channel_id}"))).await;
-                                } else if let Some(err) = r.error {
+                                if !r.ok
+                                    && let Some(err) = r.error
+                                {
                                     let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
                                 }
                                 if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
@@ -6775,8 +7627,27 @@ async fn ipc_worker_loop(
                                 }
                             }
                         }
+                        DaemonCmd::RenameChannel { channel_id, name } => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::RenameChannel(RenameChannelRequest {
+                                    channel_id,
+                                    name,
+                                })),
+                            }).await {
+                                if !r.ok
+                                    && let Some(err) = r.error
+                                {
+                                    let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
+                                }
+                                if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                    let _ = upd_tx.send(snap).await;
+                                }
+                            }
+                        }
                         DaemonCmd::DeleteChannel { channel_id, move_messages_to_general } => {
-                            current_channel = "general".into();
+                            if current_channel == channel_id {
+                                current_channel = "general".into();
+                            }
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::DeleteChannel(DeleteChannelRequest {
                                     channel_id: channel_id.clone(),
@@ -6784,12 +7655,11 @@ async fn ipc_worker_loop(
                                 })),
                             }).await {
                                 if r.ok && let Some(response::Payload::DeleteChannel(_dc)) = r.payload {
-                                    // Clear banner instead of leaving raw `-#channel (N)` in the bottom status strip
                                     let _ = upd_tx.send(DaemonUpdate::Banner(String::new())).await;
                                 } else if let Some(err) = r.error {
                                     let _ = upd_tx.send(DaemonUpdate::Banner(err.message)).await;
                                 }
-                                if let Some(snap) = fetch_snapshot(&client, "general", "", false).await {
+                                if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                     let _ = upd_tx.send(snap).await;
                                 }
                             }
@@ -6798,15 +7668,18 @@ async fn ipc_worker_loop(
                             channel_id,
                             body,
                             reply_to_event_id,
-                            local_image_path,
+                            local_attachment_paths,
                         } => {
+                            let first_legacy = local_attachment_paths.first().cloned().unwrap_or_default();
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::SendMessage(SendMessageRequest {
                                     channel_id,
                                     body_text: body,
                                     attachment_file_id: vec![],
                                     reply_to_event_id,
-                                    local_image_path,
+                                    local_image_path: first_legacy,
+                                    local_attachment_paths,
+                                    attachment_file_ids: vec![],
                                 })),
                             }).await && !r.ok {
                                 let msg = r.error.map(|e| e.message).unwrap_or_default();
@@ -7344,7 +8217,7 @@ async fn fetch_snapshot(
         "FULL"
     };
     let node_summary = format!(
-        "{} ({}) | {} | MTU {} | {}/{} | IPC: {}",
+        "{} ({}) · {} · MTU {} · {}/{} · IPC {}",
         status.display_name,
         status.fingerprint,
         role,

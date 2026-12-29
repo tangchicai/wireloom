@@ -14,12 +14,124 @@ using WireLoom.Avalonia.Ui;
 
 namespace WireLoom.Avalonia.ViewModels;
 
-public sealed record ChannelRow(string Id, string Name, bool IsActive)
+public sealed record ChannelRow(
+    string Id,
+    string Name,
+    bool IsActive,
+    string ActiveBg = "#27272F",
+    string IdleBg = "#1E1E24",
+    string ActiveBorder = "#52525B",
+    string IdleBorder = "#12FFFFFF")
 {
+    public bool IsDefault => string.Equals(Id, "general", StringComparison.OrdinalIgnoreCase);
     public string DisplayLabel => $"# {Name}";
-    public string RowBackground => IsActive ? "#17253B" : "#111827";
-    public string RowBorder => IsActive ? "#3B4F6E" : "#1C2638";
-    public string RowForeground => IsActive ? "#F1F5F9" : "#B8C5D6";
+    public string RowBackground => IsActive ? ActiveBg : IdleBg;
+    public string RowBorder => IsActive ? ActiveBorder : IdleBorder;
+    public string RowForeground => IsActive ? "#ECEEF2" : "#8E929B";
+}
+
+public sealed partial class PendingAttachmentItem : ObservableObject
+{
+    public PendingAttachmentItem(string localPath)
+    {
+        LocalPath = localPath;
+        FileName = Path.GetFileName(localPath);
+        IsImage = AlbumLayoutHelper.IsLikelyImagePath(localPath);
+        if (IsImage)
+        {
+            _ = LoadThumbAsync();
+        }
+    }
+
+    public string LocalPath { get; }
+    public string FileName { get; }
+    public bool IsImage { get; }
+    public bool IsFile => !IsImage;
+    public string ChipLabel => $"📎 {FileName}";
+
+    [ObservableProperty] private Bitmap? _thumbnail;
+
+    private async Task LoadThumbAsync()
+    {
+        Bitmap? bmp = await ImageBitmapCache.LoadDecodedAsync(LocalPath, 128).ConfigureAwait(false);
+        if (bmp is not null)
+        {
+            Dispatcher.UIThread.Post(() => Thumbnail = bmp);
+        }
+    }
+}
+
+public sealed partial class MessageAttachmentTile : ObservableObject
+{
+    public MessageAttachmentTile(
+        string fileIdHex,
+        string filename,
+        string mime,
+        string sizeText,
+        string localPath,
+        int imageIndex,
+        double tileWidth,
+        double tileHeight,
+        bool isSingleImage,
+        string overflowBadge,
+        IReadOnlyList<MessageAttachmentTile> albumSiblings)
+    {
+        FileIdHex = fileIdHex;
+        Filename = filename;
+        Mime = mime;
+        SizeText = sizeText;
+        LocalPath = localPath;
+        ImageIndex = imageIndex;
+        TileWidth = tileWidth;
+        TileHeight = tileHeight;
+        IsSingleImage = isSingleImage;
+        OverflowBadge = overflowBadge;
+        AlbumSiblings = albumSiblings;
+        _ = LoadBitmapAsync();
+    }
+
+    public string FileIdHex { get; }
+    public string Filename { get; }
+    public string Mime { get; }
+    public string SizeText { get; }
+    public string LocalPath { get; }
+    public int ImageIndex { get; }
+    public double TileWidth { get; }
+    public double TileHeight { get; }
+    public bool IsSingleImage { get; }
+    public global::Avalonia.Media.Stretch ImageStretch =>
+        IsSingleImage ? global::Avalonia.Media.Stretch.Uniform : global::Avalonia.Media.Stretch.UniformToFill;
+    public string OverflowBadge { get; }
+    public bool HasOverflowBadge => !string.IsNullOrEmpty(OverflowBadge);
+    public IReadOnlyList<MessageAttachmentTile> AlbumSiblings { get; }
+
+    [ObservableProperty] private Bitmap? _bitmap;
+
+    private async Task LoadBitmapAsync()
+    {
+        int decodeW = Math.Clamp((int)Math.Ceiling(TileWidth * 2.0), 240, 880);
+        Bitmap? bmp = await ImageBitmapCache.LoadDecodedAsync(LocalPath, decodeW).ConfigureAwait(false);
+        if (bmp is not null)
+        {
+            Dispatcher.UIThread.Post(() => Bitmap = bmp);
+        }
+    }
+}
+
+public sealed record AlbumRowViewModel(double RowHeight, IReadOnlyList<MessageAttachmentTile> Tiles);
+
+public sealed record MessageFileCardItem(
+    string FileIdHex,
+    string Filename,
+    string Mime,
+    string SizeText,
+    bool IsImage,
+    bool Ready,
+    string DownloadingLabel)
+{
+    public string CardTitle => $"📎 {(string.IsNullOrEmpty(Filename) ? "attachment" : Filename)}";
+    public string CardSub => $"{SizeText} · {(string.IsNullOrEmpty(Mime) ? "file" : Mime)}{(IsImage && !Ready ? $" · {DownloadingLabel}" : string.Empty)}";
+    public bool CanSave => !string.IsNullOrEmpty(FileIdHex);
 }
 
 public sealed record PeerRow(
@@ -122,7 +234,17 @@ public sealed partial class MessageRow : ObservableObject
         string attachmentSizeText,
         string attachmentLocalPath,
         bool isImage,
-        bool attachmentReady)
+        bool attachmentReady,
+        IReadOnlyList<MessageAttachmentTile> readyImages,
+        IReadOnlyList<AlbumRowViewModel> albumRows,
+        IReadOnlyList<MessageFileCardItem> fileCards,
+        string selfBubbleBg,
+        string selfBubbleBorder,
+        string peerBubbleBg,
+        string peerBubbleBorder,
+        string highlightBg,
+        string highlightBorder,
+        string avatarBg)
     {
         EventIdHex = eventIdHex;
         ShortId = shortId;
@@ -148,11 +270,24 @@ public sealed partial class MessageRow : ObservableObject
         AttachmentLocalPath = attachmentLocalPath;
         IsImage = isImage;
         AttachmentReady = attachmentReady;
-        if (!isDeleted && isImage && attachmentReady && !string.IsNullOrEmpty(attachmentLocalPath) && File.Exists(attachmentLocalPath))
-        {
-            try { AttachmentBitmap = new Bitmap(attachmentLocalPath); } catch { }
-        }
+        ReadyImages = readyImages;
+        AlbumRows = albumRows;
+        FileCards = fileCards;
+        _selfBubbleBg = selfBubbleBg;
+        _selfBubbleBorder = selfBubbleBorder;
+        _peerBubbleBg = peerBubbleBg;
+        _peerBubbleBorder = peerBubbleBorder;
+        _highlightBg = highlightBg;
+        _highlightBorder = highlightBorder;
+        AvatarBackground = avatarBg;
     }
+
+    private readonly string _selfBubbleBg;
+    private readonly string _selfBubbleBorder;
+    private readonly string _peerBubbleBg;
+    private readonly string _peerBubbleBorder;
+    private readonly string _highlightBg;
+    private readonly string _highlightBorder;
 
     public string EventIdHex { get; }
     public string ShortId { get; }
@@ -174,10 +309,10 @@ public sealed partial class MessageRow : ObservableObject
     public string SenderInitial => string.IsNullOrWhiteSpace(Sender)
         ? "?"
         : Sender.Trim()[..1].ToUpperInvariant();
-    public string CardBackground => IsHighlighted ? "#163459" : (IsSelf ? "#0F213A" : "#121A29");
-    public string CardBorder => IsHighlighted ? "#38BDF8" : (IsSelf ? "#1E3D66" : "#1E2B3F");
-    public string AvatarBackground => IsSelf ? "#0369A1" : "#243247";
-    public string SenderBrush => IsSelf ? "#7DD3FC" : "#60A5FA";
+    public string CardBackground => IsHighlighted ? _highlightBg : (IsSelf ? _selfBubbleBg : _peerBubbleBg);
+    public string CardBorder => IsHighlighted ? _highlightBorder : (IsSelf ? _selfBubbleBorder : _peerBubbleBorder);
+    public string AvatarBackground { get; }
+    public string SenderBrush => IsSelf ? "#ECEEF2" : "#C8CBD3";
     public string ReplyToEventIdHex { get; }
     public string ReplyToSender { get; }
     public string ReplyToPreview { get; }
@@ -190,13 +325,12 @@ public sealed partial class MessageRow : ObservableObject
     public string AttachmentLocalPath { get; }
     public bool IsImage { get; }
     public bool AttachmentReady { get; }
-    public Bitmap? AttachmentBitmap { get; }
-    public bool ShowInlineImage => AttachmentBitmap is not null;
-    public bool ShowFileCard => !IsDeleted && !ShowInlineImage && (!string.IsNullOrEmpty(AttachmentFileIdHex) || !string.IsNullOrEmpty(AttachmentFilename));
-    public bool ShowImageLoading => !IsDeleted && IsImage && !AttachmentReady && !string.IsNullOrEmpty(AttachmentFileIdHex);
-    public string AttachmentCardTitle => $"📎 {(string.IsNullOrEmpty(AttachmentFilename) ? "attachment" : AttachmentFilename)}";
-    public string AttachmentCardSub => $"{AttachmentSizeText} · {(string.IsNullOrEmpty(AttachmentMime) ? "file" : AttachmentMime)}";
-    public string ImageCaptionText => $"{AttachmentFilename} ({AttachmentSizeText})";
+    public IReadOnlyList<MessageAttachmentTile> ReadyImages { get; }
+    public IReadOnlyList<AlbumRowViewModel> AlbumRows { get; }
+    public IReadOnlyList<MessageFileCardItem> FileCards { get; }
+    public bool HasAlbum => !IsDeleted && AlbumRows.Count > 0;
+    public bool HasFileCards => !IsDeleted && FileCards.Count > 0;
+    public bool HasBodyText => IsDeleted || !string.IsNullOrEmpty(Body);
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CardBackground))]
@@ -287,16 +421,135 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _promptTitle = string.Empty;
     [ObservableProperty] private string _promptHint = string.Empty;
     [ObservableProperty] private string _promptInput = string.Empty;
+    private string _promptExtra = string.Empty;
 
     [ObservableProperty] private bool _isDangerOpen;
     [ObservableProperty] private string _dangerKind = string.Empty;
     [ObservableProperty] private string _dangerText = string.Empty;
     [ObservableProperty] private string _dangerPayload = string.Empty;
+    [ObservableProperty] private bool _deleteChannelMergeChecked = true;
 
-    [ObservableProperty] private string _connectionStatusColor = "#FACC15";
+    [ObservableProperty] private string _connectionStatusColor = ThemeTokens.SemanticWarning;
     [ObservableProperty] private string _sidebarFilter = string.Empty;
     private readonly List<ChannelRow> _allChannels = [];
     private readonly List<PeerRow> _allPeers = [];
+
+    // Multi-attachment pending queue (up to 20 files/images per message)
+    public ObservableCollection<PendingAttachmentItem> PendingAttachments { get; } = [];
+    public bool HasPendingAttachments => PendingAttachments.Count > 0;
+
+    // In-app Lightbox gallery state
+    [ObservableProperty] private bool _isLightboxOpen;
+    [ObservableProperty] private int _lightboxIndex;
+    [ObservableProperty] private Bitmap? _lightboxBitmap;
+    private List<MessageAttachmentTile> _lightboxImages = [];
+    public bool HasMultipleLightboxImages => _lightboxImages.Count > 1;
+    public string LightboxCounterText => _lightboxImages.Count > 0 ? $"{LightboxIndex + 1} / {_lightboxImages.Count}" : string.Empty;
+    public MessageAttachmentTile? CurrentLightboxImage =>
+        _lightboxImages.Count > 0 && LightboxIndex >= 0 && LightboxIndex < _lightboxImages.Count
+            ? _lightboxImages[LightboxIndex] : null;
+    public string LightboxCaptionText => CurrentLightboxImage is { } img ? $"{img.Filename} ({img.SizeText})" : string.Empty;
+
+    public void AddPendingAttachment(string localPath)
+    {
+        if (string.IsNullOrWhiteSpace(localPath) || !File.Exists(localPath)) return;
+        if (PendingAttachments.Any(x => string.Equals(x.LocalPath, localPath, StringComparison.Ordinal))) return;
+        if (PendingAttachments.Count >= AlbumLayoutHelper.MaxPendingAttachments)
+        {
+            ActionBanner = Str.MaxAttachmentsReached;
+            return;
+        }
+        PendingAttachments.Add(new PendingAttachmentItem(localPath));
+        OnPropertyChanged(nameof(HasPendingAttachments));
+    }
+
+    [RelayCommand]
+    private void RemovePendingAttachment(PendingAttachmentItem? item)
+    {
+        if (item is null) return;
+        PendingAttachments.Remove(item);
+        OnPropertyChanged(nameof(HasPendingAttachments));
+    }
+
+    public void OpenLightbox(IReadOnlyList<MessageAttachmentTile> images, int startIndex)
+    {
+        if (images.Count == 0) return;
+        _lightboxImages = [.. images];
+        LightboxIndex = Math.Clamp(startIndex, 0, _lightboxImages.Count - 1);
+        IsLightboxOpen = true;
+        OnPropertyChanged(nameof(HasMultipleLightboxImages));
+        OnPropertyChanged(nameof(LightboxCounterText));
+        OnPropertyChanged(nameof(CurrentLightboxImage));
+        OnPropertyChanged(nameof(LightboxCaptionText));
+        _ = LoadLightboxBitmapAsync();
+    }
+
+    [RelayCommand]
+    private void OpenLightboxTile(MessageAttachmentTile? tile)
+    {
+        if (tile is null) return;
+        OpenLightbox(tile.AlbumSiblings, tile.ImageIndex);
+    }
+
+    [RelayCommand]
+    private void CloseLightbox()
+    {
+        IsLightboxOpen = false;
+        LightboxBitmap = null;
+    }
+
+    [RelayCommand]
+    private void LightboxPrev()
+    {
+        if (_lightboxImages.Count <= 1) return;
+        LightboxIndex = (LightboxIndex + _lightboxImages.Count - 1) % _lightboxImages.Count;
+        OnPropertyChanged(nameof(LightboxCounterText));
+        OnPropertyChanged(nameof(CurrentLightboxImage));
+        OnPropertyChanged(nameof(LightboxCaptionText));
+        _ = LoadLightboxBitmapAsync();
+    }
+
+    [RelayCommand]
+    private void LightboxNext()
+    {
+        if (_lightboxImages.Count <= 1) return;
+        LightboxIndex = (LightboxIndex + 1) % _lightboxImages.Count;
+        OnPropertyChanged(nameof(LightboxCounterText));
+        OnPropertyChanged(nameof(CurrentLightboxImage));
+        OnPropertyChanged(nameof(LightboxCaptionText));
+        _ = LoadLightboxBitmapAsync();
+    }
+
+    [RelayCommand]
+    private void OpenCurrentLightboxExternal()
+    {
+        if (CurrentLightboxImage is { } img) OpenImage(img.LocalPath);
+    }
+
+    public void SaveCurrentLightboxCopy(string destPath)
+    {
+        if (CurrentLightboxImage is not { } img || string.IsNullOrWhiteSpace(destPath)) return;
+        try
+        {
+            File.Copy(img.LocalPath, destPath, overwrite: true);
+            ActionBanner = $"{Str.LightboxSavedPrefix} {destPath}";
+        }
+        catch (Exception ex)
+        {
+            ActionBanner = ex.Message;
+        }
+    }
+
+    private async Task LoadLightboxBitmapAsync()
+    {
+        if (CurrentLightboxImage is not { } img) return;
+        Bitmap? bmp = await ImageBitmapCache.LoadDecodedAsync(img.LocalPath, 1920).ConfigureAwait(false);
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (IsLightboxOpen && CurrentLightboxImage?.LocalPath == img.LocalPath)
+                LightboxBitmap = bmp;
+        });
+    }
 
     partial void OnSidebarFilterChanged(string value) => ApplySidebarFilter();
 
@@ -326,22 +579,25 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
     }
 
-    public string MenuChannelLabel => $"{Str.MenuChannel} ▾";
-    public string MenuClusterLabel => $"{Str.MenuCluster} ▾";
+    public string MenuClusterLabel => Str.MenuCluster;
     public string MenuVoiceLabel => $"{Str.MenuVoice} ▾";
     public string MenuScreenLabel => $"{Str.MenuScreen} ▾";
     public string MenuForzaLabel => $"{Str.MenuForza} ▾";
-    public string PromptConfirmLabel => PromptKind == "create_channel" ? Str.CreateBtn : Str.ConfirmAction;
+    public string PromptConfirmLabel => PromptKind == "create_channel"
+        ? Str.CreateBtn
+        : (PromptKind == "rename_channel" ? Str.Save : Str.ConfirmAction);
 
     partial void OnPromptKindChanged(string value) => OnPropertyChanged(nameof(PromptConfirmLabel));
 
     public bool IsDangerDeleteChannel => DangerKind == "delete_channel";
-    public string DangerConfirmButtonLabel => IsDangerDeleteChannel ? Str.DeleteMessages : Str.ConfirmAction;
+    public string DangerConfirmButtonLabel => IsDangerDeleteChannel ? Str.ConfirmDeleteChannelBtn : Str.ConfirmAction;
+    public string DeleteChannelMergeCheckboxText => $"{Str.DeleteChannelMergePrefix} (#{DefaultChannelName})";
 
     partial void OnDangerKindChanged(string value)
     {
         OnPropertyChanged(nameof(IsDangerDeleteChannel));
         OnPropertyChanged(nameof(DangerConfirmButtonLabel));
+        OnPropertyChanged(nameof(DeleteChannelMergeCheckboxText));
     }
 
     public bool IsChatWorkspace => ActiveWorkspace == "chat";
@@ -354,24 +610,43 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public bool IsLoadingOlderMessages { get; private set; }
     private bool _refreshInFlight;
     private bool _refreshQueued;
-    public string NavChatBg => IsChatWorkspace ? AccentColor : "#111827";
-    public string NavForzaBg => IsForzaWorkspace ? AccentColor : "#111827";
-    public string NavFilesBg => IsFilesWorkspace ? AccentColor : "#111827";
-    public string NavSettingsBg => IsSettingsWorkspace ? AccentColor : "#111827";
 
     [ObservableProperty]
-    private string _accentColor = "#2563EB";
+    private ThemeTokens _theme = ThemeTokens.FromHex(ThemeTokens.DefaultGraphiteHex);
+
+    public IReadOnlyList<AccentPresetItem> AccentPresets => ThemeTokens.BuildPresets(Str.Locale);
+
+    public string NavChatBg => IsChatWorkspace ? Theme.AccentPrimary : Theme.BgL1;
+    public string NavForzaBg => IsForzaWorkspace ? Theme.AccentPrimary : Theme.BgL1;
+    public string NavFilesBg => IsFilesWorkspace ? Theme.AccentPrimary : Theme.BgL1;
+    public string NavSettingsBg => IsSettingsWorkspace ? Theme.AccentPrimary : Theme.BgL1;
 
     [ObservableProperty]
-    private string _accentColorInput = "#2563EB";
+    private string _accentColor = ThemeTokens.DefaultGraphiteHex;
+
+    [ObservableProperty]
+    private string _accentColorInput = ThemeTokens.DefaultGraphiteHex;
 
     partial void OnAccentColorChanged(string value)
     {
+        Theme = ThemeTokens.FromHex(value);
+        Theme.ApplyToApplicationResources();
         OnPropertyChanged(nameof(NavChatBg));
         OnPropertyChanged(nameof(NavForzaBg));
         OnPropertyChanged(nameof(NavFilesBg));
         OnPropertyChanged(nameof(NavSettingsBg));
+        RebuildChannelThemeColors();
         AccentColorChanged?.Invoke(value);
+    }
+
+    private void RebuildChannelThemeColors()
+    {
+        for (int i = 0; i < _allChannels.Count; i++)
+        {
+            ChannelRow c = _allChannels[i];
+            _allChannels[i] = new ChannelRow(c.Id, c.Name, c.Id == ActiveChannel, Theme.AccentSoftBg, Theme.BgL3, Theme.AccentBorder, Theme.BorderRest);
+        }
+        ApplySidebarFilter();
     }
 
     public event Action<string>? AccentColorChanged;
@@ -453,7 +728,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public string SendImageLabel => $"+ {Str.AttachFile}";
     public bool CanDeleteChannel => !string.Equals(ActiveChannel, "general", StringComparison.OrdinalIgnoreCase);
     public bool HasLastInvite => !string.IsNullOrEmpty(LastInviteOutput);
-    public string ActiveChannelTitle => $"#{ActiveChannel}";
+    public string ActiveChannelName =>
+        _allChannels.FirstOrDefault(c => string.Equals(c.Id, ActiveChannel, StringComparison.Ordinal))?.Name is { Length: > 0 } n
+            ? n : ActiveChannel;
+    public string DefaultChannelName =>
+        _allChannels.FirstOrDefault(c => string.Equals(c.Id, "general", StringComparison.Ordinal))?.Name is { Length: > 0 } n
+            ? n : "general";
+    public string ActiveChannelTitle => $"#{ActiveChannelName}";
     public string SubmitButtonLabel => IsEditing ? Str.Save : Str.Send;
     public string VoiceJoinLabel => VoiceActive ? $"● {Str.LeaveVoice}" : Str.JoinVoice;
     public string VoiceMuteLabel => VoiceMuted ? $"🔇 {Str.Unmute}" : Str.Mute;
@@ -663,6 +944,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         _voiceVadThresholdDb = _uiState.VoiceVadThresholdDb;
         _accentColor = UiStateModel.NormalizeAccentHex(_uiState.AccentColor);
         _accentColorInput = _accentColor;
+        _theme = ThemeTokens.FromHex(_accentColor);
+        _theme.ApplyToApplicationResources();
         _voiceQualityPreset = _uiState.VoiceQualityPreset;
         _forzaHudLayout = _uiState.ForzaHudLayout;
         _forzaHudOpacity = _uiState.ForzaHudOpacity;
@@ -763,6 +1046,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [RelayCommand]
     private void OpenPrompt(string kind)
     {
+        _promptExtra = string.Empty;
         PromptKind = kind;
         PromptInput = kind == "forza_ports" ? ForzaUdpPortsText : string.Empty;
         (PromptTitle, PromptHint) = kind switch
@@ -777,6 +1061,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         IsPromptOpen = true;
     }
 
+    public void OpenRenameChannel(ChannelRow channel)
+    {
+        _promptExtra = channel.Id;
+        PromptKind = "rename_channel";
+        PromptTitle = Str.RenameChannelTitle;
+        PromptHint = Str.RenameChannelPlaceholder;
+        PromptInput = channel.Name;
+        IsPromptOpen = true;
+    }
+
     [RelayCommand]
     private void CancelPrompt() => IsPromptOpen = false;
 
@@ -785,12 +1079,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         string kind = PromptKind;
         string raw = PromptInput.Trim();
+        string extra = _promptExtra;
         IsPromptOpen = false;
         PromptInput = string.Empty;
+        _promptExtra = string.Empty;
         if (kind == "create_channel" && !string.IsNullOrEmpty(raw))
         {
             NewChannelInput = raw;
             await CreateChannelAsync();
+        }
+        else if (kind == "rename_channel" && !string.IsNullOrEmpty(extra) && !string.IsNullOrEmpty(raw))
+        {
+            await RenameChannelAsync(extra, raw);
         }
         else if (kind == "join_cluster" && !string.IsNullOrEmpty(raw))
         {
@@ -816,14 +1116,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         DangerKind = kind;
         DangerText = text;
         DangerPayload = payload;
+        DeleteChannelMergeChecked = true;
+        OnPropertyChanged(nameof(DeleteChannelMergeCheckboxText));
         IsDangerOpen = true;
+    }
+
+    public void RequestDeleteChannel(ChannelRow channel)
+    {
+        if (channel.IsDefault) return;
+        RequestDanger("delete_channel", $"{Str.DeleteChannelPromptPrefix} #{channel.Name}?", channel.Id);
     }
 
     [RelayCommand]
     private void RequestDeleteCurrentChannel()
     {
         if (!CanDeleteChannel) return;
-        RequestDanger("delete_channel", $"{Str.DeleteChannelPromptPrefix} #{ActiveChannel}?", ActiveChannel);
+        RequestDanger("delete_channel", $"{Str.DeleteChannelPromptPrefix} #{ActiveChannelName}?", ActiveChannel);
     }
 
     [RelayCommand]
@@ -865,7 +1173,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         switch (kind)
         {
             case "delete_channel":
-                await DeleteChannelConfirmedAsync(payload, string.Equals(mode, "keep", StringComparison.OrdinalIgnoreCase));
+                await DeleteChannelConfirmedAsync(payload, DeleteChannelMergeChecked);
                 break;
             case "delete_message":
                 await DeleteMessageByHexAsync(payload);
@@ -1293,8 +1601,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         _uiState.Language = UiStrings.ToCode(next);
         UiStateStore.Save(_uiState);
 
-        ConnectionStatus = _isConnected ? $"● {Str.Connected} (v{_daemonVersion})" : $"● {Str.NotConnected}";
-        ConnectionStatusColor = _isConnected ? "#22C55E" : "#F87171";
+        ConnectionStatus = _isConnected ? $"{Str.Connected} (v{_daemonVersion})" : Str.NotConnected;
+        ConnectionStatusColor = _isConnected ? ThemeTokens.SemanticConnected : ThemeTokens.SemanticDisconnected;
         if (string.IsNullOrEmpty(TelemetrySummary) || TelemetrySummary == UiStrings.EnUs.TelemetryIdle || TelemetrySummary == UiStrings.ZhHans.TelemetryIdle)
             TelemetrySummary = Str.TelemetryIdle;
         if (!ScreenSharing && !ScreenWatching && (ScreenInfo == UiStrings.EnUs.ScreenIdle || ScreenInfo == UiStrings.ZhHans.ScreenIdle))
@@ -1311,8 +1619,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     {
         OnPropertyChanged(nameof(EditingBanner));
         OnPropertyChanged(nameof(ActiveChannelTitle));
+        OnPropertyChanged(nameof(AccentPresets));
+        OnPropertyChanged(nameof(DeleteChannelMergeCheckboxText));
         OnPropertyChanged(nameof(SubmitButtonLabel));
-        OnPropertyChanged(nameof(MenuChannelLabel));
         OnPropertyChanged(nameof(MenuClusterLabel));
         OnPropertyChanged(nameof(MenuVoiceLabel));
         OnPropertyChanged(nameof(MenuScreenLabel));
@@ -1439,8 +1748,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
 
         _isConnected = false;
-        ConnectionStatus = $"● {Str.ConnectingDaemon}";
-        ConnectionStatusColor = "#FACC15";
+        ConnectionStatus = Str.ConnectingDaemon;
+        ConnectionStatusColor = ThemeTokens.SemanticWarning;
         try
         {
             WireLoomIpcClient client = await WireLoomIpcClient.ConnectAsync(_socketPath, _guiInformationalVersion);
@@ -1448,14 +1757,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             client.Disconnected += reason => Dispatcher.UIThread.Post(() =>
             {
                 _isConnected = false;
-                ConnectionStatus = $"● {Str.Offline}: {reason}";
-                ConnectionStatusColor = "#F87171";
+                ConnectionStatus = $"{Str.Offline}: {reason}";
+                ConnectionStatusColor = ThemeTokens.SemanticDisconnected;
             });
             _client = client;
             _isConnected = true;
             _daemonVersion = client.HelloAck.DaemonVersion;
-            ConnectionStatus = $"● {Str.Connected} (v{_daemonVersion})";
-            ConnectionStatusColor = "#22C55E";
+            ConnectionStatus = $"{Str.Connected} (v{_daemonVersion})";
+            ConnectionStatusColor = ThemeTokens.SemanticConnected;
             OnPropertyChanged(nameof(CoreVersionText));
             await RefreshCoreAsync(refreshAdapters: true, restoreScroll: true);
             await SyncVoiceStatusAsync();
@@ -1465,8 +1774,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         catch (Exception ex)
         {
             _isConnected = false;
-            ConnectionStatus = $"● {Str.Offline}: {ex.Message}";
-            ConnectionStatusColor = "#F87171";
+            ConnectionStatus = $"{Str.Offline}: {ex.Message}";
+            ConnectionStatusColor = ThemeTokens.SemanticDisconnected;
             OnPropertyChanged(nameof(CoreVersionText));
         }
     }
@@ -1558,7 +1867,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                         DisplayNameInput = st.DisplayName;
                 }
                 string role = st.Role == NodeRole.Light ? "LIGHT" : "FULL";
-                NodeSummary = $"{st.DisplayName} ({st.Fingerprint}) | {role} | MTU {st.EffectiveMtu} | {st.OnlinePeerCount}/{st.TotalPeerCount} | IPC: {st.ConnectedIpcClients}";
+                NodeSummary = $"{st.DisplayName} ({st.Fingerprint}) · {role} · MTU {st.EffectiveMtu} · {st.OnlinePeerCount}/{st.TotalPeerCount} · IPC: {st.ConnectedIpcClients}";
             }
 
             Response chResp = await _client.RequestAsync(new Request { ListChannels = new ListChannelsRequest() });
@@ -1566,7 +1875,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             {
                 _allChannels.Clear();
                 foreach (ChannelInfo c in lc.Channels)
-                    _allChannels.Add(new ChannelRow(c.ChannelId, c.Name, c.ChannelId == ActiveChannel));
+                    _allChannels.Add(new ChannelRow(c.ChannelId, c.Name, c.ChannelId == ActiveChannel, Theme.AccentSoftBg, Theme.BgL3, Theme.AccentBorder, Theme.BorderRest));
+                OnPropertyChanged(nameof(ActiveChannelTitle));
+                OnPropertyChanged(nameof(DefaultChannelName));
             }
 
             Response peersResp = await _client.RequestAsync(new Request { ListPeers = new ListPeersRequest() });
@@ -1680,8 +1991,26 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             ActiveChannel = clean;
             NewChannelInput = string.Empty;
             UnreadBelowCount = 0;
-            ActionBanner = $"#{clean}";
+            ActionBanner = string.Empty;
             await RefreshCoreAsync(refreshAdapters: false, restoreScroll: true);
+        }
+        else
+        {
+            ActionBanner = $"{resp.Error?.Message}";
+        }
+    }
+
+    private async Task RenameChannelAsync(string channelId, string newName)
+    {
+        if (_client is null || string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(newName)) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            RenameChannel = new RenameChannelRequest { ChannelId = channelId.Trim(), Name = newName.Trim() }
+        });
+        if (resp.Ok)
+        {
+            ActionBanner = string.Empty;
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
         }
         else
         {
@@ -1721,6 +2050,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                         || cur.IsDeleted != m.IsDeleted
                         || cur.AttachmentLocalPath != m.AttachmentLocalPath
                         || cur.AttachmentReady != m.AttachmentReady
+                        || cur.ReadyImages.Count + cur.FileCards.Count != (m.Attachments.Count > 0 ? m.Attachments.Count : (string.IsNullOrEmpty(m.AttachmentFilename) && m.AttachmentFileId.IsEmpty ? 0 : 1))
                         || cur.Sender != m.SenderName)
                     {
                         identical = false;
@@ -1862,12 +2192,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
+    private async Task FetchFileCardAttachmentAsync(MessageFileCardItem? card)
+    {
+        if (card is null || string.IsNullOrEmpty(card.FileIdHex)) return;
+        await FetchFileAsync(new FileRow(card.FileIdHex, card.FileIdHex[..Math.Min(8, card.FileIdHex.Length)], card.Filename, string.Empty));
+    }
+
+    [RelayCommand]
     private async Task SendMessageAsync()
     {
         if (_client is null) return;
         string text = (ComposerText ?? string.Empty).TrimEnd('\r', '\n');
-        string imgPath = PendingImagePath?.Trim() ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(text) && string.IsNullOrEmpty(imgPath)) return;
+        List<string> paths = PendingAttachments.Select(p => p.LocalPath).ToList();
+        if (paths.Count == 0 && !string.IsNullOrWhiteSpace(PendingImagePath))
+            paths.Add(PendingImagePath.Trim());
+        if (string.IsNullOrWhiteSpace(text) && paths.Count == 0) return;
         NativeNotifier.DismissChannel(ActiveChannel);
 
         try
@@ -1899,8 +2238,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             {
                 ChannelId = ActiveChannel,
                 BodyText = text,
-                LocalImagePath = imgPath
+                LocalImagePath = paths.Count > 0 ? paths[0] : string.Empty
             };
+            foreach (string lp in paths) smReq.LocalAttachmentPaths.Add(lp);
             if (!string.IsNullOrEmpty(ReplyEventIdHex))
                 smReq.ReplyToEventId = ByteString.CopyFrom(Convert.FromHexString(ReplyEventIdHex));
             Response sendResp = await _client.RequestAsync(new Request { SendMessage = smReq });
@@ -1908,6 +2248,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             {
                 ComposerText = string.Empty;
                 PendingImagePath = string.Empty;
+                PendingAttachments.Clear();
+                OnPropertyChanged(nameof(HasPendingAttachments));
                 CancelReply();
                 IsAtBottom = true;
                 UnreadBelowCount = 0;
@@ -2564,14 +2906,80 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string attFileIdHex = m.AttachmentFileId.IsEmpty ? string.Empty : Convert.ToHexString(m.AttachmentFileId.Span).ToLowerInvariant();
         string attMime = m.AttachmentMime ?? string.Empty;
         string attName = m.AttachmentFilename ?? string.Empty;
-        string attLower = attName.ToLowerInvariant();
-        bool isImg = (attMime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
-                && !attMime.Equals("image/svg+xml", StringComparison.OrdinalIgnoreCase))
-            || attLower.EndsWith(".png") || attLower.EndsWith(".jpg") || attLower.EndsWith(".jpeg")
-            || attLower.EndsWith(".webp") || attLower.EndsWith(".gif") || attLower.EndsWith(".bmp")
-            || attLower.EndsWith(".jxl") || attLower.EndsWith(".heic") || attLower.EndsWith(".heif")
-            || attLower.EndsWith(".avif");
+        bool isImg = AlbumLayoutHelper.IsLikelyImagePath(attName, attMime);
         string attSize = FormatBytes(m.AttachmentBytes);
+
+        // Multi-attachment album & file cards (with full legacy single-attachment backward compatibility)
+        List<(string Fid, string Name, string Mime, string Size, string LocalPath)> rawImages = [];
+        List<MessageFileCardItem> fileCards = [];
+        void CollectAtt(string fid, string fname, string mime, ulong bytes, string localPath, bool ready, bool isImgHint)
+        {
+            bool imgFlag = isImgHint || AlbumLayoutHelper.IsLikelyImagePath(fname, mime);
+            string sz = FormatBytes(bytes);
+            if (!m.IsDeleted && imgFlag && ready && !string.IsNullOrEmpty(localPath) && File.Exists(localPath))
+            {
+                rawImages.Add((fid, string.IsNullOrEmpty(fname) ? "image" : fname, mime, sz, localPath));
+            }
+            else if (!m.IsDeleted)
+            {
+                fileCards.Add(new MessageFileCardItem(
+                    fid,
+                    string.IsNullOrEmpty(fname) ? "attachment" : fname,
+                    string.IsNullOrEmpty(mime) ? "file" : mime,
+                    sz,
+                    imgFlag,
+                    ready,
+                    Str.AttachmentDownloading));
+            }
+        }
+
+        if (m.Attachments.Count > 0)
+        {
+            foreach (MessageAttachment a in m.Attachments)
+            {
+                string fid = a.FileId.IsEmpty ? string.Empty : Convert.ToHexString(a.FileId.Span).ToLowerInvariant();
+                CollectAtt(fid, a.Filename ?? string.Empty, a.Mime ?? string.Empty, a.Bytes, a.LocalPath ?? string.Empty, a.Ready, a.IsImage);
+            }
+        }
+        else if (!m.AttachmentFileId.IsEmpty || !string.IsNullOrEmpty(m.AttachmentLocalPath) || !string.IsNullOrEmpty(m.AttachmentFilename))
+        {
+            CollectAtt(attFileIdHex, attName, attMime, m.AttachmentBytes, m.AttachmentLocalPath ?? string.Empty, m.AttachmentReady, isImg);
+        }
+
+        List<MessageAttachmentTile> readyTiles = [];
+        List<AlbumRowViewModel> albumRows = [];
+        if (rawImages.Count > 0)
+        {
+            var (specs, overflow) = AlbumLayoutHelper.ComputeRows(rawImages.Count);
+            bool isSingle = rawImages.Count == 1;
+            // Create tile instances for all images so Lightbox can browse beyond 9!
+            for (int i = 0; i < rawImages.Count; i++)
+            {
+                var r = rawImages[i];
+                // Find row geometry for visible tiles (indices 0..8); off-grid tiles use default 440x280
+                double tw = AlbumLayoutHelper.MaxWidthPx;
+                double th = 280;
+                foreach (AlbumRowSpec sp in specs)
+                {
+                    if (i >= sp.StartIndex && i < sp.StartIndex + sp.Columns)
+                    {
+                        tw = (AlbumLayoutHelper.MaxWidthPx - AlbumLayoutHelper.GapPx * (sp.Columns - 1)) / sp.Columns;
+                        th = sp.RowHeight;
+                        break;
+                    }
+                }
+                string badge = (i == AlbumLayoutHelper.MaxVisibleTiles - 1 && overflow > 0) ? $"+{overflow}" : string.Empty;
+                readyTiles.Add(new MessageAttachmentTile(r.Fid, r.Name, r.Mime, r.Size, r.LocalPath, i, tw, th, isSingle, badge, readyTiles));
+            }
+            foreach (AlbumRowSpec sp in specs)
+            {
+                List<MessageAttachmentTile> rowTiles = [];
+                for (int c = 0; c < sp.Columns && sp.StartIndex + c < readyTiles.Count; c++)
+                    rowTiles.Add(readyTiles[sp.StartIndex + c]);
+                albumRows.Add(new AlbumRowViewModel(sp.RowHeight, rowTiles));
+            }
+        }
+
         string shortTs = UiStrings.FormatShortTime(m.HlcPhysicalMs);
         string fullTs = UiStrings.FormatFullTime(m.HlcPhysicalMs);
         string dateLabel = UiStrings.FormatDatePill(m.HlcPhysicalMs, Str.Locale);
@@ -2580,7 +2988,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             hex, shortId, m.ChannelId, m.SenderName, body, firstCode, tag,
             m.HlcPhysicalMs, m.HlcLogical, shortTs, fullTs, dateLabel, m.IsDeleted, m.IsSelf,
             replyToHex, m.ReplyToSender ?? string.Empty, m.ReplyToPreview ?? string.Empty,
-            attFileIdHex, attName, attMime, attSize, m.AttachmentLocalPath ?? string.Empty, isImg, m.AttachmentReady)
+            attFileIdHex, attName, attMime, attSize, m.AttachmentLocalPath ?? string.Empty, isImg, m.AttachmentReady,
+            readyTiles, albumRows, fileCards,
+            Theme.BubbleSelf, Theme.BubbleSelfBorder, Theme.BubblePeer, Theme.BubblePeerBorder,
+            Theme.AccentSoftBg, Theme.AccentPrimary, m.IsSelf ? Theme.AccentPrimary : Theme.BadgeBg)
         {
             ShowFullTimestamp = _expandedTimestamps.Contains(hex)
         };

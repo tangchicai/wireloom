@@ -33,20 +33,22 @@ mod wayland_app {
         FetchFileRequest, GetFileStatusRequest, GetStatusRequest, InitClusterRequest,
         JoinClusterRequest, ListAdaptersRequest, ListChannelsRequest, ListFilesRequest,
         ListMessagesRequest, ListPeersRequest, NodeRole, PutFileRequest, ReconnectPeersRequest,
-        RemovePeerRequest, Request, ScreenShareActionRequest, SelectBindAdapterRequest,
-        SendMessageRequest, SetAdapterOverrideRequest, UpdateLocalEndpointsRequest,
-        VoiceActionRequest, event as ipc_event, request, response,
+        RemovePeerRequest, RenameChannelRequest, Request, ScreenShareActionRequest,
+        SelectBindAdapterRequest, SendMessageRequest, SetAdapterOverrideRequest,
+        UpdateLocalEndpointsRequest, VoiceActionRequest, event as ipc_event, request, response,
     };
     use wireloom_ui_common::{
-        ACCENT_PRESETS, ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO,
-        DEFAULT_LEFT_CHANNELS_HEIGHT, DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH,
-        ForzaHudLaunchOptions, LanguagePref, Locale, MAX_FORZA_SPLIT_RATIO,
-        MAX_LEFT_CHANNELS_HEIGHT, MAX_LEFT_PANE_WIDTH, MAX_RIGHT_PANE_WIDTH, MIN_FORZA_SPLIT_RATIO,
-        MIN_LEFT_CHANNELS_HEIGHT, MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH, MdBlock, OsNotifier,
-        Strings, ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, format_date_pill,
-        format_full_time, format_short_time, normalize_accent_hex, open_file_native,
-        open_url_native, parse_markdown, save_clipboard_image_bytes,
-        spawn_forza_hud_process_with_options, spawn_screen_viewer_process, spans_to_pango,
+        ACCENT_PRESETS, ALBUM_GAP_PX, ALBUM_MAX_VISIBLE_TILES, ALBUM_MAX_WIDTH_PX,
+        ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO, DEFAULT_LEFT_CHANNELS_HEIGHT,
+        DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH, ForzaHudLaunchOptions, LanguagePref,
+        Locale, MAX_FORZA_SPLIT_RATIO, MAX_LEFT_PANE_WIDTH,
+        MAX_PENDING_ATTACHMENTS, MAX_RIGHT_PANE_WIDTH, MIN_FORZA_SPLIT_RATIO,
+        MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH, MdBlock, OsNotifier,
+        Strings, ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, compute_album_rows,
+        format_date_pill, format_full_time, format_short_time, is_likely_image_path,
+        normalize_accent_hex, open_file_native, open_url_native, parse_markdown,
+        save_clipboard_image_bytes, spawn_forza_hud_process_with_options,
+        spawn_screen_viewer_process, spans_to_pango,
     };
 
     use super::dialogs;
@@ -68,25 +70,41 @@ mod wayland_app {
             min-height: 40px;
             padding: 0 6px;
         }
+        .wl-topbar button, .wl-topbar menubutton > button, .wl-topbar togglebutton {
+            min-height: 28px;
+            border-radius: 6px;
+            padding: 0 8px;
+        }
+        .wl-topbar-icon-btn, .wl-topbar-icon-btn > button {
+            min-width: 28px;
+            min-height: 28px;
+            padding: 0;
+            border-radius: 6px;
+        }
         .wl-conn-ok {
-            color: #22c55e;
-            font-weight: 700;
+            color: #22C55E;
+            font-weight: 600;
+            font-size: 12px;
         }
         .wl-conn-err {
-            color: #f87171;
-            font-weight: 700;
+            color: #EF4444;
+            font-weight: 600;
+            font-size: 12px;
         }
         .wl-conn-warn {
-            color: #facc15;
-            font-weight: 700;
+            color: #F59E0B;
+            font-weight: 600;
+            font-size: 12px;
+        }
+        .wl-node-summary {
+            color: #8E929B;
+            font-size: 12px;
         }
         .wl-bottombar {
-            min-height: 42px;
+            min-height: 40px;
             padding: 2px 6px;
         }
         .wl-nav-rail {
-            background-color: #0b101b;
-            border-right: 1px solid #1e2b3f;
             padding: 10px 5px;
         }
         .wl-nav-btn {
@@ -94,72 +112,42 @@ mod wayland_app {
             min-height: 46px;
             padding: 2px;
             border-radius: 8px;
+            background: transparent;
+            border: 1px solid transparent;
+            color: #8E929B;
         }
-        .wl-nav-icon {
-            font-size: 16px;
-        }
-        .wl-nav-icon-forza {
-            font-size: 18px;
-        }
-        .wl-nav-lbl {
-            font-size: 9px;
-        }
-        .wl-nav-active {
-            background-color: #1d4ed8;
-            color: #ffffff;
-        }
+        .wl-nav-icon { font-size: 16px; }
+        .wl-nav-icon-forza { font-size: 18px; }
+        .wl-nav-lbl { font-size: 9px; }
         .wl-ch-btn {
             min-height: 34px;
             padding: 0 10px;
             border-radius: 6px;
             margin: 2px 0;
-            background-color: #111827;
-            border: 1px solid #1c2638;
-            color: #b8c5d6;
-        }
-        .wl-ch-btn:hover {
-            background-color: #1a2436;
-        }
-        .wl-ch-active {
-            background-color: #142845;
-            border: 1px solid #38bdf8;
-            color: #f1f5f9;
-            font-weight: 700;
+            background-color: transparent;
+            border: 1px solid transparent;
+            color: #8E929B;
         }
         .wl-peer-card {
-            background-color: #111a29;
-            border: 1px solid #1f3649;
-            border-radius: 6px;
+            border-radius: 7px;
             padding: 6px 8px;
             margin: 2px 0;
         }
-        .wl-peer-card:hover {
-            background-color: #162235;
-            border-color: #2d4261;
-        }
         .wl-peer-role {
-            background-color: #17253b;
-            color: #93c5fd;
             border-radius: 4px;
-            padding: 1px 5px;
+            padding: 1px 6px;
             font-size: 10px;
         }
-        .wl-peer-dot-on { color: #22c55e; }
-        .wl-peer-dot-off { color: #64748b; }
-        .wl-peer-sub { color: #94a3b8; font-size: 10.5px; }
+        .wl-peer-dot-on { color: #22C55E; }
+        .wl-peer-dot-off { color: #5C606A; }
+        .wl-peer-sub { color: #8E929B; font-size: 10.5px; }
         .wl-peer-detail-box {
-            background-color: #0b1019;
-            border: 1px solid #1e293b;
             border-radius: 6px;
             padding: 6px 8px;
         }
-        .wl-danger-btn {
-            color: #f87171;
-        }
+        .wl-danger-btn { color: #EF4444; }
         .wl-date-pill {
-            background-color: rgba(18, 26, 40, 0.92);
-            color: #e2e8f0;
-            border: 1px solid #334155;
+            color: #ECEEF2;
             border-radius: 14px;
             padding: 4px 12px;
             font-size: 12px;
@@ -169,31 +157,24 @@ mod wayland_app {
             border-radius: 18px;
             padding: 6px 14px;
             font-weight: 700;
-            background-color: #2563eb;
             color: #ffffff;
         }
         .wl-jump-fab-idle {
             border-radius: 18px;
             padding: 6px 12px;
             font-weight: 600;
-            background-color: #334155;
-            color: #f1f5f9;
+            color: #ECEEF2;
         }
         .wl-code-box {
-            background-color: #0b101b;
-            border: 1px solid #2b3850;
             border-radius: 6px;
             padding: 6px;
         }
         .wl-code-view {
-            background-color: #080c14;
-            color: #dbeafe;
             font-family: monospace;
             font-size: 12px;
         }
         .wl-quote-box {
-            border-left: 3px solid #38bdf8;
-            background-color: rgba(30, 41, 59, 0.45);
+            border-left: 3px solid #52525B;
             padding: 4px 8px;
             border-radius: 4px;
         }
@@ -202,32 +183,14 @@ mod wayland_app {
             min-height: 0;
             min-width: 0;
             font-size: 11px;
-            color: #94a3b8;
+            color: #8E929B;
         }
-        .wl-msg-card {
-            background-color: #121a29;
-            border: 1px solid #1e2b3f;
-            border-radius: 10px;
+        .wl-msg-card, .wl-msg-card-self {
+            border-radius: 9px;
             padding: 8px 12px;
         }
-        .wl-msg-card-self {
-            background-color: #0f213a;
-            border: 1px solid #1e3d66;
-            border-radius: 10px;
-            padding: 8px 12px;
-        }
-        .wl-avatar {
-            background-color: #243247;
-            color: #f0f9ff;
-            border-radius: 11px;
-            min-width: 22px;
-            min-height: 22px;
-            font-size: 11px;
-            font-weight: 700;
-        }
-        .wl-avatar-self {
-            background-color: #0369a1;
-            color: #f0f9ff;
+        .wl-avatar, .wl-avatar-self {
+            color: #ffffff;
             border-radius: 11px;
             min-width: 22px;
             min-height: 22px;
@@ -239,24 +202,17 @@ mod wayland_app {
             min-height: 0;
             min-width: 0;
             font-size: 11px;
-            color: #8b9bb4;
+            color: #8E929B;
         }
         .wl-composer-dock {
-            background-color: #0d1320;
-            border: 1px solid #23324a;
             border-radius: 10px;
             padding: 6px;
         }
         .wl-composer-scroll {
-            background-color: #0b1019;
-            border: 1px solid #283548;
             border-radius: 8px;
             min-height: 34px;
             margin: 0;
             padding: 0;
-        }
-        .wl-composer-scroll:focus-within {
-            border-color: #64748b;
         }
         .wl-composer-btn {
             min-height: 36px;
@@ -270,42 +226,54 @@ mod wayland_app {
             padding: 0;
             margin: 4px 6px 0 0;
             font-size: 11px;
-            background-color: rgba(22, 34, 53, 0.92);
-            border: 1px solid #2d4261;
             border-radius: 5px;
-            color: #cbd5e1;
+            color: #C8CBD3;
         }
-        .wl-composer-expand-btn:hover {
-            border-color: #64748b;
+        .wl-album-box {
+            border-radius: 10px;
+        }
+        .wl-album-overflow {
+            background-color: rgba(0, 0, 0, 0.58);
             color: #ffffff;
+            font-size: 22px;
+            font-weight: 700;
         }
-        .wl-msg-highlight {
-            background-color: #163459;
-            border: 2px solid #38bdf8;
+        .wl-pend-thumb {
+            border-radius: 7px;
         }
-        .wl-reply-jump:hover {
-            background-color: rgba(56, 189, 248, 0.22);
+        .wl-pend-rm {
+            min-width: 18px;
+            min-height: 18px;
+            padding: 0;
+            border-radius: 9px;
+            background-color: rgba(0, 0, 0, 0.72);
+            color: #ffffff;
+            font-size: 10px;
+        }
+        .wl-pend-rm:hover {
+            background-color: #EF4444;
+        }
+        .wl-pend-chip {
+            border-radius: 6px;
+            padding: 2px 8px;
+        }
+        .wl-lightbox-win {
+            background-color: rgba(10, 10, 13, 0.94);
+            color: #ECEEF2;
         }
         .wl-fz-card {
-            background-color: #101622;
-            border: 1px solid #243347;
+            background-color: #121215;
+            border: 1px solid rgba(255, 255, 255, 0.08);
             border-radius: 8px;
             padding: 8px;
         }
-        .wl-fz-mono {
-            font-family: monospace;
-            font-size: 11px;
-        }
-        .wl-fz-speed {
-            font-size: 32px;
-            font-weight: 800;
-            color: #f2faff;
-        }
+        .wl-fz-mono { font-family: monospace; font-size: 11px; }
+        .wl-fz-speed { font-size: 32px; font-weight: 800; color: #ECEEF2; }
         .wl-fz-gear {
             font-size: 28px;
             font-weight: 800;
-            background-color: #182336;
-            border: 1px solid #2c405c;
+            background-color: #1E1E24;
+            border: 1px solid rgba(255, 255, 255, 0.12);
             border-radius: 8px;
             padding: 4px 10px;
         }
@@ -375,6 +343,10 @@ mod wayland_app {
         CreateChannel {
             channel_id: String,
         },
+        RenameChannel {
+            channel_id: String,
+            name: String,
+        },
         DeleteChannel {
             channel_id: String,
             move_messages_to_general: bool,
@@ -383,7 +355,7 @@ mod wayland_app {
             channel_id: String,
             body: String,
             reply_to_event_id: Vec<u8>,
-            local_image_path: String,
+            local_attachment_paths: Vec<String>,
         },
         LoadOlderMessages {
             channel_id: String,
@@ -575,19 +547,53 @@ mod wayland_app {
             move |hex: &str| {
                 let t = ThemeTokens::from_hex(hex);
                 let css_str = format!(
-                    ".wl-nav-active {{ background: {acc}; border-color: {brd}; color: #ffffff; }}\n\
-                     .wl-ch-active {{ background: {soft}; border-color: {brd}; color: {txt}; }}\n\
+                    "window, .background {{ background-color: {l2}; color: #ECEEF2; }}\n\
+                     headerbar.wl-topbar, .wl-topbar, .wl-bottombar, .wl-nav-rail {{ background-color: {l0}; border-color: rgba(255,255,255,0.07); }}\n\
+                     .wl-sidebar {{ background-color: {l1}; border-right: 1px solid rgba(255,255,255,0.07); padding: 6px; }}\n\
+                     .wl-canvas {{ background-color: {l2}; }}\n\
+                     popover > contents, dialog {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.12); color: #ECEEF2; }}\n\
+                     .wl-nav-btn:hover {{ background-color: {l3h}; color: #ECEEF2; }}\n\
+                     .wl-nav-active {{ background: {acc}; border-color: rgba(255,255,255,0.14); color: #ffffff; }}\n\
+                     .wl-ch-btn:hover {{ background-color: {l3h}; color: #ECEEF2; }}\n\
+                     .wl-ch-active {{ background: {soft}; border-color: {brd}; color: #ECEEF2; font-weight: 600; }}\n\
+                     .wl-peer-card {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.07); }}\n\
+                     .wl-peer-card:hover {{ background-color: {l3h}; border-color: rgba(255,255,255,0.14); }}\n\
+                     .wl-peer-role {{ background-color: {badge}; color: #C8CBD3; }}\n\
+                     .wl-peer-detail-box {{ background-color: {l2}; border: 1px solid rgba(255,255,255,0.08); }}\n\
+                     .wl-msg-card {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.07); }}\n\
+                     .wl-msg-card-self {{ background-color: {l3h}; border: 1px solid rgba(255,255,255,0.09); }}\n\
+                     .wl-msg-highlight {{ background-color: {soft}; border: 1px solid {brd}; }}\n\
+                     .wl-avatar {{ background-color: {badge}; }}\n\
+                     .wl-avatar-self {{ background-color: {acc}; }}\n\
+                     .wl-code-box {{ background-color: {l0}; border: 1px solid rgba(255,255,255,0.07); }}\n\
+                     .wl-code-view {{ background-color: {l0}; color: #ECEEF2; }}\n\
+                     .wl-date-pill {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.14); }}\n\
+                     .wl-jump-fab {{ background-color: {acc}; }}\n\
+                     .wl-jump-fab-idle {{ background-color: {badge}; }}\n\
                      button.suggested-action {{ background: {acc}; color: #ffffff; }}\n\
                      button.suggested-action:hover {{ background: {hov}; }}\n\
-                     .wl-quote-box {{ border-left-color: {acc}; background: {soft}; }}\n\
-                     .wl-file-card {{ background: #0f1726; border: 1px solid #273549; border-radius: 8px; padding: 8px 10px; }}\n\
-                     entry:focus {{ outline-color: #64748b; border-color: #64748b; }}\n\
+                     .wl-quote-box {{ border-left-color: {brd}; background: {l2}; }}\n\
+                     .wl-reply-jump:hover {{ background: {l3h}; }}\n\
+                     .wl-file-card, .wl-pend-chip {{ background: {l2}; border: 1px solid rgba(255,255,255,0.09); border-radius: 8px; padding: 8px 10px; }}\n\
+                     .wl-composer-dock {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.08); }}\n\
+                     .wl-composer-scroll {{ background-color: {l2}; border: 1px solid rgba(255,255,255,0.08); }}\n\
+                     .wl-composer-scroll:focus-within {{ border-color: {fcs}; }}\n\
+                     .wl-composer-expand-btn {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.12); }}\n\
+                     entry {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.08); color: #ECEEF2; }}\n\
+                     entry:focus {{ outline: none; border-color: {fcs}; }}\n\
+                     textview, textview text {{ background-color: transparent; color: #ECEEF2; }}\n\
                      textview:focus {{ outline: none; }}",
+                    l0 = t.l0_css_hex(),
+                    l1 = t.l1_css_hex(),
+                    l2 = t.l2_css_hex(),
+                    l3 = t.l3_css_hex(),
+                    l3h = t.l3_hover_css_hex(),
+                    badge = t.badge_bg_css_hex(),
                     acc = t.accent_css_hex(),
                     hov = t.hover_css_hex(),
                     soft = t.soft_bg_css_hex(),
                     brd = t.border_css_hex(),
-                    txt = t.text_css_hex(),
+                    fcs = t.focus_border_css_hex(),
                 );
                 ac.load_from_string(&css_str);
             }
@@ -618,7 +624,7 @@ mod wayland_app {
         let active_channel = Rc::new(RefCell::new("general".to_string()));
         let editing_target: EditTarget = Rc::new(RefCell::new(None));
         let reply_target: ReplyTarget = Rc::new(RefCell::new(None));
-        let pending_image_path: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let pending_attachments: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let share_bitrate = Rc::new(Cell::new(50u32));
         let share_fps = Rc::new(Cell::new(60u32));
         let share_target_peer: Rc<RefCell<Option<(Vec<u8>, String)>>> = Rc::new(RefCell::new(None));
@@ -675,6 +681,7 @@ mod wayland_app {
         header.add_css_class("wl-topbar");
 
         let status_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        status_strip.set_valign(gtk4::Align::Center);
         let conn_label = gtk4::Label::new(Some(&format!("● {}", s0.connecting_daemon)));
         conn_label.set_halign(gtk4::Align::Start);
         conn_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -683,6 +690,7 @@ mod wayland_app {
         node_label.set_halign(gtk4::Align::Start);
         node_label.set_hexpand(true);
         node_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        node_label.add_css_class("wl-node-summary");
         status_strip.append(&conn_label);
         status_strip.append(&node_label);
         header.set_title_widget(Some(&status_strip));
@@ -695,18 +703,19 @@ mod wayland_app {
             (btn, lbl)
         };
 
-        // Top bar right-side menu triggers + layout toggles (schema v1.1.0)
-        let (channel_menu_btn, channel_menu_lbl) =
-            make_menu_btn(s0.menu_channel, gtk4::ArrowType::Down);
+        // Top bar right-side menu triggers + layout toggles (Channel menu moved to left sidebar channel right-click)
         let (cluster_menu_btn, cluster_menu_lbl) =
             make_menu_btn(s0.menu_cluster, gtk4::ArrowType::Down);
         let toggle_left_btn = gtk4::ToggleButton::with_label("◧");
+        toggle_left_btn.add_css_class("wl-topbar-icon-btn");
         toggle_left_btn.set_tooltip_text(Some(s0.toggle_left_pane));
         toggle_left_btn.set_active(!left_collapsed_cell.get());
         let toggle_right_btn = gtk4::ToggleButton::with_label("◨");
+        toggle_right_btn.add_css_class("wl-topbar-icon-btn");
         toggle_right_btn.set_tooltip_text(Some(s0.toggle_right_pane));
         toggle_right_btn.set_active(!right_collapsed_cell.get());
         let more_menu_btn = gtk4::MenuButton::new();
+        more_menu_btn.add_css_class("wl-topbar-icon-btn");
         more_menu_btn.set_child(Some(&gtk4::Label::new(Some("⋯"))));
         more_menu_btn.set_tooltip_text(Some(s0.menu_more));
 
@@ -714,7 +723,6 @@ mod wayland_app {
         header.pack_end(&toggle_right_btn);
         header.pack_end(&toggle_left_btn);
         header.pack_end(&cluster_menu_btn);
-        header.pack_end(&channel_menu_btn);
         root_box.append(&header);
 
         // =========================================================================
@@ -783,10 +791,7 @@ mod wayland_app {
 
         // --- LEFT PANE (Daily): Top Filter + `+` Modal, Auto-Sizing Channels (40% cap) + Peers (>=60%) ---
         let left_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        left_box.set_margin_top(6);
-        left_box.set_margin_bottom(6);
-        left_box.set_margin_start(6);
-        left_box.set_margin_end(4);
+        left_box.add_css_class("wl-sidebar");
         left_box.set_width_request(MIN_LEFT_PANE_WIDTH as i32);
 
         let sidebar_top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
@@ -923,11 +928,18 @@ mod wayland_app {
         center_box.append(&reply_bar);
 
         let img_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let img_label = gtk4::Label::new(None);
-        img_label.set_halign(gtk4::Align::Start);
-        img_label.set_hexpand(true);
-        let cancel_img_btn = gtk4::Button::with_label("✕");
-        img_bar.append(&img_label);
+        let img_strip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let img_strip_scroll = gtk4::ScrolledWindow::builder()
+            .hexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .propagate_natural_height(true)
+            .child(&img_strip)
+            .build();
+        let cancel_img_btn = gtk4::Button::with_label(s0.cancel);
+        cancel_img_btn.add_css_class("flat");
+        cancel_img_btn.add_css_class("wl-danger-btn");
+        img_bar.append(&img_strip_scroll);
         img_bar.append(&cancel_img_btn);
         img_bar.set_visible(false);
         center_box.append(&img_bar);
@@ -1787,7 +1799,6 @@ mod wayland_app {
             let b_forza = nav_forza_btn.clone();
             let b_files = nav_files_btn.clone();
             let b_settings = nav_settings_btn.clone();
-            let ch_menu_btn = channel_menu_btn.clone();
             let tlb = toggle_left_btn.clone();
             let trb = toggle_right_btn.clone();
             let fs = forza_state.clone();
@@ -1819,8 +1830,6 @@ mod wayland_app {
 
                 let is_forza = target == ActiveWorkspace::Forza;
                 let is_full_pane = matches!(target, ActiveWorkspace::Settings | ActiveWorkspace::Files);
-                let chat_visible = matches!(target, ActiveWorkspace::Chat | ActiveWorkspace::Forza);
-                ch_menu_btn.set_visible(chat_visible);
                 tlb.set_visible(!is_forza && !is_full_pane);
                 trb.set_visible(!is_forza && !is_full_pane);
                 if is_full_pane {
@@ -1943,130 +1952,6 @@ mod wayland_app {
         // =========================================================================
         // 4. SECONDARY & OVERFLOW POPOVERS (100% Aligned with menu_schema.json v1.1.0)
         // =========================================================================
-
-        // Helper: trigger channel delete dialog
-        let trigger_delete_channel_dialog = {
-            let win = window.clone();
-            let ch = active_channel.clone();
-            let ui_st = ui_state.clone();
-            let tx = cmd_tx.clone();
-            let ct = chat_title.clone();
-            let needs_scroll = chat_needs_initial_scroll.clone();
-            let save_fn = save_scroll_now.clone();
-            Rc::new(move || {
-                let c = ch.borrow().clone();
-                if c == "general" {
-                    return;
-                }
-                let s = Strings::for_pref(ui_st.borrow().language);
-                let tx_c = tx.clone();
-                let ch_c = ch.clone();
-                let ct_c = ct.clone();
-                let ui_c = ui_st.clone();
-                let ns_c = needs_scroll.clone();
-                let sf_c = save_fn.clone();
-                dialogs::confirm_delete_channel(
-                    &win,
-                    s.delete_channel_btn,
-                    &format!("{} #{c}?", s.delete_channel_prompt_prefix),
-                    s.keep_messages_general,
-                    s.delete_messages,
-                    s.cancel,
-                    move |keep| {
-                        sf_c();
-                        *ch_c.borrow_mut() = "general".into();
-                        ns_c.set(true);
-                        let _ = &ui_c;
-                        ct_c.set_text("#general");
-                        let _ = tx_c.send(DaemonCmd::DeleteChannel {
-                            channel_id: c.clone(),
-                            move_messages_to_general: keep,
-                        });
-                    },
-                );
-            })
-        };
-
-        // --- A. Channel Actions Popover (`trigger.channel_menu`) ---
-        let ch_pop = gtk4::Popover::new();
-        let ch_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        let ch_pop_new_btn = gtk4::Button::with_label(s0.new_channel_placeholder);
-        let ch_pop_refresh_btn = gtk4::Button::with_label(s0.refresh);
-        let ch_pop_del_btn = gtk4::Button::with_label(s0.delete_channel_btn);
-        ch_pop_del_btn.add_css_class("wl-danger-btn");
-        for b in [&ch_pop_new_btn, &ch_pop_refresh_btn, &ch_pop_del_btn] {
-            b.add_css_class("flat");
-            b.set_halign(gtk4::Align::Fill);
-        }
-        ch_pop_box.append(&ch_pop_new_btn);
-        ch_pop_box.append(&ch_pop_refresh_btn);
-        ch_pop_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-        ch_pop_box.append(&ch_pop_del_btn);
-        ch_pop.set_child(Some(&ch_pop_box));
-        channel_menu_btn.set_popover(Some(&ch_pop));
-
-        {
-            let pop = ch_pop.clone();
-            let win = window.clone();
-            let ui_st = ui_state.clone();
-            let tx = cmd_tx.clone();
-            let ch = active_channel.clone();
-            let ct = chat_title.clone();
-            let save_fn = save_scroll_now.clone();
-            let ns = chat_needs_initial_scroll.clone();
-            ch_pop_new_btn.connect_clicked(move |_| {
-                pop.popdown();
-                let s = Strings::for_pref(ui_st.borrow().language);
-                let tx_c = tx.clone();
-                let ch_c = ch.clone();
-                let ct_c = ct.clone();
-                let ui_c = ui_st.clone();
-                let sf_c = save_fn.clone();
-                let ns_c = ns.clone();
-                dialogs::prompt_text(
-                    &win,
-                    s.create_channel_title,
-                    s.new_channel_placeholder,
-                    s.new_channel_placeholder,
-                    "",
-                    s.create_btn,
-                    s.cancel,
-                    move |raw| {
-                        let id = raw.trim_start_matches('#').to_ascii_lowercase().replace(' ', "-");
-                        if !id.is_empty() {
-                            sf_c();
-                            *ch_c.borrow_mut() = id.clone();
-                            ns_c.set(true);
-                            let _ = &ui_c;
-                            ct_c.set_text(&format!("#{id}"));
-                            let _ = tx_c.send(DaemonCmd::CreateChannel { channel_id: id });
-                        }
-                    },
-                );
-            });
-        }
-        {
-            let pop = ch_pop.clone();
-            let tx = cmd_tx.clone();
-            let ch = active_channel.clone();
-            let se = search_entry.clone();
-            ch_pop_refresh_btn.connect_clicked(move |_| {
-                pop.popdown();
-                let _ = tx.send(DaemonCmd::Refresh {
-                    channel_id: ch.borrow().clone(),
-                    search_query: se.text().to_string(),
-                    refresh_adapters: false,
-                });
-            });
-        }
-        {
-            let pop = ch_pop.clone();
-            let del_fn = trigger_delete_channel_dialog.clone();
-            ch_pop_del_btn.connect_clicked(move |_| {
-                pop.popdown();
-                del_fn();
-            });
-        }
 
         // --- B. Peers & Cluster Popover (`trigger.cluster_menu`) ---
         let cl_pop = gtk4::Popover::new();
@@ -2880,7 +2765,6 @@ mod wayland_app {
             let nav_settings_lbl = nav_settings_lbl.clone();
             let toggle_left_btn = toggle_left_btn.clone();
             let toggle_right_btn = toggle_right_btn.clone();
-            let channel_menu_lbl = channel_menu_lbl.clone();
             let cluster_menu_lbl = cluster_menu_lbl.clone();
             let more_menu_btn = more_menu_btn.clone();
             let voice_menu_lbl = voice_menu_lbl.clone();
@@ -2947,9 +2831,6 @@ mod wayland_app {
             let screen_share_btn = screen_share_btn.clone();
             let watch_btn = watch_btn.clone();
             // Popover buttons
-            let ch_pop_new_btn = ch_pop_new_btn.clone();
-            let ch_pop_refresh_btn = ch_pop_refresh_btn.clone();
-            let ch_pop_del_btn = ch_pop_del_btn.clone();
             let cl_dial_btn = cl_dial_btn.clone();
             let cl_add_peer_btn = cl_add_peer_btn.clone();
             let cl_refresh_peers_btn = cl_refresh_peers_btn.clone();
@@ -3019,7 +2900,6 @@ mod wayland_app {
                 nav_settings_lbl.set_text(s.nav_settings);
                 toggle_left_btn.set_tooltip_text(Some(s.toggle_left_pane));
                 toggle_right_btn.set_tooltip_text(Some(s.toggle_right_pane));
-                channel_menu_lbl.set_text(&format!("{} ▾", s.menu_channel));
                 cluster_menu_lbl.set_text(&format!("{} ▾", s.menu_cluster));
                 more_menu_btn.set_tooltip_text(Some(s.menu_more));
                 voice_menu_lbl.set_text(&format!("{} ▾", s.menu_voice));
@@ -3030,7 +2910,6 @@ mod wayland_app {
                 sidebar_filter_entry.set_placeholder_text(Some(s.sidebar_filter_placeholder));
                 add_ch_modal_btn.set_tooltip_text(Some(s.create_channel_title));
                 peer_lbl.set_text(s.peers_header);
-                chat_title.set_text(&format!("#{}", ch.borrow()));
                 search_entry.set_placeholder_text(Some(s.search_placeholder));
                 search_btn.set_label(s.search);
                 cancel_edit_btn.set_label(s.cancel_edit);
@@ -3164,11 +3043,6 @@ mod wayland_app {
                 shortcuts_note_lbl.set_text(s.settings_shortcuts_note);
 
                 // Popover labels
-                ch_pop_new_btn.set_label(s.new_channel_placeholder);
-                ch_pop_refresh_btn.set_label(s.refresh);
-                ch_pop_del_btn.set_label(s.delete_channel_btn);
-                ch_pop_del_btn.set_sensitive(*ch.borrow() != "general");
-
                 cl_dial_btn.set_label(s.dial);
                 cl_add_peer_btn.set_label(s.add_peer);
                 cl_refresh_peers_btn.set_label(s.refresh);
@@ -3325,16 +3199,143 @@ mod wayland_app {
             });
         }
 
+        // Pending multi-attachment preview strip helper
+        let rebuild_pending_strip: Rc<dyn Fn()> = {
+            let pend = pending_attachments.clone();
+            let strip = img_strip.clone();
+            let bar = img_bar.clone();
+            let self_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+            let self_ref_inner = self_ref.clone();
+            let f: Rc<dyn Fn()> = Rc::new(move || {
+                while let Some(child) = strip.first_child() {
+                    strip.remove(&child);
+                }
+                let list = pend.borrow().clone();
+                bar.set_visible(!list.is_empty());
+                for (idx, p) in list.iter().enumerate() {
+                    let fname = std::path::Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let is_img_prev = is_likely_image_path(p)
+                        && std::path::Path::new(p)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| {
+                                matches!(
+                                    e.to_ascii_lowercase().as_str(),
+                                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+                                )
+                            });
+                    let pend_rm = pend.clone();
+                    let sr_rm = self_ref_inner.clone();
+                    if is_img_prev {
+                        let ov = gtk4::Overlay::new();
+                        ov.set_size_request(52, 52);
+                        let pic = match gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(p, 104, 104, true)
+                        {
+                            Ok(pb) => {
+                                let fmt = if pb.has_alpha() {
+                                    gdk::MemoryFormat::R8g8b8a8
+                                } else {
+                                    gdk::MemoryFormat::R8g8b8
+                                };
+                                let tex = gdk::MemoryTexture::new(
+                                    pb.width(),
+                                    pb.height(),
+                                    fmt,
+                                    &pb.read_pixel_bytes(),
+                                    pb.rowstride() as usize,
+                                );
+                                gtk4::Picture::for_paintable(&tex)
+                            }
+                            Err(_) => gtk4::Picture::for_filename(p),
+                        };
+                        pic.set_size_request(52, 52);
+                        pic.set_content_fit(gtk4::ContentFit::Cover);
+                        pic.add_css_class("wl-pend-thumb");
+                        ov.set_child(Some(&pic));
+                        let rm = gtk4::Button::with_label("×");
+                        rm.add_css_class("wl-pend-rm");
+                        rm.set_halign(gtk4::Align::End);
+                        rm.set_valign(gtk4::Align::Start);
+                        rm.set_margin_top(2);
+                        rm.set_margin_end(2);
+                        rm.connect_clicked(move |_| {
+                            if idx < pend_rm.borrow().len() {
+                                pend_rm.borrow_mut().remove(idx);
+                            }
+                            if let Some(cb) = sr_rm.borrow().as_ref() {
+                                cb();
+                            }
+                        });
+                        ov.add_overlay(&rm);
+                        strip.append(&ov);
+                    } else {
+                        let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+                        chip.add_css_class("wl-pend-chip");
+                        let lbl = gtk4::Label::new(Some(&format!("📎 {fname}")));
+                        lbl.set_max_width_chars(20);
+                        lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                        let rm = gtk4::Button::with_label("×");
+                        rm.add_css_class("flat");
+                        rm.add_css_class("wl-danger-btn");
+                        rm.connect_clicked(move |_| {
+                            if idx < pend_rm.borrow().len() {
+                                pend_rm.borrow_mut().remove(idx);
+                            }
+                            if let Some(cb) = sr_rm.borrow().as_ref() {
+                                cb();
+                            }
+                        });
+                        chip.append(&lbl);
+                        chip.append(&rm);
+                        strip.append(&chip);
+                    }
+                }
+            });
+            *self_ref.borrow_mut() = Some(f.clone());
+            f
+        };
+
+        let add_pending_paths: Rc<dyn Fn(Vec<String>)> = {
+            let pend = pending_attachments.clone();
+            let reb = rebuild_pending_strip.clone();
+            let bl = banner_lbl.clone();
+            let ui_st = ui_state.clone();
+            Rc::new(move |paths: Vec<String>| {
+                let s = Strings::for_pref(ui_st.borrow().language);
+                {
+                    let mut guard = pend.borrow_mut();
+                    for raw in paths {
+                        let trimmed = raw.trim().to_string();
+                        if trimmed.is_empty() || !std::path::Path::new(&trimmed).is_file() {
+                            continue;
+                        }
+                        if guard.len() >= MAX_PENDING_ATTACHMENTS {
+                            bl.set_text(s.max_attachments_reached);
+                            break;
+                        }
+                        if !guard.contains(&trimmed) {
+                            guard.push(trimmed);
+                        }
+                    }
+                }
+                reb();
+            })
+        };
+
         // Composer submit & helpers
         let submit_composer = {
             let tx = cmd_tx.clone();
             let ch = active_channel.clone();
             let edit_tgt = editing_target.clone();
             let reply_tgt = reply_target.clone();
-            let pend_img = pending_image_path.clone();
+            let pend_att = pending_attachments.clone();
+            let reb_att = rebuild_pending_strip.clone();
             let eb = edit_bar.clone();
             let rb = reply_bar.clone();
-            let ib = img_bar.clone();
             let sb = send_btn.clone();
             let cv = composer_view.clone();
             let ui_st = ui_state.clone();
@@ -3345,9 +3346,9 @@ mod wayland_app {
                 let buf = cv.buffer();
                 let (start, end) = buf.bounds();
                 let txt = buf.text(&start, &end, false).trim().to_string();
-                let img = pend_img.borrow_mut().take().unwrap_or_default();
-                ib.set_visible(false);
-                if txt.is_empty() && img.is_empty() {
+                let atts = std::mem::take(&mut *pend_att.borrow_mut());
+                reb_att();
+                if txt.is_empty() && atts.is_empty() {
                     return;
                 }
                 let s = Strings::for_pref(ui_st.borrow().language);
@@ -3371,7 +3372,7 @@ mod wayland_app {
                         channel_id: active_ch,
                         body: txt,
                         reply_to_event_id: reply_id,
-                        local_image_path: img,
+                        local_attachment_paths: atts,
                     });
                 }
                 comp_exp.set(false);
@@ -3388,11 +3389,11 @@ mod wayland_app {
             });
         }
         {
-            let pend_img = pending_image_path.clone();
-            let ib = img_bar.clone();
+            let pend_att = pending_attachments.clone();
+            let reb = rebuild_pending_strip.clone();
             cancel_img_btn.connect_clicked(move |_| {
-                *pend_img.borrow_mut() = None;
-                ib.set_visible(false);
+                pend_att.borrow_mut().clear();
+                reb();
             });
         }
         {
@@ -3410,56 +3411,46 @@ mod wayland_app {
         }
         {
             let win = window.clone();
-            let pend_img = pending_image_path.clone();
-            let ib = img_bar.clone();
-            let il = img_label.clone();
+            let add_fn = add_pending_paths.clone();
             let ui_st = ui_state.clone();
             img_pick_btn.connect_clicked(move |_| {
                 let s = Strings::for_pref(ui_st.borrow().language);
-                let dialog = gtk4::FileDialog::builder()
-                    .title(s.pick_file)
-                    .build();
-                let p_ref = pend_img.clone();
-                let ib_ref = ib.clone();
-                let il_ref = il.clone();
-                let ui_ref = ui_st.clone();
-                dialog.open(Some(&win), gio::Cancellable::NONE, move |res| {
-                    if let Ok(file) = res
-                        && let Some(path) = file.path()
-                    {
-                        let fname = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("file")
-                            .to_string();
-                        let s = Strings::for_pref(ui_ref.borrow().language);
-                        il_ref.set_text(&format!("📎 {}: {fname}", s.file_attached_prefix));
-                        ib_ref.set_visible(true);
-                        *p_ref.borrow_mut() = Some(path.to_string_lossy().into_owned());
+                let dialog = gtk4::FileDialog::builder().title(s.pick_file).build();
+                let add_c = add_fn.clone();
+                dialog.open_multiple(Some(&win), gio::Cancellable::NONE, move |res| {
+                    if let Ok(model) = res {
+                        let mut paths = Vec::new();
+                        for i in 0..model.n_items() {
+                            if let Some(obj) = model.item(i)
+                                && let Ok(file) = obj.downcast::<gio::File>()
+                                && let Some(p) = file.path()
+                            {
+                                paths.push(p.to_string_lossy().into_owned());
+                            }
+                        }
+                        if !paths.is_empty() {
+                            add_c(paths);
+                        }
                     }
                 });
             });
-            // Telegram-style Drag & Drop of any file directly onto the chat area
-            let drop_target = gtk4::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
-            let p_drop = pending_image_path.clone();
-            let ib_drop = img_bar.clone();
-            let il_drop = img_label.clone();
-            let ui_drop = ui_state.clone();
+            // Multi-file Drag & Drop directly onto the chat area
+            let drop_target =
+                gtk4::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+            let add_drop = add_pending_paths.clone();
             drop_target.connect_drop(move |_, val, _, _| {
-                if let Ok(file) = val.get::<gio::File>()
-                    && let Some(path) = file.path()
-                    && path.is_file()
-                {
-                    let fname = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("file")
-                        .to_string();
-                    let s = Strings::for_pref(ui_drop.borrow().language);
-                    il_drop.set_text(&format!("📎 {}: {fname}", s.file_attached_prefix));
-                    ib_drop.set_visible(true);
-                    *p_drop.borrow_mut() = Some(path.to_string_lossy().into_owned());
-                    return true;
+                if let Ok(fl) = val.get::<gdk::FileList>() {
+                    let paths: Vec<String> = fl
+                        .files()
+                        .into_iter()
+                        .filter_map(|f| f.path())
+                        .filter(|p| p.is_file())
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    if !paths.is_empty() {
+                        add_drop(paths);
+                        return true;
+                    }
                 }
                 false
             });
@@ -3559,10 +3550,7 @@ mod wayland_app {
         {
             let key_ctrl = gtk4::EventControllerKey::new();
             let s2 = submit_composer.clone();
-            let pend_img = pending_image_path.clone();
-            let ib = img_bar.clone();
-            let il = img_label.clone();
-            let ui_st = ui_state.clone();
+            let add_paste = add_pending_paths.clone();
             let cv_for_paste = composer_view.clone();
             let comp_exp_k = composer_expanded.clone();
             let sync_comp_k = sync_composer_layout.clone();
@@ -3589,22 +3577,13 @@ mod wayland_app {
                         || fmts.contain_mime_type("image/webp")
                         || fmts.contain_mime_type("image/bmp")
                     {
-                        let p_ref = pend_img.clone();
-                        let ib_ref = ib.clone();
-                        let il_ref = il.clone();
-                        let ui_ref = ui_st.clone();
+                        let add_c = add_paste.clone();
                         clipboard.read_texture_async(gio::Cancellable::NONE, move |res| {
                             if let Ok(Some(tex)) = res {
                                 let bytes = tex.save_to_png_bytes();
                                 if let Some(path) = save_clipboard_image_bytes(bytes.as_ref(), "png")
                                 {
-                                    let s = Strings::for_pref(ui_ref.borrow().language);
-                                    il_ref.set_text(&format!(
-                                        "🖼 {}: clipboard.png",
-                                        s.image_attached_prefix
-                                    ));
-                                    ib_ref.set_visible(true);
-                                    *p_ref.borrow_mut() = Some(path);
+                                    add_c(vec![path]);
                                 }
                             }
                         });
@@ -4814,11 +4793,27 @@ mod wayland_app {
             let fps_r = share_fps.clone();
             let bl_r = banner_lbl.clone();
             let sync_cap_r = sync_channels_cap.clone();
+            let loaded_msgs_r = loaded_messages.clone();
             Rc::new(move || {
                 sync_cap_r();
                 let s = Strings::for_pref(ui_st_r.borrow().language);
                 let needle = filter_entry.text().trim().to_ascii_lowercase();
                 let cur_ch = ch_ref_r.borrow().clone();
+                let default_ch_name = cached_ch
+                    .borrow()
+                    .iter()
+                    .find(|c| c.channel_id == "general")
+                    .map(|c| c.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "general".to_string());
+                let active_ch_name = cached_ch
+                    .borrow()
+                    .iter()
+                    .find(|c| c.channel_id == cur_ch)
+                    .map(|c| c.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| cur_ch.clone());
+                ct_r.set_text(&format!("#{active_ch_name}"));
 
                 // Channels list (fixed 34px rows, no ▸ prefix, auto-sized up to 40% cap)
                 clear_listbox(&ch_list_r);
@@ -4842,6 +4837,7 @@ mod wayland_app {
                         b.add_css_class("wl-ch-active");
                     }
                     let cid = c.channel_id.clone();
+                    let cname = c.name.clone();
                     let tx = tx_r.clone();
                     let ch_ref = ch_ref_r.clone();
                     let se = se_r.clone();
@@ -4861,7 +4857,7 @@ mod wayland_app {
                         needs_scroll.set(true);
                         unread_c.set(0);
                         notif_c.dismiss_channel(&cid);
-                        ct.set_text(&format!("#{cid}"));
+                        ct.set_text(&format!("#{cname}"));
                         if aw_c.get() != ActiveWorkspace::Forza {
                             sw_c(ActiveWorkspace::Chat);
                         }
@@ -4872,6 +4868,197 @@ mod wayland_app {
                             refresh_adapters: false,
                         });
                     });
+
+                    // Right-click context menu for every channel (Load older, Refresh, Rename, Manage -> Delete)
+                    let rclick = gtk4::GestureClick::new();
+                    rclick.set_button(3);
+                    let cid_m = c.channel_id.clone();
+                    let cname_m = c.name.clone();
+                    let def_name_m = default_ch_name.clone();
+                    let tx_m = tx_r.clone();
+                    let ch_ref_m = ch_ref_r.clone();
+                    let se_m = se_r.clone();
+                    let ct_m = ct_r.clone();
+                    let ui_m = ui_st_r.clone();
+                    let win_m = win_r.clone();
+                    let needs_scroll_m = needs_scroll_r.clone();
+                    let loaded_m = loaded_msgs_r.clone();
+                    rclick.connect_pressed(move |gesture, _, x, y| {
+                        let Some(parent_w) = gesture.widget() else {
+                            return;
+                        };
+                        let st = Strings::for_pref(ui_m.borrow().language);
+                        let pop = gtk4::Popover::new();
+                        pop.set_parent(&parent_w);
+                        pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                        let pbox = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+
+                        let older_btn = gtk4::Button::with_label(st.load_older_messages);
+                        older_btn.add_css_class("flat");
+                        let pop_w = pop.downgrade();
+                        let tx_o = tx_m.clone();
+                        let cid_o = cid_m.clone();
+                        let ch_o = ch_ref_m.clone();
+                        let loaded_o = loaded_m.clone();
+                        let se_o = se_m.clone();
+                        older_btn.connect_clicked(move |_| {
+                            if let Some(p) = pop_w.upgrade() {
+                                p.popdown();
+                            }
+                            if *ch_o.borrow() == cid_o {
+                                if let Some(oldest) = loaded_o.borrow().first().cloned() {
+                                    let _ = tx_o.send(DaemonCmd::LoadOlderMessages {
+                                        channel_id: cid_o.clone(),
+                                        before_hlc_physical_ms: oldest.hlc_physical_ms,
+                                        before_hlc_logical: oldest.hlc_logical,
+                                        before_event_id: oldest.event_id,
+                                    });
+                                } else {
+                                    let _ = tx_o.send(DaemonCmd::Refresh {
+                                        channel_id: cid_o.clone(),
+                                        search_query: se_o.text().to_string(),
+                                        refresh_adapters: false,
+                                    });
+                                }
+                            } else {
+                                *ch_o.borrow_mut() = cid_o.clone();
+                                let _ = tx_o.send(DaemonCmd::Refresh {
+                                    channel_id: cid_o.clone(),
+                                    search_query: se_o.text().to_string(),
+                                    refresh_adapters: false,
+                                });
+                            }
+                        });
+                        pbox.append(&older_btn);
+
+                        let ref_btn = gtk4::Button::with_label(st.refresh);
+                        ref_btn.add_css_class("flat");
+                        let pop_w = pop.downgrade();
+                        let tx_f = tx_m.clone();
+                        let cid_f = cid_m.clone();
+                        let se_f = se_m.clone();
+                        ref_btn.connect_clicked(move |_| {
+                            if let Some(p) = pop_w.upgrade() {
+                                p.popdown();
+                            }
+                            let _ = tx_f.send(DaemonCmd::Refresh {
+                                channel_id: cid_f.clone(),
+                                search_query: se_f.text().to_string(),
+                                refresh_adapters: false,
+                            });
+                        });
+                        pbox.append(&ref_btn);
+
+                        let ren_btn = gtk4::Button::with_label(st.rename_channel);
+                        ren_btn.add_css_class("flat");
+                        let pop_w = pop.downgrade();
+                        let win_ren = win_m.clone();
+                        let tx_ren = tx_m.clone();
+                        let cid_ren = cid_m.clone();
+                        let cname_ren = cname_m.clone();
+                        ren_btn.connect_clicked(move |_| {
+                            if let Some(p) = pop_w.upgrade() {
+                                p.popdown();
+                            }
+                            let tx2 = tx_ren.clone();
+                            let cid2 = cid_ren.clone();
+                            dialogs::prompt_text(
+                                &win_ren,
+                                st.rename_channel_title,
+                                st.rename_channel_placeholder,
+                                st.rename_channel_placeholder,
+                                &cname_ren,
+                                st.save,
+                                st.cancel,
+                                move |new_name| {
+                                    let _ = tx2.send(DaemonCmd::RenameChannel {
+                                        channel_id: cid2.clone(),
+                                        name: new_name,
+                                    });
+                                },
+                            );
+                        });
+                        pbox.append(&ren_btn);
+
+                        pbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+
+                        let is_default = cid_m == "general";
+                        let manage_btn =
+                            gtk4::Button::with_label(&format!("{} ▸", st.channel_manage_submenu));
+                        manage_btn.add_css_class("flat");
+                        let sub_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                        sub_box.set_margin_start(12);
+                        sub_box.set_visible(false);
+
+                        let del_btn = gtk4::Button::with_label(st.delete_channel_btn);
+                        del_btn.add_css_class("flat");
+                        del_btn.add_css_class("wl-danger-btn");
+                        if is_default {
+                            del_btn.set_sensitive(false);
+                            del_btn.set_tooltip_text(Some(st.default_channel_no_delete_tip));
+                        } else {
+                            let pop_w = pop.downgrade();
+                            let win_d = win_m.clone();
+                            let tx_d = tx_m.clone();
+                            let cid_d = cid_m.clone();
+                            let cname_d = cname_m.clone();
+                            let def_d = def_name_m.clone();
+                            let ch_d = ch_ref_m.clone();
+                            let ct_d = ct_m.clone();
+                            let ns_d = needs_scroll_m.clone();
+                            del_btn.connect_clicked(move |_| {
+                                if let Some(p) = pop_w.upgrade() {
+                                    p.popdown();
+                                }
+                                let tx2 = tx_d.clone();
+                                let cid2 = cid_d.clone();
+                                let ch2 = ch_d.clone();
+                                let ct2 = ct_d.clone();
+                                let def2 = def_d.clone();
+                                let ns2 = ns_d.clone();
+                                dialogs::confirm_delete_channel(
+                                    &win_d,
+                                    &format!("{} #{cname_d}", st.delete_channel_btn),
+                                    &format!("{} #{cname_d}?", st.delete_channel_prompt_prefix),
+                                    &format!("{} (#{def_d})", st.delete_channel_merge_prefix),
+                                    st.confirm_delete_channel_btn,
+                                    st.cancel,
+                                    move |merge_to_default| {
+                                        if *ch2.borrow() == cid2 {
+                                            *ch2.borrow_mut() = "general".to_string();
+                                            ct2.set_text(&format!("#{def2}"));
+                                            ns2.set(true);
+                                        }
+                                        let _ = tx2.send(DaemonCmd::DeleteChannel {
+                                            channel_id: cid2.clone(),
+                                            move_messages_to_general: merge_to_default,
+                                        });
+                                    },
+                                );
+                            });
+                        }
+                        sub_box.append(&del_btn);
+                        {
+                            let sb = sub_box.clone();
+                            let mb = manage_btn.clone();
+                            let lbl_txt = st.channel_manage_submenu;
+                            manage_btn.connect_clicked(move |_| {
+                                let next = !sb.is_visible();
+                                sb.set_visible(next);
+                                mb.set_label(&format!(
+                                    "{lbl_txt} {}",
+                                    if next { "▾" } else { "▸" }
+                                ));
+                            });
+                        }
+                        pbox.append(&manage_btn);
+                        pbox.append(&sub_box);
+
+                        pop.set_child(Some(&pbox));
+                        pop.connect_closed(|p| p.unparent());
+                        pop.popup();
+                    });
+                    b.add_controller(rclick);
                     ch_list_r.append(&b);
                 }
 
@@ -5237,7 +5424,6 @@ mod wayland_app {
                         *cached_channels.borrow_mut() = channels;
                         *cached_peers.borrow_mut() = peers.clone();
                         rebuild_sidebar_fn();
-                        ch_pop_del_btn.set_sensitive(cur_ch != "general");
 
                         // Per-Peer Mix in right inspector
                         clear_listbox(&peer_mix_list);
@@ -6399,125 +6585,197 @@ mod wayland_app {
                 }
                 box_row.append(&qbox);
             }
-            let has_attachment = !m.attachment_file_id.is_empty()
+            // Collect attachments (multi-attachment array with full legacy single-attachment compat)
+            let msg_atts: Vec<ipc::MessageAttachment> = if !m.attachments.is_empty() {
+                m.attachments.clone()
+            } else if !m.attachment_file_id.is_empty()
                 || !m.attachment_local_path.is_empty()
-                || !m.attachment_filename.is_empty();
-            if has_attachment {
-                let is_img = {
-                    let mime_l = m.attachment_mime.to_ascii_lowercase();
-                    let name_l = m.attachment_filename.to_ascii_lowercase();
-                    (mime_l.starts_with("image/") && mime_l != "image/svg+xml")
-                        || name_l.ends_with(".png")
-                        || name_l.ends_with(".jpg")
-                        || name_l.ends_with(".jpeg")
-                        || name_l.ends_with(".webp")
-                        || name_l.ends_with(".gif")
-                        || name_l.ends_with(".bmp")
-                        || name_l.ends_with(".jxl")
-                        || name_l.ends_with(".heic")
-                        || name_l.ends_with(".heif")
-                        || name_l.ends_with(".avif")
-                };
-                let has_preview = is_img
-                    && m.attachment_ready
-                    && !m.attachment_local_path.is_empty()
-                    && std::path::Path::new(&m.attachment_local_path).is_file();
-                if has_preview {
-                    // Decode a bounded <=560x360 preview texture (<=800 KB RAM instead of 15-33 MB
-                    // uncompressed 2K/4K textures per message), falling back cleanly if needed.
-                    let pic = match gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
-                        &m.attachment_local_path,
-                        560,
-                        360,
-                        true,
-                    ) {
-                        Ok(pb) => {
-                            let fmt = if pb.has_alpha() {
-                                gdk::MemoryFormat::R8g8b8a8
-                            } else {
-                                gdk::MemoryFormat::R8g8b8
-                            };
-                            let tex = gdk::MemoryTexture::new(
-                                pb.width(),
-                                pb.height(),
-                                fmt,
-                                &pb.read_pixel_bytes(),
-                                pb.rowstride() as usize,
-                            );
-                            gtk4::Picture::for_paintable(&tex)
-                        }
-                        Err(_) => gtk4::Picture::for_filename(&m.attachment_local_path),
-                    };
-                    pic.set_can_shrink(true);
-                    pic.set_content_fit(gtk4::ContentFit::Contain);
-                    pic.set_size_request(280, 180);
-                    pic.set_halign(gtk4::Align::Start);
-                    let click = gtk4::GestureClick::new();
-                    let open_p = m.attachment_local_path.clone();
-                    click.connect_released(move |_, _, _, _| {
-                        open_file_native(&open_p);
-                    });
-                    pic.add_controller(click);
-                    box_row.append(&pic);
+                || !m.attachment_filename.is_empty()
+            {
+                let mime_l = m.attachment_mime.to_ascii_lowercase();
+                let is_img = (mime_l.starts_with("image/") && mime_l != "image/svg+xml")
+                    || is_likely_image_path(&m.attachment_filename);
+                vec![ipc::MessageAttachment {
+                    file_id: m.attachment_file_id.clone(),
+                    filename: m.attachment_filename.clone(),
+                    mime: m.attachment_mime.clone(),
+                    bytes: m.attachment_bytes,
+                    local_path: m.attachment_local_path.clone(),
+                    ready: m.attachment_ready,
+                    is_image: is_img,
+                }]
+            } else {
+                Vec::new()
+            };
 
-                    let meta_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                    let mlbl = gtk4::Label::new(Some(&format!(
-                        "{} ({})",
-                        m.attachment_filename,
-                        format_bytes(m.attachment_bytes)
-                    )));
-                    mlbl.add_css_class("dim-label");
-                    meta_row.append(&mlbl);
-                    if !m.attachment_file_id.is_empty() {
-                        let sbtn = gtk4::Button::with_label(s.save_file);
-                        let tx = cmd_tx.clone();
-                        let fid = m.attachment_file_id.clone();
-                        let fname = m.attachment_filename.clone();
-                        sbtn.connect_clicked(move |_| {
-                            let _ = tx.send(DaemonCmd::FetchFile {
-                                file_id: fid.clone(),
-                                filename: fname.clone(),
-                            });
-                        });
-                        meta_row.append(&sbtn);
+            if !msg_atts.is_empty() {
+                let mut ready_images: Vec<ipc::MessageAttachment> = Vec::new();
+                let mut file_cards: Vec<(ipc::MessageAttachment, bool)> = Vec::new();
+                for att in msg_atts {
+                    let mime_l = att.mime.to_ascii_lowercase();
+                    let is_img = att.is_image
+                        || (mime_l.starts_with("image/") && mime_l != "image/svg+xml")
+                        || is_likely_image_path(&att.filename);
+                    let has_preview = is_img
+                        && att.ready
+                        && !att.local_path.is_empty()
+                        && std::path::Path::new(&att.local_path).is_file();
+                    if has_preview {
+                        ready_images.push(att);
+                    } else {
+                        file_cards.push((att, is_img));
                     }
-                    box_row.append(&meta_row);
-                } else {
-                    // Smooth fallback: standard Telegram-style File Attachment Card
+                }
+
+                // 1) Adaptive Telegram/Discord Media Album Grid (1..9+ tiles, borderless Cover crop, +N badge)
+                if !ready_images.is_empty() {
+                    let lightbox_items: Vec<dialogs::LightboxItem> = ready_images
+                        .iter()
+                        .map(|a| dialogs::LightboxItem {
+                            local_path: a.local_path.clone(),
+                            filename: if a.filename.is_empty() {
+                                "image".to_string()
+                            } else {
+                                a.filename.clone()
+                            },
+                            size_label: format_bytes(a.bytes),
+                        })
+                        .collect();
+
+                    let total_imgs = ready_images.len();
+                    let visible_count = total_imgs.min(ALBUM_MAX_VISIBLE_TILES);
+                    let (rows, overflow_extra) = compute_album_rows(total_imgs);
+
+                    let album_box = gtk4::Box::new(gtk4::Orientation::Vertical, ALBUM_GAP_PX as i32);
+                    album_box.add_css_class("wl-album-box");
+                    album_box.set_overflow(gtk4::Overflow::Hidden);
+                    album_box.set_halign(gtk4::Align::Start);
+
+                    for row_spec in &rows {
+                        let cols = row_spec.cols;
+                        let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, ALBUM_GAP_PX as i32);
+                        row_box.set_homogeneous(cols > 1);
+                        let cell_w = ((ALBUM_MAX_WIDTH_PX - ALBUM_GAP_PX * (cols.saturating_sub(1) as f32))
+                            / (cols as f32)) as i32;
+                        let cell_h = row_spec.row_height_px as i32;
+                        let fit_mode = if visible_count == 1 {
+                            gtk4::ContentFit::Contain
+                        } else {
+                            gtk4::ContentFit::Cover
+                        };
+
+                        for col_i in 0..cols {
+                            let img_idx = row_spec.start_idx + col_i;
+                            let att = &ready_images[img_idx];
+                            let scale_w = (cell_w * 2).min(640);
+                            let scale_h = (cell_h * 2).min(480);
+                            let pic = match gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
+                                &att.local_path,
+                                scale_w,
+                                scale_h,
+                                true,
+                            ) {
+                                Ok(pb) => {
+                                    let fmt = if pb.has_alpha() {
+                                        gdk::MemoryFormat::R8g8b8a8
+                                    } else {
+                                        gdk::MemoryFormat::R8g8b8
+                                    };
+                                    let tex = gdk::MemoryTexture::new(
+                                        pb.width(),
+                                        pb.height(),
+                                        fmt,
+                                        &pb.read_pixel_bytes(),
+                                        pb.rowstride() as usize,
+                                    );
+                                    gtk4::Picture::for_paintable(&tex)
+                                }
+                                Err(_) => gtk4::Picture::for_filename(&att.local_path),
+                            };
+                            pic.set_can_shrink(true);
+                            pic.set_content_fit(fit_mode);
+                            pic.set_size_request(cell_w, cell_h);
+                            pic.set_cursor_from_name(Some("pointer"));
+
+                            let tile_widget: gtk4::Widget = if img_idx == ALBUM_MAX_VISIBLE_TILES - 1
+                                && overflow_extra > 0
+                            {
+                                let ov = gtk4::Overlay::new();
+                                ov.set_child(Some(&pic));
+                                let badge = gtk4::Label::new(Some(&format!("+{overflow_extra}")));
+                                badge.add_css_class("wl-album-overflow");
+                                badge.set_halign(gtk4::Align::Fill);
+                                badge.set_valign(gtk4::Align::Fill);
+                                ov.add_overlay(&badge);
+                                ov.upcast()
+                            } else {
+                                pic.upcast()
+                            };
+
+                            let click = gtk4::GestureClick::new();
+                            let win_lb = win.clone();
+                            let lb_items = lightbox_items.clone();
+                            let bl_lb = banner_lbl.clone();
+                            let save_l = s.lightbox_save_original;
+                            let open_l = s.lightbox_open_external;
+                            let close_l = s.lightbox_close;
+                            let saved_l = s.lightbox_saved_prefix;
+                            click.connect_released(move |_, _, _, _| {
+                                dialogs::show_image_lightbox(
+                                    &win_lb,
+                                    lb_items.clone(),
+                                    img_idx,
+                                    save_l,
+                                    open_l,
+                                    close_l,
+                                    saved_l,
+                                    bl_lb.clone(),
+                                );
+                            });
+                            tile_widget.add_controller(click);
+                            row_box.append(&tile_widget);
+                        }
+                        album_box.append(&row_box);
+                    }
+                    box_row.append(&album_box);
+                }
+
+                // 2) Non-image or downloading attachments rendered cleanly below the album
+                for (att, is_img) in file_cards {
                     let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                     card.add_css_class("wl-file-card");
                     card.set_halign(gtk4::Align::Start);
                     let info = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-                    let fname = if m.attachment_filename.is_empty() {
+                    let fname = if att.filename.is_empty() {
                         "attachment".to_string()
                     } else {
-                        m.attachment_filename.clone()
+                        att.filename.clone()
                     };
                     let name_lbl = gtk4::Label::new(Some(&format!("📎 {fname}")));
                     name_lbl.set_halign(gtk4::Align::Start);
-                    let mime_tag = if m.attachment_mime.is_empty() {
+                    let mime_tag = if att.mime.is_empty() {
                         "file"
                     } else {
-                        m.attachment_mime.as_str()
+                        att.mime.as_str()
                     };
-                    let extra = if is_img && !m.attachment_ready {
+                    let extra = if is_img && !att.ready {
                         format!(" · {}", s.attachment_downloading)
                     } else {
                         String::new()
                     };
                     let sub_lbl = gtk4::Label::new(Some(&format!(
                         "{} · {mime_tag}{extra}",
-                        format_bytes(m.attachment_bytes)
+                        format_bytes(att.bytes)
                     )));
                     sub_lbl.set_halign(gtk4::Align::Start);
                     sub_lbl.add_css_class("dim-label");
                     info.append(&name_lbl);
                     info.append(&sub_lbl);
                     card.append(&info);
-                    if !m.attachment_file_id.is_empty() {
+                    if !att.file_id.is_empty() {
                         let fbtn = gtk4::Button::with_label(s.save_file);
                         let tx = cmd_tx.clone();
-                        let fid = m.attachment_file_id.clone();
+                        let fid = att.file_id.clone();
                         let fname_c = fname.clone();
                         fbtn.connect_clicked(move |_| {
                             let _ = tx.send(DaemonCmd::FetchFile {
@@ -6760,11 +7018,28 @@ mod wayland_app {
                                     })),
                                 }).await {
                                     if r.ok {
-                                        let _ = upd_tx.send(DaemonUpdate::Banner(format!("#{channel_id}")));
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(String::new()));
                                     } else if let Some(err) = r.error {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
                                     }
                                     if let Some(snap) = fetch_snapshot(&client, &channel_id, "", false).await {
+                                        let _ = upd_tx.send(snap);
+                                    }
+                                }
+                            }
+                            DaemonCmd::RenameChannel { channel_id, name } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::RenameChannel(RenameChannelRequest {
+                                        channel_id: channel_id.clone(),
+                                        name,
+                                    })),
+                                }).await {
+                                    if r.ok {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(String::new()));
+                                    } else if let Some(err) = r.error {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                    }
+                                    if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                         let _ = upd_tx.send(snap);
                                     }
                                 }
@@ -6791,15 +7066,21 @@ mod wayland_app {
                                 channel_id,
                                 body,
                                 reply_to_event_id,
-                                local_image_path,
+                                local_attachment_paths,
                             } => {
+                                let first_path = local_attachment_paths
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_default();
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::SendMessage(SendMessageRequest {
                                         channel_id,
                                         body_text: body,
                                         attachment_file_id: vec![],
                                         reply_to_event_id,
-                                        local_image_path,
+                                        local_image_path: first_path,
+                                        local_attachment_paths,
+                                        attachment_file_ids: vec![],
                                     })),
                                 }).await && !r.ok {
                                     let msg = r.error.map(|e| e.message).unwrap_or_default();
@@ -7339,7 +7620,7 @@ mod wayland_app {
             "FULL"
         };
         let node_summary = format!(
-            "{} ({}) | {} | MTU {} | {}/{} | IPC: {}",
+            "{} ({}) · {} · MTU {} · {}/{} · IPC: {}",
             status.display_name,
             status.fingerprint,
             role,

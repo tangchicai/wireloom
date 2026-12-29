@@ -30,17 +30,17 @@ public sealed record MdBlock(MdBlockKind Kind, string Text, string Language = ""
 public static class MarkdownRenderer
 {
     private static readonly FontFamily MonoFont = new("JetBrains Mono, Cascadia Mono, Fira Code, DejaVu Sans Mono, Consolas, monospace");
-    private static readonly IBrush TextBrush = new SolidColorBrush(Color.Parse("#E2E8F0"));
-    private static readonly IBrush QuoteTextBrush = new SolidColorBrush(Color.Parse("#CBD5E1"));
-    private static readonly IBrush QuoteBorderBrush = new SolidColorBrush(Color.Parse("#38BDF8"));
-    private static readonly IBrush CodeCardBg = new SolidColorBrush(Color.Parse("#0D1117"));
-    private static readonly IBrush CodeCardBorder = new SolidColorBrush(Color.Parse("#30363D"));
-    private static readonly IBrush CodeLangBrush = new SolidColorBrush(Color.Parse("#94A3B8"));
-    private static readonly IBrush CodeTextBrush = new SolidColorBrush(Color.Parse("#A5F3FC"));
-    private static readonly IBrush InlineCodeBg = new SolidColorBrush(Color.Parse("#1E293B"));
-    private static readonly IBrush LinkBrush = new SolidColorBrush(Color.Parse("#38BDF8"));
-    private static readonly IBrush LinkBg = new SolidColorBrush(Color.Parse("#0C2438"));
-    private static readonly IBrush LinkBorder = new SolidColorBrush(Color.Parse("#0284C7"));
+    private static readonly IBrush TextBrush = new SolidColorBrush(Color.Parse("#ECEEF2"));
+    private static readonly IBrush QuoteTextBrush = new SolidColorBrush(Color.Parse("#C8CBD3"));
+    private static readonly IBrush QuoteBorderBrush = new SolidColorBrush(Color.Parse("#71717A"));
+    private static readonly IBrush CodeCardBg = new SolidColorBrush(Color.Parse("#111114"));
+    private static readonly IBrush CodeCardBorder = new SolidColorBrush(Color.Parse("#2B2B33"));
+    private static readonly IBrush CodeLangBrush = new SolidColorBrush(Color.Parse("#8E929B"));
+    private static readonly IBrush CodeTextBrush = new SolidColorBrush(Color.Parse("#E4E4E7"));
+    private static readonly IBrush InlineCodeBg = new SolidColorBrush(Color.Parse("#26262E"));
+    private static readonly IBrush LinkBrush = new SolidColorBrush(Color.Parse("#60A5FA"));
+    private static readonly IBrush LinkBg = new SolidColorBrush(Color.Parse("#1E1E24"));
+    private static readonly IBrush LinkBorder = new SolidColorBrush(Color.Parse("#3F3F46"));
     private static readonly Regex UrlRegex = new(@"https?://[^\s<>""']+", RegexOptions.Compiled);
     private static readonly Regex MdLinkRegex = new(@"\[([^\]]+)\]\((https?://[^\)]+)\)", RegexOptions.Compiled);
 

@@ -18,6 +18,17 @@ pub struct StoredChannel {
     pub topic: String,
 }
 
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAttachment {
+    pub file_id: [u8; 32],
+    pub filename: String,
+    pub mime: String,
+    pub bytes: u64,
+    pub ready: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredMessage {
     pub event_id: [u8; 32],
@@ -37,6 +48,7 @@ pub struct StoredMessage {
     pub attachment_mime: String,
     pub attachment_bytes: u64,
     pub attachment_ready: bool,
+    pub attachments: Vec<StoredAttachment>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,6 +87,45 @@ impl CoreStore {
             channel_id: ch_id.to_string(),
             name: ch_name.to_string(),
             topic: topic.trim().to_string(),
+        };
+        Ok((entry, ch))
+    }
+
+    pub fn append_rename_channel(
+        &self,
+        channel_id: &str,
+        new_name: &str,
+    ) -> Result<(OpLogWireEntry, StoredChannel), StoreError> {
+        let ch_id = channel_id.trim();
+        if ch_id.is_empty() {
+            return Err(StoreError::InvalidData("channel_id cannot be empty".into()));
+        }
+        let cleaned = new_name.trim().trim_start_matches('#').trim();
+        if cleaned.is_empty() {
+            return Err(StoreError::InvalidData("channel name cannot be empty".into()));
+        }
+        let existing_topic: String = {
+            let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            conn.query_row(
+                "SELECT topic FROM channels WHERE channel_id = ?1",
+                params![ch_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::InvalidData(format!("channel not found: {ch_id}")))?
+        };
+        let payload = OpPayload {
+            body: Some(op_payload::Body::CreateChannel(OpCreateChannel {
+                channel_id: ch_id.to_string(),
+                name: cleaned.to_string(),
+                topic: existing_topic.clone(),
+            })),
+        };
+        let entry = self.append_local_op(OpKind::CreateChannel, &payload)?;
+        let ch = StoredChannel {
+            channel_id: ch_id.to_string(),
+            name: cleaned.to_string(),
+            topic: existing_topic,
         };
         Ok((entry, ch))
     }
@@ -127,17 +178,39 @@ impl CoreStore {
         attachment_file_id: Option<[u8; 32]>,
         reply_to_event_id: Option<[u8; 32]>,
     ) -> Result<(OpLogWireEntry, StoredMessage), StoreError> {
+        let atts: Vec<[u8; 32]> = attachment_file_id.into_iter().collect();
+        self.append_send_message_multi(channel_id, body_text, &atts, reply_to_event_id)
+    }
+
+    pub fn append_send_message_multi(
+        &self,
+        channel_id: &str,
+        body_text: &str,
+        attachment_file_ids: &[[u8; 32]],
+        reply_to_event_id: Option<[u8; 32]>,
+    ) -> Result<(OpLogWireEntry, StoredMessage), StoreError> {
         let ch_id = if channel_id.trim().is_empty() {
             "general"
         } else {
             channel_id.trim()
         };
+        if attachment_file_ids.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+            return Err(StoreError::InvalidData(format!(
+                "too many attachments (max {MAX_ATTACHMENTS_PER_MESSAGE})"
+            )));
+        }
+        let first_att = attachment_file_ids
+            .first()
+            .map(|id| id.to_vec())
+            .unwrap_or_default();
+        let all_atts: Vec<Vec<u8>> = attachment_file_ids.iter().map(|id| id.to_vec()).collect();
         let payload = OpPayload {
             body: Some(op_payload::Body::SendMessage(OpSendMessage {
                 channel_id: ch_id.to_string(),
                 body_text: body_text.to_string(),
-                attachment_file_id: attachment_file_id.map(|id| id.to_vec()).unwrap_or_default(),
+                attachment_file_id: first_att,
                 reply_to_event_id: reply_to_event_id.map(|id| id.to_vec()).unwrap_or_default(),
+                attachment_file_ids: all_atts,
             })),
         };
         let entry = self.append_local_op(OpKind::SendMessage, &payload)?;
@@ -385,8 +458,11 @@ impl CoreStore {
 
     pub fn list_channels(&self) -> Result<Vec<StoredChannel>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let mut stmt =
-            conn.prepare("SELECT channel_id, name, topic FROM channels ORDER BY channel_id ASC")?;
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, name, topic FROM channels \
+             ORDER BY CASE WHEN channel_id = 'general' THEN 0 ELSE 1 END, \
+                      name COLLATE NOCASE ASC, channel_id ASC",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok(StoredChannel {
                 channel_id: row.get(0)?,
@@ -424,7 +500,11 @@ impl CoreStore {
             )
             .optional()?;
         match row {
-            Some(v) => Ok(Some(v?)),
+            Some(v) => {
+                let mut msg = v?;
+                hydrate_attachments_for_messages(&conn, std::slice::from_mut(&mut msg))?;
+                Ok(Some(msg))
+            }
             None => Ok(None),
         }
     }
@@ -525,6 +605,7 @@ impl CoreStore {
                 out.truncate(lim);
             }
             out.reverse();
+            hydrate_attachments_for_messages(&conn, &mut out)?;
             return Ok((out, has_more, total_count));
         }
 
@@ -644,6 +725,7 @@ impl CoreStore {
             out.truncate(lim);
         }
         out.reverse();
+        hydrate_attachments_for_messages(&conn, &mut out)?;
         Ok((out, has_more, total_count))
     }
 }
@@ -760,8 +842,17 @@ fn insert_and_project_entry(
                 "#,
                 params![msg.channel_id],
             )?;
-            let att: Option<&[u8]> =
-                (msg.attachment_file_id.len() == 32).then_some(msg.attachment_file_id.as_slice());
+            let mut att_ids: Vec<&[u8]> = msg
+                .attachment_file_ids
+                .iter()
+                .filter(|b| b.len() == 32)
+                .map(|b| b.as_slice())
+                .take(MAX_ATTACHMENTS_PER_MESSAGE)
+                .collect();
+            if att_ids.is_empty() && msg.attachment_file_id.len() == 32 {
+                att_ids.push(msg.attachment_file_id.as_slice());
+            }
+            let att: Option<&[u8]> = att_ids.first().copied();
             let reply_to: Option<&[u8]> =
                 (msg.reply_to_event_id.len() == 32).then_some(msg.reply_to_event_id.as_slice());
             tx.execute(
@@ -782,6 +873,12 @@ fn insert_and_project_entry(
                     reply_to,
                 ],
             )?;
+            for (ord, fid) in att_ids.iter().enumerate() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO message_attachments (event_id, ord, file_id) VALUES (?1, ?2, ?3)",
+                    params![entry.event_id.as_slice(), ord as i64, *fid],
+                )?;
+            }
             reproject_message(tx, &eid)?;
             report.affected_message_ids.push(eid);
         }
@@ -1071,6 +1168,10 @@ fn project_delete_channel(
             "DELETE FROM message_mutations WHERE target_event_id IN (SELECT event_id FROM message_bases WHERE channel_id = ?1)",
             params![ch_id],
         )?;
+        tx.execute(
+            "DELETE FROM message_attachments WHERE event_id IN (SELECT event_id FROM message_bases WHERE channel_id = ?1)",
+            params![ch_id],
+        )?;
         tx.execute("DELETE FROM messages WHERE channel_id = ?1", params![ch_id])?;
         tx.execute(
             "DELETE FROM message_bases WHERE channel_id = ?1",
@@ -1340,9 +1441,82 @@ fn parse_message_row(
             attachment_mime: att_mime.unwrap_or_default(),
             attachment_bytes: att_bytes.unwrap_or(0).max(0) as u64,
             attachment_ready,
+            attachments: Vec::new(),
         })
     })();
     Ok(res)
+}
+
+fn hydrate_attachments_for_messages(
+    conn: &Connection,
+    messages: &mut [StoredMessage],
+) -> Result<(), StoreError> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT ma.file_id, fm.filename, fm.mime_type, fm.total_bytes, fm.chunk_count,
+               (SELECT COUNT(*) FROM file_chunks fc
+                JOIN local_chunks lc ON lc.chunk_hash = fc.chunk_hash
+                WHERE fc.file_id = ma.file_id)
+        FROM message_attachments ma
+        LEFT JOIN file_manifests fm ON fm.file_id = ma.file_id
+        WHERE ma.event_id = ?1
+        ORDER BY ma.ord ASC
+        "#,
+    )?;
+    for msg in messages.iter_mut() {
+        let mut atts = Vec::new();
+        let rows = stmt.query_map(params![msg.event_id.as_slice()], |r| {
+            let fid_raw: Vec<u8> = r.get(0)?;
+            let filename: Option<String> = r.get(1)?;
+            let mime: Option<String> = r.get(2)?;
+            let bytes: Option<i64> = r.get(3)?;
+            let chunk_cnt: Option<i64> = r.get(4)?;
+            let local_cnt: Option<i64> = r.get(5)?;
+            Ok((fid_raw, filename, mime, bytes, chunk_cnt, local_cnt))
+        })?;
+        for row in rows {
+            let (fid_raw, filename, mime, bytes, chunk_cnt, local_cnt) = row?;
+            if fid_raw.len() != 32 {
+                continue;
+            }
+            let mut fid = [0u8; 32];
+            fid.copy_from_slice(&fid_raw);
+            let cc = chunk_cnt.unwrap_or(0).max(0);
+            let lc = local_cnt.unwrap_or(0).max(0);
+            atts.push(StoredAttachment {
+                file_id: fid,
+                filename: filename.unwrap_or_default(),
+                mime: mime.unwrap_or_default(),
+                bytes: bytes.unwrap_or(0).max(0) as u64,
+                ready: cc > 0 && lc >= cc,
+            });
+        }
+        // Fallback for legacy single-attachment rows if message_attachments has none
+        if atts.is_empty()
+            && let Some(fid) = msg.attachment_file_id
+        {
+            atts.push(StoredAttachment {
+                file_id: fid,
+                filename: msg.attachment_filename.clone(),
+                mime: msg.attachment_mime.clone(),
+                bytes: msg.attachment_bytes,
+                ready: msg.attachment_ready,
+            });
+        }
+        // Keep legacy primary fields aligned with attachments[0]
+        if let Some(first) = atts.first() {
+            msg.attachment_file_id = Some(first.file_id);
+            msg.attachment_filename = first.filename.clone();
+            msg.attachment_mime = first.mime.clone();
+            msg.attachment_bytes = first.bytes;
+            msg.attachment_ready = first.ready;
+        }
+        msg.attachments = atts;
+    }
+    Ok(())
 }
 
 /// Deduplicates affected event IDs in order.
