@@ -37,6 +37,43 @@ public sealed class UiLocalizationAndMarkdownTests
     }
 
     [Test]
+    public async Task MarkdownParser_ParsesHeadings()
+    {
+        List<MdBlock> blocks = MarkdownRenderer.Parse("# Title\n## Subtitle\nBody");
+        await Assert.That(blocks.Count).IsEqualTo(3);
+        await Assert.That(blocks[0].Kind).IsEqualTo(MdBlockKind.Heading);
+        await Assert.That(blocks[0].Language).IsEqualTo("1");
+        await Assert.That(blocks[0].Text).IsEqualTo("Title");
+        await Assert.That(blocks[1].Kind).IsEqualTo(MdBlockKind.Heading);
+        await Assert.That(blocks[1].Language).IsEqualTo("2");
+        await Assert.That(blocks[1].Text).IsEqualTo("Subtitle");
+        await Assert.That(blocks[2].Kind).IsEqualTo(MdBlockKind.Paragraph);
+    }
+
+    [Test]
+    public async Task ThemeTokens_ContrastRuleAndDecoupledAvatars()
+    {
+        ThemeTokens amber = ThemeTokens.FromHex("#FACC15");
+        await Assert.That(amber.AccentPrimary).IsEqualTo("#FACC15");
+        await Assert.That(amber.AccentFg).IsEqualTo("#000000");
+
+        ThemeTokens frost = ThemeTokens.FromHex("#F4F4F5");
+        await Assert.That(frost.AccentFg).IsEqualTo("#000000");
+
+        ThemeTokens indigo = ThemeTokens.FromHex("#4F46E5");
+        await Assert.That(indigo.AccentFg).IsEqualTo("#FFFFFF");
+
+        ThemeTokens crimson = ThemeTokens.FromHex("#E11D48");
+        await Assert.That(crimson.AccentFg).IsEqualTo("#FFFFFF");
+
+        // Avatar background is deterministic and decoupled from theme accent
+        string avA1 = ThemeTokens.AvatarBgForSeed("peer-alice-123");
+        string avA2 = ThemeTokens.AvatarBgForSeed("peer-alice-123");
+        await Assert.That(avA1).IsEqualTo(avA2);
+        await Assert.That(avA1.StartsWith('#')).IsTrue();
+    }
+
+    [Test]
     public async Task UiStateStore_PreservesUnknownExtensionDataAndClampsLayout()
     {
         string raw = """

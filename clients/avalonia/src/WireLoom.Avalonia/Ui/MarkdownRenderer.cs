@@ -12,6 +12,7 @@ namespace WireLoom.Avalonia.Ui;
 
 public enum MdBlockKind
 {
+    Heading,
     Paragraph,
     CodeBlock,
     Quote,
@@ -30,19 +31,46 @@ public sealed record MdBlock(MdBlockKind Kind, string Text, string Language = ""
 public static class MarkdownRenderer
 {
     private static readonly FontFamily MonoFont = new("JetBrains Mono, Cascadia Mono, Fira Code, DejaVu Sans Mono, Consolas, monospace");
-    private static readonly IBrush TextBrush = new SolidColorBrush(Color.Parse("#ECEEF2"));
-    private static readonly IBrush QuoteTextBrush = new SolidColorBrush(Color.Parse("#C8CBD3"));
-    private static readonly IBrush QuoteBorderBrush = new SolidColorBrush(Color.Parse("#71717A"));
-    private static readonly IBrush CodeCardBg = new SolidColorBrush(Color.Parse("#111114"));
-    private static readonly IBrush CodeCardBorder = new SolidColorBrush(Color.Parse("#2B2B33"));
-    private static readonly IBrush CodeLangBrush = new SolidColorBrush(Color.Parse("#8E929B"));
-    private static readonly IBrush CodeTextBrush = new SolidColorBrush(Color.Parse("#E4E4E7"));
-    private static readonly IBrush InlineCodeBg = new SolidColorBrush(Color.Parse("#26262E"));
-    private static readonly IBrush LinkBrush = new SolidColorBrush(Color.Parse("#60A5FA"));
-    private static readonly IBrush LinkBg = new SolidColorBrush(Color.Parse("#1E1E24"));
-    private static readonly IBrush LinkBorder = new SolidColorBrush(Color.Parse("#3F3F46"));
+    // Standard Fixed GitHub Dark / One Dark Markdown Palette (never tinted by user accent)
+    private static readonly IBrush TextBrush = new SolidColorBrush(Color.Parse("#FFFFFF"));
+    private static readonly IBrush QuoteTextBrush = new SolidColorBrush(Color.Parse("#A1A6B3"));
+    private static readonly IBrush QuoteBorderBrush = new SolidColorBrush(Color.Parse("#4B5263"));
+    private static readonly IBrush QuoteBgBrush = new SolidColorBrush(Color.Parse("#141519"));
+    private static readonly IBrush CodeCardBg = new SolidColorBrush(Color.Parse("#111216"));
+    private static readonly IBrush CodeCardBorder = new SolidColorBrush(Color.Parse("#262830"));
+    private static readonly IBrush CodeLangBrush = new SolidColorBrush(Color.Parse("#8B949E"));
+    private static readonly IBrush CodeTextBrush = new SolidColorBrush(Color.Parse("#E6EDF3"));
+    private static readonly IBrush InlineCodeBg = new SolidColorBrush(Color.Parse("#111216"));
+    private static readonly IBrush LinkBrush = new SolidColorBrush(Color.Parse("#58A6FF"));
+    private static readonly IBrush LinkBg = new SolidColorBrush(Color.Parse("#141A24"));
+    private static readonly IBrush LinkBorder = new SolidColorBrush(Color.Parse("#262830"));
+    private static readonly IBrush SynKeywordBrush = new SolidColorBrush(Color.Parse("#FF7B72"));
+    private static readonly IBrush SynStringBrush = new SolidColorBrush(Color.Parse("#A5D6FF"));
+    private static readonly IBrush SynNumberBrush = new SolidColorBrush(Color.Parse("#79C0FF"));
+    private static readonly IBrush SynCommentBrush = new SolidColorBrush(Color.Parse("#8B949E"));
+    private static readonly IBrush SynTypeBrush = new SolidColorBrush(Color.Parse("#FFA657"));
+    private static readonly IBrush SynFunctionBrush = new SolidColorBrush(Color.Parse("#D2A8FF"));
     private static readonly Regex UrlRegex = new(@"https?://[^\s<>""']+", RegexOptions.Compiled);
     private static readonly Regex MdLinkRegex = new(@"\[([^\]]+)\]\((https?://[^\)]+)\)", RegexOptions.Compiled);
+    private static readonly Regex HeadingRegex = new(@"^(#{1,6})\s+(.*)$", RegexOptions.Compiled);
+
+    private static readonly HashSet<string> CodeKeywords = new(StringComparer.Ordinal)
+    {
+        "fn","let","mut","const","static","pub","struct","enum","impl","trait","type","where","use","mod",
+        "crate","super","self","Self","async","await","move","match","if","else","for","while","loop","in",
+        "break","continue","return","unsafe","as","true","false","null","nil","None","Some","Ok","Err",
+        "function","var","class","interface","import","export","from","default","new","this","try","catch",
+        "throw","switch","case","void","def","elif","lambda","pass","with","not","and","or","is","True","False",
+        "public","private","protected","internal","override","readonly","namespace","using","record","partial",
+        "package","func","defer","go","auto","constexpr","nullptr","SELECT","FROM","WHERE","INSERT","UPDATE",
+        "DELETE","CREATE","TABLE","JOIN","ORDER","GROUP","LIMIT"
+    };
+
+    private static readonly HashSet<string> CodePrimitiveTypes = new(StringComparer.Ordinal)
+    {
+        "bool","char","str","i8","i16","i32","i64","isize","u8","u16","u32","u64","usize","f32","f64",
+        "int","uint","float","double","long","byte","string","object","decimal","size_t"
+    };
 
     public static void OpenUrlNative(string url)
     {
@@ -119,6 +147,14 @@ public static class MarkdownRenderer
                 }
                 if (i < lines.Length) i++; // consume closing ```
                 blocks.Add(new MdBlock(MdBlockKind.CodeBlock, code.ToString(), lang));
+                continue;
+            }
+
+            Match headMatch = HeadingRegex.Match(trimmed);
+            if (headMatch.Success)
+            {
+                blocks.Add(new MdBlock(MdBlockKind.Heading, headMatch.Groups[2].Value, headMatch.Groups[1].Value.Length.ToString()));
+                i++;
                 continue;
             }
 
@@ -260,6 +296,25 @@ public static class MarkdownRenderer
         {
             switch (block.Kind)
             {
+                case MdBlockKind.Heading:
+                {
+                    FlushPendingFlow();
+                    int lvl = int.TryParse(block.Language, out int parsedLvl) ? parsedLvl : 1;
+                    double fsz = lvl == 1 ? 17 : (lvl == 2 ? 15.5 : 14.5);
+                    var tb = new SelectableTextBlock
+                    {
+                        TextWrapping = TextWrapping.Wrap,
+                        FontSize = fsz,
+                        FontWeight = FontWeight.Bold,
+                        Foreground = TextBrush,
+                        Margin = new Thickness(0, 2),
+                        ContextMenu = sharedContextMenu
+                    };
+                    if (tb.Inlines is not null) AppendInlines(tb.Inlines, block.Text, TextBrush);
+                    host.Children.Add(tb);
+                    break;
+                }
+
                 case MdBlockKind.CodeBlock:
                 {
                     FlushPendingFlow();
@@ -285,13 +340,16 @@ public static class MarkdownRenderer
 
                     var codeText = new SelectableTextBlock
                     {
-                        Text = block.Text,
                         FontFamily = MonoFont,
                         FontSize = 12.5,
                         Foreground = CodeTextBrush,
                         TextWrapping = TextWrapping.Wrap,
                         ContextMenu = sharedContextMenu
                     };
+                    if (codeText.Inlines is not null)
+                    {
+                        AppendHighlightedCodeInlines(codeText.Inlines, block.Language, block.Text);
+                    }
 
                     var inner = new StackPanel { Spacing = 2 };
                     inner.Children.Add(headerDock);
@@ -302,7 +360,7 @@ public static class MarkdownRenderer
                         Background = CodeCardBg,
                         BorderBrush = CodeCardBorder,
                         BorderThickness = new Thickness(1),
-                        CornerRadius = new CornerRadius(6),
+                        CornerRadius = new CornerRadius(7),
                         Padding = new Thickness(8, 6),
                         Margin = new Thickness(0, 2),
                         Child = inner
@@ -316,9 +374,11 @@ public static class MarkdownRenderer
                     var tb = CreateInlineSelectable(block.Text, QuoteTextBrush, sharedContextMenu);
                     host.Children.Add(new Border
                     {
+                        Background = QuoteBgBrush,
                         BorderBrush = QuoteBorderBrush,
                         BorderThickness = new Thickness(3, 0, 0, 0),
-                        Padding = new Thickness(8, 2, 0, 2),
+                        CornerRadius = new CornerRadius(4),
+                        Padding = new Thickness(8, 3, 8, 3),
                         Margin = new Thickness(0, 2),
                         Child = tb
                     });
@@ -471,4 +531,119 @@ public static class MarkdownRenderer
     }
 
     private static IBrush QuoteLangColor() => CodeLangBrush;
+
+    private static void AppendHighlightedCodeInlines(InlineCollection inlines, string lang, string code)
+    {
+        string ll = (lang ?? string.Empty).Trim().ToLowerInvariant();
+        bool hashComments = ll is "" or "py" or "python" or "sh" or "bash" or "zsh" or "toml" or "yaml" or "yml" or "ps1" or "pwsh" or "cmake";
+        bool dashComments = ll is "sql" or "lua";
+
+        int n = code.Length;
+        int i = 0;
+        StringBuilder plain = new();
+        void FlushPlain()
+        {
+            if (plain.Length > 0)
+            {
+                inlines.Add(new Run(plain.ToString()) { Foreground = CodeTextBrush });
+                plain.Clear();
+            }
+        }
+
+        while (i < n)
+        {
+            char c = code[i];
+            if (c == '/' && i + 1 < n && code[i + 1] == '/')
+            {
+                FlushPlain();
+                int s = i;
+                while (i < n && code[i] != '\n') i++;
+                inlines.Add(new Run(code[s..i]) { Foreground = SynCommentBrush });
+                continue;
+            }
+            if (c == '/' && i + 1 < n && code[i + 1] == '*')
+            {
+                FlushPlain();
+                int s = i;
+                i += 2;
+                while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/')) i++;
+                i = Math.Min(n, i + 2);
+                inlines.Add(new Run(code[s..i]) { Foreground = SynCommentBrush });
+                continue;
+            }
+            if (hashComments && c == '#' && !(i + 1 < n && code[i + 1] == '['))
+            {
+                FlushPlain();
+                int s = i;
+                while (i < n && code[i] != '\n') i++;
+                inlines.Add(new Run(code[s..i]) { Foreground = SynCommentBrush });
+                continue;
+            }
+            if (dashComments && c == '-' && i + 1 < n && code[i + 1] == '-')
+            {
+                FlushPlain();
+                int s = i;
+                while (i < n && code[i] != '\n') i++;
+                inlines.Add(new Run(code[s..i]) { Foreground = SynCommentBrush });
+                continue;
+            }
+            if (c is '"' or '\'' or '`')
+            {
+                FlushPlain();
+                char q = c;
+                int s = i++;
+                while (i < n)
+                {
+                    if (code[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                    if (code[i] == q) { i++; break; }
+                    if (code[i] == '\n' && q != '`') break;
+                    i++;
+                }
+                inlines.Add(new Run(code[s..i]) { Foreground = SynStringBrush });
+                continue;
+            }
+            if (char.IsAsciiDigit(c) && (i == 0 || !(char.IsLetterOrDigit(code[i - 1]) || code[i - 1] == '_')))
+            {
+                FlushPlain();
+                int s = i++;
+                while (i < n && (char.IsLetterOrDigit(code[i]) || code[i] == '_'
+                       || (code[i] == '.' && i + 1 < n && char.IsAsciiDigit(code[i + 1])))) i++;
+                inlines.Add(new Run(code[s..i]) { Foreground = SynNumberBrush });
+                continue;
+            }
+            if (char.IsLetter(c) || c == '_')
+            {
+                int s = i++;
+                while (i < n && (char.IsLetterOrDigit(code[i]) || code[i] == '_')) i++;
+                string word = code[s..i];
+                int k = i;
+                while (k < n && (code[k] == ' ' || code[k] == '\t')) k++;
+                bool isFunc = k < n && (code[k] == '(' || code[k] == '!');
+                bool isPascal = word.Length >= 2 && char.IsUpper(word[0]) && word.AsSpan(1).IndexOfAnyInRange('a', 'z') >= 0;
+                if (CodeKeywords.Contains(word))
+                {
+                    FlushPlain();
+                    inlines.Add(new Run(word) { Foreground = SynKeywordBrush });
+                }
+                else if (CodePrimitiveTypes.Contains(word) || isPascal)
+                {
+                    FlushPlain();
+                    inlines.Add(new Run(word) { Foreground = SynTypeBrush });
+                }
+                else if (isFunc)
+                {
+                    FlushPlain();
+                    inlines.Add(new Run(word) { Foreground = SynFunctionBrush });
+                }
+                else
+                {
+                    plain.Append(word);
+                }
+                continue;
+            }
+            plain.Append(c);
+            i++;
+        }
+        FlushPlain();
+    }
 }

@@ -22,6 +22,7 @@ pub enum IpcServerError {
 pub struct IpcServer {
     socket_path: PathBuf,
     connected_clients: Arc<AtomicU32>,
+    connected_viewers: Arc<AtomicU32>,
     shutdown: Arc<Notify>,
 }
 
@@ -29,10 +30,12 @@ impl IpcServer {
     pub fn start(core: WireLoomCore, socket_path: &Path) -> Result<Self, IpcServerError> {
         let mut listener = UdsListener::bind(socket_path)?;
         let connected_clients = Arc::new(AtomicU32::new(0));
+        let connected_viewers = Arc::new(AtomicU32::new(0));
         let shutdown = Arc::new(Notify::new());
         let path_owned = socket_path.to_path_buf();
 
         let clients_c = connected_clients.clone();
+        let viewers_c = connected_viewers.clone();
         let shutdown_c = shutdown.clone();
         tokio::spawn(async move {
             loop {
@@ -42,8 +45,9 @@ impl IpcServer {
                             Some(conn) => {
                                 let core_c = core.clone();
                                 let clients_cc = clients_c.clone();
+                                let viewers_cc = viewers_c.clone();
                                 tokio::spawn(async move {
-                                    handle_ipc_client(core_c, conn, clients_cc).await;
+                                    handle_ipc_client(core_c, conn, clients_cc, viewers_cc).await;
                                 });
                             }
                             None => break,
@@ -61,6 +65,7 @@ impl IpcServer {
         Ok(Self {
             socket_path: path_owned,
             connected_clients,
+            connected_viewers,
             shutdown,
         })
     }
@@ -82,6 +87,7 @@ async fn handle_ipc_client(
     core: WireLoomCore,
     mut conn: FramedUdsConnection,
     connected_clients: Arc<AtomicU32>,
+    connected_viewers: Arc<AtomicU32>,
 ) {
     // 1. First frame MUST be Hello handshake
     let first = match conn.rx.recv().await {
@@ -142,7 +148,11 @@ async fn handle_ipc_client(
         return;
     }
 
+    let is_viewer = hello.client_kind.eq_ignore_ascii_case("viewer");
     connected_clients.fetch_add(1, Ordering::Relaxed);
+    if is_viewer {
+        connected_viewers.fetch_add(1, Ordering::AcqRel);
+    }
     debug!(
         "IPC client connected: kind={} version={}",
         hello.client_kind, hello.client_version
@@ -210,6 +220,12 @@ async fn handle_ipc_client(
         h.abort();
     }
     connected_clients.fetch_sub(1, Ordering::Relaxed);
+    if is_viewer {
+        let prev = connected_viewers.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            core.on_last_viewer_disconnected().await;
+        }
+    }
 }
 
 fn event_matches_subs(ev: &wireloom_proto::ipc::v1::Event, subs: &HashSet<String>) -> bool {

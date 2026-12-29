@@ -17,6 +17,7 @@ message PexPeerCard {
   uint64 capabilities_bits = 6;
   uint64 updated_at_ms = 7;
   bytes signature = 8;         // 64-byte Ed25519 signature over canonical signed bytes
+  bytes avatar_file_id = 9;    // Optional 32-byte BLAKE3 ChunkStore file_id for 256x256 custom avatar
 }
 
 // Single-line invite code payload encoded as "wl1:<base64url(InvitePayload)>".

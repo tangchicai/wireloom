@@ -23,7 +23,7 @@ ApplicationWindow {
     palette.button: wireloom.theme.badgeBg
     palette.buttonText: wireloom.theme.textPrimary
     palette.highlight: wireloom.theme.accentPrimary
-    palette.highlightedText: "#ffffff"
+    palette.highlightedText: wireloom.theme.accentText
     palette.mid: wireloom.theme.bgL3Hover
 
     // 0: Chat, 1: Forza, 2: Files, 3: Settings
@@ -569,7 +569,7 @@ ApplicationWindow {
                 anchors.rightMargin: 6
                 spacing: 6
 
-                // Draggable CSD title region (double-click to maximize/restore)
+                // Draggable CSD title region (double-click to maximize/restore, right-click for window menu)
                 Item {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
@@ -581,6 +581,32 @@ ApplicationWindow {
                         onDoubleTapped: {
                             if (root.visibility === Window.Maximized) root.showNormal()
                             else root.showMaximized()
+                        }
+                    }
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: titlebarWinMenu.popup()
+                    }
+                    Menu {
+                        id: titlebarWinMenu
+                        MenuItem {
+                            text: wireloom.tr.winMenuRestore
+                            enabled: root.visibility === Window.Maximized
+                            onTriggered: root.showNormal()
+                        }
+                        MenuItem {
+                            text: wireloom.tr.winMenuMaximize
+                            enabled: root.visibility !== Window.Maximized
+                            onTriggered: root.showMaximized()
+                        }
+                        MenuItem {
+                            text: wireloom.tr.winMenuMinimize
+                            onTriggered: root.showMinimized()
+                        }
+                        MenuSeparator {}
+                        MenuItem {
+                            text: wireloom.tr.winMenuClose
+                            onTriggered: root.close()
                         }
                     }
                     RowLayout {
@@ -647,6 +673,10 @@ ApplicationWindow {
                 Button {
                     id: clusterTopBtn
                     implicitHeight: 28
+                    topPadding: 0
+                    bottomPadding: 0
+                    leftPadding: 10
+                    rightPadding: 10
                     Layout.alignment: Qt.AlignVCenter
                     hoverEnabled: true
                     background: Rectangle {
@@ -654,27 +684,32 @@ ApplicationWindow {
                         color: clusterTopBtn.hovered ? wireloom.theme.bgL3Hover : wireloom.theme.badgeBg
                         border.color: wireloom.theme.borderRest
                     }
-                    contentItem: Row {
-                        spacing: 4
-                        anchors.centerIn: parent
-                        Label {
-                            text: wireloom.tr.menuCluster
-                            color: wireloom.theme.textPrimary
-                            font.pixelSize: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Canvas {
-                            width: 10; height: 10
-                            anchors.verticalCenter: parent.verticalCenter
-                            onPaint: {
-                                var ctx = getContext("2d")
-                                ctx.clearRect(0, 0, width, height)
-                                ctx.strokeStyle = "#c8cbd3"
-                                ctx.lineWidth = 1.4
-                                ctx.lineCap = "round"; ctx.lineJoin = "round"
-                                ctx.beginPath()
-                                ctx.moveTo(2, 3.5); ctx.lineTo(5, 6.8); ctx.lineTo(8, 3.5)
-                                ctx.stroke()
+                    contentItem: Item {
+                        implicitWidth: clRow.implicitWidth
+                        implicitHeight: 28
+                        Row {
+                            id: clRow
+                            spacing: 4
+                            anchors.centerIn: parent
+                            Label {
+                                text: wireloom.tr.menuCluster
+                                color: wireloom.theme.textPrimary
+                                font.pixelSize: 12
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
+                            Canvas {
+                                width: 10; height: 10
+                                anchors.verticalCenter: parent.verticalCenter
+                                onPaint: {
+                                    var ctx = getContext("2d")
+                                    ctx.clearRect(0, 0, width, height)
+                                    ctx.strokeStyle = "#c8cbd3"
+                                    ctx.lineWidth = 1.4
+                                    ctx.lineCap = "round"; ctx.lineJoin = "round"
+                                    ctx.beginPath()
+                                    ctx.moveTo(2, 3.5); ctx.lineTo(5, 6.8); ctx.lineTo(8, 3.5)
+                                    ctx.stroke()
+                                }
                             }
                         }
                     }
@@ -702,6 +737,7 @@ ApplicationWindow {
                 Button {
                     id: leftPaneToggleBtn
                     implicitWidth: 28; implicitHeight: 28
+                    padding: 0
                     Layout.alignment: Qt.AlignVCenter
                     checked: !wireloom.leftPaneCollapsed
                     visible: root.activeWorkspace === 0
@@ -713,15 +749,18 @@ ApplicationWindow {
                         color: leftPaneToggleBtn.hovered ? wireloom.theme.bgL3Hover : (leftPaneToggleBtn.checked ? wireloom.theme.badgeBg : "transparent")
                         border.color: wireloom.theme.borderRest
                     }
-                    contentItem: Canvas {
-                        anchors.centerIn: parent; width: 14; height: 14
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            ctx.strokeStyle = "#c8cbd3"; ctx.lineWidth = 1.2
-                            ctx.strokeRect(1.5, 2.5, 11, 9)
-                            ctx.fillStyle = "#c8cbd3"
-                            ctx.fillRect(1.5, 2.5, 3.8, 9)
+                    contentItem: Item {
+                        implicitWidth: 28; implicitHeight: 28
+                        Canvas {
+                            anchors.centerIn: parent; width: 14; height: 14
+                            onPaint: {
+                                var ctx = getContext("2d")
+                                ctx.clearRect(0, 0, width, height)
+                                ctx.strokeStyle = "#c8cbd3"; ctx.lineWidth = 1.2
+                                ctx.strokeRect(1.5, 2.5, 11, 9)
+                                ctx.fillStyle = "#c8cbd3"
+                                ctx.fillRect(1.5, 2.5, 3.8, 9)
+                            }
                         }
                     }
                     onClicked: wireloom.leftPaneCollapsed = !wireloom.leftPaneCollapsed
@@ -730,6 +769,7 @@ ApplicationWindow {
                 Button {
                     id: rightPaneToggleBtn
                     implicitWidth: 28; implicitHeight: 28
+                    padding: 0
                     Layout.alignment: Qt.AlignVCenter
                     checked: !wireloom.rightPaneCollapsed
                     visible: root.activeWorkspace === 0
@@ -741,15 +781,18 @@ ApplicationWindow {
                         color: rightPaneToggleBtn.hovered ? wireloom.theme.bgL3Hover : (rightPaneToggleBtn.checked ? wireloom.theme.badgeBg : "transparent")
                         border.color: wireloom.theme.borderRest
                     }
-                    contentItem: Canvas {
-                        anchors.centerIn: parent; width: 14; height: 14
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            ctx.strokeStyle = "#c8cbd3"; ctx.lineWidth = 1.2
-                            ctx.strokeRect(1.5, 2.5, 11, 9)
-                            ctx.fillStyle = "#c8cbd3"
-                            ctx.fillRect(8.7, 2.5, 3.8, 9)
+                    contentItem: Item {
+                        implicitWidth: 28; implicitHeight: 28
+                        Canvas {
+                            anchors.centerIn: parent; width: 14; height: 14
+                            onPaint: {
+                                var ctx = getContext("2d")
+                                ctx.clearRect(0, 0, width, height)
+                                ctx.strokeStyle = "#c8cbd3"; ctx.lineWidth = 1.2
+                                ctx.strokeRect(1.5, 2.5, 11, 9)
+                                ctx.fillStyle = "#c8cbd3"
+                                ctx.fillRect(8.7, 2.5, 3.8, 9)
+                            }
                         }
                     }
                     onClicked: wireloom.rightPaneCollapsed = !wireloom.rightPaneCollapsed
@@ -758,6 +801,7 @@ ApplicationWindow {
                 Button {
                     id: moreTopBtn
                     implicitWidth: 28; implicitHeight: 28
+                    padding: 0
                     Layout.alignment: Qt.AlignVCenter
                     hoverEnabled: true
                     background: Rectangle {
@@ -765,15 +809,18 @@ ApplicationWindow {
                         color: moreTopBtn.hovered ? wireloom.theme.bgL3Hover : wireloom.theme.badgeBg
                         border.color: wireloom.theme.borderRest
                     }
-                    contentItem: Canvas {
-                        anchors.centerIn: parent; width: 14; height: 14
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            ctx.fillStyle = "#c8cbd3"
-                            var xs = [3, 7, 11]
-                            for (var i = 0; i < 3; i++) {
-                                ctx.beginPath(); ctx.arc(xs[i], 7, 1.3, 0, Math.PI * 2); ctx.fill()
+                    contentItem: Item {
+                        implicitWidth: 28; implicitHeight: 28
+                        Canvas {
+                            anchors.centerIn: parent; width: 14; height: 14
+                            onPaint: {
+                                var ctx = getContext("2d")
+                                ctx.clearRect(0, 0, width, height)
+                                ctx.fillStyle = "#c8cbd3"
+                                var xs = [3, 7, 11]
+                                for (var i = 0; i < 3; i++) {
+                                    ctx.beginPath(); ctx.arc(xs[i], 7, 1.3, 0, Math.PI * 2); ctx.fill()
+                                }
                             }
                         }
                     }
@@ -896,15 +943,38 @@ ApplicationWindow {
                             { ws: 2, icon: "📁", lbl: wireloom.tr.navFiles, iconPx: 15 }
                         ]
                         Button {
+                            id: navBtn
                             Layout.fillWidth: true
                             implicitHeight: 46
+                            padding: 0
+                            hoverEnabled: true
                             checked: root.activeWorkspace === modelData.ws
-                            palette.button: root.activeWorkspace === modelData.ws ? wireloom.theme.accentPrimary : wireloom.theme.bgL1
                             onClicked: root.switchWorkspace(modelData.ws)
-                            contentItem: ColumnLayout {
-                                spacing: 1
-                                Label { text: modelData.icon; font.pixelSize: modelData.iconPx; Layout.alignment: Qt.AlignHCenter }
-                                Label { text: modelData.lbl; font.pixelSize: 9; color: root.activeWorkspace === modelData.ws ? "#ffffff" : wireloom.theme.textSecondary; Layout.alignment: Qt.AlignHCenter; elide: Text.ElideRight }
+                            background: Rectangle {
+                                radius: 8
+                                color: navBtn.checked
+                                    ? wireloom.theme.accentPrimary
+                                    : (navBtn.hovered ? wireloom.theme.bgL3Hover : "transparent")
+                                border.width: 0
+                            }
+                            contentItem: Item {
+                                Column {
+                                    anchors.centerIn: parent
+                                    spacing: 1
+                                    Label {
+                                        text: modelData.icon
+                                        font.pixelSize: modelData.iconPx
+                                        color: navBtn.checked ? wireloom.theme.accentText : wireloom.theme.textPrimary
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                    }
+                                    Label {
+                                        text: modelData.lbl
+                                        font.pixelSize: 9
+                                        color: navBtn.checked ? wireloom.theme.accentText : wireloom.theme.textSecondary
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        elide: Text.ElideRight
+                                    }
+                                }
                             }
                         }
                     }
@@ -912,15 +982,38 @@ ApplicationWindow {
                     Item { Layout.fillHeight: true }
 
                     Button {
+                        id: navSettingsBtn
                         Layout.fillWidth: true
                         implicitHeight: 46
+                        padding: 0
+                        hoverEnabled: true
                         checked: root.activeWorkspace === 3
-                        palette.button: root.activeWorkspace === 3 ? wireloom.theme.accentPrimary : wireloom.theme.bgL1
                         onClicked: root.switchWorkspace(3)
-                        contentItem: ColumnLayout {
-                            spacing: 1
-                            Label { text: "⚙"; font.pixelSize: 15; Layout.alignment: Qt.AlignHCenter }
-                            Label { text: wireloom.tr.navSettings; font.pixelSize: 9; color: root.activeWorkspace === 3 ? "#ffffff" : wireloom.theme.textSecondary; Layout.alignment: Qt.AlignHCenter; elide: Text.ElideRight }
+                        background: Rectangle {
+                            radius: 8
+                            color: navSettingsBtn.checked
+                                ? wireloom.theme.accentPrimary
+                                : (navSettingsBtn.hovered ? wireloom.theme.bgL3Hover : "transparent")
+                            border.width: 0
+                        }
+                        contentItem: Item {
+                            Column {
+                                anchors.centerIn: parent
+                                spacing: 1
+                                Label {
+                                    text: "⚙"
+                                    font.pixelSize: 15
+                                    color: navSettingsBtn.checked ? wireloom.theme.accentText : wireloom.theme.textPrimary
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                }
+                                Label {
+                                    text: wireloom.tr.navSettings
+                                    font.pixelSize: 9
+                                    color: navSettingsBtn.checked ? wireloom.theme.accentText : wireloom.theme.textSecondary
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    elide: Text.ElideRight
+                                }
+                            }
                         }
                     }
                 }
@@ -1337,6 +1430,48 @@ ApplicationWindow {
                                         Button { text: wireloom.tr.saveDisplayName; onClicked: wireloom.setDisplayName(displayNameField.text) }
                                     }
 
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+                                        Rectangle {
+                                            width: 44; height: 44; radius: 22
+                                            color: wireloom.selfAvatarBg
+                                            border.width: 0
+                                            Image {
+                                                id: selfAvImg
+                                                anchors.fill: parent
+                                                visible: wireloom.selfAvatarPath.length > 0
+                                                source: wireloom.selfAvatarPath.length > 0 ? ("image://avatar/" + encodeURIComponent(wireloom.selfAvatarPath)) : ""
+                                                sourceSize: Qt.size(88, 88)
+                                                cache: false
+                                            }
+                                            Label {
+                                                anchors.centerIn: parent
+                                                visible: !selfAvImg.visible || selfAvImg.status !== Image.Ready
+                                                text: wireloom.localDisplayName.length > 0 ? wireloom.localDisplayName.charAt(0).toUpperCase() : "?"
+                                                color: wireloom.selfAvatarFg
+                                                font.pixelSize: 18
+                                                font.bold: true
+                                            }
+                                        }
+                                        Button {
+                                            text: wireloom.tr.uploadAvatar
+                                            font.pixelSize: 12
+                                            onClicked: avatarPickerDialog.open()
+                                        }
+                                        Button {
+                                            text: wireloom.tr.resetAvatar
+                                            font.pixelSize: 12
+                                            onClicked: wireloom.setAvatar("")
+                                        }
+                                        FileDialog {
+                                            id: avatarPickerDialog
+                                            title: wireloom.tr.uploadAvatar
+                                            nameFilters: ["Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.jxl *.heic *.heif *.avif)", "All files (*)"]
+                                            onAccepted: wireloom.setAvatar(selectedFile)
+                                        }
+                                    }
+
                                     Rectangle { Layout.fillWidth: true; height: 1; color: wireloom.theme.borderRest }
                                     Label { text: wireloom.tr.accentColorHeader; color: wireloom.theme.textPrimary; font.pixelSize: 12 }
                                     Flow {
@@ -1347,7 +1482,7 @@ ApplicationWindow {
                                             Button {
                                                 text: (wireloom.accentColor === modelData.hex ? "● " : "") + modelData.label
                                                 palette.button: modelData.hex
-                                                palette.buttonText: "#ffffff"
+                                                palette.buttonText: modelData.fg
                                                 font.pixelSize: 11
                                                 onClicked: {
                                                     wireloom.accentColor = modelData.hex
@@ -1982,6 +2117,27 @@ ApplicationWindow {
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 6
+                                Rectangle {
+                                    width: 24; height: 24; radius: 12
+                                    color: modelData.senderAvatarBg || "#3B82F6"
+                                    border.width: 0
+                                    Image {
+                                        id: msgAvImg
+                                        anchors.fill: parent
+                                        visible: modelData.senderAvatarPath && modelData.senderAvatarPath.length > 0
+                                        source: visible ? ("image://avatar/" + encodeURIComponent(modelData.senderAvatarPath)) : ""
+                                        sourceSize: Qt.size(48, 48)
+                                        cache: true
+                                    }
+                                    Label {
+                                        anchors.centerIn: parent
+                                        visible: !msgAvImg.visible || msgAvImg.status !== Image.Ready
+                                        text: modelData.senderInitial || "?"
+                                        color: modelData.senderAvatarFg || "#FFFFFF"
+                                        font.pixelSize: 11
+                                        font.bold: true
+                                    }
+                                }
                                 Label { text: modelData.sender; color: modelData.canMutate ? "#7dd3fc" : "#60a5fa"; font.bold: true; font.pixelSize: 12 }
                                 Label {
                                     text: root.isTimestampExpanded(modelData.eventIdHex) ? modelData.fullTime : modelData.shortTime
@@ -2271,12 +2427,29 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 spacing: 6
                 Button {
+                    id: attachComposerBtn
                     text: "+ " + wireloom.tr.attachFile
                     font.pixelSize: 12; font.bold: true
+                    padding: 0; leftPadding: 10; rightPadding: 10
                     Layout.preferredHeight: 36
                     Layout.alignment: Qt.AlignBottom
-                    palette.button: wireloom.theme.badgeBg
-                    palette.buttonText: wireloom.theme.textPrimary
+                    hoverEnabled: true
+                    background: Rectangle {
+                        radius: 8
+                        color: attachComposerBtn.down ? wireloom.theme.badgeBg : (attachComposerBtn.hovered ? wireloom.theme.bgL3Hover : "transparent")
+                        border.width: 0
+                    }
+                    contentItem: Item {
+                        implicitWidth: attLbl.implicitWidth
+                        implicitHeight: 36
+                        Label {
+                            id: attLbl
+                            anchors.centerIn: parent
+                            text: attachComposerBtn.text
+                            color: attachComposerBtn.hovered ? wireloom.theme.textPrimary : wireloom.theme.textSecondary
+                            font.pixelSize: 12; font.bold: true
+                        }
+                    }
                     ToolTip.visible: hovered; ToolTip.text: wireloom.tr.pasteImageHint
                     onClicked: imagePickerDialog.open()
                 }
@@ -2370,12 +2543,30 @@ ApplicationWindow {
                     }
                 }
                 Button {
+                    id: sendComposerBtn
                     text: root.editingEventId.length > 0 ? wireloom.tr.save : wireloom.tr.send
+                    padding: 0; leftPadding: 12; rightPadding: 12
                     Layout.preferredWidth: 74
                     Layout.preferredHeight: 36
                     Layout.alignment: Qt.AlignBottom
-                    palette.button: wireloom.theme.accentPrimary
-                    palette.buttonText: wireloom.theme.accentText
+                    hoverEnabled: true
+                    readonly property bool hasDraft: composer.text.trim().length > 0 || root.pendingAttachments.length > 0
+                    background: Rectangle {
+                        radius: 8
+                        color: sendComposerBtn.down ? wireloom.theme.badgeBg : (sendComposerBtn.hovered ? wireloom.theme.bgL3Hover : "transparent")
+                        border.width: 0
+                    }
+                    contentItem: Item {
+                        implicitWidth: sendLbl.implicitWidth
+                        implicitHeight: 36
+                        Label {
+                            id: sendLbl
+                            anchors.centerIn: parent
+                            text: sendComposerBtn.text
+                            color: sendComposerBtn.hasDraft ? wireloom.theme.accentLabel : wireloom.theme.textSecondary
+                            font.pixelSize: 12; font.bold: true
+                        }
+                    }
                     onClicked: root.submitComposer()
                 }
             }

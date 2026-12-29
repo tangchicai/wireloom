@@ -37,14 +37,17 @@ use wireloom_proto::ipc::v1::{
 };
 use wireloom_ui_common::{
     ACCENT_PRESETS, ALBUM_GAP_PX, ALBUM_MAX_VISIBLE_TILES, ALBUM_MAX_WIDTH_PX, ALBUM_RADIUS_PX,
-    APP_ICON_DIM, APP_ICON_PNG_64, APP_ICON_RGBA_64, ChannelScrollState, ForzaHudLaunchOptions,
-    LanguagePref, Locale, MAX_PENDING_ATTACHMENTS, MdBlock, MdSpan, OsNotifier, SEMANTIC_CONNECTED,
-    SEMANTIC_DANGER, SEMANTIC_DANGER_HOVER, SEMANTIC_DISCONNECTED, SEMANTIC_WARNING, Strings,
-    ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, compute_album_rows,
-    extract_file_paths_from_text, format_date_pill, format_full_time, format_short_time,
-    is_likely_image_path, normalize_accent_hex, open_file_native, open_url_native, parse_markdown,
-    pick_any_file, pick_any_files, read_clipboard_image_to_file, save_file_as_native,
-    spawn_forza_hud_process_with_options, spawn_screen_viewer_process, spans_to_plain,
+    APP_ICON_DIM, APP_ICON_PNG_64, APP_ICON_RGBA_64, ChannelScrollState, CodeTokenKind,
+    ForzaHudLaunchOptions, LanguagePref, Locale, MAX_PENDING_ATTACHMENTS, MD_CODE_BG,
+    MD_CODE_BORDER, MD_INLINE_CODE_FG, MD_LINK_FG, MD_QUOTE_BAR, MD_QUOTE_BG, MdBlock, MdSpan,
+    OsNotifier, SEMANTIC_CONNECTED, SEMANTIC_DANGER, SEMANTIC_DANGER_HOVER, SEMANTIC_DISCONNECTED,
+    SEMANTIC_WARNING, Strings, ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, avatar_bg_rgb,
+    avatar_fg_rgb, compute_album_rows, contrast_fg_rgb, extract_file_paths_from_text,
+    format_date_pill, format_full_time, format_short_time, is_likely_image_path,
+    normalize_accent_hex, open_file_native, open_url_native, parse_markdown, pick_any_file,
+    pick_any_files, pick_image_file, read_clipboard_image_to_file, save_file_as_native,
+    spawn_forza_hud_process_with_options, spawn_screen_viewer_process_with_exit, spans_to_plain,
+    tokenize_code,
 };
 
 use crate::forza_view::ForzaPanelMode;
@@ -189,31 +192,84 @@ impl Highlighter for InlineMdHighlighter {
 fn format_md_token(tok: &MdToken, _theme: &Theme) -> Format<Font> {
     match tok {
         MdToken::Bold => Format {
-            color: Some(Color::from_rgb(0.97, 0.98, 1.0)),
+            color: Some(Color::WHITE),
             font: Some(Font {
                 weight: font::Weight::Bold,
                 ..Font::DEFAULT
             }),
         },
         MdToken::Italic => Format {
-            color: Some(Color::from_rgb(0.86, 0.91, 0.98)),
+            color: Some(Color::from_rgb8(0xE6, 0xED, 0xF3)),
             font: Some(Font {
                 style: font::Style::Italic,
                 ..Font::DEFAULT
             }),
         },
         MdToken::Strike => Format {
-            color: Some(Color::from_rgb(0.55, 0.60, 0.68)),
+            color: Some(Color::from_rgb8(0x8B, 0x94, 0x9E)),
             font: None,
         },
         MdToken::Code => Format {
-            color: Some(Color::from_rgb(0.49, 0.83, 0.99)),
+            color: Some(rgb_col(MD_INLINE_CODE_FG)),
             font: Some(Font::MONOSPACE),
         },
         MdToken::Link => Format {
-            color: Some(Color::from_rgb(0.38, 0.65, 0.98)),
+            color: Some(rgb_col(MD_LINK_FG)),
             font: None,
         },
+    }
+}
+
+struct CodeBlockHighlighter {
+    lang: String,
+    current_line: usize,
+    spans: Vec<(Range<usize>, CodeTokenKind)>,
+}
+
+impl Highlighter for CodeBlockHighlighter {
+    type Settings = String;
+    type Highlight = CodeTokenKind;
+    type Iterator<'a> = std::vec::IntoIter<(Range<usize>, CodeTokenKind)>;
+
+    fn new(settings: &Self::Settings) -> Self {
+        Self {
+            lang: settings.clone(),
+            current_line: 0,
+            spans: Vec::new(),
+        }
+    }
+
+    fn update(&mut self, new_settings: &Self::Settings) {
+        self.lang = new_settings.clone();
+    }
+
+    fn change_line(&mut self, line: usize) {
+        self.current_line = line;
+    }
+
+    fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
+        self.current_line = self.current_line.saturating_add(1);
+        self.spans.clear();
+        let mut offset = 0usize;
+        for tok in tokenize_code(&self.lang, line) {
+            let len = tok.text.len();
+            if len > 0 {
+                self.spans.push((offset..offset + len, tok.kind));
+                offset += len;
+            }
+        }
+        self.spans.clone().into_iter()
+    }
+
+    fn current_line(&self) -> usize {
+        self.current_line
+    }
+}
+
+fn format_code_token(tok: &CodeTokenKind, _theme: &Theme) -> Format<Font> {
+    Format {
+        color: Some(rgb_col(tok.rgb())),
+        font: Some(Font::MONOSPACE),
     }
 }
 
@@ -316,6 +372,8 @@ enum VectorGlyph {
     MoreDots,
     PaneLeft,
     PaneRight,
+    Expand,
+    Collapse,
 }
 
 struct VectorIcon {
@@ -405,6 +463,32 @@ impl canvas::Program<Message> for VectorIcon {
                 frame.stroke(&rect, stroke);
                 frame.stroke(&div, stroke);
             }
+            VectorGlyph::Expand => {
+                let mut b = canvas::path::Builder::new();
+                b.move_to(Point::new(cx + 0.5, cy - 4.0));
+                b.line_to(Point::new(cx + 4.0, cy - 4.0));
+                b.line_to(Point::new(cx + 4.0, cy - 0.5));
+                b.move_to(Point::new(cx + 4.0, cy - 4.0));
+                b.line_to(Point::new(cx - 4.0, cy + 4.0));
+                b.move_to(Point::new(cx - 0.5, cy + 4.0));
+                b.line_to(Point::new(cx - 4.0, cy + 4.0));
+                b.line_to(Point::new(cx - 4.0, cy + 0.5));
+                frame.stroke(&b.build(), stroke);
+            }
+            VectorGlyph::Collapse => {
+                let mut b = canvas::path::Builder::new();
+                b.move_to(Point::new(cx + 4.0, cy - 4.0));
+                b.line_to(Point::new(cx + 0.8, cy - 0.8));
+                b.move_to(Point::new(cx + 0.8, cy - 3.6));
+                b.line_to(Point::new(cx + 0.8, cy - 0.8));
+                b.line_to(Point::new(cx + 3.6, cy - 0.8));
+                b.move_to(Point::new(cx - 4.0, cy + 4.0));
+                b.line_to(Point::new(cx - 0.8, cy + 0.8));
+                b.move_to(Point::new(cx - 0.8, cy + 3.6));
+                b.line_to(Point::new(cx - 0.8, cy + 0.8));
+                b.line_to(Point::new(cx - 3.6, cy + 0.8));
+                frame.stroke(&b.build(), stroke);
+            }
         }
         vec![frame.into_geometry()]
     }
@@ -444,6 +528,7 @@ struct PeerView {
     rtt_ms: u32,
     effective_mtu: u32,
     endpoints: String,
+    avatar_local_path: String,
 }
 
 enum RenderedBlock {
@@ -463,6 +548,7 @@ struct MessageView {
     event_id: Vec<u8>,
     short_id: String,
     channel_id: String,
+    sender_node_id: Vec<u8>,
     sender: String,
     hlc_physical_ms: u64,
     hlc_logical: u32,
@@ -560,6 +646,7 @@ impl MessageView {
             event_id: m.event_id.clone(),
             short_id,
             channel_id: m.channel_id.clone(),
+            sender_node_id: m.sender_node_id.clone(),
             sender: m.sender_name.clone(),
             hlc_physical_ms: m.hlc_physical_ms,
             hlc_logical: m.hlc_logical,
@@ -640,6 +727,11 @@ fn build_rendered_blocks(body: &str) -> (Vec<RenderedBlock>, Vec<(String, String
     };
     for blk in parsed {
         match blk {
+            MdBlock::Heading { spans, .. } => {
+                collect_links(&spans);
+                let plain = spans_to_plain(&spans);
+                merged_lines.push(format!("**{plain}**"));
+            }
             MdBlock::CodeBlock { lang, code } => {
                 flush_merged(&mut merged_lines, &mut out);
                 let content = SelectableContent::with_text(&code);
@@ -811,6 +903,9 @@ enum DaemonCmd {
     SetDisplayName {
         display_name: String,
     },
+    SetAvatar {
+        local_image_path: String,
+    },
     EditMessage {
         event_id: Vec<u8>,
         new_body: String,
@@ -951,6 +1046,9 @@ enum Message {
     LoadOlderMessages,
     DisplayNameInputChanged(String),
     SaveDisplayName,
+    PickAvatarImage,
+    AvatarImagePicked(Option<String>),
+    ResetAvatar,
     ToggleTimestamp(Vec<u8>),
     ChatScrolled(scrollable::Viewport),
     JumpToBottom,
@@ -981,6 +1079,7 @@ enum Message {
     AccentInputChanged(String),
     ApplyAccentInput,
     WindowDrag,
+    WindowShowSystemMenu,
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
@@ -1097,6 +1196,8 @@ struct App {
     pending_thumb_handles: HashMap<String, iced_image::Handle>,
     display_name_input: String,
     local_display_name: String,
+    self_node_id: Vec<u8>,
+    avatar_handles: HashMap<Vec<u8>, (String, iced_image::Handle)>,
     forza_udp_ports: Vec<u32>,
     forza_packets_total: u64,
     forza_drivers: Vec<(String, String)>,
@@ -1243,17 +1344,56 @@ fn iced_danger_btn() -> impl Fn(&Theme, button::Status) -> button::Style {
 fn iced_primary_btn(tok: ThemeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = if hovered {
+            tok.accent_hover_rgb
+        } else {
+            tok.accent_rgb
+        };
         button::Style {
-            background: Some(Background::Color(if hovered {
-                rgb_col(tok.accent_hover_rgb)
-            } else {
-                rgb_col(tok.accent_rgb)
-            })),
-            text_color: Color::WHITE,
+            background: Some(Background::Color(rgb_col(bg))),
+            text_color: rgb_col(contrast_fg_rgb(bg)),
             border: Border {
                 color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
                 width: 1.0,
                 radius: 6.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn iced_composer_btn(
+    is_send: bool,
+    has_draft: bool,
+    tok: ThemeTokens,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = match status {
+            button::Status::Pressed => Some(Background::Color(rgb_col(tok.badge_bg_rgb))),
+            button::Status::Hovered => Some(Background::Color(rgb_col(tok.bg_l3_hover_rgb))),
+            _ => None,
+        };
+        let fg = if is_send {
+            if has_draft {
+                rgb_col(tok.accent_text_rgb)
+            } else if hovered {
+                rgb_col(tok.text_primary_rgb)
+            } else {
+                rgb_col(tok.text_secondary_rgb)
+            }
+        } else if hovered {
+            rgb_col(tok.text_primary_rgb)
+        } else {
+            rgb_col(tok.text_secondary_rgb)
+        };
+        button::Style {
+            background: bg,
+            text_color: fg,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 8.0.into(),
             },
             ..Default::default()
         }
@@ -1314,22 +1454,27 @@ fn sender_initial(name: &str) -> String {
 fn pill_btn(active: bool, accent: Color, tok: ThemeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let acc_u32 = ((accent.r * 255.0).round() as u32) << 16
+            | ((accent.g * 255.0).round() as u32) << 8
+            | ((accent.b * 255.0).round() as u32);
         button::Style {
             background: Some(Background::Color(if active {
-                Color::from_rgba(accent.r, accent.g, accent.b, 0.22)
+                accent
             } else if hovered {
                 rgb_col(tok.bg_l3_hover_rgb)
             } else {
                 rgb_col(tok.bg_l3_rgb)
             })),
-            text_color: if active || hovered {
+            text_color: if active {
+                rgb_col(contrast_fg_rgb(acc_u32))
+            } else if hovered {
                 rgb_col(tok.text_primary_rgb)
             } else {
                 rgb_col(tok.badge_text_rgb)
             },
             border: Border {
                 color: if active {
-                    Color::from_rgba(accent.r, accent.g, accent.b, 0.65)
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
                 } else if hovered {
                     Color::from_rgba(1.0, 1.0, 1.0, 0.14)
                 } else {
@@ -1354,7 +1499,9 @@ fn channel_row_btn(active: bool, tok: ThemeTokens) -> impl Fn(&Theme, button::St
             } else {
                 Color::TRANSPARENT
             })),
-            text_color: if active || hovered {
+            text_color: if active {
+                rgb_col(tok.accent_soft_fg_rgb)
+            } else if hovered {
                 rgb_col(tok.text_primary_rgb)
             } else {
                 rgb_col(tok.text_secondary_rgb)
@@ -1480,6 +1627,8 @@ impl App {
             pending_thumb_handles: HashMap::new(),
             display_name_input: String::new(),
             local_display_name: String::new(),
+            self_node_id: Vec::new(),
+            avatar_handles: HashMap::new(),
             forza_udp_ports: vec![5300, 5555],
             forza_packets_total: 0,
             forza_drivers: Vec::new(),
@@ -1682,6 +1831,29 @@ impl App {
                     if !channels.is_empty() {
                         self.channels = channels;
                     }
+                    for p in &peers {
+                        if p.is_self {
+                            self.self_node_id = p.node_id.clone();
+                        }
+                        if !p.avatar_local_path.is_empty() && Path::new(&p.avatar_local_path).is_file() {
+                            let needs_load = self
+                                .avatar_handles
+                                .get(&p.node_id)
+                                .map(|(prev_p, _)| prev_p != &p.avatar_local_path)
+                                .unwrap_or(true);
+                            if needs_load {
+                                self.avatar_handles.insert(
+                                    p.node_id.clone(),
+                                    (
+                                        p.avatar_local_path.clone(),
+                                        iced_image::Handle::from_path(&p.avatar_local_path),
+                                    ),
+                                );
+                            }
+                        } else {
+                            self.avatar_handles.remove(&p.node_id);
+                        }
+                    }
                     self.peers = peers;
                     let mut existing_map: HashMap<Vec<u8>, MessageView> = self
                         .messages
@@ -1876,7 +2048,21 @@ impl App {
                         } else {
                             Some(encode_hex(&self.media_target_node_id))
                         };
-                        spawn_screen_viewer_process(&self.socket_path, target_hex.as_deref());
+                        let cmd_tx_opt = self.cmd_tx.clone();
+                        spawn_screen_viewer_process_with_exit(
+                            &self.socket_path,
+                            target_hex.as_deref(),
+                            move || {
+                                if let Some(tx) = cmd_tx_opt {
+                                    let _ = tx.send(DaemonCmd::ScreenShareAction {
+                                        action: "stop_watch".into(),
+                                        target_node_id: vec![],
+                                        bitrate_mbps: 0,
+                                        fps: 0,
+                                    });
+                                }
+                            },
+                        );
                     }
                 }
                 DaemonUpdate::Telemetry {
@@ -2489,6 +2675,25 @@ impl App {
                     self.send_cmd(DaemonCmd::SetDisplayName { display_name: name });
                 }
             }
+            Message::PickAvatarImage => {
+                return Task::perform(
+                    tokio::task::spawn_blocking(pick_image_file),
+                    |res| Message::AvatarImagePicked(res.ok().flatten()),
+                );
+            }
+            Message::AvatarImagePicked(Some(path)) => {
+                if !path.is_empty() {
+                    self.send_cmd(DaemonCmd::SetAvatar {
+                        local_image_path: path,
+                    });
+                }
+            }
+            Message::AvatarImagePicked(None) => {}
+            Message::ResetAvatar => {
+                self.send_cmd(DaemonCmd::SetAvatar {
+                    local_image_path: String::new(),
+                });
+            }
             Message::ToggleTimestamp(event_id) => {
                 self.context_menu = None;
                 if !self.expanded_timestamps.remove(&event_id) {
@@ -2697,6 +2902,12 @@ impl App {
                     return window::latest().and_then(window::toggle_maximize);
                 }
                 return window::latest().and_then(window::drag);
+            }
+            Message::WindowShowSystemMenu => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    return window::latest().and_then(window::show_system_menu);
+                }
             }
             Message::WindowMinimize => {
                 return window::latest().and_then(|id| window::minimize(id, true));
@@ -3463,7 +3674,8 @@ impl App {
             })
             .align_y(iced::alignment::Vertical::Center),
         )
-        .on_press(Message::WindowDrag);
+        .on_press(Message::WindowDrag)
+        .on_right_press(Message::WindowShowSystemMenu);
 
         let icon_col = rgb_col(tok.badge_text_rgb);
         let win_controls = row![
@@ -3514,10 +3726,14 @@ impl App {
             drag_region,
             button(
                 row![
-                    text(s.menu_cluster).size(12),
+                    text(s.menu_cluster)
+                        .size(12)
+                        .height(Fill)
+                        .align_y(iced::alignment::Vertical::Center),
                     vec_icon(VectorGlyph::ChevronDown, 10.0, icon_col),
                 ]
                 .spacing(4)
+                .height(Fill)
                 .align_y(Alignment::Center),
             )
             .height(Length::Fixed(28.0))
@@ -3626,43 +3842,44 @@ impl App {
         };
 
         // Unified GPUI grouping order: Immediate controls | divider | Dropdown menus
+        let b_lbl = |txt: &'static str| {
+            text(txt)
+                .size(11.5)
+                .height(Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Center)
+        };
         container(
             row![
-                button(text(if self.voice_active { s.leave_voice } else { s.join_voice }).size(11.5))
+                button(b_lbl(if self.voice_active { s.leave_voice } else { s.join_voice }))
                     .height(Length::Fixed(28.0))
                     .padding([0, 9])
-                    .style(pill_btn(self.voice_active, rgb_col(SEMANTIC_CONNECTED), tok))
+                    .style(pill_btn(self.voice_active, rgb_col(tok.accent_rgb), tok))
                     .on_press(Message::VoiceAction("toggle_join".into())),
-                button(text(if self.voice_muted { s.unmute } else { s.mute }).size(11.5))
+                button(b_lbl(if self.voice_muted { s.unmute } else { s.mute }))
                     .height(Length::Fixed(28.0))
                     .padding([0, 9])
-                    .style(pill_btn(self.voice_muted, rgb_col(SEMANTIC_DISCONNECTED), tok))
+                    .style(pill_btn(self.voice_muted, rgb_col(tok.accent_rgb), tok))
                     .on_press(Message::VoiceAction("toggle_mute".into())),
-                button(text(if self.voice_deafened { s.undeafen } else { s.deafen }).size(11.5))
+                button(b_lbl(if self.voice_deafened { s.undeafen } else { s.deafen }))
                     .height(Length::Fixed(28.0))
                     .padding([0, 9])
-                    .style(pill_btn(self.voice_deafened, rgb_col(SEMANTIC_WARNING), tok))
+                    .style(pill_btn(self.voice_deafened, rgb_col(tok.accent_rgb), tok))
                     .on_press(Message::VoiceAction("toggle_deafen".into())),
-                button(
-                    text(if self.screen_sharing {
-                        s.stop_share_short
-                    } else {
-                        s.start_share_short
-                    })
-                    .size(11.5),
-                )
+                button(b_lbl(if self.screen_sharing {
+                    s.stop_share_short
+                } else {
+                    s.start_share_short
+                }))
                 .height(Length::Fixed(28.0))
                 .padding([0, 9])
                 .style(pill_btn(self.screen_sharing, rgb_col(tok.accent_rgb), tok))
                 .on_press(Message::ScreenShareAction("toggle_share".into())),
-                button(
-                    text(if self.screen_watching {
-                        s.stop_watching
-                    } else {
-                        s.watch_viewer
-                    })
-                    .size(11.5),
-                )
+                button(b_lbl(if self.screen_watching {
+                    s.stop_watching
+                } else {
+                    s.watch_viewer
+                }))
                 .height(Length::Fixed(28.0))
                 .padding([0, 9])
                 .style(pill_btn(self.screen_watching, rgb_col(tok.accent_rgb), tok))
@@ -3676,10 +3893,11 @@ impl App {
                     }),
                 button(
                     row![
-                        text(s.menu_voice).size(11.5),
+                        b_lbl(s.menu_voice),
                         vec_icon(VectorGlyph::ChevronDown, 10.0, icon_col),
                     ]
                     .spacing(4)
+                    .height(Fill)
                     .align_y(Alignment::Center),
                 )
                 .height(Length::Fixed(28.0))
@@ -3688,10 +3906,11 @@ impl App {
                 .on_press(Message::ToggleMenu(OpenMenu::Voice)),
                 button(
                     row![
-                        text(s.menu_screen).size(11.5),
+                        b_lbl(s.menu_screen),
                         vec_icon(VectorGlyph::ChevronDown, 10.0, icon_col),
                     ]
                     .spacing(4)
+                    .height(Fill)
                     .align_y(Alignment::Center),
                 )
                 .height(Length::Fixed(28.0))
@@ -4079,30 +4298,42 @@ impl App {
 
             let mut card_col = column![].spacing(5);
 
-            let is_self_av = msg.is_self;
-            let avatar = container(
-                text(sender_initial(&msg.sender))
-                    .size(11)
-                    .color(Color::WHITE)
-                    .align_x(iced::alignment::Horizontal::Center)
-                    .align_y(iced::alignment::Vertical::Center),
-            )
-            .width(Length::Fixed(22.0))
-            .height(Length::Fixed(22.0))
-            .center_x(Length::Fixed(22.0))
-            .center_y(Length::Fixed(22.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(if is_self_av {
-                    rgb_col(tok.accent_rgb)
-                } else {
-                    rgb_col(tok.badge_bg_rgb)
-                })),
-                border: Border {
-                    radius: 11.0.into(),
+            let av_seed = if msg.sender_node_id.is_empty() {
+                msg.sender.clone()
+            } else {
+                encode_hex(&msg.sender_node_id)
+            };
+            let av_bg = avatar_bg_rgb(&av_seed);
+            let av_fg = avatar_fg_rgb(&av_seed);
+            let avatar: Element<'_, Message> = if let Some((_, handle)) = self.avatar_handles.get(&msg.sender_node_id) {
+                iced_image(handle.clone())
+                    .width(Length::Fixed(24.0))
+                    .height(Length::Fixed(24.0))
+                    .content_fit(ContentFit::Cover)
+                    .border_radius(12.0)
+                    .into()
+            } else {
+                container(
+                    text(sender_initial(&msg.sender))
+                        .size(11)
+                        .color(rgb_col(av_fg))
+                        .align_x(iced::alignment::Horizontal::Center)
+                        .align_y(iced::alignment::Vertical::Center),
+                )
+                .width(Length::Fixed(24.0))
+                .height(Length::Fixed(24.0))
+                .center_x(Length::Fixed(24.0))
+                .center_y(Length::Fixed(24.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgb_col(av_bg))),
+                    border: Border {
+                        radius: 12.0.into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            });
+                })
+                .into()
+            };
 
             let mut hdr_row = row![
                 avatar,
@@ -4216,9 +4447,9 @@ impl App {
                                 container(ed)
                                     .padding([4, 8])
                                     .style(move |_| container::Style {
-                                        background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
+                                        background: Some(Background::Color(rgb_col(MD_QUOTE_BG))),
                                         border: Border {
-                                            color: rgb_col(tok.accent_border_rgb),
+                                            color: rgb_col(MD_QUOTE_BAR),
                                             width: 1.5,
                                             radius: 5.0.into(),
                                         },
@@ -4239,14 +4470,17 @@ impl App {
                                 .font(Font::MONOSPACE)
                                 .size(12)
                                 .padding(6)
-                                .color(rgb_col(tok.text_primary_rgb))
+                                .highlight_with::<CodeBlockHighlighter>(
+                                    lang.clone(),
+                                    format_code_token,
+                                )
                                 .into();
                             let code_box = container(
                                 column![
                                     row![
                                         text(if lang.is_empty() { "code" } else { lang.as_str() })
                                             .size(10.5)
-                                            .color(rgb_col(tok.text_secondary_rgb)),
+                                            .color(Color::from_rgb8(0x8B, 0x94, 0x9E)),
                                         iced::widget::space::horizontal(),
                                         button(text(s.menu_copy_code).size(10.5))
                                             .padding([2, 6])
@@ -4259,13 +4493,13 @@ impl App {
                                 .spacing(4),
                             )
                             .width(Fill)
-                            .padding(6)
-                            .style(move |_| container::Style {
-                                background: Some(Background::Color(rgb_col(tok.bg_l0_rgb))),
+                            .padding([6, 8])
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(rgb_col(MD_CODE_BG))),
                                 border: Border {
-                                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.07),
+                                    color: rgb_col(MD_CODE_BORDER),
                                     width: 1.0,
-                                    radius: 6.0.into(),
+                                    radius: 7.0.into(),
                                 },
                                 ..Default::default()
                             });
@@ -4719,14 +4953,14 @@ impl App {
             };
             (self.logical_size.width - 54.0 - lw - rw).max(260.0)
         };
-        let editor_inner_w = (chat_pane_w - 190.0).max(120.0);
-        let est_chars_per_line = (editor_inner_w / 7.5).max(12.0);
-        let est_visual_lines: usize = self
-            .composer_content
-            .lines()
+        let editor_inner_w = (chat_pane_w - 200.0).max(120.0);
+        let est_chars_per_line = (editor_inner_w / 7.4).max(12.0);
+        let raw_composer_text = self.composer_content.text();
+        let raw_split_lines: usize = raw_composer_text.split('\n').count().max(1);
+        let wrapped_visual_lines: usize = raw_composer_text
+            .split('\n')
             .map(|l| {
                 let units: f32 = l
-                    .text
                     .chars()
                     .map(|c| if c.is_ascii() { 1.0 } else { 1.85 })
                     .sum();
@@ -4734,7 +4968,10 @@ impl App {
             })
             .sum::<usize>()
             .max(1);
+        let est_visual_lines = raw_split_lines.max(wrapped_visual_lines);
         let show_expand_btn = est_visual_lines > 1 || composer_expanded;
+        let auto_target_h = ((est_visual_lines as f32) * 19.0 + 17.0).clamp(36.0, auto_max_h);
+        let editor_fixed_h = if composer_expanded { expanded_h } else { auto_target_h };
 
         let mut editor = text_editor(&self.composer_content)
             .placeholder(s.composer_placeholder)
@@ -4784,17 +5021,14 @@ impl App {
                 text_editor::Binding::from_key_press(kp)
             });
 
-        editor = if composer_expanded {
-            editor.height(Length::Fixed(expanded_h))
-        } else {
-            editor
-                .height(Length::Shrink)
-                .min_height(22.0)
-                .max_height((auto_max_h - 14.0).max(22.0))
-        };
+        editor = editor.height(Length::Fixed(editor_fixed_h));
 
         let editor_area: Element<'_, Message> = if show_expand_btn {
-            let icon = if composer_expanded { "⤡" } else { "⤢" };
+            let glyph = if composer_expanded {
+                VectorGlyph::Collapse
+            } else {
+                VectorGlyph::Expand
+            };
             let tip = if composer_expanded {
                 s.collapse_composer
             } else {
@@ -4802,10 +5036,11 @@ impl App {
             };
             let toggle_btn = tooltip(
                 button(
-                    text(icon)
-                        .size(12)
+                    container(vec_icon(glyph, 12.0, rgb_col(tok.badge_text_rgb)))
                         .width(Fill)
-                        .align_x(iced::alignment::Horizontal::Center),
+                        .height(Fill)
+                        .center_x(Fill)
+                        .center_y(Fill),
                 )
                 .width(Length::Fixed(24.0))
                 .height(Length::Fixed(22.0))
@@ -4830,12 +5065,13 @@ impl App {
                     .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Composer)),
                 container(toggle_btn)
                     .width(Fill)
-                    .height(Fill)
+                    .height(Length::Fixed(editor_fixed_h))
                     .align_x(iced::alignment::Horizontal::Right)
                     .align_y(iced::alignment::Vertical::Top)
-                    .padding([4, 4]),
+                    .padding([5, 5]),
             ]
             .width(Fill)
+            .height(Length::Fixed(editor_fixed_h))
             .into()
         } else {
             mouse_area(editor)
@@ -4843,17 +5079,18 @@ impl App {
                 .into()
         };
 
+        let has_draft = !raw_composer_text.trim().is_empty() || !self.pending_attachments.is_empty();
         let composer_row = row![
             button(
                 text(format!("+ {}", s.attach_file))
-                    .size(11.5)
+                    .size(12)
                     .height(Fill)
                     .align_x(iced::alignment::Horizontal::Center)
                     .align_y(iced::alignment::Vertical::Center),
             )
             .height(Length::Fixed(36.0))
             .padding([0, 12])
-            .style(iced_neutral_btn(false, tok))
+            .style(iced_composer_btn(false, has_draft, tok))
             .on_press(Message::PickImage),
             container(editor_area).width(Fill),
             button(
@@ -4867,7 +5104,7 @@ impl App {
             .width(Length::Fixed(72.0))
             .height(Length::Fixed(36.0))
             .padding([0, 10])
-            .style(iced_primary_btn(tok))
+            .style(iced_composer_btn(true, has_draft, tok))
             .on_press(Message::SubmitChat),
         ]
         .spacing(6)
@@ -5160,6 +5397,56 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
 
+        let self_av_seed = if self.self_node_id.is_empty() {
+            self.local_display_name.clone()
+        } else {
+            encode_hex(&self.self_node_id)
+        };
+        let self_av_bg = avatar_bg_rgb(&self_av_seed);
+        let self_av_fg = avatar_fg_rgb(&self_av_seed);
+        let self_avatar_preview: Element<'_, Message> = if let Some((_, handle)) = self.avatar_handles.get(&self.self_node_id) {
+            iced_image(handle.clone())
+                .width(Length::Fixed(44.0))
+                .height(Length::Fixed(44.0))
+                .content_fit(ContentFit::Cover)
+                .border_radius(22.0)
+                .into()
+        } else {
+            container(
+                text(sender_initial(&self.local_display_name))
+                    .size(18)
+                    .color(rgb_col(self_av_fg))
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Length::Fixed(44.0))
+            .height(Length::Fixed(44.0))
+            .center_x(Length::Fixed(44.0))
+            .center_y(Length::Fixed(44.0))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(rgb_col(self_av_bg))),
+                border: Border {
+                    radius: 22.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+        };
+        let avatar_row = row![
+            self_avatar_preview,
+            button(text(s.upload_avatar).size(11.5))
+                .padding([5, 10])
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::PickAvatarImage),
+            button(text(s.reset_avatar).size(11.5))
+                .padding([5, 10])
+                .style(iced_neutral_btn(false, tok))
+                .on_press(Message::ResetAvatar),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
         let core_ver = self.connected_version.as_deref().unwrap_or(s.offline);
         let content = column![
             text(s.settings_header).size(16).color(rgb_col(tok.text_primary_rgb)),
@@ -5173,6 +5460,7 @@ impl App {
                     .on_press(Message::SaveDisplayName),
             ]
             .spacing(6),
+            avatar_row,
             rule::horizontal(1),
             text(s.accent_color_header).size(12.5).color(rgb_col(tok.text_primary_rgb)),
             accent_presets_col,
@@ -7082,6 +7370,21 @@ fn daemon_worker_stream(
                                     }
                                 }
                             }
+                            DaemonCmd::SetAvatar { local_image_path } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::SetAvatar(ipc::SetAvatarRequest {
+                                        local_image_path,
+                                    })),
+                                }).await {
+                                    if r.ok {
+                                        if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                            let _ = output.send(snap).await;
+                                        }
+                                    } else if let Some(err) = r.error {
+                                        let _ = output.send(DaemonUpdate::Banner(err.message)).await;
+                                    }
+                                }
+                            }
                             DaemonCmd::EditMessage { event_id, new_body } => {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::EditMessage(EditMessageRequest {
@@ -7622,6 +7925,7 @@ async fn fetch_snapshot(
             rtt_ms: p.rtt_ms,
             effective_mtu: p.effective_mtu,
             endpoints: p.endpoints.join(", "),
+            avatar_local_path: p.avatar_local_path,
         })
         .collect();
 

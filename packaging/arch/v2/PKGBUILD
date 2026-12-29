@@ -13,7 +13,7 @@ pkgname=(
   wireloom-ui-avalonia
 )
 pkgver=0.1.0
-pkgrel=24
+pkgrel=25
 pkgdesc='Private WireGuard-mesh IM, low-latency Opus voice, 50Mbps screen share, and Local-First ChunkStore (x86-64-v2)'
 arch=('x86_64')
 url='https://github.com/tangchicai/wireloom'
@@ -236,7 +236,7 @@ package_wireloom-ui-qt6() {
 
 package_wireloom-ui-avalonia() {
   pkgdesc='WireLoom cross-platform Avalonia 12 (.NET 11 framework-dependent) thin GUI head (x86-64-v2 legacy-safe)'
-  depends=("wireloom-core=${pkgver}-${pkgrel}" 'dotnet-runtime' 'glibc' 'gcc-libs' 'fontconfig')
+  depends=("wireloom-core=${pkgver}-${pkgrel}" 'dotnet-runtime' 'glibc' 'gcc-libs' 'fontconfig' 'wl-clipboard')
   optdepends=(
     'wireloom-viewer: standalone 50Mbps screen share viewer'
   )

@@ -116,10 +116,133 @@ QString detectSystemLocale() {
                                                                        : QStringLiteral("en-US");
 }
 
+QString highlightCodeHtml(const QString& lang, const QString& code) {
+    static const QSet<QString> kKeywords = {
+        QStringLiteral("fn"), QStringLiteral("let"), QStringLiteral("mut"), QStringLiteral("const"),
+        QStringLiteral("static"), QStringLiteral("pub"), QStringLiteral("struct"), QStringLiteral("enum"),
+        QStringLiteral("impl"), QStringLiteral("trait"), QStringLiteral("type"), QStringLiteral("where"),
+        QStringLiteral("use"), QStringLiteral("mod"), QStringLiteral("crate"), QStringLiteral("super"),
+        QStringLiteral("self"), QStringLiteral("Self"), QStringLiteral("async"), QStringLiteral("await"),
+        QStringLiteral("move"), QStringLiteral("match"), QStringLiteral("if"), QStringLiteral("else"),
+        QStringLiteral("for"), QStringLiteral("while"), QStringLiteral("loop"), QStringLiteral("in"),
+        QStringLiteral("break"), QStringLiteral("continue"), QStringLiteral("return"), QStringLiteral("unsafe"),
+        QStringLiteral("as"), QStringLiteral("true"), QStringLiteral("false"), QStringLiteral("null"),
+        QStringLiteral("nil"), QStringLiteral("None"), QStringLiteral("Some"), QStringLiteral("Ok"),
+        QStringLiteral("Err"), QStringLiteral("function"), QStringLiteral("var"), QStringLiteral("class"),
+        QStringLiteral("interface"), QStringLiteral("import"), QStringLiteral("export"), QStringLiteral("from"),
+        QStringLiteral("default"), QStringLiteral("new"), QStringLiteral("this"), QStringLiteral("try"),
+        QStringLiteral("catch"), QStringLiteral("throw"), QStringLiteral("switch"), QStringLiteral("case"),
+        QStringLiteral("void"), QStringLiteral("def"), QStringLiteral("elif"), QStringLiteral("lambda"),
+        QStringLiteral("pass"), QStringLiteral("with"), QStringLiteral("not"), QStringLiteral("and"),
+        QStringLiteral("or"), QStringLiteral("is"), QStringLiteral("True"), QStringLiteral("False"),
+        QStringLiteral("public"), QStringLiteral("private"), QStringLiteral("protected"), QStringLiteral("internal"),
+        QStringLiteral("override"), QStringLiteral("readonly"), QStringLiteral("namespace"), QStringLiteral("using"),
+        QStringLiteral("package"), QStringLiteral("func"), QStringLiteral("defer"), QStringLiteral("go"),
+        QStringLiteral("auto"), QStringLiteral("constexpr"), QStringLiteral("nullptr"),
+        QStringLiteral("SELECT"), QStringLiteral("FROM"), QStringLiteral("WHERE"), QStringLiteral("INSERT"),
+        QStringLiteral("UPDATE"), QStringLiteral("DELETE"), QStringLiteral("CREATE"), QStringLiteral("TABLE"),
+        QStringLiteral("JOIN"), QStringLiteral("ORDER"), QStringLiteral("GROUP"), QStringLiteral("LIMIT"),
+    };
+    static const QSet<QString> kPrimitiveTypes = {
+        QStringLiteral("bool"), QStringLiteral("char"), QStringLiteral("str"), QStringLiteral("i8"),
+        QStringLiteral("i16"), QStringLiteral("i32"), QStringLiteral("i64"), QStringLiteral("isize"),
+        QStringLiteral("u8"), QStringLiteral("u16"), QStringLiteral("u32"), QStringLiteral("u64"),
+        QStringLiteral("usize"), QStringLiteral("f32"), QStringLiteral("f64"), QStringLiteral("int"),
+        QStringLiteral("uint"), QStringLiteral("float"), QStringLiteral("double"), QStringLiteral("long"),
+        QStringLiteral("byte"), QStringLiteral("string"), QStringLiteral("object"), QStringLiteral("size_t"),
+    };
+
+    const QString ll = lang.trimmed().toLower();
+    const bool hashComments = (ll.isEmpty() || ll == QStringLiteral("py") || ll == QStringLiteral("python")
+        || ll == QStringLiteral("sh") || ll == QStringLiteral("bash") || ll == QStringLiteral("zsh")
+        || ll == QStringLiteral("toml") || ll == QStringLiteral("yaml") || ll == QStringLiteral("yml")
+        || ll == QStringLiteral("ps1") || ll == QStringLiteral("pwsh") || ll == QStringLiteral("cmake"));
+    const bool dashComments = (ll == QStringLiteral("sql") || ll == QStringLiteral("lua"));
+
+    QString out;
+    out.reserve(code.size() * 2);
+    const int n = code.size();
+    int i = 0;
+    auto span = [&](const char* col, const QString& txt) {
+        out += QStringLiteral("<span style=\"color:%1;\">%2</span>").arg(QString::fromLatin1(col), txt.toHtmlEscaped());
+    };
+
+    while (i < n) {
+        const QChar c = code[i];
+        if (c == QLatin1Char('/') && i + 1 < n && code[i + 1] == QLatin1Char('/')) {
+            int s = i;
+            while (i < n && code[i] != QLatin1Char('\n')) ++i;
+            span("#8B949E", code.mid(s, i - s));
+            continue;
+        }
+        if (c == QLatin1Char('/') && i + 1 < n && code[i + 1] == QLatin1Char('*')) {
+            int s = i;
+            i += 2;
+            while (i + 1 < n && !(code[i] == QLatin1Char('*') && code[i + 1] == QLatin1Char('/'))) ++i;
+            i = qMin(n, i + 2);
+            span("#8B949E", code.mid(s, i - s));
+            continue;
+        }
+        if (hashComments && c == QLatin1Char('#') && !(i + 1 < n && code[i + 1] == QLatin1Char('['))) {
+            int s = i;
+            while (i < n && code[i] != QLatin1Char('\n')) ++i;
+            span("#8B949E", code.mid(s, i - s));
+            continue;
+        }
+        if (dashComments && c == QLatin1Char('-') && i + 1 < n && code[i + 1] == QLatin1Char('-')) {
+            int s = i;
+            while (i < n && code[i] != QLatin1Char('\n')) ++i;
+            span("#8B949E", code.mid(s, i - s));
+            continue;
+        }
+        if (c == QLatin1Char('"') || c == QLatin1Char('\'') || c == QLatin1Char('`')) {
+            const QChar q = c;
+            int s = i++;
+            while (i < n) {
+                if (code[i] == QLatin1Char('\\') && i + 1 < n) { i += 2; continue; }
+                if (code[i] == q) { ++i; break; }
+                if (code[i] == QLatin1Char('\n') && q != QLatin1Char('`')) break;
+                ++i;
+            }
+            span("#A5D6FF", code.mid(s, i - s));
+            continue;
+        }
+        if (c.isDigit() && (i == 0 || !(code[i - 1].isLetterOrNumber() || code[i - 1] == QLatin1Char('_')))) {
+            int s = i++;
+            while (i < n && (code[i].isLetterOrNumber() || code[i] == QLatin1Char('_')
+                   || (code[i] == QLatin1Char('.') && i + 1 < n && code[i + 1].isDigit()))) ++i;
+            span("#79C0FF", code.mid(s, i - s));
+            continue;
+        }
+        if (c.isLetter() || c == QLatin1Char('_')) {
+            int s = i++;
+            while (i < n && (code[i].isLetterOrNumber() || code[i] == QLatin1Char('_'))) ++i;
+            const QString word = code.mid(s, i - s);
+            int k = i;
+            while (k < n && (code[k] == QLatin1Char(' ') || code[k] == QLatin1Char('\t'))) ++k;
+            const bool isFunc = (k < n && (code[k] == QLatin1Char('(') || code[k] == QLatin1Char('!')));
+            const bool isPascal = (word.size() >= 2 && word[0].isUpper() && word.mid(1).contains(QRegularExpression(QStringLiteral("[a-z]"))));
+            if (kKeywords.contains(word)) {
+                span("#FF7B72", word);
+            } else if (kPrimitiveTypes.contains(word) || isPascal) {
+                span("#FFA657", word);
+            } else if (isFunc) {
+                span("#D2A8FF", word);
+            } else {
+                out += word.toHtmlEscaped();
+            }
+            continue;
+        }
+        out += QString(c).toHtmlEscaped();
+        ++i;
+    }
+    return out;
+}
+
 QString formatInlineMarkdownHtml(const QString& line) {
     QString s = line.toHtmlEscaped();
     static const QRegularExpression reCode(QStringLiteral("`([^`]+)`"));
-    s.replace(reCode, QStringLiteral("<code style=\"background-color:#26262e;color:#e4e4e7;\">&nbsp;\\1&nbsp;</code>"));
+    s.replace(reCode, QStringLiteral("<code style=\"background-color:#111216;color:#E6EDF3;font-family:monospace;\">&nbsp;\\1&nbsp;</code>"));
     static const QRegularExpression reBold(QStringLiteral("\\*\\*([^*]+)\\*\\*"));
     s.replace(reBold, QStringLiteral("<b>\\1</b>"));
     static const QRegularExpression reStrike(QStringLiteral("~~([^~]+)~~"));
@@ -127,9 +250,9 @@ QString formatInlineMarkdownHtml(const QString& line) {
     static const QRegularExpression reItalic(QStringLiteral("(?<!\\*)\\*([^*]+)\\*(?!\\*)"));
     s.replace(reItalic, QStringLiteral("<i>\\1</i>"));
     static const QRegularExpression reLink(QStringLiteral("\\[([^\\]]+)\\]\\((https?://[^\\)]+)\\)"));
-    s.replace(reLink, QStringLiteral("<a href=\"\\2\" style=\"color:#60a5fa;text-decoration:underline;\">\\1</a>"));
+    s.replace(reLink, QStringLiteral("<a href=\"\\2\" style=\"color:#58A6FF;text-decoration:underline;\">\\1</a>"));
     static const QRegularExpression reBareUrl(QStringLiteral("(?<!href=\")(?<!>)(https?://[^\\s<>\"]+?)([.,;:!?\\)\\]]*)(?=\\s|$|<)"));
-    s.replace(reBareUrl, QStringLiteral("<a href=\"\\1\" style=\"color:#60a5fa;text-decoration:underline;\">\\1</a>\\2"));
+    s.replace(reBareUrl, QStringLiteral("<a href=\"\\1\" style=\"color:#58A6FF;text-decoration:underline;\">\\1</a>\\2"));
     return s;
 }
 
@@ -154,10 +277,10 @@ void markdownToRichHtml(const QString& body, QString& htmlOut, QString& firstCod
                 if (firstCodeOut.isEmpty()) firstCodeOut = codeText;
                 const QString langHdr = codeLang.isEmpty() ? QStringLiteral("code") : codeLang.toHtmlEscaped();
                 htmlOut += QStringLiteral(
-                    "<div style=\"background-color:#111114;border:1px solid #2b2b33;margin:4px 0;padding:6px;\">"
-                    "<div style=\"color:#8e929b;font-size:10px;\">%1</div>"
-                    "<pre style=\"font-family:monospace;color:#e4e4e7;margin:2px 0;\">%2</pre></div>")
-                    .arg(langHdr, codeText.toHtmlEscaped());
+                    "<div style=\"background-color:#111216;border:1px solid #262830;margin:4px 0;padding:6px;\">"
+                    "<div style=\"color:#8B949E;font-size:10px;\">%1</div>"
+                    "<pre style=\"font-family:monospace;color:#E6EDF3;margin:2px 0;\">%2</pre></div>")
+                    .arg(langHdr, highlightCodeHtml(codeLang, codeText));
                 inCode = false;
                 needBr = false;
             }
@@ -167,15 +290,26 @@ void markdownToRichHtml(const QString& body, QString& htmlOut, QString& firstCod
             codeBuf.append(line);
             continue;
         }
+        static const QRegularExpression reHeading(QStringLiteral("^(#{1,6})\\s+(.*)$"));
+        const QRegularExpressionMatch hm = reHeading.match(trimmed);
+        if (hm.hasMatch()) {
+            const int lvl = hm.captured(1).size();
+            const int px = (lvl == 1) ? 16 : (lvl == 2 ? 14 : 13);
+            htmlOut += QStringLiteral("<div style=\"font-size:%1px;font-weight:700;color:#FFFFFF;margin:3px 0;\">%2</div>")
+                .arg(px)
+                .arg(formatInlineMarkdownHtml(hm.captured(2)));
+            needBr = false;
+            continue;
+        }
         if (trimmed.startsWith(QStringLiteral("> "))) {
             htmlOut += QStringLiteral(
-                "<div style=\"border-left:3px solid #64748b;background-color:#1a1a20;padding:2px 8px;margin:2px 0;\">%1</div>")
+                "<div style=\"border-left:3px solid #4B5263;background-color:#141519;color:#A1A6B3;padding:3px 8px;margin:2px 0;\">%1</div>")
                 .arg(formatInlineMarkdownHtml(trimmed.mid(2)));
             needBr = false;
             continue;
         }
         if (trimmed.startsWith(QStringLiteral("- ")) || trimmed.startsWith(QStringLiteral("* "))) {
-            htmlOut += QStringLiteral("<div><span style=\"color:#8e929b;\">•</span> %1</div>")
+            htmlOut += QStringLiteral("<div><span style=\"color:#A1A6B3;\">•</span> %1</div>")
                 .arg(formatInlineMarkdownHtml(trimmed.mid(2)));
             needBr = false;
             continue;
@@ -183,7 +317,7 @@ void markdownToRichHtml(const QString& body, QString& htmlOut, QString& firstCod
         static const QRegularExpression reOrdered(QStringLiteral("^(\\d+\\.)\\s+(.*)$"));
         const QRegularExpressionMatch om = reOrdered.match(trimmed);
         if (om.hasMatch()) {
-            htmlOut += QStringLiteral("<div><span style=\"color:#8e929b;\">%1</span> %2</div>")
+            htmlOut += QStringLiteral("<div><span style=\"color:#A1A6B3;\">%1</span> %2</div>")
                 .arg(om.captured(1).toHtmlEscaped(), formatInlineMarkdownHtml(om.captured(2)));
             needBr = false;
             continue;
@@ -195,8 +329,8 @@ void markdownToRichHtml(const QString& body, QString& htmlOut, QString& firstCod
     if (inCode && !codeBuf.isEmpty()) {
         const QString codeText = codeBuf.join(QLatin1Char('\n'));
         if (firstCodeOut.isEmpty()) firstCodeOut = codeText;
-        htmlOut += QStringLiteral("<pre style=\"background-color:#111114;color:#e4e4e7;font-family:monospace;\">%1</pre>")
-            .arg(codeText.toHtmlEscaped());
+        htmlOut += QStringLiteral("<pre style=\"background-color:#111216;color:#E6EDF3;font-family:monospace;\">%1</pre>")
+            .arg(highlightCodeHtml(codeLang, codeText));
     }
 }
 
@@ -501,6 +635,37 @@ bool isImageFileNameOrMime(const QString& filename, const QString& mime) {
 }
 } // namespace
 
+double perceivedLuma(Rgb8 c) {
+    return 0.299 * (c.r / 255.0) + 0.587 * (c.g / 255.0) + 0.114 * (c.b / 255.0);
+}
+
+bool isLightBg(Rgb8 c) {
+    return perceivedLuma(c) >= 0.58;
+}
+
+QString contrastFgHex(Rgb8 c) {
+    return isLightBg(c) ? QStringLiteral("#000000") : QStringLiteral("#FFFFFF");
+}
+
+QString contrastSecondaryFgHex(Rgb8 c) {
+    return isLightBg(c) ? QStringLiteral("#2E2E34") : QStringLiteral("#A1A6B3");
+}
+
+Rgb8 avatarBgForSeedRgb(const QString& seed) {
+    static constexpr Rgb8 kPalette[12] = {
+        {0x3B, 0x82, 0xF6}, {0x10, 0xB9, 0x81}, {0xF5, 0x9E, 0x0B}, {0xEF, 0x44, 0x44},
+        {0x8B, 0x5C, 0xF6}, {0xEC, 0x48, 0x99}, {0x06, 0xB6, 0xD4}, {0xF9, 0x73, 0x16},
+        {0x14, 0xB8, 0xA6}, {0x63, 0x66, 0xF1}, {0x84, 0xCC, 0x16}, {0xEA, 0xB3, 0x08},
+    };
+    const QByteArray bytes = seed.toUtf8();
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char b : bytes) {
+        h ^= b;
+        h *= 0x00000100000001B3ULL;
+    }
+    return kPalette[h % 12];
+}
+
 QVariantMap WireLoomBridge::themeTokens() const {
     const Rgb8 l0Base{0x0D, 0x0D, 0x0F};
     const Rgb8 l1Base{0x12, 0x12, 0x15};
@@ -510,24 +675,29 @@ QVariantMap WireLoomBridge::themeTokens() const {
 
     const Rgb8 rawAcc = parseHexRgb(m_accentColor);
     const bool neutral = isNeutralAccent(rawAcc);
-    const Rgb8 primary = neutral ? Rgb8{0x52, 0x52, 0x5B} : calibrateAccentForWhiteText(rawAcc);
-    const Rgb8 hoverAcc = neutral ? Rgb8{0x63, 0x63, 0x6E} : mixLinearRgb(primary, {255, 255, 255}, 0.14);
+    const Rgb8 primary = (neutral && perceivedLuma(rawAcc) < 0.20) ? Rgb8{0x52, 0x52, 0x5B} : rawAcc;
+    const bool lightAcc = isLightBg(primary);
+    const Rgb8 hoverAcc = lightAcc
+        ? mixLinearRgb(primary, {0, 0, 0}, 0.10)
+        : mixLinearRgb(primary, {255, 255, 255}, 0.12);
 
-    const double k0 = neutral ? 0.0 : 0.065;
-    const double k1 = neutral ? 0.0 : 0.075;
-    const double k2 = neutral ? 0.0 : 0.025;
-    const double k3 = neutral ? 0.0 : 0.035;
-    const double k3h = neutral ? 0.0 : 0.055;
+    const double lightScale = lightAcc ? 0.65 : 1.0;
+    const double k0 = neutral ? 0.0 : 0.065 * lightScale;
+    const double k1 = neutral ? 0.0 : 0.075 * lightScale;
+    const double k2 = neutral ? 0.0 : 0.025 * lightScale;
+    const double k3 = neutral ? 0.0 : 0.035 * lightScale;
+    const double k3h = neutral ? 0.0 : 0.055 * lightScale;
 
     const Rgb8 bgL0 = mixLinearRgb(l0Base, primary, k0);
     const Rgb8 bgL1 = mixLinearRgb(l1Base, primary, k1);
     const Rgb8 bgL2 = mixLinearRgb(l2Base, primary, k2);
     const Rgb8 bgL3 = mixLinearRgb(l3Base, primary, k3);
     const Rgb8 bgL3Hover = mixLinearRgb(l3HovBase, primary, k3h);
-    const Rgb8 accentSoft = neutral ? Rgb8{0x27, 0x27, 0x2F} : mixLinearRgb(l1Base, primary, 0.22);
-    const Rgb8 bubbleSelf = neutral ? Rgb8{0x23, 0x23, 0x2A} : mixLinearRgb(l3Base, primary, 0.12);
-    const Rgb8 focusRgb = neutral ? Rgb8{0x71, 0x71, 0x7A} : mixLinearRgb(primary, {255, 255, 255}, 0.22);
-    const Rgb8 accentBorder = neutral ? Rgb8{0x52, 0x52, 0x5B} : mixLinearRgb(primary, {255, 255, 255}, 0.18);
+    const Rgb8 accentSoft = neutral ? Rgb8{0x27, 0x27, 0x2F} : mixLinearRgb(l1Base, primary, 0.16 * lightScale);
+    const Rgb8 bubbleSelf = neutral ? Rgb8{0x23, 0x23, 0x2A} : mixLinearRgb(l3Base, primary, 0.08 * lightScale);
+    const Rgb8 focusRgb = neutral ? (lightAcc ? primary : Rgb8{0x71, 0x71, 0x7A}) : mixLinearRgb(bgL3, primary, 0.50);
+    const Rgb8 accentBorder = neutral ? (lightAcc ? Rgb8{0xA1, 0xA1, 0xAA} : Rgb8{0x52, 0x52, 0x5B}) : mixLinearRgb(bgL3, primary, 0.42);
+    const Rgb8 accentLabel = lightAcc ? primary : mixLinearRgb(primary, {255, 255, 255}, 0.42);
 
     QVariantMap m;
     m.insert(QStringLiteral("bgL0"), rgbHex(bgL0));
@@ -543,22 +713,25 @@ QVariantMap WireLoomBridge::themeTokens() const {
     m.insert(QStringLiteral("accentPrimary"), rgbHex(primary));
     m.insert(QStringLiteral("accentHover"), rgbHex(hoverAcc));
     m.insert(QStringLiteral("accentSoftBg"), rgbHex(accentSoft));
+    m.insert(QStringLiteral("accentSoftText"), contrastFgHex(accentSoft));
     m.insert(QStringLiteral("accentBorder"), rgbHex(accentBorder));
-    m.insert(QStringLiteral("accentText"), QStringLiteral("#FFFFFF"));
+    m.insert(QStringLiteral("accentText"), contrastFgHex(primary));
+    m.insert(QStringLiteral("accentFgSecondary"), contrastSecondaryFgHex(primary));
+    m.insert(QStringLiteral("accentLabel"), rgbHex(accentLabel));
     m.insert(QStringLiteral("bubbleSelf"), rgbHex(bubbleSelf));
-    m.insert(QStringLiteral("bubbleSelfBorder"), neutral ? QStringLiteral("rgba(255,255,255,0.12)") : rgbaStr(primary, 0.34));
+    m.insert(QStringLiteral("bubbleSelfBorder"), neutral ? QStringLiteral("rgba(255,255,255,0.10)") : rgbaStr(primary, 0.28));
     m.insert(QStringLiteral("bubblePeer"), rgbHex(bgL3));
     m.insert(QStringLiteral("bubblePeerBorder"), QStringLiteral("rgba(255,255,255,0.07)"));
-    m.insert(QStringLiteral("textPrimary"), QStringLiteral("#ECEEF2"));
-    m.insert(QStringLiteral("textSecondary"), QStringLiteral("#8E929B"));
-    m.insert(QStringLiteral("textMuted"), QStringLiteral("#5C606A"));
+    m.insert(QStringLiteral("textPrimary"), QStringLiteral("#FFFFFF"));
+    m.insert(QStringLiteral("textSecondary"), QStringLiteral("#A1A6B3"));
+    m.insert(QStringLiteral("textMuted"), QStringLiteral("#6B707C"));
     m.insert(QStringLiteral("semConnected"), QStringLiteral("#22C55E"));
     m.insert(QStringLiteral("semDisconnected"), QStringLiteral("#EF4444"));
     m.insert(QStringLiteral("semWarning"), QStringLiteral("#F59E0B"));
     m.insert(QStringLiteral("semDanger"), QStringLiteral("#DC2626"));
     m.insert(QStringLiteral("semDangerHover"), QStringLiteral("#EF4444"));
-    m.insert(QStringLiteral("codeBg"), QStringLiteral("#111114"));
-    m.insert(QStringLiteral("codeBorder"), QStringLiteral("rgba(255,255,255,0.08)"));
+    m.insert(QStringLiteral("codeBg"), QStringLiteral("#111216"));
+    m.insert(QStringLiteral("codeBorder"), QStringLiteral("#262830"));
     return m;
 }
 
@@ -566,8 +739,11 @@ QVariantList WireLoomBridge::accentPresets() const {
     const bool zh = (effectiveLocale() == QStringLiteral("zh-Hans"));
     QVariantList out;
     auto add = [&](const char* hex, const char* en, const char* zhLabel) {
+        const QString h = QString::fromLatin1(hex);
+        const Rgb8 c = parseHexRgb(h);
         QVariantMap item;
-        item.insert(QStringLiteral("hex"), QString::fromLatin1(hex));
+        item.insert(QStringLiteral("hex"), h);
+        item.insert(QStringLiteral("fg"), contrastFgHex(c));
         item.insert(QStringLiteral("label"), zh ? QString::fromUtf8(zhLabel) : QString::fromUtf8(en));
         out.append(item);
     };
@@ -576,10 +752,19 @@ QVariantList WireLoomBridge::accentPresets() const {
     add("#DC2626", "Crimson", "绯红");
     add("#059669", "Emerald", "翡翠绿");
     add("#7C3AED", "Violet", "丁香紫");
-    add("#D97706", "Amber", "琥珀金");
-    add("#0891B2", "Cyan", "深青");
+    add("#FACC15", "Amber", "琥珀金");
+    add("#38BDF8", "Cyan", "晴空青");
     add("#E11D48", "Rose", "玫瑰红");
+    add("#F4F4F5", "Frost", "霜白");
     return out;
+}
+
+QString WireLoomBridge::selfAvatarBg() const {
+    return rgbHex(avatarBgForSeedRgb(m_selfNodeIdHex.isEmpty() ? m_localDisplayName : m_selfNodeIdHex));
+}
+
+QString WireLoomBridge::selfAvatarFg() const {
+    return contrastFgHex(avatarBgForSeedRgb(m_selfNodeIdHex.isEmpty() ? m_localDisplayName : m_selfNodeIdHex));
 }
 
 QString WireLoomBridge::activeChannelName() const {
@@ -829,6 +1014,13 @@ QVariantMap WireLoomBridge::strings() const {
     put("displayNameLabel", "Display Name", "节点昵称");
     put("displayNamePlaceholder", "Enter new display name...", "输入新的显示名称...");
     put("saveDisplayName", "Save Name", "修改名字");
+    put("avatarHeader", "Avatar", "头像");
+    put("uploadAvatar", "Upload Avatar", "上传头像");
+    put("resetAvatar", "Reset Default", "恢复默认字母头像");
+    put("winMenuRestore", "Restore", "还原");
+    put("winMenuMaximize", "Maximize", "最大化");
+    put("winMenuMinimize", "Minimize", "最小化");
+    put("winMenuClose", "Close", "关闭");
     put("pttMode", "PTT Mode", "按键说话");
     put("pttHold", "Hold to Talk", "按住说话");
     put("masterVolume", "Master Volume", "总音量");
@@ -1320,6 +1512,27 @@ void WireLoomBridge::setDisplayName(const QString& displayName) {
     Request req;
     req.mutable_set_display_name()->set_display_name(trimmed.toStdString());
     sendRequest(req);
+}
+
+void WireLoomBridge::setAvatar(const QString& localPath) {
+    Request req;
+    req.mutable_set_avatar()->set_local_image_path(toLocalFilePath(localPath).toStdString());
+    sendRequest(req);
+}
+
+void WireLoomBridge::spawnTrackedViewer(const QString& targetPeerHex) {
+    QStringList args{QStringLiteral("--socket"), m_socketPath, QStringLiteral("--passive")};
+    if (!targetPeerHex.isEmpty()) {
+        args << QStringLiteral("--peer") << targetPeerHex;
+    }
+    auto* proc = new QProcess(this);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this, proc](int, QProcess::ExitStatus) {
+        proc->deleteLater();
+        if (m_screenWatching) {
+            screenShareAction(QStringLiteral("stop_watch"));
+        }
+    });
+    proc->start(resolveViewerBinary(), args);
 }
 
 void WireLoomBridge::openLocalFile(const QString& path) const {
@@ -1819,6 +2032,12 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     case Response::kGetStatus: {
         const auto& st = resp.get_status();
         m_localDisplayName = QString::fromStdString(st.display_name());
+        m_selfNodeIdHex = toHexFull(st.node_id());
+        m_selfAvatarPath = QString::fromStdString(st.avatar_local_path());
+        if (!m_selfNodeIdHex.isEmpty()) {
+            if (m_selfAvatarPath.isEmpty()) m_peerAvatarMap.remove(m_selfNodeIdHex);
+            else m_peerAvatarMap.insert(m_selfNodeIdHex, m_selfAvatarPath);
+        }
         const QString role = (st.role() == NODE_ROLE_LIGHT)
             ? QStringLiteral("LIGHT")
             : QStringLiteral("FULL");
@@ -1836,6 +2055,16 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     case Response::kSetDisplayName: {
         m_localDisplayName = QString::fromStdString(resp.set_display_name().display_name());
         m_actionBanner = QStringLiteral("✓ %1").arg(m_localDisplayName);
+        Q_EMIT stateChanged();
+        refreshAll(m_activeSearchQuery, false);
+        break;
+    }
+    case Response::kSetAvatar: {
+        m_selfAvatarPath = QString::fromStdString(resp.set_avatar().avatar_local_path());
+        if (!m_selfNodeIdHex.isEmpty()) {
+            if (m_selfAvatarPath.isEmpty()) m_peerAvatarMap.remove(m_selfNodeIdHex);
+            else m_peerAvatarMap.insert(m_selfNodeIdHex, m_selfAvatarPath);
+        }
         Q_EMIT stateChanged();
         refreshAll(m_activeSearchQuery, false);
         break;
@@ -1886,10 +2115,20 @@ void WireLoomBridge::handleResponse(const Response& resp) {
     case Response::kListPeers: {
         m_peers.clear();
         m_peerMixes.clear();
+        const QHash<QString, QString> prevAvatars = m_peerAvatarMap;
+        m_peerAvatarMap.clear();
         for (const auto& p : resp.list_peers().peers()) {
             QVariantMap row;
             const QString nodeHex = toHexFull(p.node_id());
             const QString rawName = QString::fromStdString(p.display_name());
+            const QString avPath = QString::fromStdString(p.avatar_local_path());
+            if (!nodeHex.isEmpty() && !avPath.isEmpty()) {
+                m_peerAvatarMap.insert(nodeHex, avPath);
+            }
+            if (p.is_self()) {
+                m_selfNodeIdHex = nodeHex;
+                m_selfAvatarPath = avPath;
+            }
             QString name = rawName;
             if (p.is_self()) name += QStringLiteral(" ") + t.value(QStringLiteral("selfSuffix")).toString();
             row.insert(QStringLiteral("nodeIdHex"), nodeHex);
@@ -1921,6 +2160,16 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             }
         }
         Q_EMIT peersChanged();
+        if (m_peerAvatarMap != prevAvatars) {
+            Q_EMIT stateChanged();
+            for (auto& item : m_messages) {
+                QVariantMap mm = item.toMap();
+                const QString sid = mm.value(QStringLiteral("senderNodeIdHex")).toString();
+                mm.insert(QStringLiteral("senderAvatarPath"), m_peerAvatarMap.value(sid));
+                item = mm;
+            }
+            Q_EMIT messagesChanged();
+        }
         break;
     }
     case Response::kListMessages: {
@@ -2150,7 +2399,7 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         m_screenMtu = s.negotiated_mtu();
         m_screenZeroCopy = s.zero_copy_active();
         if (!wasWatching && s.watching()) {
-            trySpawnViewer(m_socketPath, m_screenTargetNodeIdHex);
+            spawnTrackedViewer(m_screenTargetNodeIdHex);
         }
         Q_EMIT mediaStateChanged();
         Q_EMIT stateChanged();
@@ -2283,9 +2532,17 @@ QVariantMap WireLoomBridge::messageToVariant(const ChatMessage& m) const {
     const bool zh = (effectiveLocale() == QStringLiteral("zh-Hans"));
     QVariantMap row;
     const QString hex = toHexFull(m.event_id());
+    const QString senderIdHex = toHexFull(m.sender_node_id());
+    const QString senderName = QString::fromStdString(m.sender_name());
+    const Rgb8 avBg = avatarBgForSeedRgb(senderIdHex.isEmpty() ? senderName : senderIdHex);
     row.insert(QStringLiteral("eventIdHex"), hex);
     row.insert(QStringLiteral("shortId"), hex.left(12));
-    row.insert(QStringLiteral("sender"), QString::fromStdString(m.sender_name()));
+    row.insert(QStringLiteral("senderNodeIdHex"), senderIdHex);
+    row.insert(QStringLiteral("sender"), senderName);
+    row.insert(QStringLiteral("senderInitial"), senderName.trimmed().isEmpty() ? QStringLiteral("?") : senderName.trimmed().left(1).toUpper());
+    row.insert(QStringLiteral("senderAvatarBg"), rgbHex(avBg));
+    row.insert(QStringLiteral("senderAvatarFg"), contrastFgHex(avBg));
+    row.insert(QStringLiteral("senderAvatarPath"), m_peerAvatarMap.value(senderIdHex));
     row.insert(QStringLiteral("hlcPhysicalMs"), static_cast<qulonglong>(m.hlc_physical_ms()));
     row.insert(QStringLiteral("hlcLogical"), static_cast<uint>(m.hlc_logical()));
     row.insert(QStringLiteral("replyToEventIdHex"), toHexFull(m.reply_to_event_id()));

@@ -39,16 +39,17 @@ mod wayland_app {
     };
     use wireloom_ui_common::{
         ACCENT_PRESETS, ALBUM_GAP_PX, ALBUM_MAX_VISIBLE_TILES, ALBUM_MAX_WIDTH_PX,
-        ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO, DEFAULT_LEFT_CHANNELS_HEIGHT,
-        DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH, ForzaHudLaunchOptions, LanguagePref,
-        Locale, MAX_FORZA_SPLIT_RATIO, MAX_LEFT_PANE_WIDTH,
-        MAX_PENDING_ATTACHMENTS, MAX_RIGHT_PANE_WIDTH, MIN_FORZA_SPLIT_RATIO,
-        MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH, MdBlock, OsNotifier,
-        Strings, ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, compute_album_rows,
+        AVATAR_PALETTE, ChannelScrollState, DEFAULT_FORZA_SPLIT_RATIO,
+        DEFAULT_LEFT_CHANNELS_HEIGHT, DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_PANE_WIDTH,
+        ForzaHudLaunchOptions, LanguagePref, Locale, MAX_FORZA_SPLIT_RATIO, MAX_LEFT_PANE_WIDTH,
+        MAX_PENDING_ATTACHMENTS, MAX_RIGHT_PANE_WIDTH, MD_CODE_BG, MD_CODE_BORDER, MD_QUOTE_BAR,
+        MD_QUOTE_BG, MD_QUOTE_FG, MIN_FORZA_SPLIT_RATIO, MIN_LEFT_PANE_WIDTH,
+        MIN_RIGHT_PANE_WIDTH, MdBlock, OsNotifier, Strings, ThemeTokens, UI_BUILD_VERSION,
+        UI_GIT_SHA, UiState, avatar_bg_rgb, code_to_pango, compute_album_rows, contrast_fg_rgb,
         format_date_pill, format_full_time, format_short_time, is_likely_image_path,
         normalize_accent_hex, open_file_native, open_url_native, parse_markdown,
         save_clipboard_image_bytes, spawn_forza_hud_process_with_options,
-        spawn_screen_viewer_process, spans_to_pango,
+        spawn_screen_viewer_process_with_exit, spans_to_pango,
     };
 
     use super::dialogs;
@@ -190,19 +191,31 @@ mod wayland_app {
             padding: 8px 12px;
         }
         .wl-avatar, .wl-avatar-self {
-            color: #ffffff;
-            border-radius: 11px;
-            min-width: 22px;
-            min-height: 22px;
+            border-radius: 999px;
+            min-width: 24px;
+            min-height: 24px;
             font-size: 11px;
             font-weight: 700;
+        }
+        .wl-avatar-lg {
+            border-radius: 999px;
+            min-width: 44px;
+            min-height: 44px;
+            font-size: 18px;
+            font-weight: 700;
+        }
+        .wl-avatar-img-wrap {
+            border-radius: 999px;
+            border: none;
+            padding: 0;
+            margin: 0;
         }
         .wl-msg-action {
             padding: 1px 6px;
             min-height: 0;
             min-width: 0;
             font-size: 11px;
-            color: #8E929B;
+            color: #A1A6B3;
         }
         .wl-composer-dock {
             border-radius: 10px;
@@ -219,6 +232,13 @@ mod wayland_app {
             padding: 0 12px;
             margin: 0;
             border-radius: 8px;
+            background: transparent;
+            border: none;
+            box-shadow: none;
+            outline: none;
+        }
+        .wl-composer-btn:active {
+            opacity: 0.92;
         }
         .wl-composer-expand-btn {
             min-width: 24px;
@@ -365,6 +385,9 @@ mod wayland_app {
         },
         SetDisplayName {
             display_name: String,
+        },
+        SetAvatar {
+            local_image_path: String,
         },
         EditMessage {
             event_id: Vec<u8>,
@@ -546,43 +569,59 @@ mod wayland_app {
             let ac = accent_css.clone();
             move |hex: &str| {
                 let t = ThemeTokens::from_hex(hex);
+                let mut av_css = String::new();
+                for (idx, &bg) in AVATAR_PALETTE.iter().enumerate() {
+                    let fg = contrast_fg_rgb(bg);
+                    av_css.push_str(&format!(
+                        ".wl-av-{idx} {{ background-color: {}; color: {}; }}\n",
+                        ThemeTokens::css_hex(bg),
+                        ThemeTokens::css_hex(fg),
+                    ));
+                }
                 let css_str = format!(
-                    "window, .background {{ background-color: {l2}; color: #ECEEF2; }}\n\
+                    "window, .background {{ background-color: {l2}; color: #FFFFFF; }}\n\
                      headerbar.wl-topbar, .wl-topbar, .wl-bottombar, .wl-nav-rail {{ background-color: {l0}; border-color: rgba(255,255,255,0.07); }}\n\
                      .wl-sidebar {{ background-color: {l1}; border-right: 1px solid rgba(255,255,255,0.07); padding: 6px; }}\n\
                      .wl-canvas {{ background-color: {l2}; }}\n\
-                     popover > contents, dialog {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.12); color: #ECEEF2; }}\n\
-                     .wl-nav-btn:hover {{ background-color: {l3h}; color: #ECEEF2; }}\n\
-                     .wl-nav-active {{ background: {acc}; border-color: rgba(255,255,255,0.14); color: #ffffff; }}\n\
-                     .wl-ch-btn:hover {{ background-color: {l3h}; color: #ECEEF2; }}\n\
-                     .wl-ch-active {{ background: {soft}; border-color: {brd}; color: #ECEEF2; font-weight: 600; }}\n\
+                     popover {{ background: transparent; border: none; box-shadow: none; outline: none; }}\n\
+                     popover > contents {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 6px; box-shadow: 0 8px 24px rgba(0,0,0,0.48); outline: none; color: #FFFFFF; }}\n\
+                     popover > arrow {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.12); }}\n\
+                     dialog {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.12); color: #FFFFFF; }}\n\
+                     .wl-nav-btn {{ background: transparent; border: none; box-shadow: none; }}\n\
+                     .wl-nav-btn:hover {{ background-color: {l3h}; color: #FFFFFF; }}\n\
+                     .wl-nav-active, .wl-nav-active label {{ background: {acc}; border: none; color: {acc_fg}; }}\n\
+                     .wl-ch-btn:hover {{ background-color: {l3h}; color: #FFFFFF; }}\n\
+                     .wl-ch-active, .wl-ch-active label {{ background: {soft}; border-color: {brd}; color: {soft_fg}; font-weight: 600; }}\n\
                      .wl-peer-card {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.07); }}\n\
                      .wl-peer-card:hover {{ background-color: {l3h}; border-color: rgba(255,255,255,0.14); }}\n\
                      .wl-peer-role {{ background-color: {badge}; color: #C8CBD3; }}\n\
                      .wl-peer-detail-box {{ background-color: {l2}; border: 1px solid rgba(255,255,255,0.08); }}\n\
-                     .wl-msg-card {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.07); }}\n\
-                     .wl-msg-card-self {{ background-color: {l3h}; border: 1px solid rgba(255,255,255,0.09); }}\n\
+                     .wl-msg-card {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.07); color: #FFFFFF; }}\n\
+                     .wl-msg-card-self {{ background-color: {l3h}; border: 1px solid rgba(255,255,255,0.09); color: #FFFFFF; }}\n\
                      .wl-msg-highlight {{ background-color: {soft}; border: 1px solid {brd}; }}\n\
-                     .wl-avatar {{ background-color: {badge}; }}\n\
-                     .wl-avatar-self {{ background-color: {acc}; }}\n\
-                     .wl-code-box {{ background-color: {l0}; border: 1px solid rgba(255,255,255,0.07); }}\n\
-                     .wl-code-view {{ background-color: {l0}; color: #ECEEF2; }}\n\
-                     .wl-date-pill {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.14); }}\n\
-                     .wl-jump-fab {{ background-color: {acc}; }}\n\
-                     .wl-jump-fab-idle {{ background-color: {badge}; }}\n\
-                     button.suggested-action {{ background: {acc}; color: #ffffff; }}\n\
-                     button.suggested-action:hover {{ background: {hov}; }}\n\
-                     .wl-quote-box {{ border-left-color: {brd}; background: {l2}; }}\n\
+                     .wl-code-box {{ background-color: {md_code_bg}; border: 1px solid {md_code_brd}; border-radius: 7px; padding: 6px 8px; }}\n\
+                     .wl-code-view {{ background-color: {md_code_bg}; color: #E6EDF3; }}\n\
+                     .wl-date-pill {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.14); color: #FFFFFF; }}\n\
+                     .wl-jump-fab {{ background-color: {acc}; color: {acc_fg}; }}\n\
+                     .wl-jump-fab-idle {{ background-color: {badge}; color: #FFFFFF; }}\n\
+                     button.suggested-action {{ background: {acc}; color: {acc_fg}; border: none; }}\n\
+                     button.suggested-action:hover {{ background: {hov}; color: {acc_fg}; }}\n\
+                     .wl-quote-box {{ border-left: 3px solid {md_q_bar}; background: {md_q_bg}; color: {md_q_fg}; padding: 4px 10px; border-radius: 4px; }}\n\
                      .wl-reply-jump:hover {{ background: {l3h}; }}\n\
                      .wl-file-card, .wl-pend-chip {{ background: {l2}; border: 1px solid rgba(255,255,255,0.09); border-radius: 8px; padding: 8px 10px; }}\n\
                      .wl-composer-dock {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.08); }}\n\
                      .wl-composer-scroll {{ background-color: {l2}; border: 1px solid rgba(255,255,255,0.08); }}\n\
                      .wl-composer-scroll:focus-within {{ border-color: {fcs}; }}\n\
+                     .wl-composer-btn {{ background: transparent; border: none; color: #C8CBD3; }}\n\
+                     .wl-composer-btn:hover {{ background-color: {l3h}; color: #FFFFFF; }}\n\
+                     .wl-composer-send {{ background: transparent; border: none; color: {acc_txt}; font-weight: 600; }}\n\
+                     .wl-composer-send:hover {{ background-color: {l3h}; color: #FFFFFF; }}\n\
                      .wl-composer-expand-btn {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.12); }}\n\
-                     entry {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.08); color: #ECEEF2; }}\n\
+                     entry {{ background-color: {l3}; border: 1px solid rgba(255,255,255,0.08); color: #FFFFFF; }}\n\
                      entry:focus {{ outline: none; border-color: {fcs}; }}\n\
-                     textview, textview text {{ background-color: transparent; color: #ECEEF2; }}\n\
-                     textview:focus {{ outline: none; }}",
+                     textview, textview text {{ background-color: transparent; color: #FFFFFF; }}\n\
+                     textview:focus {{ outline: none; }}\n\
+                     {av_css}",
                     l0 = t.l0_css_hex(),
                     l1 = t.l1_css_hex(),
                     l2 = t.l2_css_hex(),
@@ -590,10 +629,19 @@ mod wayland_app {
                     l3h = t.l3_hover_css_hex(),
                     badge = t.badge_bg_css_hex(),
                     acc = t.accent_css_hex(),
+                    acc_fg = t.accent_fg_css_hex(),
+                    acc_txt = t.text_css_hex(),
                     hov = t.hover_css_hex(),
                     soft = t.soft_bg_css_hex(),
+                    soft_fg = t.soft_fg_css_hex(),
                     brd = t.border_css_hex(),
                     fcs = t.focus_border_css_hex(),
+                    md_code_bg = ThemeTokens::css_hex(MD_CODE_BG),
+                    md_code_brd = ThemeTokens::css_hex(MD_CODE_BORDER),
+                    md_q_bar = ThemeTokens::css_hex(MD_QUOTE_BAR),
+                    md_q_bg = ThemeTokens::css_hex(MD_QUOTE_BG),
+                    md_q_fg = ThemeTokens::css_hex(MD_QUOTE_FG),
+                    av_css = av_css,
                 );
                 ac.load_from_string(&css_str);
             }
@@ -983,13 +1031,15 @@ mod wayland_app {
         composer_overlay.add_overlay(&composer_expand_btn);
 
         let img_pick_btn = gtk4::Button::with_label(&format!("+ {}", s0.attach_file));
+        img_pick_btn.add_css_class("flat");
         img_pick_btn.add_css_class("wl-composer-btn");
         img_pick_btn.set_size_request(-1, 36);
         img_pick_btn.set_tooltip_text(Some(s0.paste_image_hint));
         img_pick_btn.set_valign(gtk4::Align::End);
         let send_btn = gtk4::Button::with_label(s0.send);
-        send_btn.add_css_class("suggested-action");
+        send_btn.add_css_class("flat");
         send_btn.add_css_class("wl-composer-btn");
+        send_btn.add_css_class("wl-composer-send");
         send_btn.set_size_request(72, 36);
         send_btn.set_valign(gtk4::Align::End);
         composer_row.append(&img_pick_btn);
@@ -1293,10 +1343,57 @@ mod wayland_app {
             });
         }
 
+        let avatar_map: Rc<RefCell<HashMap<Vec<u8>, String>>> = Rc::new(RefCell::new(HashMap::new()));
+        let self_avatar_path: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+        let avatar_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        avatar_row.set_valign(gtk4::Align::Center);
+        let avatar_preview_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        avatar_preview_slot.set_size_request(44, 44);
+        avatar_preview_slot.set_valign(gtk4::Align::Center);
+        let avatar_upload_btn = gtk4::Button::with_label(s0.upload_avatar);
+        let avatar_reset_btn = gtk4::Button::with_label(s0.reset_avatar);
+        avatar_row.append(&avatar_preview_slot);
+        avatar_row.append(&avatar_upload_btn);
+        avatar_row.append(&avatar_reset_btn);
+        {
+            let win_av = window.clone();
+            let tx_av = cmd_tx.clone();
+            avatar_upload_btn.connect_clicked(move |_| {
+                let dlg = gtk4::FileDialog::builder().build();
+                let filter = gtk4::FileFilter::new();
+                filter.set_name(Some("Images"));
+                for pat in ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif", "*.bmp", "*.jxl", "*.heic", "*.heif", "*.avif"] {
+                    filter.add_pattern(pat);
+                }
+                let filters = gio::ListStore::new::<gtk4::FileFilter>();
+                filters.append(&filter);
+                dlg.set_filters(Some(&filters));
+                let tx2 = tx_av.clone();
+                dlg.open(Some(&win_av), gio::Cancellable::NONE, move |res| {
+                    if let Ok(file) = res
+                        && let Some(p) = file.path()
+                    {
+                        let _ = tx2.send(DaemonCmd::SetAvatar {
+                            local_image_path: p.to_string_lossy().into_owned(),
+                        });
+                    }
+                });
+            });
+        }
+        {
+            let tx_av = cmd_tx.clone();
+            avatar_reset_btn.connect_clicked(move |_| {
+                let _ = tx_av.send(DaemonCmd::SetAvatar {
+                    local_image_path: String::new(),
+                });
+            });
+        }
+
         settings_tab.append(&settings_title);
         settings_tab.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         settings_tab.append(&name_lbl);
         settings_tab.append(&name_row);
+        settings_tab.append(&avatar_row);
         settings_tab.append(&accent_lbl);
         settings_tab.append(&accent_presets_row);
         settings_tab.append(&accent_custom_row);
@@ -2755,6 +2852,8 @@ mod wayland_app {
             let fs = forza_state.clone();
             let fd = forza_dash.clone();
             let dv = daemon_version_cell.clone();
+            let avatar_upload_btn = avatar_upload_btn.clone();
+            let avatar_reset_btn = avatar_reset_btn.clone();
             let nav_chat_btn = nav_chat_btn.clone();
             let nav_forza_btn = nav_forza_btn.clone();
             let nav_files_btn = nav_files_btn.clone();
@@ -3147,6 +3246,8 @@ mod wayland_app {
                 fz_car_name_btn.set_label(s.forza_edit_car);
                 fz_sync_btn.set_label(s.forza_sync_state);
                 fz_reset_btn.set_label(s.forza_reset_stats);
+                avatar_upload_btn.set_label(s.upload_avatar);
+                avatar_reset_btn.set_label(s.reset_avatar);
                 fd.refresh(&fg, s);
                 upd_sticky();
             })
@@ -5374,7 +5475,11 @@ mod wayland_app {
         let banner_ui = banner_lbl.clone();
         let name_entry_ui = name_entry.clone();
         let hz_btns_ui = hz_btns.clone();
+        let avatar_map_ui = avatar_map.clone();
+        let self_avatar_ui = self_avatar_path.clone();
+        let avatar_preview_ui = avatar_preview_slot.clone();
         let mut last_msg_render_locale: Option<Locale> = None;
+        let mut last_avatar_map_snapshot: HashMap<Vec<u8>, String> = HashMap::new();
 
         glib::MainContext::default().spawn_local(async move {
             while let Some(upd) = upd_rx.recv().await {
@@ -5419,10 +5524,36 @@ mod wayland_app {
                             }
                         }
 
-                        // Cache & render filtered Channels + Peers sidebar
+                        // Cache & render filtered Channels + Peers sidebar + Avatar map
                         let cur_ch = ch_for_ui.borrow().clone();
                         *cached_channels.borrow_mut() = channels;
                         *cached_peers.borrow_mut() = peers.clone();
+                        {
+                            let mut am = avatar_map_ui.borrow_mut();
+                            am.clear();
+                            let mut self_av = String::new();
+                            for p in &peers {
+                                if !p.avatar_local_path.is_empty() {
+                                    am.insert(p.node_id.clone(), p.avatar_local_path.clone());
+                                    if p.is_self {
+                                        self_av = p.avatar_local_path.clone();
+                                    }
+                                }
+                            }
+                            if *self_avatar_ui.borrow() != self_av || avatar_preview_ui.first_child().is_none() {
+                                *self_avatar_ui.borrow_mut() = self_av.clone();
+                                while let Some(ch) = avatar_preview_ui.first_child() {
+                                    avatar_preview_ui.remove(&ch);
+                                }
+                                let preview_w = build_avatar_widget(
+                                    &local_display_name,
+                                    &local_display_name,
+                                    &self_av,
+                                    44,
+                                );
+                                avatar_preview_ui.append(&preview_w);
+                            }
+                        }
                         rebuild_sidebar_fn();
 
                         // Per-Peer Mix in right inspector
@@ -5516,16 +5647,19 @@ mod wayland_app {
                         }
 
                         // Chat messages: skip costly DOM + image rebuild when unchanged (e.g. PeerPresenceChanged snapshots)
+                        let avatars_changed = *avatar_map_ui.borrow() != last_avatar_map_snapshot;
                         let msgs_changed = messages != *loaded_messages.borrow()
                             || has_more_messages != has_older_messages.get()
                             || chat_needs_initial_scroll.get()
                             || last_msg_render_locale != Some(s.locale)
+                            || avatars_changed
                             || msg_list.first_child().is_none();
                         if msgs_changed {
                             *loaded_messages.borrow_mut() = messages.clone();
                             has_older_messages.set(has_more_messages);
                             loading_older_messages.set(false);
                             last_msg_render_locale = Some(s.locale);
+                            last_avatar_map_snapshot = avatar_map_ui.borrow().clone();
                             rebuild_msg_list(
                                 &win_for_ui,
                                 &msg_list,
@@ -5534,6 +5668,7 @@ mod wayland_app {
                                 &cur_ch,
                                 &msg_timestamps,
                                 &msg_rows,
+                                &avatar_map_ui.borrow(),
                                 &jump_to_reply,
                                 s,
                                 &cmd_for_ui,
@@ -5848,6 +5983,7 @@ mod wayland_app {
                                 &channel_id,
                                 &msg_timestamps,
                                 &msg_rows,
+                                &avatar_map_ui.borrow(),
                                 &jump_to_reply,
                                 s,
                                 &cmd_for_ui,
@@ -5918,6 +6054,7 @@ mod wayland_app {
                                     &cur_ch,
                                     &msg_timestamps,
                                     &msg_rows,
+                                    &avatar_map_ui.borrow(),
                                     &jump_to_reply,
                                     s,
                                     &cmd_for_ui,
@@ -5938,6 +6075,7 @@ mod wayland_app {
                                     &msg_list,
                                     &m,
                                     &msg_rows,
+                                    &avatar_map_ui.borrow(),
                                     &jump_to_reply,
                                     s,
                                     &cmd_for_ui,
@@ -6149,6 +6287,7 @@ mod wayland_app {
         cur_ch: &str,
         msg_timestamps: &Rc<RefCell<Vec<u64>>>,
         msg_rows: &Rc<RefCell<HashMap<Vec<u8>, gtk4::Box>>>,
+        avatar_map: &HashMap<Vec<u8>, String>,
         jump_to_reply: &Rc<dyn Fn(Vec<u8>)>,
         s: &'static Strings,
         cmd_tx: &tokio_mpsc::UnboundedSender<DaemonCmd>,
@@ -6192,6 +6331,7 @@ mod wayland_app {
                 msg_list,
                 m,
                 msg_rows,
+                avatar_map,
                 jump_to_reply,
                 s,
                 cmd_tx,
@@ -6208,12 +6348,55 @@ mod wayland_app {
         }
     }
 
+    fn avatar_palette_class(seed: &str) -> &'static str {
+        let rgb = avatar_bg_rgb(seed);
+        let idx = AVATAR_PALETTE
+            .iter()
+            .position(|&c| c == rgb)
+            .unwrap_or(0);
+        const CLASSES: [&str; 12] = [
+            "wl-av-0", "wl-av-1", "wl-av-2", "wl-av-3", "wl-av-4", "wl-av-5",
+            "wl-av-6", "wl-av-7", "wl-av-8", "wl-av-9", "wl-av-10", "wl-av-11",
+        ];
+        CLASSES[idx % CLASSES.len()]
+    }
+
+    fn build_avatar_widget(seed: &str, name: &str, avatar_path: &str, dim: i32) -> gtk4::Widget {
+        if !avatar_path.is_empty() && std::path::Path::new(avatar_path).is_file() {
+            let wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            wrap.add_css_class("wl-avatar-img-wrap");
+            wrap.set_overflow(gtk4::Overflow::Hidden);
+            wrap.set_size_request(dim, dim);
+            wrap.set_halign(gtk4::Align::Center);
+            wrap.set_valign(gtk4::Align::Center);
+            let pic = gtk4::Picture::for_filename(avatar_path);
+            pic.set_content_fit(gtk4::ContentFit::Cover);
+            pic.set_can_shrink(true);
+            pic.set_size_request(dim, dim);
+            wrap.append(&pic);
+            return wrap.upcast();
+        }
+        let init_str: String = name
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let lbl = gtk4::Label::new(Some(&init_str));
+        lbl.set_halign(gtk4::Align::Center);
+        lbl.set_valign(gtk4::Align::Center);
+        lbl.add_css_class(if dim >= 40 { "wl-avatar-lg" } else { "wl-avatar" });
+        lbl.add_css_class(avatar_palette_class(if seed.is_empty() { name } else { seed }));
+        lbl.upcast()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn append_msg_row(
         win: &adw::ApplicationWindow,
         msg_list: &gtk4::ListBox,
         m: &ipc::ChatMessage,
         msg_rows: &Rc<RefCell<HashMap<Vec<u8>, gtk4::Box>>>,
+        avatar_map: &HashMap<Vec<u8>, String>,
         jump_to_reply: &Rc<dyn Fn(Vec<u8>)>,
         s: &'static Strings,
         cmd_tx: &tokio_mpsc::UnboundedSender<DaemonCmd>,
@@ -6239,22 +6422,17 @@ mod wayland_app {
         });
 
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let init_str: String = m
-            .sender_name
-            .trim()
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "?".to_string());
-        let avatar_lbl = gtk4::Label::new(Some(&init_str));
-        avatar_lbl.set_halign(gtk4::Align::Center);
-        avatar_lbl.set_valign(gtk4::Align::Center);
-        avatar_lbl.add_css_class(if m.is_self {
-            "wl-avatar-self"
+        let seed_hex = if m.sender_node_id.is_empty() {
+            m.sender_name.clone()
         } else {
-            "wl-avatar"
-        });
-        top.append(&avatar_lbl);
+            encode_hex(&m.sender_node_id)
+        };
+        let custom_av = avatar_map
+            .get(&m.sender_node_id)
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let avatar_w = build_avatar_widget(&seed_hex, &m.sender_name, custom_av, 24);
+        top.append(&avatar_w);
 
         let sender_lbl = gtk4::Label::new(None);
         let sender_col = if m.is_self { "#7dd3fc" } else { "#60a5fa" };
@@ -6812,6 +6990,17 @@ mod wayland_app {
 
             for blk in parsed_blocks {
                 match blk {
+                    MdBlock::Heading { level, spans } => {
+                        let scale = match level {
+                            1 => "large",
+                            2 => "medium",
+                            _ => "medium",
+                        };
+                        merged_pango.push(format!(
+                            "<b><span size=\"{scale}\" foreground=\"#FFFFFF\">{}</span></b>",
+                            spans_to_pango(&spans)
+                        ));
+                    }
                     MdBlock::CodeBlock { lang, code } => {
                         flush_merged_pango(&mut merged_pango, &box_row);
                         let code_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -6838,14 +7027,19 @@ mod wayland_app {
                         hdr.append(&copy_btn);
                         code_box.append(&hdr);
 
-                        let tv = gtk4::TextView::new();
-                        tv.set_editable(false);
-                        tv.set_cursor_visible(false);
-                        tv.set_monospace(true);
-                        tv.set_wrap_mode(gtk4::WrapMode::WordChar);
-                        tv.add_css_class("wl-code-view");
-                        tv.buffer().set_text(&code);
-                        code_box.append(&tv);
+                        let code_lbl = gtk4::Label::new(None);
+                        code_lbl.set_markup(&format!(
+                            "<span font_family=\"monospace\">{}</span>",
+                            code_to_pango(&lang, &code)
+                        ));
+                        code_lbl.set_halign(gtk4::Align::Fill);
+                        code_lbl.set_hexpand(true);
+                        code_lbl.set_xalign(0.0);
+                        code_lbl.set_wrap(true);
+                        code_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                        code_lbl.set_selectable(true);
+                        code_lbl.add_css_class("wl-code-view");
+                        code_box.append(&code_lbl);
                         box_row.append(&code_box);
                     }
                     MdBlock::Quote(spans) => {
@@ -6869,7 +7063,7 @@ mod wayland_app {
                     }
                     MdBlock::ListItem { bullet, spans } => {
                         merged_pango.push(format!(
-                            "<span foreground=\"#60a5fa\">{}</span> {}",
+                            "<span foreground=\"#A1A6B3\">{}</span> {}",
                             glib::markup_escape_text(&bullet),
                             spans_to_pango(&spans)
                         ));
@@ -7121,6 +7315,21 @@ mod wayland_app {
                                 }).await {
                                     if r.ok && let Some(response::Payload::SetDisplayName(sd)) = r.payload {
                                         let _ = upd_tx.send(DaemonUpdate::Banner(format!("✓ {}", sd.display_name)));
+                                        if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
+                                            let _ = upd_tx.send(snap);
+                                        }
+                                    } else if let Some(err) = r.error {
+                                        let _ = upd_tx.send(DaemonUpdate::Banner(err.message));
+                                    }
+                                }
+                            }
+                            DaemonCmd::SetAvatar { local_image_path } => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::SetAvatar(ipc::SetAvatarRequest {
+                                        local_image_path,
+                                    })),
+                                }).await {
+                                    if r.ok {
                                         if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                             let _ = upd_tx.send(snap);
                                         }
@@ -7481,7 +7690,25 @@ mod wayland_app {
                                 }).await {
                                     if r.ok && let Some(response::Payload::ScreenShareAction(s)) = r.payload {
                                         if s.watching && !last_watching && matches!(action.as_str(), "watch" | "toggle_watch") {
-                                            spawn_screen_viewer_process(&socket_path, target_hex.as_deref());
+                                            let sock_c = socket_path.clone();
+                                            spawn_screen_viewer_process_with_exit(&socket_path, target_hex.as_deref(), move || {
+                                                // Fallback stop_watch in case viewer exited before IPC handshake
+                                                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                                                    rt.block_on(async move {
+                                                        if let Ok(c) = IpcClient::connect(&sock_c, "gtk4-cleanup", env!("CARGO_PKG_VERSION"), vec![]).await {
+                                                            let _ = c.request(Request {
+                                                                payload: Some(request::Payload::ScreenShareAction(ScreenShareActionRequest {
+                                                                    action: "stop_watch".into(),
+                                                                    target_node_id: vec![],
+                                                                    target_bitrate_mbps: 0,
+                                                                    target_fps: 0,
+                                                                    mtu_override: 0,
+                                                                })),
+                                                            }).await;
+                                                        }
+                                                    });
+                                                }
+                                            });
                                         }
                                         last_watching = s.watching;
                                         let _ = upd_tx.send(DaemonUpdate::ScreenState {

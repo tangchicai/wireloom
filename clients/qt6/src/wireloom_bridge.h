@@ -26,6 +26,9 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(QString connectionStatusColor READ connectionStatusColor NOTIFY stateChanged)
     Q_PROPERTY(QString nodeSummary READ nodeSummary NOTIFY stateChanged)
     Q_PROPERTY(QString localDisplayName READ localDisplayName NOTIFY stateChanged)
+    Q_PROPERTY(QString selfAvatarPath READ selfAvatarPath NOTIFY stateChanged)
+    Q_PROPERTY(QString selfAvatarBg READ selfAvatarBg NOTIFY stateChanged)
+    Q_PROPERTY(QString selfAvatarFg READ selfAvatarFg NOTIFY stateChanged)
     Q_PROPERTY(QString telemetrySummary READ telemetrySummary NOTIFY stateChanged)
     Q_PROPERTY(QString actionBanner READ actionBanner NOTIFY stateChanged)
     Q_PROPERTY(QString chunkProgress READ chunkProgress NOTIFY stateChanged)
@@ -191,6 +194,10 @@ public:
     Q_INVOKABLE QString toLocalFilePath(const QString& urlOrPath) const;
     Q_INVOKABLE void loadOlderMessages();
     Q_INVOKABLE void setDisplayName(const QString& displayName);
+    Q_INVOKABLE void setAvatar(const QString& localPath);
+    QString selfAvatarPath() const { return m_selfAvatarPath; }
+    QString selfAvatarBg() const;
+    QString selfAvatarFg() const;
     Q_INVOKABLE void openLocalFile(const QString& path) const;
     Q_INVOKABLE void editMessage(const QString& eventIdHex, const QString& newBody);
     Q_INVOKABLE void deleteMessage(const QString& eventIdHex);
@@ -262,6 +269,8 @@ private:
     void handleEvent(const wireloom::ipc::v1::Event& ev);
     QVariantMap messageToVariant(const wireloom::ipc::v1::ChatMessage& m) const;
 
+    void spawnTrackedViewer(const QString& targetPeerHex);
+
     QString m_socketPath;
     UnixDomainChannel m_channel;
     uint64_t m_nextCorrId = 2;
@@ -286,6 +295,9 @@ private:
     QString m_offlineReason;
     QString m_nodeSummary;
     QString m_localDisplayName;
+    QString m_selfNodeIdHex;
+    QString m_selfAvatarPath;
+    QHash<QString, QString> m_peerAvatarMap;
     QString m_telemetrySummary;
     QString m_actionBanner;
     QString m_chunkProgress;

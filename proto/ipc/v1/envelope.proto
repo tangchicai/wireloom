@@ -72,6 +72,7 @@ message Request {
     SelectBindAdapterRequest select_bind_adapter = 11;
     SetDisplayNameRequest set_display_name = 12;
     RemovePeerRequest remove_peer = 13;
+    SetAvatarRequest set_avatar = 14;
 
     // M2 Chat & OpLog RPCs
     SendMessageRequest send_message = 20;
@@ -117,6 +118,7 @@ message Response {
     SelectBindAdapterResponse select_bind_adapter = 20;
     SetDisplayNameResponse set_display_name = 21;
     RemovePeerResponse remove_peer = 22;
+    SetAvatarResponse set_avatar = 23;
 
     // M2 Chat & OpLog Responses
     SendMessageResponse send_message = 30;

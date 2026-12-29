@@ -271,6 +271,13 @@ public sealed class UiStrings
     public string ForzaBrk { get; init; } = "";
     public string ForzaClu { get; init; } = "";
     public string ForzaHbk { get; init; } = "";
+    public string AvatarHeader { get; init; } = "";
+    public string UploadAvatar { get; init; } = "";
+    public string ResetAvatar { get; init; } = "";
+    public string WinMenuRestore { get; init; } = "";
+    public string WinMenuMaximize { get; init; } = "";
+    public string WinMenuMinimize { get; init; } = "";
+    public string WinMenuClose { get; init; } = "";
 
     public string AdapterKindLabel(int protoKind) => protoKind switch
     {
@@ -540,6 +547,13 @@ public sealed class UiStrings
         ForzaBrk = "BRK",
         ForzaClu = "CLU",
         ForzaHbk = "HBK",
+        AvatarHeader = "Avatar",
+        UploadAvatar = "Upload Avatar",
+        ResetAvatar = "Reset Default",
+        WinMenuRestore = "Restore",
+        WinMenuMaximize = "Maximize",
+        WinMenuMinimize = "Minimize",
+        WinMenuClose = "Close",
     };
 
     public static readonly UiStrings ZhHans = new()
@@ -793,6 +807,13 @@ public sealed class UiStrings
         ForzaBrk = "刹车",
         ForzaClu = "离合",
         ForzaHbk = "手刹",
+        AvatarHeader = "头像",
+        UploadAvatar = "上传头像",
+        ResetAvatar = "恢复默认字母头像",
+        WinMenuRestore = "还原",
+        WinMenuMaximize = "最大化",
+        WinMenuMinimize = "最小化",
+        WinMenuClose = "关闭",
     };
 
     public static string ToCode(LanguagePref pref) => pref switch

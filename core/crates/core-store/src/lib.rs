@@ -24,6 +24,7 @@ const SCHEMA_VERSION_M4: i64 = 4;
 const SCHEMA_VERSION_M5: i64 = 5;
 const SCHEMA_VERSION_M6: i64 = 6;
 const SCHEMA_VERSION_M7: i64 = 7;
+const SCHEMA_VERSION_M8: i64 = 8;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -53,6 +54,7 @@ pub struct LocalNodeState {
     pub capabilities_bits: u64,
     pub updated_at_ms: u64,
     pub cluster_secret: Option<ClusterSecret>,
+    pub avatar_file_id: Vec<u8>,
 }
 
 impl LocalNodeState {
@@ -66,6 +68,7 @@ impl LocalNodeState {
             capabilities_bits: self.capabilities_bits,
             updated_at_ms: self.updated_at_ms,
             signature: vec![],
+            avatar_file_id: self.avatar_file_id.clone(),
         };
         self.identity.sign_peer_card(&mut card);
         card
@@ -83,6 +86,7 @@ pub struct StoredPeer {
     pub updated_at_ms: u64,
     pub signature: Vec<u8>,
     pub last_seen_ms: u64,
+    pub avatar_file_id: Vec<u8>,
 }
 
 impl StoredPeer {
@@ -96,6 +100,7 @@ impl StoredPeer {
             capabilities_bits: self.capabilities_bits,
             updated_at_ms: self.updated_at_ms,
             signature: self.signature.clone(),
+            avatar_file_id: self.avatar_file_id.clone(),
         }
     }
 }
@@ -491,6 +496,15 @@ impl CoreStore {
             )?;
         }
 
+        if current_version < SCHEMA_VERSION_M8 {
+            ensure_column(&conn, "local_state", "avatar_file_id", "BLOB NOT NULL DEFAULT X''")?;
+            ensure_column(&conn, "peers", "avatar_file_id", "BLOB NOT NULL DEFAULT X''")?;
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION_M8, now_unix_ms() as i64],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -505,7 +519,8 @@ impl CoreStore {
             .query_row(
                 r#"
                 SELECT node_secret_key, display_name, role, endpoint_seq,
-                       advertised_endpoints_json, capabilities_bits, updated_at_ms, cluster_secret
+                       advertised_endpoints_json, capabilities_bits, updated_at_ms, cluster_secret,
+                       avatar_file_id
                 FROM local_state WHERE id = 1
                 "#,
                 [],
@@ -518,6 +533,7 @@ impl CoreStore {
                     let caps: i64 = row.get(5)?;
                     let updated_at_ms: i64 = row.get(6)?;
                     let cluster_secret: Option<Vec<u8>> = row.get(7)?;
+                    let avatar_file_id: Vec<u8> = row.get(8).unwrap_or_default();
                     Ok((
                         secret,
                         display_name,
@@ -527,6 +543,7 @@ impl CoreStore {
                         caps,
                         updated_at_ms,
                         cluster_secret,
+                        avatar_file_id,
                     ))
                 },
             )
@@ -541,6 +558,7 @@ impl CoreStore {
             caps,
             updated_at_ms,
             cluster_secret_raw,
+            avatar_file_id,
         )) = existing
         {
             let identity = NodeIdentity::from_secret_bytes(&secret)?;
@@ -559,6 +577,7 @@ impl CoreStore {
                 capabilities_bits: caps as u64,
                 updated_at_ms: updated_at_ms as u64,
                 cluster_secret,
+                avatar_file_id,
             });
         }
 
@@ -570,8 +589,9 @@ impl CoreStore {
             r#"
             INSERT INTO local_state (
                 id, node_secret_key, display_name, role, endpoint_seq,
-                advertised_endpoints_json, capabilities_bits, updated_at_ms, cluster_secret
-            ) VALUES (1, ?1, ?2, ?3, 1, ?4, ?5, ?6, NULL)
+                advertised_endpoints_json, capabilities_bits, updated_at_ms, cluster_secret,
+                avatar_file_id
+            ) VALUES (1, ?1, ?2, ?3, 1, ?4, ?5, ?6, NULL, X'')
             "#,
             params![
                 identity.secret_bytes().as_slice(),
@@ -592,6 +612,7 @@ impl CoreStore {
             capabilities_bits,
             updated_at_ms: now,
             cluster_secret: None,
+            avatar_file_id: Vec::new(),
         })
     }
 
@@ -716,6 +737,42 @@ impl CoreStore {
         Ok((state, card))
     }
 
+    /// Updates local node's custom avatar ChunkStore file_id (empty to reset to default letter avatar),
+    /// increments `endpoint_seq`, and returns a freshly signed `PexPeerCard`.
+    pub fn set_local_avatar(
+        &self,
+        avatar_file_id: &[u8],
+    ) -> Result<(LocalNodeState, PexPeerCard), StoreError> {
+        if !avatar_file_id.is_empty() && avatar_file_id.len() != 32 {
+            return Err(StoreError::InvalidData(format!(
+                "avatar_file_id must be empty or 32 bytes, got {}",
+                avatar_file_id.len()
+            )));
+        }
+        let mut state = self.load_local_state()?;
+        state.avatar_file_id = avatar_file_id.to_vec();
+        state.endpoint_seq = state.endpoint_seq.saturating_add(1);
+        state.updated_at_ms = now_unix_ms();
+
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            r#"
+            UPDATE local_state
+            SET avatar_file_id = ?1,
+                endpoint_seq = ?2,
+                updated_at_ms = ?3
+            WHERE id = 1
+            "#,
+            params![
+                state.avatar_file_id.as_slice(),
+                state.endpoint_seq as i64,
+                state.updated_at_ms as i64,
+            ],
+        )?;
+        let card = state.build_signed_card();
+        Ok((state, card))
+    }
+
     /// Validates Ed25519 signature and monotonic `endpoint_seq` before persisting a peer card.
     /// Rejects peers previously removed locally (`removed_peers` tombstone) so PEX gossip or
     /// reconnect handshakes cannot resurrect deleted peers.
@@ -768,8 +825,9 @@ impl CoreStore {
                     endpoints_json = ?4,
                     capabilities_bits = ?5,
                     updated_at_ms = ?6,
-                    signature = ?7
-                WHERE node_id = ?8
+                    signature = ?7,
+                    avatar_file_id = ?8
+                WHERE node_id = ?9
                 "#,
                 params![
                     card.display_name,
@@ -779,6 +837,7 @@ impl CoreStore {
                     card.capabilities_bits as i64,
                     card.updated_at_ms as i64,
                     card.signature.as_slice(),
+                    card.avatar_file_id.as_slice(),
                     node_id.as_bytes().as_slice(),
                 ],
             )?;
@@ -790,8 +849,8 @@ impl CoreStore {
             r#"
             INSERT INTO peers (
                 node_id, display_name, role, endpoint_seq, endpoints_json,
-                capabilities_bits, updated_at_ms, signature, last_seen_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
+                capabilities_bits, updated_at_ms, signature, last_seen_ms, avatar_file_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)
             "#,
             params![
                 node_id.as_bytes().as_slice(),
@@ -802,6 +861,7 @@ impl CoreStore {
                 card.capabilities_bits as i64,
                 card.updated_at_ms as i64,
                 card.signature.as_slice(),
+                card.avatar_file_id.as_slice(),
             ],
         )?;
         Ok((node_id, PeerUpsertOutcome::Inserted))
@@ -861,7 +921,7 @@ impl CoreStore {
             .query_row(
                 r#"
                 SELECT node_id, display_name, role, endpoint_seq, endpoints_json,
-                       capabilities_bits, updated_at_ms, signature, last_seen_ms
+                       capabilities_bits, updated_at_ms, signature, last_seen_ms, avatar_file_id
                 FROM peers WHERE node_id = ?1
                 "#,
                 params![node_id.as_bytes().as_slice()],
@@ -957,7 +1017,7 @@ impl CoreStore {
         let mut stmt = conn.prepare(
             r#"
             SELECT node_id, display_name, role, endpoint_seq, endpoints_json,
-                   capabilities_bits, updated_at_ms, signature, last_seen_ms
+                   capabilities_bits, updated_at_ms, signature, last_seen_ms, avatar_file_id
             FROM peers ORDER BY display_name ASC
             "#,
         )?;
@@ -1070,6 +1130,7 @@ fn parse_peer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredPeer
     let updated_at_ms: i64 = row.get(6)?;
     let signature: Vec<u8> = row.get(7)?;
     let last_seen_ms: i64 = row.get(8)?;
+    let avatar_file_id: Vec<u8> = row.get(9).unwrap_or_default();
 
     let res = (|| -> Result<StoredPeer, StoreError> {
         let node_id = NodeId::from_slice(&node_id_raw)?;
@@ -1085,6 +1146,7 @@ fn parse_peer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredPeer
             updated_at_ms: updated_at_ms as u64,
             signature,
             last_seen_ms: last_seen_ms as u64,
+            avatar_file_id,
         })
     })();
     Ok(res)
@@ -1108,6 +1170,7 @@ mod tests {
             capabilities_bits: 0,
             updated_at_ms: 2000,
             signature: vec![],
+            avatar_file_id: vec![],
         };
         peer_id.sign_peer_card(&mut card_v2);
 
@@ -1329,6 +1392,7 @@ mod tests {
             capabilities_bits: 1,
             updated_at_ms: now_unix_ms(),
             signature: vec![],
+            avatar_file_id: vec![],
         };
         remote_id.sign_peer_card(&mut card);
 

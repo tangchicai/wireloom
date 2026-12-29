@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -143,9 +144,104 @@ public partial class MainWindow : Window
 
     private void OnTitleBarPointerPressed(object? sender, PointerPressedEventArgs e)
     {
-        if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed && e.Source is Border or Grid or TextBlock)
+        var props = e.GetCurrentPoint(this).Properties;
+        if (props.IsLeftButtonPressed && e.Source is Border or Grid or TextBlock)
         {
             BeginMoveDrag(e);
+            return;
+        }
+        if (props.IsRightButtonPressed && e.Source is Border or Grid or TextBlock)
+        {
+            e.Handled = true;
+            if (OperatingSystem.IsWindows())
+            {
+                ShowNativeWindowsSystemMenu();
+            }
+            else if (OperatingSystem.IsLinux())
+            {
+                ShowWaylandTitlebarMenu();
+            }
+            // macOS intentionally omits titlebar right-click system menu per platform convention.
+        }
+    }
+
+    private void ShowWaylandTitlebarMenu()
+    {
+        UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
+        bool isMax = WindowState == WindowState.Maximized;
+        var flyout = new MenuFlyout();
+        var restore = new MenuItem { Header = s.WinMenuRestore, IsEnabled = isMax };
+        restore.Click += (_, _) =>
+        {
+            WindowState = WindowState.Normal;
+            MaxIconNormal.IsVisible = true;
+            MaxIconRestore.IsVisible = false;
+        };
+        var maximize = new MenuItem { Header = s.WinMenuMaximize, IsEnabled = !isMax };
+        maximize.Click += (_, _) =>
+        {
+            WindowState = WindowState.Maximized;
+            MaxIconNormal.IsVisible = false;
+            MaxIconRestore.IsVisible = true;
+        };
+        var minimize = new MenuItem { Header = s.WinMenuMinimize };
+        minimize.Click += (_, _) => WindowState = WindowState.Minimized;
+        var close = new MenuItem { Header = s.WinMenuClose };
+        close.Click += (_, _) => Close();
+        flyout.Items.Add(restore);
+        flyout.Items.Add(maximize);
+        flyout.Items.Add(minimize);
+        flyout.Items.Add(new Separator());
+        flyout.Items.Add(close);
+        flyout.ShowAt(TitleBarBorder, showAtPointer: true);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Point { public int X; public int Y; }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetSystemMenu(IntPtr hWnd, bool bRevert);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnableMenuItem(IntPtr hMenu, uint uIDEnableItem, uint uEnable);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out Win32Point lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern uint TrackPopupMenu(IntPtr hMenu, uint uFlags, int x, int y, int nReserved, IntPtr hWnd, IntPtr prcRect);
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    private void ShowNativeWindowsSystemMenu()
+    {
+        if (TryGetPlatformHandle()?.Handle is not { } hwnd || hwnd == IntPtr.Zero) return;
+        IntPtr hMenu = GetSystemMenu(hwnd, false);
+        if (hMenu == IntPtr.Zero) return;
+
+        const uint MF_BYCOMMAND = 0x0000;
+        const uint MF_ENABLED = 0x0000;
+        const uint MF_GRAYED = 0x0001;
+        const uint SC_RESTORE = 0xF120;
+        const uint SC_SIZE = 0xF000;
+        const uint SC_MOVE = 0xF010;
+        const uint SC_MAXIMIZE = 0xF030;
+        const uint TPM_RETURNCMD = 0x0100;
+        const uint TPM_RIGHTBUTTON = 0x0002;
+        const uint WM_SYSCOMMAND = 0x0112;
+
+        bool isMax = WindowState == WindowState.Maximized;
+        EnableMenuItem(hMenu, SC_RESTORE, MF_BYCOMMAND | (isMax ? MF_ENABLED : MF_GRAYED));
+        EnableMenuItem(hMenu, SC_MAXIMIZE, MF_BYCOMMAND | (isMax ? MF_GRAYED : MF_ENABLED));
+        EnableMenuItem(hMenu, SC_SIZE, MF_BYCOMMAND | (isMax ? MF_GRAYED : MF_ENABLED));
+        EnableMenuItem(hMenu, SC_MOVE, MF_BYCOMMAND | (isMax ? MF_GRAYED : MF_ENABLED));
+
+        if (!GetCursorPos(out Win32Point pt)) return;
+        uint cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.X, pt.Y, 0, hwnd, IntPtr.Zero);
+        if (cmd != 0)
+        {
+            PostMessageW(hwnd, WM_SYSCOMMAND, (IntPtr)cmd, IntPtr.Zero);
         }
     }
 
@@ -323,6 +419,45 @@ public partial class MainWindow : Window
         }
         bool ctrl = e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta);
         if (!ctrl) return;
+        if (WaylandClipboardHelper.IsWaylandSession
+            && !e.KeyModifiers.HasFlag(KeyModifiers.Alt)
+            && !e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+        {
+            object? focused = FocusManager?.GetFocusedElement() ?? e.Source;
+            if (e.Key == Key.C)
+            {
+                if (focused is TextBox tb && tb.SelectedText is { Length: > 0 } tbSel)
+                {
+                    _ = WaylandClipboardHelper.SetTextAsync(Clipboard, tbSel);
+                    e.Handled = true;
+                    return;
+                }
+                if (focused is SelectableTextBlock stb && stb.SelectedText is { Length: > 0 } stbSel)
+                {
+                    _ = WaylandClipboardHelper.SetTextAsync(Clipboard, stbSel);
+                    e.Handled = true;
+                    return;
+                }
+            }
+            else if (e.Key == Key.X && focused is TextBox cutTb && !cutTb.IsReadOnly)
+            {
+                if (WaylandClipboardHelper.CutSelectionFromTextBox(cutTb) is { Length: > 0 } cutTxt)
+                {
+                    _ = WaylandClipboardHelper.SetTextAsync(Clipboard, cutTxt);
+                    e.Handled = true;
+                    return;
+                }
+            }
+            else if (e.Key == Key.V
+                && focused is TextBox pasteTb
+                && !pasteTb.IsReadOnly
+                && !string.Equals(pasteTb.Name, "ComposerBox", StringComparison.Ordinal))
+            {
+                e.Handled = true;
+                _ = PasteWaylandIntoTextBoxAsync(pasteTb);
+                return;
+            }
+        }
         if (e.Key == Key.D1) { _ = _boundVm.SwitchWorkspaceCommand.ExecuteAsync("chat"); e.Handled = true; }
         else if (e.Key == Key.D2) { _ = _boundVm.SwitchWorkspaceCommand.ExecuteAsync("forza"); e.Handled = true; }
         else if (e.Key == Key.D3) { _ = _boundVm.SwitchWorkspaceCommand.ExecuteAsync("files"); e.Handled = true; }
@@ -333,6 +468,17 @@ public partial class MainWindow : Window
             else _boundVm.ToggleLeftPaneCommand.Execute(null);
             e.Handled = true;
         }
+    }
+
+    private async Task PasteWaylandIntoTextBoxAsync(TextBox tb)
+    {
+        try
+        {
+            string? txt = await WaylandClipboardHelper.TryGetTextAsync(Clipboard);
+            if (!string.IsNullOrEmpty(txt))
+                WaylandClipboardHelper.InsertTextIntoTextBox(tb, txt);
+        }
+        catch { }
     }
 
     private void OnForzaShmUpdated(string path, bool streaming)
@@ -403,10 +549,33 @@ public partial class MainWindow : Window
         _boundVm.UpdateScalingDiagnostics(RenderScaling, Bounds.Width, Bounds.Height, platform);
     }
 
+    private async void OnPickAvatarClicked(object? sender, RoutedEventArgs e)
+    {
+        if (_boundVm is null || StorageProvider is null) return;
+        try
+        {
+            IReadOnlyList<IStorageFile> files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = _boundVm.Str.UploadAvatar,
+                AllowMultiple = false,
+                FileTypeFilter =
+                [
+                    new FilePickerFileType("Images")
+                    {
+                        Patterns = ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif", "*.bmp", "*.jxl", "*.heic", "*.heif", "*.avif"]
+                    },
+                    FilePickerFileTypes.All
+                ]
+            });
+            if (files.Count > 0 && files[0].TryGetLocalPath() is { Length: > 0 } localPath)
+                await _boundVm.SetAvatarAsync(localPath);
+        }
+        catch { }
+    }
+
     private void CopyToClipboard(string text, string bannerText)
     {
-        if (Clipboard is null) return;
-        _ = Clipboard.SetTextAsync(text);
+        _ = WaylandClipboardHelper.SetTextAsync(Clipboard, text);
         if (_boundVm is not null) _boundVm.ActionBanner = bannerText;
     }
 
@@ -425,13 +594,37 @@ public partial class MainWindow : Window
             menu.Items.Add(redo);
             menu.Items.Add(new Separator());
             var cut = new MenuItem { Header = s.MenuCut };
-            cut.Click += (_, _) => box.Cut();
+            cut.Click += (_, _) =>
+            {
+                if (WaylandClipboardHelper.IsWaylandSession)
+                {
+                    if (WaylandClipboardHelper.CutSelectionFromTextBox(box) is { Length: > 0 } cutTxt)
+                        _ = WaylandClipboardHelper.SetTextAsync(Clipboard, cutTxt);
+                }
+                else box.Cut();
+            };
             menu.Items.Add(cut);
             var copy = new MenuItem { Header = s.MenuCopy };
-            copy.Click += (_, _) => box.Copy();
+            copy.Click += (_, _) =>
+            {
+                if (WaylandClipboardHelper.IsWaylandSession)
+                {
+                    if (box.SelectedText is { Length: > 0 } sel)
+                        _ = WaylandClipboardHelper.SetTextAsync(Clipboard, sel);
+                }
+                else box.Copy();
+            };
             menu.Items.Add(copy);
             var paste = new MenuItem { Header = s.MenuPaste };
-            paste.Click += (_, _) => box.Paste();
+            paste.Click += async (_, _) =>
+            {
+                if (WaylandClipboardHelper.IsWaylandSession)
+                {
+                    string? txt = await WaylandClipboardHelper.TryGetTextAsync(Clipboard);
+                    if (!string.IsNullOrEmpty(txt)) WaylandClipboardHelper.InsertTextIntoTextBox(box, txt);
+                }
+                else box.Paste();
+            };
             menu.Items.Add(paste);
             menu.Items.Add(new Separator());
             var selectAll = new MenuItem { Header = s.MenuSelectAll };

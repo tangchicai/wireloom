@@ -171,6 +171,18 @@ pub fn spawn_forza_hud_process_with_options(opts: &ForzaHudLaunchOptions<'_>) {
 
 /// Spawns the standalone pure-Wayland / native GPU screen-share viewer (`wireloom-viewer`).
 pub fn spawn_screen_viewer_process(socket_path: &std::path::Path, target_peer_hex: Option<&str>) {
+    spawn_screen_viewer_process_with_exit(socket_path, target_peer_hex, || {});
+}
+
+/// Spawns `wireloom-viewer` and invokes `on_exit` from a zero-polling blocking `Child::wait()`
+/// thread immediately when the viewer window closes or crashes (Windows/Linux/macOS).
+pub fn spawn_screen_viewer_process_with_exit<F>(
+    socket_path: &std::path::Path,
+    target_peer_hex: Option<&str>,
+    on_exit: F,
+) where
+    F: FnOnce() + Send + 'static,
+{
     let bin = resolve_viewer_binary();
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("--socket").arg(socket_path).arg("--passive");
@@ -179,7 +191,16 @@ pub fn spawn_screen_viewer_process(socket_path: &std::path::Path, target_peer_he
     {
         cmd.arg("--peer").arg(hex);
     }
-    let _ = cmd.spawn();
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("wl-viewer-wait".into())
+            .spawn(move || {
+                let _ = child.wait();
+                on_exit();
+            });
+    } else {
+        on_exit();
+    }
 }
 
 /// Maps tire temperature (°C) to a crisp RGB color (cold blue -> optimal green -> hot amber -> overheat red).

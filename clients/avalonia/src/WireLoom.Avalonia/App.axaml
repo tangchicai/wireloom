@@ -15,16 +15,19 @@
     <SolidColorBrush x:Key="WlBorderHi" Color="#24FFFFFF" />
     <SolidColorBrush x:Key="WlFocusBorder" Color="#71717A" />
     <SolidColorBrush x:Key="WlAccentBrush" Color="#52525B" />
+    <SolidColorBrush x:Key="WlAccentFg" Color="#FFFFFF" />
     <SolidColorBrush x:Key="WlAccentHover" Color="#63636E" />
     <SolidColorBrush x:Key="WlAccentSoftBg" Color="#27272F" />
+    <SolidColorBrush x:Key="WlAccentSoftFg" Color="#FFFFFF" />
     <SolidColorBrush x:Key="WlAccentBorder" Color="#52525B" />
+    <SolidColorBrush x:Key="WlAccentLabel" Color="#D4D7DF" />
     <SolidColorBrush x:Key="WlBubbleSelf" Color="#23232A" />
     <SolidColorBrush x:Key="WlBubbleSelfBorder" Color="#1FFFFFFF" />
-    <SolidColorBrush x:Key="WlTextPrimary" Color="#ECEEF2" />
-    <SolidColorBrush x:Key="WlTextSecondary" Color="#8E929B" />
-    <SolidColorBrush x:Key="WlTextMuted" Color="#5C606A" />
-    <SolidColorBrush x:Key="WlCodeBg" Color="#111114" />
-    <SolidColorBrush x:Key="WlCodeBorder" Color="#14FFFFFF" />
+    <SolidColorBrush x:Key="WlTextPrimary" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="WlTextSecondary" Color="#A1A6B3" />
+    <SolidColorBrush x:Key="WlTextMuted" Color="#6B707C" />
+    <SolidColorBrush x:Key="WlCodeBg" Color="#111216" />
+    <SolidColorBrush x:Key="WlCodeBorder" Color="#262830" />
 
     <SolidColorBrush x:Key="TextControlBackground" Color="#1E1E24" />
     <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="#25252D" />
@@ -104,6 +107,40 @@
     <Style Selector="Button.win-close:pressed /template/ ContentPresenter#PART_ContentPresenter">
       <Setter Property="Background" Value="#B91C1C" />
       <Setter Property="Foreground" Value="#FFFFFF" />
+    </Style>
+    <!-- Borderless Minimalist Left Nav Rail Buttons (transparent idle, 1:1 hover/active hit-area block) -->
+    <Style Selector="Button.nav-rail-btn">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Button.nav-rail-btn:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource WlBgL3Hover}" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <!-- Borderless Minimalist Composer Attach & Send Buttons (transparent idle, soft rounded hover/active fill) -->
+    <Style Selector="Button.composer-ghost">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="Button.composer-ghost:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource WlBgL3Hover}" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="Button.composer-ghost:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource WlBadgeBg}" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
     </Style>
     <!-- Keep all TextBox states strictly Obsidian-themed with soft focus border (never flash white!) -->
     <Style Selector="TextBox">

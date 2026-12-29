@@ -153,45 +153,45 @@
         </Grid>
       </Border>
 
-      <!-- Middle Row: Zone 2 (56px Left Nav Rail with 5-6px horizontal breathing room) + Main Workspace Host -->
+      <!-- Middle Row: Zone 2 (56px Left Nav Rail with borderless hover/active-only hit-area buttons) + Main Workspace Host -->
       <Grid ColumnDefinitions="56,*">
         <Border Grid.Column="0" Background="{DynamicResource WlBgL0}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="0,0,1,0" Padding="5,10,6,10">
           <DockPanel>
-            <Button DockPanel.Dock="Bottom" Width="44" Height="46" Padding="2" HorizontalAlignment="Center"
-                    Background="{Binding NavSettingsBg}" Foreground="White" CornerRadius="8"
+            <Button DockPanel.Dock="Bottom" Classes="nav-rail-btn" Width="44" Height="46" HorizontalAlignment="Center"
+                    Background="{Binding NavSettingsBg}" Foreground="{Binding NavSettingsFg}"
                     Command="{Binding SwitchWorkspaceCommand}" CommandParameter="settings"
                     ToolTip.Tip="{Binding Str.NavSettings}">
               <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="1">
-                <TextBlock Text="⚙" FontSize="15" HorizontalAlignment="Center" />
-                <TextBlock Text="{Binding Str.NavSettings}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                <TextBlock Text="⚙" FontSize="15" HorizontalAlignment="Center" Foreground="{Binding NavSettingsFg}" />
+                <TextBlock Text="{Binding Str.NavSettings}" FontSize="9" HorizontalAlignment="Center" Foreground="{Binding NavSettingsFg}" TextTrimming="CharacterEllipsis" />
               </StackPanel>
             </Button>
             <StackPanel Spacing="8" VerticalAlignment="Top" HorizontalAlignment="Center">
-              <Button Width="44" Height="46" Padding="2" HorizontalAlignment="Center"
-                      Background="{Binding NavChatBg}" Foreground="White" CornerRadius="8"
+              <Button Classes="nav-rail-btn" Width="44" Height="46" HorizontalAlignment="Center"
+                      Background="{Binding NavChatBg}" Foreground="{Binding NavChatFg}"
                       Command="{Binding SwitchWorkspaceCommand}" CommandParameter="chat"
                       ToolTip.Tip="{Binding Str.NavChat}">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="1">
-                  <TextBlock Text="💬" FontSize="15" HorizontalAlignment="Center" />
-                  <TextBlock Text="{Binding Str.NavChat}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="💬" FontSize="15" HorizontalAlignment="Center" Foreground="{Binding NavChatFg}" />
+                  <TextBlock Text="{Binding Str.NavChat}" FontSize="9" HorizontalAlignment="Center" Foreground="{Binding NavChatFg}" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
               </Button>
-              <Button Width="44" Height="46" Padding="2" HorizontalAlignment="Center"
-                      Background="{Binding NavForzaBg}" Foreground="White" CornerRadius="8"
+              <Button Classes="nav-rail-btn" Width="44" Height="46" HorizontalAlignment="Center"
+                      Background="{Binding NavForzaBg}" Foreground="{Binding NavForzaFg}"
                       Command="{Binding SwitchWorkspaceCommand}" CommandParameter="forza"
                       ToolTip.Tip="{Binding Str.NavForza}">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="1">
-                  <TextBlock Text="🏎" FontSize="17" HorizontalAlignment="Center" />
-                  <TextBlock Text="{Binding Str.NavForza}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="🏎" FontSize="17" HorizontalAlignment="Center" Foreground="{Binding NavForzaFg}" />
+                  <TextBlock Text="{Binding Str.NavForza}" FontSize="9" HorizontalAlignment="Center" Foreground="{Binding NavForzaFg}" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
               </Button>
-              <Button Width="44" Height="46" Padding="2" HorizontalAlignment="Center"
-                      Background="{Binding NavFilesBg}" Foreground="White" CornerRadius="8"
+              <Button Classes="nav-rail-btn" Width="44" Height="46" HorizontalAlignment="Center"
+                      Background="{Binding NavFilesBg}" Foreground="{Binding NavFilesFg}"
                       Command="{Binding SwitchWorkspaceCommand}" CommandParameter="files"
                       ToolTip.Tip="{Binding Str.NavFiles}">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="1">
-                  <TextBlock Text="📁" FontSize="15" HorizontalAlignment="Center" />
-                  <TextBlock Text="{Binding Str.NavFiles}" FontSize="9" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="📁" FontSize="15" HorizontalAlignment="Center" Foreground="{Binding NavFilesFg}" />
+                  <TextBlock Text="{Binding Str.NavFiles}" FontSize="9" HorizontalAlignment="Center" Foreground="{Binding NavFilesFg}" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
               </Button>
             </StackPanel>
@@ -339,6 +339,17 @@
                                PlaceholderText="{Binding Str.DisplayNamePlaceholder}" />
                       <Button Grid.Column="1" Content="{Binding Str.SaveDisplayName}" Command="{Binding SaveDisplayNameCommand}" />
                     </Grid>
+                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                      <Border Width="44" Height="44" CornerRadius="22" ClipToBounds="True" Background="{Binding SelfAvatarBg}">
+                        <Grid>
+                          <Image IsVisible="{Binding HasSelfCustomAvatar}" Source="{Binding SelfAvatarBitmap}" Stretch="UniformToFill" />
+                          <TextBlock IsVisible="{Binding HasSelfInitialAvatar}" Text="{Binding SelfInitial}" FontSize="18" FontWeight="Bold"
+                                     Foreground="{Binding SelfAvatarFg}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Grid>
+                      </Border>
+                      <Button Content="{Binding Str.UploadAvatar}" Click="OnPickAvatarClicked" Padding="10,5" />
+                      <Button Content="{Binding Str.ResetAvatar}" Command="{Binding ResetAvatarCommand}" Padding="10,5" />
+                    </StackPanel>
 
                     <Border Height="1" Background="{DynamicResource WlBorderRest}" />
                     <TextBlock Text="{Binding Str.AccentColorHeader}" FontSize="12.5" Foreground="{DynamicResource WlTextPrimary}" />
@@ -350,7 +361,7 @@
                       </ItemsControl.ItemsPanel>
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="ui:AccentPresetItem">
-                          <Button Content="{Binding Label}" Background="{Binding Hex}" Foreground="White" BorderThickness="0" Padding="10,4"
+                          <Button Content="{Binding Label}" Background="{Binding Hex}" Foreground="{Binding Fg}" BorderThickness="0" Padding="10,4"
                                   Command="{Binding $parent[Window].((vm:MainWindowViewModel)DataContext).SetAccentColorCommand}"
                                   CommandParameter="{Binding Hex}" />
                         </DataTemplate>
@@ -358,7 +369,7 @@
                     </ItemsControl>
                     <StackPanel Orientation="Horizontal" Spacing="6">
                       <TextBox Width="150" Text="{Binding AccentColorInput}" PlaceholderText="{Binding Str.AccentCustomPlaceholder}" />
-                      <Button Content="{Binding Str.AccentApply}" Background="{Binding Theme.AccentPrimary}" Foreground="White" BorderThickness="0" Command="{Binding ApplyCustomAccentColorCommand}" />
+                      <Button Content="{Binding Str.AccentApply}" Background="{Binding Theme.AccentPrimary}" Foreground="{Binding Theme.AccentFg}" BorderThickness="0" Command="{Binding ApplyCustomAccentColorCommand}" />
                     </StackPanel>
 
                     <Border Height="1" Background="#2D3748" />

@@ -10,7 +10,9 @@ use gpui::{
     point, prelude::*, px, relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
-use wireloom_ui_common::{extract_image_path_from_text, save_clipboard_image_bytes};
+use wireloom_ui_common::{
+    MD_CODE_BG, extract_image_path_from_text, save_clipboard_image_bytes, tokenize_code,
+};
 
 actions!(
     wl_input,
@@ -81,6 +83,7 @@ pub struct ImeInput {
     multiline: bool,
     read_only: bool,
     monospace: bool,
+    code_lang: Option<String>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -125,6 +128,17 @@ impl ImeInput {
         s
     }
 
+    pub fn new_readonly_code(
+        text: impl Into<SharedString>,
+        lang: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut s = Self::new_configured("", true, true, true, cx);
+        s.content = text.into();
+        s.code_lang = Some(lang);
+        s
+    }
+
     fn new_configured(
         placeholder: impl Into<SharedString>,
         multiline: bool,
@@ -139,6 +153,7 @@ impl ImeInput {
             multiline,
             read_only,
             monospace,
+            code_lang: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -159,7 +174,7 @@ impl ImeInput {
             theme_bg_rgb: 0x1E1E24,
             theme_border_rgb: 0x2A2A32,
             theme_focus_rgb: 0x6A6E7A,
-            theme_code_bg_rgb: 0x0D0D0F,
+            theme_code_bg_rgb: MD_CODE_BG,
         }
     }
 
@@ -641,6 +656,11 @@ impl ImeInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Read-only chat message text/code blocks let right-click bubble up to the message
+        // bubble's context menu (Copy / Copy Message / Copy Code / Reply / Edit / Delete).
+        if self.read_only {
+            return;
+        }
         cx.stop_propagation();
         window.focus(&self.focus_handle, cx);
         cx.emit(ImeInputEvent::ContextMenu(event.position));
@@ -1175,6 +1195,7 @@ impl Element for ImeTextElement {
         let cursor = input.cursor_offset();
         let marked = input.marked_range.clone();
         let read_only = input.read_only;
+        let code_lang = input.code_lang.clone();
         let wrap_width = input
             .wrap_enabled()
             .then(|| bounds.size.width.max(px(40.0)));
@@ -1241,6 +1262,16 @@ impl Element for ImeTextElement {
                 .collect()
             } else if display_text.is_empty() {
                 Vec::new()
+            } else if let Some(ref lang) = code_lang {
+                tokenize_code(lang, display_text.as_ref())
+                    .into_iter()
+                    .filter(|t| !t.text.is_empty())
+                    .map(|t| TextRun {
+                        len: t.text.len(),
+                        color: rgb(t.kind.rgb()).into(),
+                        ..base_run.clone()
+                    })
+                    .collect()
             } else {
                 vec![base_run]
             };

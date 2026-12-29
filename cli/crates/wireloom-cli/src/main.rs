@@ -1292,6 +1292,7 @@ fn run_self_test(as_json: bool) -> Result<()> {
         capabilities_bits: 1,
         updated_at_ms: now_unix_ms(),
         signature: vec![],
+        avatar_file_id: vec![],
     };
     id.sign_peer_card(&mut card);
     assert_eq!(verify_peer_card(&card)?, id.node_id());

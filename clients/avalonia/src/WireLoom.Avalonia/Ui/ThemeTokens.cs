@@ -6,7 +6,7 @@ using Avalonia.Media.Imaging;
 
 namespace WireLoom.Avalonia.Ui;
 
-public sealed record AccentPresetItem(string Hex, string Label);
+public sealed record AccentPresetItem(string Hex, string Label, string Fg = "#FFFFFF");
 
 public sealed record AlbumRowSpec(int StartIndex, int Columns, double RowHeight);
 
@@ -35,20 +35,57 @@ public sealed class ThemeTokens
     public string BorderHi { get; init; } = "#24FFFFFF";
     public string FocusBorder { get; init; } = "#71717A";
     public string AccentPrimary { get; init; } = "#52525B";
+    public string AccentFg { get; init; } = "#FFFFFF";
+    public string AccentFgSecondary { get; init; } = "#A1A6B3";
     public string AccentHover { get; init; } = "#63636E";
     public string AccentSoftBg { get; init; } = "#27272F";
+    public string AccentSoftFg { get; init; } = "#FFFFFF";
     public string AccentBorder { get; init; } = "#52525B";
+    public string AccentLabel { get; init; } = "#D4D7DF";
     public string BubbleSelf { get; init; } = "#23232A";
     public string BubbleSelfBorder { get; init; } = "#1FFFFFFF";
     public string BubblePeer { get; init; } = "#1E1E24";
     public string BubblePeerBorder { get; init; } = "#12FFFFFF";
-    public string TextPrimary { get; init; } = "#ECEEF2";
-    public string TextSecondary { get; init; } = "#8E929B";
-    public string TextMuted { get; init; } = "#5C606A";
-    public string CodeBg { get; init; } = "#111114";
-    public string CodeBorder { get; init; } = "#14FFFFFF";
+    public string TextPrimary { get; init; } = "#FFFFFF";
+    public string TextSecondary { get; init; } = "#A1A6B3";
+    public string TextMuted { get; init; } = "#6B707C";
+    public string CodeBg { get; init; } = "#111216";
+    public string CodeBorder { get; init; } = "#262830";
 
     private readonly record struct Rgb8(byte R, byte G, byte B);
+
+    private static readonly Rgb8[] AvatarPalette =
+    [
+        new(0x3B, 0x82, 0xF6), new(0x10, 0xB9, 0x81), new(0xF5, 0x9E, 0x0B), new(0xEF, 0x44, 0x44),
+        new(0x8B, 0x5C, 0xF6), new(0xEC, 0x48, 0x99), new(0x06, 0xB6, 0xD4), new(0xF9, 0x73, 0x16),
+        new(0x14, 0xB8, 0xA6), new(0x63, 0x66, 0xF1), new(0x84, 0xCC, 0x16), new(0xEA, 0xB3, 0x08),
+    ];
+
+    public static double PerceivedLuma(string hex) => PerceivedLuma(ParseHex(hex));
+
+    private static double PerceivedLuma(Rgb8 c) =>
+        0.299 * (c.R / 255.0) + 0.587 * (c.G / 255.0) + 0.114 * (c.B / 255.0);
+
+    public static bool IsLightBg(string hex) => PerceivedLuma(ParseHex(hex)) >= 0.58;
+    private static bool IsLightBg(Rgb8 c) => PerceivedLuma(c) >= 0.58;
+    public static string ContrastFgForHex(string hex) => IsLightBg(ParseHex(hex)) ? "#000000" : "#FFFFFF";
+    private static string ContrastFg(Rgb8 c) => IsLightBg(c) ? "#000000" : "#FFFFFF";
+    private static string ContrastSecondaryFg(Rgb8 c) => IsLightBg(c) ? "#2E2E34" : "#A1A6B3";
+
+    public static string AvatarBgForSeed(string? seed) => ToHex(AvatarRgbForSeed(seed));
+    public static string AvatarFgForSeed(string? seed) => ContrastFg(AvatarRgbForSeed(seed));
+
+    private static Rgb8 AvatarRgbForSeed(string? seed)
+    {
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(seed ?? string.Empty);
+        ulong h = 0xcbf29ce484222325UL;
+        foreach (byte b in bytes)
+        {
+            h ^= b;
+            h *= 0x00000100000001B3UL;
+        }
+        return AvatarPalette[(int)(h % (ulong)AvatarPalette.Length)];
+    }
 
     private static Rgb8 ParseHex(string hex)
     {
@@ -114,18 +151,24 @@ public sealed class ThemeTokens
 
         Rgb8 raw = ParseHex(hex);
         bool neutral = IsNeutral(raw);
-        Rgb8 primary = neutral ? new Rgb8(0x52, 0x52, 0x5B) : CalibrateForWhiteText(raw);
-        Rgb8 hover = neutral ? new Rgb8(0x63, 0x63, 0x6E) : MixLinear(primary, new Rgb8(255, 255, 255), 0.14);
+        // Preserve exact user brightness (including bright/light accents); text/icons flip via Luma >= 0.58.
+        Rgb8 primary = (neutral && PerceivedLuma(raw) < 0.20) ? new Rgb8(0x52, 0x52, 0x5B) : raw;
+        bool lightAcc = IsLightBg(primary);
+        Rgb8 hover = lightAcc
+            ? MixLinear(primary, new Rgb8(0, 0, 0), 0.10)
+            : MixLinear(primary, new Rgb8(255, 255, 255), 0.12);
 
-        Rgb8 bgL0 = MixLinear(l0Base, primary, neutral ? 0.0 : 0.065);
-        Rgb8 bgL1 = MixLinear(l1Base, primary, neutral ? 0.0 : 0.075);
-        Rgb8 bgL2 = MixLinear(l2Base, primary, neutral ? 0.0 : 0.025);
-        Rgb8 bgL3 = MixLinear(l3Base, primary, neutral ? 0.0 : 0.035);
-        Rgb8 bgL3Hover = MixLinear(l3HovBase, primary, neutral ? 0.0 : 0.055);
-        Rgb8 softBg = neutral ? new Rgb8(0x27, 0x27, 0x2F) : MixLinear(l1Base, primary, 0.22);
-        Rgb8 bubbleSelf = neutral ? new Rgb8(0x23, 0x23, 0x2A) : MixLinear(l3Base, primary, 0.12);
-        Rgb8 focus = neutral ? new Rgb8(0x71, 0x71, 0x7A) : MixLinear(primary, new Rgb8(255, 255, 255), 0.22);
-        Rgb8 accentBorder = neutral ? new Rgb8(0x52, 0x52, 0x5B) : MixLinear(primary, new Rgb8(255, 255, 255), 0.18);
+        double lightScale = lightAcc ? 0.65 : 1.0;
+        Rgb8 bgL0 = MixLinear(l0Base, primary, neutral ? 0.0 : 0.065 * lightScale);
+        Rgb8 bgL1 = MixLinear(l1Base, primary, neutral ? 0.0 : 0.075 * lightScale);
+        Rgb8 bgL2 = MixLinear(l2Base, primary, neutral ? 0.0 : 0.025 * lightScale);
+        Rgb8 bgL3 = MixLinear(l3Base, primary, neutral ? 0.0 : 0.035 * lightScale);
+        Rgb8 bgL3Hover = MixLinear(l3HovBase, primary, neutral ? 0.0 : 0.055 * lightScale);
+        Rgb8 softBg = neutral ? new Rgb8(0x27, 0x27, 0x2F) : MixLinear(l1Base, primary, 0.16 * lightScale);
+        Rgb8 bubbleSelf = neutral ? new Rgb8(0x23, 0x23, 0x2A) : MixLinear(l3Base, primary, 0.08 * lightScale);
+        Rgb8 focus = neutral ? (lightAcc ? primary : new Rgb8(0x71, 0x71, 0x7A)) : MixLinear(bgL3, primary, 0.50);
+        Rgb8 accentBorder = neutral ? (lightAcc ? new Rgb8(0xA1, 0xA1, 0xAA) : new Rgb8(0x52, 0x52, 0x5B)) : MixLinear(bgL3, primary, 0.42);
+        Rgb8 accentLabel = lightAcc ? primary : MixLinear(primary, new Rgb8(255, 255, 255), 0.42);
 
         return new ThemeTokens
         {
@@ -140,34 +183,40 @@ public sealed class ThemeTokens
             BorderHi = "#24FFFFFF",
             FocusBorder = ToHex(focus),
             AccentPrimary = ToHex(primary),
+            AccentFg = ContrastFg(primary),
+            AccentFgSecondary = ContrastSecondaryFg(primary),
             AccentHover = ToHex(hover),
             AccentSoftBg = ToHex(softBg),
+            AccentSoftFg = ContrastFg(softBg),
             AccentBorder = ToHex(accentBorder),
+            AccentLabel = ToHex(accentLabel),
             BubbleSelf = ToHex(bubbleSelf),
-            BubbleSelfBorder = neutral ? "#1FFFFFFF" : ToArgbHex(primary, 0x57),
+            BubbleSelfBorder = neutral ? "#1AFFFFFF" : ToArgbHex(primary, 0x48),
             BubblePeer = ToHex(bgL3),
             BubblePeerBorder = "#12FFFFFF",
-            TextPrimary = "#ECEEF2",
-            TextSecondary = "#8E929B",
-            TextMuted = "#5C606A",
-            CodeBg = "#111114",
-            CodeBorder = "#14FFFFFF",
+            TextPrimary = "#FFFFFF",
+            TextSecondary = "#A1A6B3",
+            TextMuted = "#6B707C",
+            CodeBg = "#111216",
+            CodeBorder = "#262830",
         };
     }
 
     public static IReadOnlyList<AccentPresetItem> BuildPresets(UiLocale locale)
     {
         bool zh = locale == UiLocale.ZhHans;
+        static AccentPresetItem Make(string hex, string label) => new(hex, label, ContrastFgForHex(hex));
         return
         [
-            new("#52525B", zh ? "极简黑灰" : "Graphite"),
-            new("#4F46E5", zh ? "电光靛" : "Indigo"),
-            new("#DC2626", zh ? "绯红" : "Crimson"),
-            new("#059669", zh ? "翡翠绿" : "Emerald"),
-            new("#7C3AED", zh ? "丁香紫" : "Violet"),
-            new("#D97706", zh ? "琥珀金" : "Amber"),
-            new("#0891B2", zh ? "深青" : "Cyan"),
-            new("#E11D48", zh ? "玫瑰红" : "Rose"),
+            Make("#52525B", zh ? "极简黑灰" : "Graphite"),
+            Make("#4F46E5", zh ? "电光靛" : "Indigo"),
+            Make("#DC2626", zh ? "绯红" : "Crimson"),
+            Make("#059669", zh ? "翡翠绿" : "Emerald"),
+            Make("#7C3AED", zh ? "丁香紫" : "Violet"),
+            Make("#FACC15", zh ? "琥珀金" : "Amber"),
+            Make("#38BDF8", zh ? "晴空青" : "Cyan"),
+            Make("#E11D48", zh ? "玫瑰红" : "Rose"),
+            Make("#F4F4F5", zh ? "霜白" : "Frost"),
         ];
     }
 
@@ -192,9 +241,12 @@ public sealed class ThemeTokens
         SetBrush("WlBorderHi", BorderHi);
         SetBrush("WlFocusBorder", FocusBorder);
         SetBrush("WlAccentBrush", AccentPrimary);
+        SetBrush("WlAccentFg", AccentFg);
         SetBrush("WlAccentHover", AccentHover);
         SetBrush("WlAccentSoftBg", AccentSoftBg);
+        SetBrush("WlAccentSoftFg", AccentSoftFg);
         SetBrush("WlAccentBorder", AccentBorder);
+        SetBrush("WlAccentLabel", AccentLabel);
         SetBrush("WlBubbleSelf", BubbleSelf);
         SetBrush("WlBubbleSelfBorder", BubbleSelfBorder);
         SetBrush("WlTextPrimary", TextPrimary);

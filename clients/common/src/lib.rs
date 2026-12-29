@@ -31,10 +31,13 @@ pub mod icons {
 pub use forza_shm::{
     ForzaHudLaunchOptions, RefreshRateMeter, format_lap_time, resolve_viewer_binary,
     spawn_forza_hud_process, spawn_forza_hud_process_with_options, spawn_screen_viewer_process,
-    tire_temp_rgb,
+    spawn_screen_viewer_process_with_exit, tire_temp_rgb,
 };
 pub use i18n::{LanguagePref, Locale, Strings, detect_system_locale};
-pub use markdown::{MdBlock, MdSpan, parse_markdown, spans_to_pango, spans_to_plain};
+pub use markdown::{
+    CodeToken, CodeTokenKind, MdBlock, MdSpan, code_to_pango, parse_markdown, spans_to_pango,
+    spans_to_plain, tokenize_code,
+};
 pub use media_picker::{
     ALBUM_GAP_PX, ALBUM_MAX_VISIBLE_TILES, ALBUM_MAX_WIDTH_PX, ALBUM_RADIUS_PX, AlbumRowSpec,
     MAX_PENDING_ATTACHMENTS, compute_album_rows, extract_file_path_from_text,
@@ -54,10 +57,15 @@ pub use state::{
     MIN_LEFT_CHANNELS_HEIGHT, MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH, UiState,
 };
 pub use theme::{
-    ACCENT_PRESETS, AccentPreset, DEFAULT_ACCENT_HEX, OBSIDIAN_BADGE_BG, OBSIDIAN_BADGE_TEXT,
-    OBSIDIAN_L0, OBSIDIAN_L1, OBSIDIAN_L2, OBSIDIAN_L3, OBSIDIAN_L3_HOVER, OBSIDIAN_TEXT_MUTED,
-    OBSIDIAN_TEXT_PRIMARY, OBSIDIAN_TEXT_SECONDARY, SEMANTIC_CONNECTED, SEMANTIC_DANGER,
-    SEMANTIC_DANGER_HOVER, SEMANTIC_DISCONNECTED, SEMANTIC_WARNING, ThemeTokens, mix_linear_rgb,
-    normalize_accent_hex, parse_hex_rgb,
+    ACCENT_PRESETS, AVATAR_PALETTE, AccentPreset, CONTRAST_FG_ON_DARK, CONTRAST_FG_ON_LIGHT,
+    CONTRAST_FG_SECONDARY_ON_DARK, CONTRAST_FG_SECONDARY_ON_LIGHT, CONTRAST_LUMA_THRESHOLD,
+    DEFAULT_ACCENT_HEX, MD_CODE_BG, MD_CODE_BORDER, MD_INLINE_CODE_BG, MD_INLINE_CODE_FG,
+    MD_LINK_FG, MD_QUOTE_BAR, MD_QUOTE_BG, MD_QUOTE_FG, MD_SYN_COMMENT, MD_SYN_FUNCTION,
+    MD_SYN_KEYWORD, MD_SYN_NUMBER, MD_SYN_PLAIN, MD_SYN_STRING, MD_SYN_TYPE, OBSIDIAN_BADGE_BG,
+    OBSIDIAN_BADGE_TEXT, OBSIDIAN_L0, OBSIDIAN_L1, OBSIDIAN_L2, OBSIDIAN_L3, OBSIDIAN_L3_HOVER,
+    OBSIDIAN_TEXT_MUTED, OBSIDIAN_TEXT_PRIMARY, OBSIDIAN_TEXT_SECONDARY, SEMANTIC_CONNECTED,
+    SEMANTIC_DANGER, SEMANTIC_DANGER_HOVER, SEMANTIC_DISCONNECTED, SEMANTIC_WARNING, ThemeTokens,
+    avatar_bg_rgb, avatar_fg_rgb, contrast_fg_rgb, contrast_secondary_fg_rgb, is_light_bg,
+    mix_linear_rgb, normalize_accent_hex, parse_hex_rgb, perceived_luma,
 };
 pub use time_fmt::{format_date_pill, format_full_time, format_short_time, local_date_key};

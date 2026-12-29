@@ -244,7 +244,9 @@ public sealed partial class MessageRow : ObservableObject
         string peerBubbleBorder,
         string highlightBg,
         string highlightBorder,
-        string avatarBg)
+        string avatarBg,
+        string avatarFg,
+        Bitmap? avatarBitmap)
     {
         EventIdHex = eventIdHex;
         ShortId = shortId;
@@ -280,6 +282,8 @@ public sealed partial class MessageRow : ObservableObject
         _highlightBg = highlightBg;
         _highlightBorder = highlightBorder;
         AvatarBackground = avatarBg;
+        AvatarForeground = avatarFg;
+        AvatarBitmap = avatarBitmap;
     }
 
     private readonly string _selfBubbleBg;
@@ -312,7 +316,11 @@ public sealed partial class MessageRow : ObservableObject
     public string CardBackground => IsHighlighted ? _highlightBg : (IsSelf ? _selfBubbleBg : _peerBubbleBg);
     public string CardBorder => IsHighlighted ? _highlightBorder : (IsSelf ? _selfBubbleBorder : _peerBubbleBorder);
     public string AvatarBackground { get; }
-    public string SenderBrush => IsSelf ? "#ECEEF2" : "#C8CBD3";
+    public string AvatarForeground { get; }
+    public Bitmap? AvatarBitmap { get; }
+    public bool HasCustomAvatar => AvatarBitmap is not null;
+    public bool HasInitialAvatar => AvatarBitmap is null;
+    public string SenderBrush => IsSelf ? "#FFFFFF" : "#C8CBD3";
     public string ReplyToEventIdHex { get; }
     public string ReplyToSender { get; }
     public string ReplyToPreview { get; }
@@ -461,6 +469,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
         PendingAttachments.Add(new PendingAttachmentItem(localPath));
         OnPropertyChanged(nameof(HasPendingAttachments));
+        OnPropertyChanged(nameof(HasComposerDraft));
+        OnPropertyChanged(nameof(ComposerSendFg));
     }
 
     [RelayCommand]
@@ -469,6 +479,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (item is null) return;
         PendingAttachments.Remove(item);
         OnPropertyChanged(nameof(HasPendingAttachments));
+        OnPropertyChanged(nameof(HasComposerDraft));
+        OnPropertyChanged(nameof(ComposerSendFg));
     }
 
     public void OpenLightbox(IReadOnlyList<MessageAttachmentTile> images, int startIndex)
@@ -616,10 +628,73 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     public IReadOnlyList<AccentPresetItem> AccentPresets => ThemeTokens.BuildPresets(Str.Locale);
 
-    public string NavChatBg => IsChatWorkspace ? Theme.AccentPrimary : Theme.BgL1;
-    public string NavForzaBg => IsForzaWorkspace ? Theme.AccentPrimary : Theme.BgL1;
-    public string NavFilesBg => IsFilesWorkspace ? Theme.AccentPrimary : Theme.BgL1;
-    public string NavSettingsBg => IsSettingsWorkspace ? Theme.AccentPrimary : Theme.BgL1;
+    public string NavChatBg => IsChatWorkspace ? Theme.AccentPrimary : "Transparent";
+    public string NavForzaBg => IsForzaWorkspace ? Theme.AccentPrimary : "Transparent";
+    public string NavFilesBg => IsFilesWorkspace ? Theme.AccentPrimary : "Transparent";
+    public string NavSettingsBg => IsSettingsWorkspace ? Theme.AccentPrimary : "Transparent";
+
+    public string NavChatFg => IsChatWorkspace ? Theme.AccentFg : Theme.TextSecondary;
+    public string NavForzaFg => IsForzaWorkspace ? Theme.AccentFg : Theme.TextSecondary;
+    public string NavFilesFg => IsFilesWorkspace ? Theme.AccentFg : Theme.TextSecondary;
+    public string NavSettingsFg => IsSettingsWorkspace ? Theme.AccentFg : Theme.TextSecondary;
+
+    public bool HasComposerDraft => !string.IsNullOrWhiteSpace(ComposerText) || PendingAttachments.Count > 0;
+    public string ComposerSendFg => HasComposerDraft ? Theme.AccentLabel : Theme.TextSecondary;
+
+    private string _selfNodeIdHex = string.Empty;
+    private readonly Dictionary<string, string> _peerAvatarPaths = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Bitmap> _avatarBitmapCache = new(StringComparer.Ordinal);
+
+    [ObservableProperty]
+    private string _selfAvatarPath = string.Empty;
+
+    public Bitmap? SelfAvatarBitmap => GetOrLoadAvatarBitmap(SelfAvatarPath);
+    public bool HasSelfCustomAvatar => SelfAvatarBitmap is not null;
+    public bool HasSelfInitialAvatar => SelfAvatarBitmap is null;
+    public string SelfInitial => string.IsNullOrWhiteSpace(LocalDisplayName)
+        ? "?"
+        : LocalDisplayName.Trim()[..1].ToUpperInvariant();
+    public string SelfAvatarBg => ThemeTokens.AvatarBgForSeed(string.IsNullOrEmpty(_selfNodeIdHex) ? LocalDisplayName : _selfNodeIdHex);
+    public string SelfAvatarFg => ThemeTokens.AvatarFgForSeed(string.IsNullOrEmpty(_selfNodeIdHex) ? LocalDisplayName : _selfNodeIdHex);
+
+    private Bitmap? GetOrLoadAvatarBitmap(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+        if (_avatarBitmapCache.TryGetValue(path, out Bitmap? cached)) return cached;
+        try
+        {
+            using FileStream fs = File.OpenRead(path);
+            Bitmap bmp = Bitmap.DecodeToWidth(fs, 96);
+            _avatarBitmapCache[path] = bmp;
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    partial void OnSelfAvatarPathChanged(string value)
+    {
+        OnPropertyChanged(nameof(SelfAvatarBitmap));
+        OnPropertyChanged(nameof(HasSelfCustomAvatar));
+        OnPropertyChanged(nameof(HasSelfInitialAvatar));
+        OnPropertyChanged(nameof(SelfAvatarBg));
+        OnPropertyChanged(nameof(SelfAvatarFg));
+    }
+
+    partial void OnLocalDisplayNameChanged(string value)
+    {
+        OnPropertyChanged(nameof(SelfInitial));
+        OnPropertyChanged(nameof(SelfAvatarBg));
+        OnPropertyChanged(nameof(SelfAvatarFg));
+    }
+
+    partial void OnComposerTextChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasComposerDraft));
+        OnPropertyChanged(nameof(ComposerSendFg));
+    }
 
     [ObservableProperty]
     private string _accentColor = ThemeTokens.DefaultGraphiteHex;
@@ -635,6 +710,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(NavForzaBg));
         OnPropertyChanged(nameof(NavFilesBg));
         OnPropertyChanged(nameof(NavSettingsBg));
+        OnPropertyChanged(nameof(NavChatFg));
+        OnPropertyChanged(nameof(NavForzaFg));
+        OnPropertyChanged(nameof(NavFilesFg));
+        OnPropertyChanged(nameof(NavSettingsFg));
+        OnPropertyChanged(nameof(ComposerSendFg));
         RebuildChannelThemeColors();
         AccentColorChanged?.Invoke(value);
     }
@@ -677,6 +757,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(NavForzaBg));
         OnPropertyChanged(nameof(NavFilesBg));
         OnPropertyChanged(nameof(NavSettingsBg));
+        OnPropertyChanged(nameof(NavChatFg));
+        OnPropertyChanged(nameof(NavForzaFg));
+        OnPropertyChanged(nameof(NavFilesFg));
+        OnPropertyChanged(nameof(NavSettingsFg));
         WorkspaceChanged?.Invoke(value);
     }
 
@@ -1866,6 +1950,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     if (string.IsNullOrWhiteSpace(DisplayNameInput))
                         DisplayNameInput = st.DisplayName;
                 }
+                _selfNodeIdHex = st.NodeId.IsEmpty ? string.Empty : Convert.ToHexString(st.NodeId.Span).ToLowerInvariant();
+                SelfAvatarPath = st.AvatarLocalPath ?? string.Empty;
+                if (!string.IsNullOrEmpty(_selfNodeIdHex))
+                {
+                    if (string.IsNullOrEmpty(SelfAvatarPath)) _peerAvatarPaths.Remove(_selfNodeIdHex);
+                    else _peerAvatarPaths[_selfNodeIdHex] = SelfAvatarPath;
+                }
+                OnPropertyChanged(nameof(SelfAvatarBg));
+                OnPropertyChanged(nameof(SelfAvatarFg));
                 string role = st.Role == NodeRole.Light ? "LIGHT" : "FULL";
                 NodeSummary = $"{st.DisplayName} ({st.Fingerprint}) · {role} · MTU {st.EffectiveMtu} · {st.OnlinePeerCount}/{st.TotalPeerCount} · IPC: {st.ConnectedIpcClients}";
             }
@@ -1885,10 +1978,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             {
                 _allPeers.Clear();
                 PeerMixes.Clear();
+                _peerAvatarPaths.Clear();
                 foreach (PeerInfo p in lp.Peers)
                 {
                     PeerRow pr = ToPeerRow(p);
                     _allPeers.Add(pr);
+                    if (!string.IsNullOrEmpty(pr.NodeIdHex) && !string.IsNullOrEmpty(p.AvatarLocalPath))
+                        _peerAvatarPaths[pr.NodeIdHex] = p.AvatarLocalPath;
+                    if (p.IsSelf)
+                    {
+                        _selfNodeIdHex = pr.NodeIdHex;
+                        SelfAvatarPath = p.AvatarLocalPath ?? string.Empty;
+                    }
                     if (!p.IsSelf)
                     {
                         var (vol, muted) = _peerMixCache.TryGetValue(pr.NodeIdHex, out var cached) ? cached : (1.0f, false);
@@ -2145,6 +2246,24 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         else ActionBanner = $"{resp.Error?.Message}";
     }
 
+    public async Task SetAvatarAsync(string localImagePath)
+    {
+        if (_client is null) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            SetAvatar = new SetAvatarRequest { LocalImagePath = localImagePath ?? string.Empty }
+        });
+        if (resp.Ok && resp.SetAvatar is { } sa)
+        {
+            SelfAvatarPath = sa.AvatarLocalPath ?? string.Empty;
+            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
+        }
+        else ActionBanner = $"{resp.Error?.Message}";
+    }
+
+    [RelayCommand]
+    private Task ResetAvatarAsync() => SetAvatarAsync(string.Empty);
+
     [RelayCommand]
     private void StartReply(MessageRow? row)
     {
@@ -2250,6 +2369,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 PendingImagePath = string.Empty;
                 PendingAttachments.Clear();
                 OnPropertyChanged(nameof(HasPendingAttachments));
+                OnPropertyChanged(nameof(HasComposerDraft));
+                OnPropertyChanged(nameof(ComposerSendFg));
                 CancelReply();
                 IsAtBottom = true;
                 UnreadBelowCount = 0;
@@ -2766,7 +2887,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         return exeName;
     }
 
-    private static void TrySpawnViewer(string socketPath, string targetPeerHex)
+    private void TrySpawnViewer(string socketPath, string targetPeerHex)
     {
         try
         {
@@ -2779,7 +2900,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 psi.ArgumentList.Add("--peer");
                 psi.ArgumentList.Add(targetPeerHex);
             }
-            System.Diagnostics.Process.Start(psi);
+            var proc = new System.Diagnostics.Process { StartInfo = psi, EnableRaisingEvents = true };
+            proc.Exited += (_, _) =>
+            {
+                proc.Dispose();
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (ScreenWatching)
+                    {
+                        _ = TriggerScreenShareAsync("stop_watch");
+                    }
+                });
+            };
+            if (!proc.Start())
+            {
+                proc.Dispose();
+            }
         }
         catch { }
     }
@@ -2984,14 +3120,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         string fullTs = UiStrings.FormatFullTime(m.HlcPhysicalMs);
         string dateLabel = UiStrings.FormatDatePill(m.HlcPhysicalMs, Str.Locale);
         string replyToHex = m.ReplyToEventId.IsEmpty ? string.Empty : Convert.ToHexString(m.ReplyToEventId.Span).ToLowerInvariant();
+        string senderIdHex = m.SenderNodeId.IsEmpty ? string.Empty : Convert.ToHexString(m.SenderNodeId.Span).ToLowerInvariant();
+        string avSeed = string.IsNullOrEmpty(senderIdHex) ? (m.SenderName ?? string.Empty) : senderIdHex;
+        string avBg = ThemeTokens.AvatarBgForSeed(avSeed);
+        string avFg = ThemeTokens.AvatarFgForSeed(avSeed);
+        Bitmap? avBmp = (!string.IsNullOrEmpty(senderIdHex) && _peerAvatarPaths.TryGetValue(senderIdHex, out string? avPath))
+            ? GetOrLoadAvatarBitmap(avPath)
+            : null;
         return new MessageRow(
-            hex, shortId, m.ChannelId, m.SenderName, body, firstCode, tag,
+            hex, shortId, m.ChannelId, m.SenderName ?? string.Empty, body, firstCode, tag,
             m.HlcPhysicalMs, m.HlcLogical, shortTs, fullTs, dateLabel, m.IsDeleted, m.IsSelf,
             replyToHex, m.ReplyToSender ?? string.Empty, m.ReplyToPreview ?? string.Empty,
             attFileIdHex, attName, attMime, attSize, m.AttachmentLocalPath ?? string.Empty, isImg, m.AttachmentReady,
             readyTiles, albumRows, fileCards,
             Theme.BubbleSelf, Theme.BubbleSelfBorder, Theme.BubblePeer, Theme.BubblePeerBorder,
-            Theme.AccentSoftBg, Theme.AccentPrimary, m.IsSelf ? Theme.AccentPrimary : Theme.BadgeBg)
+            Theme.AccentSoftBg, Theme.AccentPrimary, avBg, avFg, avBmp)
         {
             ShowFullTimestamp = _expandedTimestamps.Contains(hex)
         };

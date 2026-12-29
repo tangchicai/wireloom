@@ -428,6 +428,16 @@ pub struct Strings {
     pub default_channel_no_delete_tip: &'static str,
     pub delete_channel_merge_prefix: &'static str,
     pub confirm_delete_channel_btn: &'static str,
+    // Custom Avatar & Window System Menu
+    pub avatar_header: &'static str,
+    pub upload_avatar: &'static str,
+    pub reset_avatar: &'static str,
+    pub avatar_updated: &'static str,
+    pub avatar_reset_done: &'static str,
+    pub win_menu_restore: &'static str,
+    pub win_menu_maximize: &'static str,
+    pub win_menu_minimize: &'static str,
+    pub win_menu_close: &'static str,
     pub lightbox_save_original: &'static str,
     pub lightbox_open_external: &'static str,
     pub lightbox_close: &'static str,
@@ -737,6 +747,15 @@ pub const EN_US: Strings = Strings {
     lightbox_close: "Close",
     lightbox_saved_prefix: "Saved to",
     max_attachments_reached: "Up to 20 attachments per message",
+    avatar_header: "Avatar",
+    upload_avatar: "Upload Avatar",
+    reset_avatar: "Reset Default",
+    avatar_updated: "Avatar updated",
+    avatar_reset_done: "Restored default letter avatar",
+    win_menu_restore: "Restore",
+    win_menu_maximize: "Maximize",
+    win_menu_minimize: "Minimize",
+    win_menu_close: "Close",
 };
 
 pub const ZH_HANS: Strings = Strings {
@@ -1041,6 +1060,15 @@ pub const ZH_HANS: Strings = Strings {
     lightbox_close: "关闭",
     lightbox_saved_prefix: "已保存至",
     max_attachments_reached: "单条消息最多附加 20 个文件",
+    avatar_header: "头像",
+    upload_avatar: "上传头像",
+    reset_avatar: "恢复默认字母头像",
+    avatar_updated: "头像已更新",
+    avatar_reset_done: "已恢复默认字母头像",
+    win_menu_restore: "还原",
+    win_menu_maximize: "最大化",
+    win_menu_minimize: "最小化",
+    win_menu_close: "关闭",
 };
 
 impl Strings {

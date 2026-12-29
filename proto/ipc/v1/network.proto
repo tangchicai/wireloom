@@ -55,6 +55,8 @@ message PeerInfo {
   uint64 capabilities_bits = 12;
   uint64 last_seen_ms = 13;
   bool is_self = 14;
+  bytes avatar_file_id = 15;
+  string avatar_local_path = 16;
 }
 
 message GetStatusRequest {}
@@ -74,6 +76,8 @@ message GetStatusResponse {
   uint32 online_peer_count = 12;
   uint32 total_peer_count = 13;
   uint32 connected_ipc_clients = 14;
+  bytes avatar_file_id = 15;
+  string avatar_local_path = 16;
 }
 
 message ListAdaptersRequest {
@@ -176,6 +180,17 @@ message SetDisplayNameRequest {
 message SetDisplayNameResponse {
   string display_name = 1;
   uint64 new_endpoint_seq = 2;
+}
+
+message SetAvatarRequest {
+  // Empty path resets to default letter avatar; otherwise path to PNG/JPG/WebP/GIF/JXL/HEIC image.
+  string local_image_path = 1;
+}
+
+message SetAvatarResponse {
+  bytes avatar_file_id = 1;
+  string avatar_local_path = 2;
+  uint64 new_endpoint_seq = 3;
 }
 
 message RemovePeerRequest {

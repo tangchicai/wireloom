@@ -205,7 +205,15 @@ public partial class ChatWorkspaceView : UserControl
 
         if (e.Key == Key.V && (e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta)))
         {
-            _ = TryPasteImageFromClipboardAsync(ComposerBox, fallbackToTextBox: false);
+            if (WaylandClipboardHelper.IsWaylandSession)
+            {
+                e.Handled = true;
+                _ = TryPasteImageFromClipboardAsync(ComposerBox, fallbackToTextBox: true);
+            }
+            else
+            {
+                _ = TryPasteImageFromClipboardAsync(ComposerBox, fallbackToTextBox: false);
+            }
         }
     }
 
@@ -214,7 +222,16 @@ public partial class ChatWorkspaceView : UserControl
         if (_boundVm is null) return;
         try
         {
-            if (HostTopLevel?.Clipboard is { } clipboard)
+            if (WaylandClipboardHelper.IsWaylandSession)
+            {
+                string? wlImg = await WaylandClipboardHelper.TryReadWaylandImageFileAsync();
+                if (!string.IsNullOrEmpty(wlImg))
+                {
+                    _boundVm.AddPendingAttachment(wlImg);
+                    return;
+                }
+            }
+            else if (HostTopLevel?.Clipboard is { } clipboard)
             {
                 string? saved = await ReadClipboardImageFileAsync(clipboard);
                 if (!string.IsNullOrEmpty(saved))
@@ -228,7 +245,18 @@ public partial class ChatWorkspaceView : UserControl
 
         if (fallbackToTextBox)
         {
-            targetBox.Paste();
+            if (WaylandClipboardHelper.IsWaylandSession)
+            {
+                string? txt = await WaylandClipboardHelper.TryGetTextAsync(HostTopLevel?.Clipboard);
+                if (!string.IsNullOrEmpty(txt))
+                {
+                    WaylandClipboardHelper.InsertTextIntoTextBox(targetBox, txt);
+                }
+            }
+            else
+            {
+                targetBox.Paste();
+            }
         }
     }
 
@@ -314,17 +342,38 @@ public partial class ChatWorkspaceView : UserControl
             menu.Items.Add(new Separator());
 
             var cut = new MenuItem { Header = s.MenuCut };
-            cut.Click += (_, _) => box.Cut();
+            cut.Click += (_, _) =>
+            {
+                if (WaylandClipboardHelper.IsWaylandSession)
+                {
+                    if (WaylandClipboardHelper.CutSelectionFromTextBox(box) is { Length: > 0 } cutTxt)
+                        _ = WaylandClipboardHelper.SetTextAsync(HostTopLevel?.Clipboard, cutTxt);
+                }
+                else box.Cut();
+            };
             menu.Items.Add(cut);
 
             var copy = new MenuItem { Header = s.MenuCopy };
-            copy.Click += (_, _) => box.Copy();
+            copy.Click += (_, _) =>
+            {
+                if (WaylandClipboardHelper.IsWaylandSession)
+                {
+                    if (box.SelectedText is { Length: > 0 } sel)
+                        _ = WaylandClipboardHelper.SetTextAsync(HostTopLevel?.Clipboard, sel);
+                }
+                else box.Copy();
+            };
             menu.Items.Add(copy);
 
             var paste = new MenuItem { Header = s.MenuPaste };
-            paste.Click += (_, _) =>
+            paste.Click += async (_, _) =>
             {
                 if (isComposer) _ = TryPasteImageFromClipboardAsync(box, fallbackToTextBox: true);
+                else if (WaylandClipboardHelper.IsWaylandSession)
+                {
+                    string? txt = await WaylandClipboardHelper.TryGetTextAsync(HostTopLevel?.Clipboard);
+                    if (!string.IsNullOrEmpty(txt)) WaylandClipboardHelper.InsertTextIntoTextBox(box, txt);
+                }
                 else box.Paste();
             };
             menu.Items.Add(paste);
@@ -448,8 +497,7 @@ public partial class ChatWorkspaceView : UserControl
 
     private void CopyToClipboard(string text, string bannerText)
     {
-        if (HostTopLevel?.Clipboard is not { } cb) return;
-        _ = cb.SetTextAsync(text);
+        _ = WaylandClipboardHelper.SetTextAsync(HostTopLevel?.Clipboard, text);
         if (_boundVm is not null) _boundVm.ActionBanner = bannerText;
     }
 

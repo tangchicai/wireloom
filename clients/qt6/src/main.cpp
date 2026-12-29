@@ -1,11 +1,49 @@
 #include <QCommandLineParser>
 #include <QGuiApplication>
+#include <QImage>
+#include <QPainter>
+#include <QPainterPath>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQuickImageProvider>
+#include <QUrl>
 
 #include "forza_item.h"
 #include "unix_domain_channel.h"
 #include "wireloom_bridge.h"
+
+namespace {
+class CircularAvatarProvider : public QQuickImageProvider {
+public:
+    CircularAvatarProvider() : QQuickImageProvider(QQuickImageProvider::Image) {}
+
+    QImage requestImage(const QString& id, QSize* size, const QSize& requestedSize) override {
+        const QString path = QUrl::fromPercentEncoding(id.toUtf8());
+        QImage src(path);
+        if (src.isNull()) {
+            return QImage();
+        }
+        const int dim = (requestedSize.width() > 0) ? requestedSize.width() : 64;
+        const int side = qMin(src.width(), src.height());
+        const QImage cropped = src.copy((src.width() - side) / 2, (src.height() - side) / 2, side, side)
+            .scaled(dim, dim, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        QImage out(dim, dim, QImage::Format_ARGB32_Premultiplied);
+        out.fill(Qt::transparent);
+        QPainter p(&out);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        QPainterPath clip;
+        clip.addEllipse(0, 0, dim, dim);
+        p.setClipPath(clip);
+        p.drawImage(0, 0, cropped);
+        p.end();
+        if (size) {
+            *size = out.size();
+        }
+        return out;
+    }
+};
+} // namespace
 
 int main(int argc, char* argv[]) {
 #if defined(Q_OS_LINUX)
@@ -41,6 +79,7 @@ int main(int argc, char* argv[]) {
 
     qmlRegisterType<ForzaDashboardItem>("WireLoom", 1, 0, "ForzaDashboardItem");
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("avatar"), new CircularAvatarProvider());
     engine.rootContext()->setContextProperty(QStringLiteral("wireloom"), &bridge);
     engine.loadFromModule(QStringLiteral("WireLoom"), QStringLiteral("Main"));
     if (engine.rootObjects().isEmpty()) {

@@ -278,6 +278,12 @@ pub fn canonical_peer_card_bytes(card: &PexPeerCard) -> Vec<u8> {
         out.extend_from_slice(&(b.len() as u32).to_be_bytes());
         out.extend_from_slice(b);
     }
+    // Backward-compatible extension: only included when custom avatar_file_id is set.
+    if !card.avatar_file_id.is_empty() {
+        out.extend_from_slice(b"avatar_v1");
+        out.extend_from_slice(&(card.avatar_file_id.len() as u32).to_be_bytes());
+        out.extend_from_slice(&card.avatar_file_id);
+    }
     out
 }
 
@@ -477,6 +483,7 @@ mod tests {
             capabilities_bits: 0b111,
             updated_at_ms: 1_700_000_000_000,
             signature: vec![],
+            avatar_file_id: vec![],
         };
         id.sign_peer_card(&mut card);
         assert_eq!(verify_peer_card(&card).unwrap(), id.node_id());
@@ -505,6 +512,7 @@ mod tests {
             capabilities_bits: 1,
             updated_at_ms: 1000,
             signature: vec![],
+            avatar_file_id: vec![],
         };
         seed_id.sign_peer_card(&mut seed_card);
 

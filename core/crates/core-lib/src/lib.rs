@@ -41,6 +41,8 @@ pub const DAEMON_GIT_SHA: &str = env!("WIRELOOM_GIT_SHA");
 const SETTING_PREFERRED_BIND_ADAPTER: &str = "preferred_bind_adapter";
 const SETTING_FORZA_UDP_PORTS: &str = "forza_udp_ports";
 const AUTO_FETCH_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+const AVATARS_CHANNEL_ID: &str = "__avatars__";
+const MAX_AVATAR_RAW_FALLBACK_BYTES: u64 = 1024 * 1024;
 
 /// Bitmask capability flags advertised in `PexPeerCard` and `PresencePing/Pong`.
 pub mod capabilities {
@@ -792,6 +794,17 @@ impl WireLoomCore {
                                     core.remove_cached_image_for_file(fid);
                                 }
                             }
+                            // If a newly synced file manifest corresponds to a peer's custom avatar,
+                            // kick off lazy background download so UIs display it automatically.
+                            if let Ok(peers) = core.store.list_peers() {
+                                for p in peers {
+                                    if p.avatar_file_id.len() == 32
+                                        && file_ids.iter().any(|f| f.as_slice() == p.avatar_file_id.as_slice())
+                                    {
+                                        let _ = core.resolve_avatar_local_path(&p.avatar_file_id, Some(p.node_id));
+                                    }
+                                }
+                            }
                         }
                         if message_ids.is_empty() || message_ids.len() > BULK_SYNC_EVENT_THRESHOLD {
                             // Bulk catch-up sync (e.g. new user joining a cluster with hundreds of messages)
@@ -1041,6 +1054,7 @@ impl WireLoomCore {
             .map(|a| vec![a.to_string()])
             .unwrap_or_default();
 
+        let self_avatar_path = self.resolve_avatar_local_path(&local.avatar_file_id, None);
         Ok(ipc::GetStatusResponse {
             daemon_version: DAEMON_VERSION.to_string(),
             node_id: local.identity.node_id().to_vec(),
@@ -1060,6 +1074,8 @@ impl WireLoomCore {
             online_peer_count: online_count,
             total_peer_count: peers.len() as u32,
             connected_ipc_clients,
+            avatar_file_id: local.avatar_file_id,
+            avatar_local_path: self_avatar_path,
         })
     }
 
@@ -1099,6 +1115,7 @@ impl WireLoomCore {
         let stored_peers = self.store.list_peers()?;
         let live = self.mesh.live_peer_snapshots().await;
 
+        let self_avatar_path = self.resolve_avatar_local_path(&local.avatar_file_id, None);
         let mut out = Vec::with_capacity(stored_peers.len() + 1);
         out.push(ipc::PeerInfo {
             node_id: local.identity.node_id().to_vec(),
@@ -1119,11 +1136,14 @@ impl WireLoomCore {
             capabilities_bits: local.capabilities_bits,
             last_seen_ms: now_unix_ms(),
             is_self: true,
+            avatar_file_id: local.avatar_file_id,
+            avatar_local_path: self_avatar_path,
         });
 
         for p in stored_peers {
             let snap = live.get(&p.node_id);
-            out.push(peer_to_proto(&p, snap));
+            let avatar_path = self.resolve_avatar_local_path(&p.avatar_file_id, Some(p.node_id));
+            out.push(peer_to_proto(&p, snap, avatar_path));
         }
         Ok(out)
     }
@@ -1320,6 +1340,192 @@ impl WireLoomCore {
             display_name: state.display_name,
             new_endpoint_seq: state.endpoint_seq,
         })
+    }
+
+    /// Sets or clears the local user's custom avatar image (auto center-cropped to 256x256 PNG,
+    /// stored in Mini ChunkStore under internal `__avatars__` channel, and broadcast via signed
+    /// `PexPeerCard.avatar_file_id` to all peers).
+    pub async fn set_avatar(
+        &self,
+        req: ipc::SetAvatarRequest,
+    ) -> Result<ipc::SetAvatarResponse, CoreError> {
+        let raw_path = req.local_image_path.trim().to_string();
+        if raw_path.is_empty() {
+            let (state, card) = self.store.set_local_avatar(&[])?;
+            self.mesh.broadcast_endpoint_update(card, 0, None).await;
+            self.emit_cluster_state_changed();
+            self.emit_self_peer_book_updated("avatar_cleared");
+            return Ok(ipc::SetAvatarResponse {
+                avatar_file_id: vec![],
+                avatar_local_path: String::new(),
+                new_endpoint_seq: state.endpoint_seq,
+            });
+        }
+
+        let src_path = PathBuf::from(&raw_path);
+        if !src_path.is_file() {
+            return Err(CoreError::InvalidArgument(format!(
+                "avatar image not found: {raw_path}"
+            )));
+        }
+
+        let cache_dir = self.image_cache_dir.clone();
+        let src_for_prep = src_path.clone();
+        let (prepared_path, prepared_mime, prepared_ext) =
+            tokio::task::spawn_blocking(move || prepare_avatar_image(&src_for_prep, &cache_dir))
+                .await
+                .map_err(|e| CoreError::InvalidArgument(e.to_string()))??;
+
+        let chunks = self.chunks.clone();
+        let prep_for_put = prepared_path.clone();
+        let mime_for_put = prepared_mime.clone();
+        let (manifest, hashes) = tokio::task::spawn_blocking(move || {
+            chunks.put_file(
+                &prep_for_put,
+                AVATARS_CHANNEL_ID,
+                &mime_for_put,
+                None,
+                true,
+            )
+        })
+        .await
+        .map_err(|e| CoreError::InvalidArgument(e.to_string()))??;
+
+        let mut file_id = [0u8; 32];
+        file_id.copy_from_slice(&manifest.file_id);
+        let hex = wireloom_crypto::encode_hex(&file_id);
+        let final_cached = self.image_cache_dir.join(format!("avatar-{hex}.{prepared_ext}"));
+        let _ = std::fs::create_dir_all(&self.image_cache_dir);
+        if prepared_path != final_cached {
+            if std::fs::rename(&prepared_path, &final_cached).is_err() {
+                let _ = std::fs::copy(&prepared_path, &final_cached);
+                let _ = std::fs::remove_file(&prepared_path);
+            }
+        }
+
+        let entry = self.store.append_register_file_manifest(manifest)?;
+        self.mesh.broadcast_oplog_entries(vec![entry], None).await;
+        self.mesh.broadcast_have_chunks(&hashes).await;
+
+        let (state, card) = self.store.set_local_avatar(&file_id)?;
+        self.mesh.broadcast_endpoint_update(card, 0, None).await;
+        self.emit_cluster_state_changed();
+        self.emit_self_peer_book_updated("avatar");
+
+        Ok(ipc::SetAvatarResponse {
+            avatar_file_id: file_id.to_vec(),
+            avatar_local_path: final_cached.to_string_lossy().into_owned(),
+            new_endpoint_seq: state.endpoint_seq,
+        })
+    }
+
+    fn emit_self_peer_book_updated(&self, reason: &str) {
+        if let Ok(local) = self.store.load_local_state() {
+            let avatar_path = self.resolve_avatar_local_path(&local.avatar_file_id, None);
+            let self_peer = ipc::PeerInfo {
+                node_id: local.identity.node_id().to_vec(),
+                fingerprint: local.identity.node_id().fingerprint(),
+                display_name: local.display_name,
+                role: wire_role_to_ipc(local.role) as i32,
+                endpoint_seq: local.endpoint_seq,
+                endpoints: local.advertised_endpoints,
+                active_endpoint: self
+                    .mesh
+                    .local_addr()
+                    .map(|a| a.to_string())
+                    .unwrap_or_default(),
+                state: ipc::PeerConnectionState::Online as i32,
+                rtt_ms: 0,
+                link_kind: ipc::AdapterKind::Loopback as i32,
+                effective_mtu: self.mesh.local_mtu(),
+                capabilities_bits: local.capabilities_bits,
+                last_seen_ms: now_unix_ms(),
+                is_self: true,
+                avatar_file_id: local.avatar_file_id,
+                avatar_local_path: avatar_path,
+            };
+            self.emit_event(event::Payload::PeerBookUpdated(ipc::PeerBookUpdated {
+                peer: Some(self_peer),
+                reason: reason.to_string(),
+            }));
+        }
+    }
+
+    fn resolve_avatar_local_path(
+        &self,
+        avatar_file_id: &[u8],
+        owner_node_id: Option<NodeId>,
+    ) -> String {
+        if avatar_file_id.len() != 32 {
+            return String::new();
+        }
+        let mut fid = [0u8; 32];
+        fid.copy_from_slice(avatar_file_id);
+        let hex = wireloom_crypto::encode_hex(&fid);
+        for ext in ["png", "jpg", "webp", "gif"] {
+            let cand = self.image_cache_dir.join(format!("avatar-{hex}.{ext}"));
+            if cand.is_file()
+                && std::fs::metadata(&cand)
+                    .map(|m| m.len() > 8)
+                    .unwrap_or(false)
+            {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+        // Check if chunks are already present locally and materialize once.
+        if let Ok(Some(st)) = self.store.get_file_status(&fid) {
+            if st.chunks_present_locally >= st.total_chunks && st.total_chunks > 0 {
+                let ext = image_extension_for(&st.manifest.mime_type, &st.manifest.filename);
+                let dest = self.image_cache_dir.join(format!("avatar-{hex}.{ext}"));
+                let tmp = self.image_cache_dir.join(format!("avatar-{hex}.tmp.{ext}"));
+                if std::fs::create_dir_all(&self.image_cache_dir).is_ok()
+                    && self.chunks.export_file(&fid, &tmp).is_ok()
+                {
+                    if std::fs::rename(&tmp, &dest).is_ok() {
+                        return dest.to_string_lossy().into_owned();
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else if let Some(owner) = owner_node_id {
+                self.schedule_avatar_fetch(owner, fid);
+            }
+        }
+        String::new()
+    }
+
+    fn schedule_avatar_fetch(&self, owner_node_id: NodeId, fid: [u8; 32]) {
+        {
+            let mut inflight = self
+                .image_fetch_inflight
+                .lock()
+                .expect("image_fetch_inflight mutex");
+            if !inflight.insert(fid) {
+                return;
+            }
+        }
+        let core_av = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = core_av.mesh.fetch_file_chunks(fid, true).await;
+                let live = core_av.mesh.live_peer_snapshots().await;
+                if let Ok(peer_proto) = core_av.build_peer_proto(&owner_node_id, live.get(&owner_node_id)) {
+                    core_av.emit_event(event::Payload::PeerBookUpdated(ipc::PeerBookUpdated {
+                        peer: Some(peer_proto),
+                        reason: "avatar".to_string(),
+                    }));
+                }
+                core_av
+                    .image_fetch_inflight
+                    .lock()
+                    .expect("image_fetch_inflight mutex")
+                    .remove(&fid);
+            });
+        } else {
+            self.image_fetch_inflight
+                .lock()
+                .expect("image_fetch_inflight mutex")
+                .remove(&fid);
+        }
     }
 
     pub fn set_adapter_override(
@@ -1916,6 +2122,10 @@ impl WireLoomCore {
         let mut files = Vec::with_capacity(ids.len());
         for fid in ids {
             if let Some(st) = self.store.get_file_status(&fid)? {
+                // Keep internal avatar blobs out of the user's shared Files workspace.
+                if req.channel_id.is_empty() && st.manifest.channel_id == AVATARS_CHANNEL_ID {
+                    continue;
+                }
                 files.push(file_status_to_proto(&st));
             }
         }
@@ -2463,6 +2673,21 @@ impl WireLoomCore {
         })
     }
 
+    /// Invoked automatically by `wireloomd` IPC server when the last `wireloom-viewer` process
+    /// disconnects (e.g. user closed `wireloom-viewer.exe` window directly on Windows/Linux/macOS).
+    /// Stops active watching cleanly and broadcasts updated telemetry so all GUI heads reset immediately.
+    pub async fn on_last_viewer_disconnected(&self) {
+        if !self.video.status().watching {
+            return;
+        }
+        if let Ok(local) = self.store.load_local_state() {
+            self.video.remove_viewer_peer(&local.identity.node_id());
+        }
+        let _ = self.video.stop_watch();
+        let ctrl = self.build_video_control("stop_watch");
+        self.mesh.broadcast_media_control(ctrl).await;
+    }
+
     pub async fn handle_request(&self, req: Request, connected_ipc_clients: u32) -> Response {
         let Some(payload) = req.payload else {
             return err_response("INVALID_ARGUMENT", "empty request payload");
@@ -2522,6 +2747,10 @@ impl WireLoomCore {
                 .set_display_name(r)
                 .await
                 .map(response::Payload::SetDisplayName),
+            request::Payload::SetAvatar(r) => self
+                .set_avatar(r)
+                .await
+                .map(response::Payload::SetAvatar),
 
             // M2 Chat & OpLog
             request::Payload::CreateChannel(r) => self
@@ -2666,7 +2895,8 @@ impl WireLoomCore {
             .store
             .get_peer(node_id)?
             .ok_or_else(|| CoreError::InvalidArgument(format!("unknown peer {node_id}")))?;
-        Ok(peer_to_proto(&stored, snap))
+        let avatar_path = self.resolve_avatar_local_path(&stored.avatar_file_id, Some(stored.node_id));
+        Ok(peer_to_proto(&stored, snap, avatar_path))
     }
 }
 
@@ -2951,6 +3181,202 @@ fn transcode_via_windows_wic(src: &Path, dst: &Path) -> bool {
     false
 }
 
+fn prepare_avatar_image(
+    src: &Path,
+    cache_dir: &Path,
+) -> Result<(PathBuf, String, &'static str), CoreError> {
+    let mime = detect_attachment_mime(src);
+    if !is_image_attachment(mime, &src.to_string_lossy()) {
+        return Err(CoreError::InvalidArgument(format!(
+            "unsupported avatar image format ({mime})"
+        )));
+    }
+    std::fs::create_dir_all(cache_dir)?;
+    let ts = now_unix_ms();
+    let working_src = if matches!(mime, "image/jxl" | "image/heic" | "image/heif" | "image/avif") {
+        let decoded = cache_dir.join(format!("avatar-dec-{ts}.png"));
+        if !transcode_modern_image_to_png(src, &decoded, mime) {
+            return Err(CoreError::InvalidArgument(format!(
+                "failed to decode {mime} avatar image"
+            )));
+        }
+        decoded
+    } else {
+        src.to_path_buf()
+    };
+
+    let cropped = cache_dir.join(format!("avatar-crop-{ts}.png"));
+    let cropped_ok = crop_resize_to_256_png(&working_src, &cropped);
+    if working_src != src {
+        let _ = std::fs::remove_file(&working_src);
+    }
+    if cropped_ok {
+        return Ok((cropped, "image/png".to_string(), "png"));
+    }
+
+    // Fallback when no CLI image scaler is installed: accept already-standard small images as-is.
+    let _ = std::fs::remove_file(&cropped);
+    let fallback_src = if matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
+        src.to_path_buf()
+    } else {
+        return Err(CoreError::InvalidArgument(
+            "failed to crop/resize avatar image (requires magick, ffmpeg, sips, or Windows WIC)"
+                .into(),
+        ));
+    };
+    let sz = std::fs::metadata(&fallback_src)?.len();
+    if sz == 0 || sz > MAX_AVATAR_RAW_FALLBACK_BYTES {
+        return Err(CoreError::InvalidArgument(
+            "avatar image exceeds 1 MiB fallback limit when no image resizer is available".into(),
+        ));
+    }
+    let ext = image_extension_for(mime, &fallback_src.to_string_lossy());
+    let copy_dst = cache_dir.join(format!("avatar-raw-{ts}.{ext}"));
+    std::fs::copy(&fallback_src, &copy_dst)?;
+    Ok((copy_dst, mime.to_string(), ext))
+}
+
+fn crop_resize_to_256_png(src: &Path, dst: &Path) -> bool {
+    let tmp = dst.with_extension("tmp.png");
+    let _ = std::fs::remove_file(&tmp);
+
+    let ok_png = |p: &Path| -> bool {
+        if let Ok(mut f) = std::fs::File::open(p) {
+            use std::io::Read;
+            let mut h = [0u8; 8];
+            if f.read_exact(&mut h).is_ok()
+                && h == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let try_cmd = |program: &str, args: &[&std::ffi::OsStr]| -> bool {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.status().map(|s| s.success()).unwrap_or(false) && ok_png(&tmp)
+    };
+
+    let s = src.as_os_str();
+    let t = tmp.as_os_str();
+    let os = std::ffi::OsStr::new;
+
+    let cli_ok = try_cmd(
+        "magick",
+        &[
+            s,
+            os("-auto-orient"),
+            os("-gravity"),
+            os("center"),
+            os("-crop"),
+            os("1:1"),
+            os("+repage"),
+            os("-resize"),
+            os("256x256!"),
+            os("-strip"),
+            t,
+        ],
+    ) || try_cmd(
+        "ffmpeg",
+        &[
+            os("-y"),
+            os("-loglevel"),
+            os("error"),
+            os("-i"),
+            s,
+            os("-frames:v"),
+            os("1"),
+            os("-vf"),
+            os("crop=min(iw\\,ih):min(iw\\,ih),scale=256:256:flags=lanczos"),
+            t,
+        ],
+    );
+
+    #[cfg(target_os = "macos")]
+    let platform_ok = cli_ok || crop_resize_via_macos_sips(src, &tmp);
+    #[cfg(windows)]
+    let platform_ok = cli_ok || crop_resize_via_windows_wic(src, &tmp);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let platform_ok = cli_ok;
+
+    if platform_ok && std::fs::rename(&tmp, dst).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn crop_resize_via_macos_sips(src: &Path, dst: &Path) -> bool {
+    let ok = std::process::Command::new("sips")
+        .args([
+            std::ffi::OsStr::new("-s"),
+            std::ffi::OsStr::new("format"),
+            std::ffi::OsStr::new("png"),
+            std::ffi::OsStr::new("--resampleHeightWidthMax"),
+            std::ffi::OsStr::new("256"),
+            src.as_os_str(),
+            std::ffi::OsStr::new("--out"),
+            dst.as_os_str(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    ok && dst.is_file()
+}
+
+#[cfg(windows)]
+fn crop_resize_via_windows_wic(src: &Path, dst: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let src_s = src.to_string_lossy().replace('\'', "''");
+    let dst_s = dst.to_string_lossy().replace('\'', "''");
+    let ps = format!(
+        "Add-Type -AssemblyName PresentationCore; \
+         $uri = New-Object Uri('{src_s}'); \
+         $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create($uri, [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad); \
+         $frame = $dec.Frames[0]; \
+         $side = [Math]::Min($frame.PixelWidth, $frame.PixelHeight); \
+         $x = [int](($frame.PixelWidth - $side) / 2); \
+         $y = [int](($frame.PixelHeight - $side) / 2); \
+         $crop = New-Object System.Windows.Media.Imaging.CroppedBitmap($frame, (New-Object System.Windows.Int32Rect($x, $y, $side, $side))); \
+         $scale = 256.0 / [double]$side; \
+         $xf = New-Object System.Windows.Media.Imaging.TransformedBitmap($crop, (New-Object System.Windows.Media.ScaleTransform($scale, $scale))); \
+         $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder; \
+         $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($xf)); \
+         $fs = [IO.File]::Create('{dst_s}'); \
+         try {{ $enc.Save($fs) }} finally {{ $fs.Dispose() }}"
+    );
+    for shell in ["pwsh.exe", "powershell.exe"] {
+        let ok = std::process::Command::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok && dst.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 fn image_extension_for(mime: &str, filename: &str) -> &'static str {
     let m = mime.trim().to_ascii_lowercase();
     if m.contains("jxl") {
@@ -3148,6 +3574,7 @@ fn file_status_to_proto(st: &FileStatusSummary) -> ipc::FileManifestInfo {
 fn peer_to_proto(
     stored: &wireloom_store::StoredPeer,
     snap: Option<&LivePeerSnapshot>,
+    avatar_local_path: String,
 ) -> ipc::PeerInfo {
     let (state, active_endpoint, rtt_ms, link_kind, effective_mtu, last_seen_ms) = match snap {
         Some(s) => (
@@ -3187,6 +3614,8 @@ fn peer_to_proto(
         capabilities_bits: stored.capabilities_bits,
         last_seen_ms,
         is_self: false,
+        avatar_file_id: stored.avatar_file_id.clone(),
+        avatar_local_path,
     }
 }
 
@@ -4395,6 +4824,113 @@ mod tests {
         assert!(listed.messages[0].attachments[0].is_image);
         assert!(listed.messages[0].attachments[1].is_image);
         assert!(!listed.messages[0].attachments[2].is_image);
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn custom_avatar_set_and_reset_keeps_files_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let p = tmp.path().join("me.png");
+        std::fs::write(&p, png_bytes).unwrap();
+
+        let core = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "avatar-node".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let set_resp = core
+            .set_avatar(ipc::SetAvatarRequest {
+                local_image_path: p.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(set_resp.avatar_file_id.len(), 32);
+        assert!(Path::new(&set_resp.avatar_local_path).is_file());
+
+        // Avatars must NOT clutter the user's shared Files list
+        let files = core
+            .list_files(ipc::ListFilesRequest {
+                channel_id: String::new(),
+            })
+            .unwrap();
+        assert!(files.files.is_empty());
+
+        let status = core.get_status(0).await.unwrap();
+        assert_eq!(status.avatar_file_id, set_resp.avatar_file_id);
+        assert!(!status.avatar_local_path.is_empty());
+
+        // Reset to default initial avatar
+        let cleared = core
+            .set_avatar(ipc::SetAvatarRequest {
+                local_image_path: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(cleared.avatar_file_id.is_empty());
+        assert!(cleared.avatar_local_path.is_empty());
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn viewer_disconnect_stops_watching_and_notifies() {
+        let core = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "watch-reset-node".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let mut ev_rx = core.subscribe_events();
+        let w = core
+            .screen_share_action(ipc::ScreenShareActionRequest {
+                action: "watch".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(w.watching);
+
+        core.on_last_viewer_disconnected().await;
+        let st = core
+            .screen_share_action(ipc::ScreenShareActionRequest {
+                action: "status".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!st.watching);
+
+        let mut saw_stop = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+                && let Some(event::Payload::MediaTelemetry(t)) = ev.payload
+                && !t.screen_watching
+            {
+                saw_stop = true;
+                break;
+            }
+        }
+        assert!(saw_stop, "viewer disconnect must emit idle MediaTelemetryEvent");
 
         core.shutdown().await;
     }

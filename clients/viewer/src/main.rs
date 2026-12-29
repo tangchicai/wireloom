@@ -1045,23 +1045,23 @@ fn spawn_ipc_background(
                                     }).await;
                                 }
                                 Some(IpcCommand::StopAndExit) | None => {
-                                    if !passive {
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_millis(800),
-                                            client.request(Request {
-                                                payload: Some(request::Payload::ScreenShareAction(
-                                                    ScreenShareActionRequest {
-                                                        action: "stop_watch".into(),
-                                                        target_node_id: vec![],
-                                                        target_bitrate_mbps: 0,
-                                                        target_fps: 0,
-                                                        mtu_override: 0,
-                                                    },
-                                                )),
-                                            }),
-                                        )
-                                        .await;
-                                    }
+                                    // Always notify wireloomd to stop watching when the viewer window
+                                    // closes so GUI "Watch / Stop Watch" buttons stay in sync on Windows/Linux/macOS.
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(800),
+                                        client.request(Request {
+                                            payload: Some(request::Payload::ScreenShareAction(
+                                                ScreenShareActionRequest {
+                                                    action: "stop_watch".into(),
+                                                    target_node_id: vec![],
+                                                    target_bitrate_mbps: 0,
+                                                    target_fps: 0,
+                                                    mtu_override: 0,
+                                                },
+                                            )),
+                                        }),
+                                    )
+                                    .await;
                                     break;
                                 }
                             }
