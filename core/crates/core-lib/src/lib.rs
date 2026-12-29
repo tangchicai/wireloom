@@ -1474,7 +1474,7 @@ impl WireLoomCore {
         }
         // Check if chunks are already present locally and materialize once.
         if let Ok(Some(st)) = self.store.get_file_status(&fid) {
-            if st.chunks_present_locally >= st.manifest.total_chunks && st.manifest.total_chunks > 0 {
+            if st.chunks_present_locally >= st.manifest.chunk_count && st.manifest.chunk_count > 0 {
                 let ext = image_extension_for(&st.manifest.mime_type, &st.manifest.filename);
                 let dest = self.image_cache_dir.join(format!("avatar-{hex}.{ext}"));
                 let tmp = self.image_cache_dir.join(format!("avatar-{hex}.tmp.{ext}"));
