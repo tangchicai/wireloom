@@ -1568,13 +1568,13 @@ mod wayland_app {
                 }
 
                 let is_forza = target == ActiveWorkspace::Forza;
-                let is_settings = target == ActiveWorkspace::Settings;
+                let is_full_pane = matches!(target, ActiveWorkspace::Settings | ActiveWorkspace::Files);
                 let chat_visible = matches!(target, ActiveWorkspace::Chat | ActiveWorkspace::Forza);
                 ch_menu_btn.set_visible(chat_visible);
-                tlb.set_visible(!is_forza && !is_settings);
-                trb.set_visible(!is_forza && !is_settings);
-                if is_settings {
-                    // Full right-pane Settings workspace (hides Channels/Peers & Inspector)
+                tlb.set_visible(!is_forza && !is_full_pane);
+                trb.set_visible(!is_forza && !is_full_pane);
+                if is_full_pane {
+                    // Full right-pane Settings / Files workspace (hides Channels/Peers & Inspector)
                     l_box.set_visible(false);
                     r_box.set_visible(false);
                 } else if !is_forza {
@@ -4439,6 +4439,33 @@ mod wayland_app {
         let win_for_ui = window.clone();
         let loaded_messages: Rc<RefCell<Vec<ipc::ChatMessage>>> = Rc::new(RefCell::new(Vec::new()));
         let has_older_messages = Rc::new(Cell::new(false));
+        let loading_older_messages = Rc::new(Cell::new(false));
+        {
+            let loaded_c = loaded_messages.clone();
+            let has_older_c = has_older_messages.clone();
+            let loading_c = loading_older_messages.clone();
+            let tx_c = cmd_tx.clone();
+            let ch_c = active_channel.clone();
+            let repin_c = re_pinning_bottom.clone();
+            msg_scroll.vadjustment().connect_value_changed(move |adj| {
+                if repin_c.get() || !has_older_c.get() || loading_c.get() {
+                    return;
+                }
+                let max_v = adj.upper() - adj.page_size();
+                if max_v > 80.0
+                    && adj.value() <= 36.0
+                    && let Some(oldest) = loaded_c.borrow().first()
+                {
+                    loading_c.set(true);
+                    let _ = tx_c.send(DaemonCmd::LoadOlderMessages {
+                        channel_id: ch_c.borrow().clone(),
+                        before_hlc_physical_ms: oldest.hlc_physical_ms,
+                        before_hlc_logical: oldest.hlc_logical,
+                        before_event_id: oldest.event_id.clone(),
+                    });
+                }
+            });
+        }
         let jump_to_reply: Rc<dyn Fn(Vec<u8>)> = {
             let scroll_fn = scroll_to_event_id.clone();
             let pending_j = pending_jump_event_id.clone();
@@ -4874,6 +4901,7 @@ mod wayland_app {
                         if msgs_changed {
                             *loaded_messages.borrow_mut() = messages.clone();
                             has_older_messages.set(has_more_messages);
+                            loading_older_messages.set(false);
                             last_msg_render_locale = Some(s.locale);
                             rebuild_msg_list(
                                 &win_for_ui,
@@ -5177,6 +5205,7 @@ mod wayland_app {
                         messages,
                         has_more,
                     } => {
+                        loading_older_messages.set(false);
                         if channel_id == *ch_for_ui.borrow() {
                             let mut cur = loaded_messages.borrow_mut();
                             let existing_ids: std::collections::HashSet<Vec<u8>> =
@@ -6351,7 +6380,7 @@ mod wayland_app {
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::ListMessages(ListMessagesRequest {
                                         channel_id: channel_id.clone(),
-                                        limit: 200,
+                                        limit: 40,
                                         search_query: String::new(),
                                         before_hlc_physical_ms,
                                         before_hlc_logical,
@@ -6768,6 +6797,22 @@ mod wayland_app {
                             | Some(ipc_event::Payload::PeerBookUpdated(_))
                             | Some(ipc_event::Payload::ClusterStateChanged(_))
                             | Some(ipc_event::Payload::AdaptersChanged(_)) => {
+                                if let Some(rx) = &mut events_rx {
+                                    while let Ok(next_ev) = rx.try_recv() {
+                                        match next_ev.payload {
+                                            Some(ipc_event::Payload::PeerPresenceChanged(_))
+                                            | Some(ipc_event::Payload::PeerBookUpdated(_))
+                                            | Some(ipc_event::Payload::ClusterStateChanged(_))
+                                            | Some(ipc_event::Payload::AdaptersChanged(_)) => {}
+                                            Some(ipc_event::Payload::ChatMessageReceived(c)) => {
+                                                if let Some(m) = c.message {
+                                                    let _ = upd_tx.send(DaemonUpdate::ChatReceived(m));
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                                 if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                     let _ = upd_tx.send(snap);
                                 }
@@ -6897,7 +6942,7 @@ mod wayland_app {
             .request(Request {
                 payload: Some(request::Payload::ListMessages(ListMessagesRequest {
                     channel_id: channel_id.to_string(),
-                    limit: 200,
+                    limit: 40,
                     search_query: search_query.to_string(),
                     ..Default::default()
                 })),

@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QPair>
 #include <QString>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 #include <cstdint>
@@ -166,6 +167,8 @@ public:
 
     Q_INVOKABLE void reconnect();
     Q_INVOKABLE void refreshAll(const QString& searchQuery = QString(), bool refreshAdapters = false);
+    Q_INVOKABLE void refreshAdapters(bool refresh = true);
+    Q_INVOKABLE void refreshFiles();
     Q_INVOKABLE void selectChannel(const QString& channelId);
     Q_INVOKABLE void createChannel(const QString& rawName);
     Q_INVOKABLE void deleteChannel(const QString& channelId, bool moveMessagesToGeneral);
@@ -315,4 +318,5 @@ private:
     bool m_windowActive = true;
     bool m_chatAtBottom = true;
     QHash<QString, QList<uint>> m_activeNotifIds;
+    QTimer m_refreshCoalesceTimer;
 };

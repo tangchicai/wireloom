@@ -161,6 +161,8 @@ pub struct WireLoomCore {
     forza: ForzaHub,
     peer_media_ports: Arc<RwLock<std::collections::HashMap<NodeId, u16>>>,
     image_cache_dir: PathBuf,
+    image_fetch_inflight: Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
+    image_fetch_sem: Arc<tokio::sync::Semaphore>,
     adapter_settings: Arc<RwLock<AdapterSettings>>,
     adapters_cache: Arc<RwLock<Vec<AdapterInfo>>>,
     events_tx: broadcast::Sender<Event>,
@@ -412,6 +414,8 @@ impl WireLoomCore {
             forza,
             peer_media_ports: Arc::new(RwLock::new(std::collections::HashMap::new())),
             image_cache_dir,
+            image_fetch_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            image_fetch_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             adapter_settings: Arc::new(RwLock::new(settings)),
             adapters_cache: Arc::new(RwLock::new(adapters)),
             events_tx,
@@ -615,11 +619,99 @@ impl WireLoomCore {
         }
     }
 
+    fn schedule_image_autofetch(&self, mid: [u8; 32], fid: [u8; 32]) {
+        {
+            let mut inflight = self
+                .image_fetch_inflight
+                .lock()
+                .expect("image_fetch_inflight mutex");
+            if !inflight.insert(fid) {
+                return;
+            }
+        }
+        let core_img = self.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _permit = core_img.image_fetch_sem.acquire().await.ok();
+                let pinned = core_img
+                    .store
+                    .load_local_state()
+                    .map(|s| s.role == WireNodeRole::Full)
+                    .unwrap_or(false);
+                if core_img.mesh.fetch_file_chunks(fid, pinned).await.is_ok()
+                    && let Ok(Some(updated)) = core_img.store.get_message(&mid)
+                {
+                    let core_cache = core_img.clone();
+                    let updated_for_cache = updated.clone();
+                    let path = tokio::task::spawn_blocking(move || {
+                        core_cache.ensure_cached_image_path(&updated_for_cache)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let lid = core_img.local_node_id();
+                    core_img.emit_event(event::Payload::ChatMessageReceived(
+                        ipc::ChatMessageReceived {
+                            message: Some(message_to_proto(&updated, true, lid, path)),
+                        },
+                    ));
+                }
+                core_img
+                    .image_fetch_inflight
+                    .lock()
+                    .expect("image_fetch_inflight mutex")
+                    .remove(&fid);
+            });
+        } else {
+            self.image_fetch_inflight
+                .lock()
+                .expect("image_fetch_inflight mutex")
+                .remove(&fid);
+        }
+    }
+
     fn spawn_mesh_event_bridge(&self) {
+        const BULK_SYNC_EVENT_THRESHOLD: usize = 5;
+        const BULK_NOTIFY_COALESCE_MS: u64 = 250;
+
         let mut rx = self.mesh.subscribe();
         let core = self.clone();
         tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
+            let mut last_bulk_emit: Option<tokio::time::Instant> = None;
+            let mut pending_bulk_flush: Option<tokio::time::Instant> = None;
+
+            loop {
+                let ev_res = tokio::select! {
+                    biased;
+                    _ = async {
+                        match pending_bulk_flush {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        pending_bulk_flush = None;
+                        last_bulk_emit = Some(tokio::time::Instant::now());
+                        core.emit_cluster_state_changed();
+                        continue;
+                    }
+                    res = rx.recv() => res,
+                };
+
+                let ev = match ev_res {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let now = tokio::time::Instant::now();
+                        if last_bulk_emit.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(BULK_NOTIFY_COALESCE_MS)) {
+                            last_bulk_emit = Some(now);
+                            pending_bulk_flush = None;
+                            core.emit_cluster_state_changed();
+                        } else if pending_bulk_flush.is_none() {
+                            pending_bulk_flush = Some(now + Duration::from_millis(BULK_NOTIFY_COALESCE_MS));
+                        }
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+
                 match ev {
                     MeshEvent::PeerPresenceChanged(snap) => {
                         match snap.state {
@@ -699,45 +791,44 @@ impl WireLoomCore {
                                 }
                             }
                         }
-                        if message_ids.is_empty() {
-                            // Channel create/delete or file manifest ops have no message_ids;
-                            // emit ClusterStateChanged so open GUIs refresh their channel/file lists immediately.
-                            core.emit_cluster_state_changed();
-                        }
-                        for mid in message_ids {
-                            if let Ok(Some(msg)) = core.store.get_message(&mid) {
-                                let local_img = core.ensure_cached_image_path(&msg);
-                                core.emit_event(event::Payload::ChatMessageReceived(
-                                    ipc::ChatMessageReceived {
-                                        message: Some(message_to_proto(&msg, true, local_id, local_img)),
-                                    },
-                                ));
-                                // If this is a remote image message whose chunks aren't local yet (<= 20 MiB),
-                                // auto-fetch chunks in background and re-emit ChatMessageReceived once ready.
-                                if !msg.attachment_ready
-                                    && let Some(fid) = msg.attachment_file_id
-                                    && is_image_attachment(&msg.attachment_mime, &msg.attachment_filename)
-                                    && msg.attachment_bytes <= AUTO_FETCH_IMAGE_MAX_BYTES
-                                {
-                                    let core_img = core.clone();
-                                    tokio::spawn(async move {
-                                        let pinned = core_img
-                                            .store
-                                            .load_local_state()
-                                            .map(|s| s.role == WireNodeRole::Full)
-                                            .unwrap_or(false);
-                                        if core_img.mesh.fetch_file_chunks(fid, pinned).await.is_ok()
-                                            && let Ok(Some(updated)) = core_img.store.get_message(&mid)
-                                        {
-                                            let path = core_img.ensure_cached_image_path(&updated);
-                                            let lid = core_img.local_node_id();
-                                            core_img.emit_event(event::Payload::ChatMessageReceived(
-                                                ipc::ChatMessageReceived {
-                                                    message: Some(message_to_proto(&updated, true, lid, path)),
-                                                },
-                                            ));
-                                        }
-                                    });
+                        if message_ids.is_empty() || message_ids.len() > BULK_SYNC_EVENT_THRESHOLD {
+                            // Bulk catch-up sync (e.g. new user joining a cluster with hundreds of messages)
+                            // or channel/file metadata ops: emit a single coalesced ClusterStateChanged
+                            // instead of flooding IPC with hundreds of individual ChatMessageReceived events
+                            // and spawning unbounded historical image downloads.
+                            let now = tokio::time::Instant::now();
+                            let coalesce = Duration::from_millis(BULK_NOTIFY_COALESCE_MS);
+                            if last_bulk_emit.is_none_or(|t| now.saturating_duration_since(t) >= coalesce) {
+                                last_bulk_emit = Some(now);
+                                pending_bulk_flush = None;
+                                core.emit_cluster_state_changed();
+                            } else if pending_bulk_flush.is_none() {
+                                pending_bulk_flush = Some(now + coalesce);
+                            }
+                        } else {
+                            for mid in message_ids {
+                                if let Ok(Some(msg)) = core.store.get_message(&mid) {
+                                    let core_cache = core.clone();
+                                    let msg_for_cache = msg.clone();
+                                    let local_img = tokio::task::spawn_blocking(move || {
+                                        core_cache.ensure_cached_image_path(&msg_for_cache)
+                                    })
+                                    .await
+                                    .unwrap_or_default();
+                                    core.emit_event(event::Payload::ChatMessageReceived(
+                                        ipc::ChatMessageReceived {
+                                            message: Some(message_to_proto(&msg, true, local_id, local_img)),
+                                        },
+                                    ));
+                                    // If this is a live remote image message whose chunks aren't local yet (<= 20 MiB),
+                                    // auto-fetch chunks via bounded/deduplicated background worker.
+                                    if !msg.attachment_ready
+                                        && let Some(fid) = msg.attachment_file_id
+                                        && is_image_attachment(&msg.attachment_mime, &msg.attachment_filename)
+                                        && msg.attachment_bytes <= AUTO_FETCH_IMAGE_MAX_BYTES
+                                    {
+                                        core.schedule_image_autofetch(mid, fid);
+                                    }
                                 }
                             }
                         }
@@ -1608,6 +1699,14 @@ impl WireLoomCore {
             .iter()
             .map(|m| {
                 let local_img = self.ensure_cached_image_path(m);
+                if local_img.is_empty()
+                    && !m.attachment_ready
+                    && let Some(fid) = m.attachment_file_id
+                    && is_image_attachment(&m.attachment_mime, &m.attachment_filename)
+                    && m.attachment_bytes <= AUTO_FETCH_IMAGE_MAX_BYTES
+                {
+                    self.schedule_image_autofetch(m.event_id, fid);
+                }
                 message_to_proto(m, true, local_id, local_img)
             })
             .collect();
@@ -3544,11 +3643,25 @@ mod tests {
             .unwrap();
         }
 
-        // Default page (limit=0 -> 200) MUST return the NEWEST 200 (#51..=#250), NOT oldest #1..=#200!
-        let latest = core
+        // Default page (limit=0 -> 50) MUST return the NEWEST 50 (#201..=#250) so initial UI load stays fast!
+        let default_latest = core
             .list_messages(ipc::ListMessagesRequest {
                 channel_id: "general".into(),
                 limit: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(default_latest.messages.len(), 50);
+        assert!(default_latest.has_more);
+        assert_eq!(default_latest.total_count, 250);
+        assert_eq!(default_latest.messages.first().unwrap().body_text, "message #201");
+        assert_eq!(default_latest.messages.last().unwrap().body_text, "message #250");
+
+        // Explicit page (limit=200) MUST return the NEWEST 200 (#51..=#250), NOT oldest #1..=#200!
+        let latest = core
+            .list_messages(ipc::ListMessagesRequest {
+                channel_id: "general".into(),
+                limit: 200,
                 ..Default::default()
             })
             .unwrap();
@@ -3576,6 +3689,101 @@ mod tests {
         assert_eq!(older.messages.last().unwrap().body_text, "message #50");
 
         core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bulk_oplog_sync_coalesces_ipc_events_without_storm() {
+        let core_a = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "bulk-sender".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let invite = core_a
+            .init_cluster(ipc::InitClusterRequest {
+                display_name: "bulk-sender".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .invite_code;
+
+        for i in 1..=60u32 {
+            core_a
+                .send_message(ipc::SendMessageRequest {
+                    channel_id: "general".into(),
+                    body_text: format!("history msg #{i}"),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+
+        let core_b = WireLoomCore::start(CoreConfig {
+            in_memory: true,
+            display_name: "new-joiner".into(),
+            listen_port: 0,
+            bind_ip_override: Some(Ipv4Addr::LOCALHOST),
+            mtu_override: Some(1408),
+            voice_virtual_io: true,
+            video_virtual_capture: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut rx_b = core_b.subscribe_events();
+        core_b
+            .join_cluster(ipc::JoinClusterRequest {
+                invite_code: invite,
+                display_name: "new-joiner".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut synced = false;
+        for _ in 0..80 {
+            let page = core_b
+                .list_messages(ipc::ListMessagesRequest {
+                    channel_id: "general".into(),
+                    limit: 40,
+                    ..Default::default()
+                })
+                .unwrap();
+            if page.total_count == 60 && page.messages.len() == 40 && page.has_more {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(synced, "new joiner must sync all 60 messages and paginate to 40");
+
+        let mut individual_chat_events = 0usize;
+        let mut cluster_state_events = 0usize;
+        while let Ok(ev) = rx_b.try_recv() {
+            match ev.payload {
+                Some(event::Payload::ChatMessageReceived(_)) => individual_chat_events += 1,
+                Some(event::Payload::ClusterStateChanged(_)) => cluster_state_events += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            individual_chat_events, 0,
+            "bulk join sync must NOT flood IPC with 60 individual ChatMessageReceived events"
+        );
+        assert!(
+            cluster_state_events >= 1,
+            "bulk join sync must emit at least one coalesced ClusterStateChanged"
+        );
+
+        core_a.shutdown().await;
+        core_b.shutdown().await;
     }
 
     #[tokio::test]

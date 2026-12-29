@@ -326,6 +326,7 @@ struct MessageView {
     attachment_bytes: u64,
     attachment_local_path: String,
     attachment_ready: bool,
+    preview_handle: Option<iced_image::Handle>,
     reply_to_event_id: Vec<u8>,
     reply_to_sender: String,
     reply_to_preview: String,
@@ -359,6 +360,14 @@ impl MessageView {
             m.body_text.clone()
         };
         let (blocks, links) = build_rendered_blocks(&body);
+        let preview_handle = if m.attachment_ready
+            && !m.attachment_local_path.is_empty()
+            && Path::new(&m.attachment_local_path).is_file()
+        {
+            Some(iced_image::Handle::from_path(&m.attachment_local_path))
+        } else {
+            None
+        };
         Self {
             event_id: m.event_id.clone(),
             short_id,
@@ -377,6 +386,7 @@ impl MessageView {
             attachment_bytes: m.attachment_bytes,
             attachment_local_path: m.attachment_local_path.clone(),
             attachment_ready: m.attachment_ready,
+            preview_handle,
             reply_to_event_id: m.reply_to_event_id.clone(),
             reply_to_sender: m.reply_to_sender.clone(),
             reply_to_preview: m.reply_to_preview.clone(),
@@ -600,6 +610,8 @@ enum DaemonUpdate {
     },
     Banner(String),
     InviteGenerated(String),
+    AdaptersOnly(Vec<AdapterView>),
+    FilesOnly(Vec<FileView>),
 }
 
 enum DaemonCmd {
@@ -608,6 +620,8 @@ enum DaemonCmd {
         search_query: String,
         refresh_adapters: bool,
     },
+    RefreshAdapters,
+    RefreshFiles,
     CreateChannel {
         channel_id: String,
     },
@@ -848,6 +862,7 @@ enum Message {
 
 struct App {
     socket_path: PathBuf,
+    app_icon_handle: iced_image::Handle,
     conn_epoch: u64,
     cmd_tx: Option<mpsc::UnboundedSender<DaemonCmd>>,
     ui_state: UiState,
@@ -876,6 +891,7 @@ struct App {
     peers: Vec<PeerView>,
     messages: Vec<MessageView>,
     has_older_messages: bool,
+    loading_older: bool,
     expanded_timestamps: HashSet<Vec<u8>>,
     chat_scroll_id: iced::widget::Id,
     chat_at_bottom: bool,
@@ -931,6 +947,33 @@ struct App {
     telemetry_summary: Option<String>,
     action_banner: String,
     ime_preedit_active: bool,
+}
+
+fn iced_win_ctrl_btn(is_close: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: if hovered {
+                Some(Background::Color(if is_close {
+                    Color::from_rgb(0.86, 0.15, 0.15)
+                } else {
+                    Color::from_rgb(0.12, 0.18, 0.27)
+                }))
+            } else {
+                None
+            },
+            text_color: if hovered {
+                Color::WHITE
+            } else {
+                Color::from_rgb(0.80, 0.85, 0.92)
+            },
+            border: Border {
+                radius: 5.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
 }
 
 fn iced_ghost_btn(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -1037,6 +1080,7 @@ impl App {
         let ui_state_accent_init = ui_state.accent_color.clone();
         let app = Self {
             socket_path,
+            app_icon_handle: iced_image::Handle::from_bytes(APP_ICON_PNG_64),
             conn_epoch: 1,
             cmd_tx: None,
             ui_state,
@@ -1068,6 +1112,7 @@ impl App {
             peers: Vec::new(),
             messages: Vec::new(),
             has_older_messages: false,
+            loading_older: false,
             expanded_timestamps: HashSet::new(),
             chat_scroll_id: iced::widget::Id::unique(),
             chat_at_bottom: true,
@@ -1249,8 +1294,9 @@ impl App {
                 self.forza.force_refresh();
                 self.forza_drivers = self.forza.active_drivers();
             }
-            ActiveWorkspace::Settings => self.refresh_now(true),
-            ActiveWorkspace::Files | ActiveWorkspace::Chat => self.refresh_now(false),
+            ActiveWorkspace::Settings => self.send_cmd(DaemonCmd::RefreshAdapters),
+            ActiveWorkspace::Files => self.send_cmd(DaemonCmd::RefreshFiles),
+            ActiveWorkspace::Chat => {}
         }
     }
 
@@ -1311,6 +1357,7 @@ impl App {
                     }
                     self.messages = next_msgs;
                     self.has_older_messages = has_more_messages;
+                    self.loading_older = false;
                     self.files = files;
                     self.adapters = adapters;
                     if self.chat_needs_initial_scroll {
@@ -1322,11 +1369,18 @@ impl App {
                         self.recompute_sticky_date();
                     }
                 }
+                DaemonUpdate::AdaptersOnly(adapters) => {
+                    self.adapters = adapters;
+                }
+                DaemonUpdate::FilesOnly(files) => {
+                    self.files = files;
+                }
                 DaemonUpdate::OlderMessages {
                     channel_id,
                     messages,
                     has_more,
                 } => {
+                    self.loading_older = false;
                     if channel_id == self.active_channel {
                         let mut existing_ids: HashSet<Vec<u8>> =
                             self.messages.iter().map(|m| m.event_id.clone()).collect();
@@ -1993,7 +2047,10 @@ impl App {
                 }
             }
             Message::LoadOlderMessages => {
-                if let Some(oldest) = self.messages.first() {
+                if !self.loading_older
+                    && let Some(oldest) = self.messages.first()
+                {
+                    self.loading_older = true;
                     self.send_cmd(DaemonCmd::LoadOlderMessages {
                         channel_id: self.active_channel.clone(),
                         before_hlc_physical_ms: oldest.hlc_physical_ms,
@@ -2038,6 +2095,20 @@ impl App {
                     }
                 } else {
                     self.recompute_sticky_date();
+                    if !fits
+                        && rel_y <= 0.04
+                        && self.has_older_messages
+                        && !self.loading_older
+                        && let Some(oldest) = self.messages.first()
+                    {
+                        self.loading_older = true;
+                        self.send_cmd(DaemonCmd::LoadOlderMessages {
+                            channel_id: self.active_channel.clone(),
+                            before_hlc_physical_ms: oldest.hlc_physical_ms,
+                            before_hlc_logical: oldest.hlc_logical,
+                            before_event_id: oldest.event_id.clone(),
+                        });
+                    }
                 }
             }
             Message::JumpToBottom => {
@@ -2826,7 +2897,7 @@ impl App {
 
         let drag_region = mouse_area(
             row![
-                iced_image(iced_image::Handle::from_bytes(APP_ICON_PNG_64))
+                iced_image(self.app_icon_handle.clone())
                     .width(Length::Fixed(18.0))
                     .height(Length::Fixed(18.0)),
                 text("WireLoom — iced 0.14")
@@ -2845,56 +2916,75 @@ impl App {
         .on_press(Message::WindowDrag);
 
         let win_controls = row![
-            button(text("─").size(12))
-                .padding([4, 9])
-                .style(iced_ghost_btn(false))
+            button(text("─").size(12).align_x(iced::alignment::Horizontal::Center))
+                .width(Length::Fixed(32.0))
+                .height(Length::Fixed(28.0))
+                .padding(0)
+                .style(iced_win_ctrl_btn(false))
                 .on_press(Message::WindowMinimize),
-            button(text("□").size(12))
-                .padding([4, 9])
-                .style(iced_ghost_btn(false))
+            button(text("□").size(12).align_x(iced::alignment::Horizontal::Center))
+                .width(Length::Fixed(32.0))
+                .height(Length::Fixed(28.0))
+                .padding(0)
+                .style(iced_win_ctrl_btn(false))
                 .on_press(Message::WindowToggleMaximize),
-            button(text("✕").size(12))
-                .padding([4, 9])
-                .style(iced_ghost_btn(true))
+            button(text("✕").size(12).align_x(iced::alignment::Horizontal::Center))
+                .width(Length::Fixed(32.0))
+                .height(Length::Fixed(28.0))
+                .padding(0)
+                .style(iced_win_ctrl_btn(true))
                 .on_press(Message::WindowClose),
         ]
         .spacing(2)
         .align_y(Alignment::Center);
 
-        container(
-            row![
-                drag_region,
-                button(text(format!("{} ▾", s.menu_channel)).size(11))
-                    .padding([4, 8])
-                    .style(pill_btn(
-                        self.open_menu == Some(OpenMenu::Channel),
-                        accent,
-                    ))
-                    .on_press(Message::ToggleMenu(OpenMenu::Channel)),
-                button(text(format!("{} ▾", s.menu_cluster)).size(11))
-                    .padding([4, 8])
-                    .style(pill_btn(
-                        self.open_menu == Some(OpenMenu::Cluster),
-                        accent,
-                    ))
-                    .on_press(Message::ToggleMenu(OpenMenu::Cluster)),
-                button(text("◧").size(12))
-                    .padding([4, 7])
-                    .style(pill_btn(left_toggle_active, accent))
-                    .on_press(Message::ToggleLeftPane),
-                button(text("◨").size(12))
-                    .padding([4, 7])
-                    .style(pill_btn(right_toggle_active, accent))
-                    .on_press(Message::ToggleRightPane),
+        let show_pane_toggles = self.workspace == ActiveWorkspace::Chat;
+        let mut top_row = row![
+            drag_region,
+            button(text(format!("{} ▾", s.menu_channel)).size(11))
+                .padding([4, 8])
+                .style(pill_btn(
+                    self.open_menu == Some(OpenMenu::Channel),
+                    accent,
+                ))
+                .on_press(Message::ToggleMenu(OpenMenu::Channel)),
+            button(text(format!("{} ▾", s.menu_cluster)).size(11))
+                .padding([4, 8])
+                .style(pill_btn(
+                    self.open_menu == Some(OpenMenu::Cluster),
+                    accent,
+                ))
+                .on_press(Message::ToggleMenu(OpenMenu::Cluster)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if show_pane_toggles {
+            top_row = top_row
+                .push(
+                    button(text("◧").size(12))
+                        .padding([4, 7])
+                        .style(pill_btn(left_toggle_active, accent))
+                        .on_press(Message::ToggleLeftPane),
+                )
+                .push(
+                    button(text("◨").size(12))
+                        .padding([4, 7])
+                        .style(pill_btn(right_toggle_active, accent))
+                        .on_press(Message::ToggleRightPane),
+                );
+        }
+
+        top_row = top_row
+            .push(
                 button(text("⋯").size(12))
                     .padding([4, 8])
                     .style(pill_btn(self.open_menu == Some(OpenMenu::More), accent))
                     .on_press(Message::ToggleMenu(OpenMenu::More)),
-                win_controls,
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
+            )
+            .push(win_controls);
+
+        container(top_row)
         .height(Length::Fixed(44.0))
         .width(Fill)
         .padding([6, 10])
@@ -3023,9 +3113,17 @@ impl App {
     }
 
     fn view_daily_workspace<'a>(&'a self, s: &'static Strings) -> Element<'a, Message> {
-        if self.workspace == ActiveWorkspace::Settings {
-            // Full right-pane Settings workspace (occupies entire area right of the 52px nav rail)
-            return container(self.view_settings_workspace(s))
+        if matches!(
+            self.workspace,
+            ActiveWorkspace::Settings | ActiveWorkspace::Files
+        ) {
+            // Full right-pane Settings / Files workspace (occupies entire area right of the 52px nav rail)
+            let full_content = if self.workspace == ActiveWorkspace::Settings {
+                self.view_settings_workspace(s)
+            } else {
+                self.view_files_workspace(s)
+            };
+            return container(full_content)
                 .width(Fill)
                 .height(Fill)
                 .into();
@@ -3451,15 +3549,11 @@ impl App {
                 }
 
                 if !msg.attachment_file_id.is_empty() || !msg.attachment_filename.is_empty() {
-                    let has_preview = msg.is_image()
-                        && msg.attachment_ready
-                        && !msg.attachment_local_path.is_empty()
-                        && Path::new(&msg.attachment_local_path).is_file();
-                    if has_preview {
+                    if let Some(handle) = &msg.preview_handle {
                         let p = msg.attachment_local_path.clone();
                         card_col = card_col.push(
                             column![
-                                iced_image(iced_image::Handle::from_path(&p))
+                                iced_image(handle.clone())
                                     .width(Length::Shrink)
                                     .height(Length::Fixed(180.0)),
                                 row![
@@ -3714,19 +3808,28 @@ impl App {
         let accent = self.accent_color();
         // GPUI-aligned composer bar: [+ Attach] [Multiline Editor] [Send]
         let composer_row = row![
-            button(text(format!("+ {}", s.attach_file)).size(11.5))
-                .padding([8, 10])
-                .style(pill_btn(false, accent))
-                .on_press(Message::PickImage),
+            button(
+                text(format!("+ {}", s.attach_file))
+                    .size(11.5)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
+            .padding([8, 12])
+            .style(pill_btn(false, accent))
+            .on_press(Message::PickImage),
             mouse_area(editor).on_right_press(Message::OpenContextMenu(ContextMenuTarget::Composer)),
-            button(text(if self.editing_target.is_some() { s.save } else { s.send }).size(12))
-                .width(Length::Fixed(68.0))
-                .padding([8, 10])
-                .style(pill_btn(true, accent))
-                .on_press(Message::SubmitChat),
+            button(
+                text(if self.editing_target.is_some() { s.save } else { s.send })
+                    .size(12)
+                    .width(Fill)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
+            .width(Length::Fixed(72.0))
+            .padding([8, 10])
+            .style(pill_btn(true, accent))
+            .on_press(Message::SubmitChat),
         ]
         .spacing(6)
-        .align_y(Alignment::End);
+        .align_y(Alignment::Center);
 
         composer_col = composer_col.push(composer_row);
         let _ = locale;
@@ -5431,6 +5534,71 @@ fn daemon_worker_stream(
                                     let _ = output.send(snap).await;
                                 }
                             }
+                            DaemonCmd::RefreshAdapters => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::ListAdapters(ListAdaptersRequest {
+                                        refresh: true,
+                                    })),
+                                }).await
+                                    && r.ok
+                                    && let Some(response::Payload::ListAdapters(la)) = r.payload
+                                {
+                                    let adapters = la
+                                        .adapters
+                                        .into_iter()
+                                        .map(|a| {
+                                            let kind_enum = ipc::AdapterKind::try_from(a.kind)
+                                                .unwrap_or(ipc::AdapterKind::Other);
+                                            let display_name = if a.is_selected_bind {
+                                                format!("★ {} [BIND]", a.name)
+                                            } else {
+                                                a.name.clone()
+                                            };
+                                            AdapterView {
+                                                ipv4: a.ipv4_address,
+                                                raw_name: a.name,
+                                                display_name,
+                                                kind_enum: a.kind,
+                                                prefix_len: a.prefix_len,
+                                                mtu: a.mtu,
+                                                is_selected: a.is_selected_bind,
+                                                is_proxy: kind_enum == ipc::AdapterKind::ProxyTun,
+                                                is_up: a.is_up,
+                                            }
+                                        })
+                                        .collect();
+                                    let _ = output.send(DaemonUpdate::AdaptersOnly(adapters)).await;
+                                }
+                            }
+                            DaemonCmd::RefreshFiles => {
+                                if let Ok(r) = client.request(Request {
+                                    payload: Some(request::Payload::ListFiles(ListFilesRequest {
+                                        channel_id: String::new(),
+                                    })),
+                                }).await
+                                    && r.ok
+                                    && let Some(response::Payload::ListFiles(lf)) = r.payload
+                                {
+                                    let files = lf
+                                        .files
+                                        .into_iter()
+                                        .map(|f| {
+                                            let hex = encode_hex(&f.file_id);
+                                            let short_id = hex[..hex.len().min(8)].to_string();
+                                            FileView {
+                                                file_id: f.file_id,
+                                                short_id,
+                                                filename: f.filename,
+                                                size_label: format_bytes(f.total_bytes),
+                                                chunks_present: f.chunks_present_locally,
+                                                total_chunks: f.total_chunks,
+                                                replicas: f.complete_cluster_replicas,
+                                            }
+                                        })
+                                        .collect();
+                                    let _ = output.send(DaemonUpdate::FilesOnly(files)).await;
+                                }
+                            }
                             DaemonCmd::CreateChannel { channel_id } => {
                                 current_channel = channel_id.clone();
                                 if let Ok(r) = client.request(Request {
@@ -5488,7 +5656,7 @@ fn daemon_worker_stream(
                                 if let Ok(r) = client.request(Request {
                                     payload: Some(request::Payload::ListMessages(ListMessagesRequest {
                                         channel_id: channel_id.clone(),
-                                        limit: 200,
+                                        limit: 40,
                                         search_query: String::new(),
                                         before_hlc_physical_ms,
                                         before_hlc_logical,
@@ -5904,6 +6072,22 @@ fn daemon_worker_stream(
                             | Some(ipc_event::Payload::PeerBookUpdated(_))
                             | Some(ipc_event::Payload::ClusterStateChanged(_))
                             | Some(ipc_event::Payload::AdaptersChanged(_)) => {
+                                if let Some(rx) = &mut events_rx {
+                                    while let Ok(next_ev) = rx.try_recv() {
+                                        match next_ev.payload {
+                                            Some(ipc_event::Payload::PeerPresenceChanged(_))
+                                            | Some(ipc_event::Payload::PeerBookUpdated(_))
+                                            | Some(ipc_event::Payload::ClusterStateChanged(_))
+                                            | Some(ipc_event::Payload::AdaptersChanged(_)) => {}
+                                            Some(ipc_event::Payload::ChatMessageReceived(c)) => {
+                                                if let Some(m) = c.message {
+                                                    let _ = output.send(DaemonUpdate::ChatReceived(m)).await;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                                 if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                     let _ = output.send(snap).await;
                                 }
@@ -6052,7 +6236,7 @@ async fn fetch_snapshot(
         .request(Request {
             payload: Some(request::Payload::ListMessages(ListMessagesRequest {
                 channel_id: channel_id.to_string(),
-                limit: 200,
+                limit: 40,
                 search_query: search_query.to_string(),
                 ..Default::default()
             })),

@@ -19,6 +19,7 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 #include <QVariantMap>
 
@@ -237,6 +238,11 @@ bool trySpawnViewer(const QString& socketPath, const QString& targetPeerHex) {
 WireLoomBridge::WireLoomBridge(const QString& socketPath, QObject* parent)
     : QObject(parent), m_socketPath(socketPath), m_channel(this) {
     loadUiState();
+    m_refreshCoalesceTimer.setSingleShot(true);
+    m_refreshCoalesceTimer.setInterval(80);
+    connect(&m_refreshCoalesceTimer, &QTimer::timeout, this, [this]() {
+        refreshAll(m_activeSearchQuery, false);
+    });
     connect(&m_channel, &UnixDomainChannel::envelopeReceived, this, &WireLoomBridge::onEnvelopeReceived);
     connect(&m_channel, &UnixDomainChannel::disconnected, this, &WireLoomBridge::onDisconnected);
     reconnect();
@@ -935,7 +941,7 @@ void WireLoomBridge::refreshAll(const QString& searchQuery, bool refreshAdapters
     Request rMsgs;
     auto* lm = rMsgs.mutable_list_messages();
     lm->set_channel_id(m_activeChannel.toStdString());
-    lm->set_limit(200);
+    lm->set_limit(40);
     lm->set_search_query(searchQuery.toStdString());
     sendRequest(rMsgs);
 
@@ -946,6 +952,18 @@ void WireLoomBridge::refreshAll(const QString& searchQuery, bool refreshAdapters
     Request rAd;
     rAd.mutable_list_adapters()->set_refresh(refreshAdapters);
     sendRequest(rAd);
+}
+
+void WireLoomBridge::refreshAdapters(bool refresh) {
+    Request rAd;
+    rAd.mutable_list_adapters()->set_refresh(refresh);
+    sendRequest(rAd);
+}
+
+void WireLoomBridge::refreshFiles() {
+    Request rFiles;
+    rFiles.mutable_list_files();
+    sendRequest(rFiles);
 }
 
 void WireLoomBridge::selectChannel(const QString& channelId) {
@@ -1004,7 +1022,7 @@ void WireLoomBridge::sendMessage(const QString& text, const QString& replyToEven
 }
 
 void WireLoomBridge::loadOlderMessages() {
-    if (m_messages.isEmpty()) return;
+    if (m_loadingOlder || m_messages.isEmpty()) return;
     const QVariantMap oldest = m_messages.first().toMap();
     const uint64_t bp = oldest.value(QStringLiteral("hlcPhysicalMs")).toULongLong();
     const uint32_t bl = oldest.value(QStringLiteral("hlcLogical")).toUInt();
@@ -1015,7 +1033,7 @@ void WireLoomBridge::loadOlderMessages() {
     Request req;
     auto* lm = req.mutable_list_messages();
     lm->set_channel_id(m_activeChannel.toStdString());
-    lm->set_limit(200);
+    lm->set_limit(40);
     lm->set_before_hlc_physical_ms(bp);
     lm->set_before_hlc_logical(bl);
     lm->set_before_event_id(fromHex(beid));
@@ -1648,12 +1666,33 @@ void WireLoomBridge::handleResponse(const Response& resp) {
             m_messages = prepended;
             Q_EMIT messagesChanged();
         } else {
-            m_messages.clear();
+            QVariantList incoming;
+            incoming.reserve(lm.messages_size());
             for (const auto& m : lm.messages()) {
-                m_messages.append(messageToVariant(m));
+                incoming.append(messageToVariant(m));
             }
-            Q_EMIT messagesChanged();
-            Q_EMIT messagesReset();
+            bool identical = (incoming.size() == m_messages.size());
+            if (identical) {
+                for (int i = 0; i < incoming.size(); ++i) {
+                    const QVariantMap a = incoming[i].toMap();
+                    const QVariantMap b = m_messages[i].toMap();
+                    if (a.value(QStringLiteral("eventIdHex")) != b.value(QStringLiteral("eventIdHex"))
+                        || a.value(QStringLiteral("body")) != b.value(QStringLiteral("body"))
+                        || a.value(QStringLiteral("isDeleted")) != b.value(QStringLiteral("isDeleted"))
+                        || a.value(QStringLiteral("tag")) != b.value(QStringLiteral("tag"))
+                        || a.value(QStringLiteral("sender")) != b.value(QStringLiteral("sender"))
+                        || a.value(QStringLiteral("attachmentLocalPath")) != b.value(QStringLiteral("attachmentLocalPath"))
+                        || a.value(QStringLiteral("attachmentReady")) != b.value(QStringLiteral("attachmentReady"))) {
+                        identical = false;
+                        break;
+                    }
+                }
+            }
+            if (!identical) {
+                m_messages = incoming;
+                Q_EMIT messagesChanged();
+                Q_EMIT messagesReset();
+            }
         }
         break;
     }
@@ -1847,7 +1886,9 @@ void WireLoomBridge::handleEvent(const Event& ev) {
     case Event::kPeerBookUpdated:
     case Event::kClusterStateChanged:
     case Event::kAdaptersChanged:
-        refreshAll(m_activeSearchQuery, false);
+        if (!m_refreshCoalesceTimer.isActive()) {
+            m_refreshCoalesceTimer.start();
+        }
         break;
     case Event::kChatMessageReceived: {
         const auto& msg = ev.chat_message_received().message();

@@ -191,13 +191,19 @@ public partial class MainWindow : Window
     {
         if (_boundVm is { IsForzaWorkspace: true })
         {
-            DailyChatHost.Content = null;
-            ForzaChatHost.Content = _chatView;
+            if (!ReferenceEquals(ForzaChatHost.Content, _chatView))
+            {
+                DailyChatHost.Content = null;
+                ForzaChatHost.Content = _chatView;
+            }
         }
         else
         {
-            ForzaChatHost.Content = null;
-            DailyChatHost.Content = _chatView;
+            if (!ReferenceEquals(DailyChatHost.Content, _chatView))
+            {
+                ForzaChatHost.Content = null;
+                DailyChatHost.Content = _chatView;
+            }
         }
     }
 
@@ -213,7 +219,7 @@ public partial class MainWindow : Window
         var fCol0 = ForzaGrid.ColumnDefinitions[0];
         var fCol2 = ForzaGrid.ColumnDefinitions[2];
 
-        bool hideLeft = _boundVm.LeftPaneCollapsed || _boundVm.IsSettingsWorkspace;
+        bool hideLeft = _boundVm.LeftPaneCollapsed || _boundVm.IsFullRightWorkspace;
         LeftSidebarPane.IsVisible = !hideLeft;
         DailyLeftSplitter.IsVisible = !hideLeft;
         leftCol.MinWidth = hideLeft ? 0 : 200;
@@ -223,7 +229,7 @@ public partial class MainWindow : Window
 
         chRow.Height = new GridLength(_boundVm.LeftChannelsHeight);
 
-        bool hideRight = _boundVm.RightPaneCollapsed || _boundVm.IsSettingsWorkspace;
+        bool hideRight = _boundVm.RightPaneCollapsed || _boundVm.IsFullRightWorkspace;
         RightInspectorPane.IsVisible = !hideRight;
         DailyRightSplitter.IsVisible = !hideRight;
         rightCol.MinWidth = hideRight ? 0 : 280;

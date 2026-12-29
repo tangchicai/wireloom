@@ -340,6 +340,10 @@ public partial class ChatWorkspaceView : UserControl
     {
         if (panel.DataContext is not MessageRow row) return;
         UiStrings s = _boundVm?.Str ?? UiStrings.EnUs;
+        var key = (row.EventIdHex, row.Body, s.Locale);
+        if (panel.Tag is ValueTuple<string, string, string> prev && prev.Equals(key) && panel.Children.Count > 0)
+            return;
+        panel.Tag = key;
         ContextMenu ctx = BuildMessageContextMenu(row, panel);
         MarkdownRenderer.PopulatePanel(
             panel,
@@ -380,6 +384,12 @@ public partial class ChatWorkspaceView : UserControl
             }
         }
         UpdateScrollTelemetryNow();
+        if (_boundVm is { HasMoreMessages: true, IsLoadingOlderMessages: false }
+            && ChatScrollViewer.Extent.Height > ChatScrollViewer.Viewport.Height + 60.0
+            && ChatScrollViewer.Offset.Y <= 40.0)
+        {
+            _ = _boundVm.LoadOlderMessagesCommand.ExecuteAsync(null);
+        }
     }
 
     private void UpdateScrollTelemetryNow()

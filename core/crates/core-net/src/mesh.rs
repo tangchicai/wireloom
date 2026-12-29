@@ -1349,8 +1349,15 @@ async fn run_authenticated_session(
                 }
             }
             Some(wire_frame::Body::OplogBatch(batch)) => {
-                match shared.store.apply_remote_oplog_batch(&batch.entries) {
-                    Ok(report) => {
+                let store_for_batch = shared.store.clone();
+                let entries = batch.entries;
+                let has_more = batch.has_more;
+                let apply_res = tokio::task::spawn_blocking(move || {
+                    store_for_batch.apply_remote_oplog_batch(&entries)
+                })
+                .await;
+                match apply_res {
+                    Ok(Ok(report)) => {
                         if report.newly_inserted > 0 {
                             let message_ids = wireloom_store::oplog::dedup_ids(
                                 report.affected_message_ids.clone(),
@@ -1373,14 +1380,17 @@ async fn run_authenticated_session(
                                 shared.replicate_notify.notify_waiters();
                             }
                         }
-                        if batch.has_more
+                        if has_more
                             && let Ok(next_vc) = build_vector_clock_frame(&shared.store, false)
                         {
                             let _ = tx.send(next_vc).await;
                         }
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         warn!("rejected invalid OpLogBatch from {}: {}", peer_id, e);
+                    }
+                    Err(e) => {
+                        warn!("oplog batch task join error from {}: {}", peer_id, e);
                     }
                 }
             }

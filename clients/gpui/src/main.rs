@@ -219,6 +219,19 @@ struct MessageView {
 }
 
 impl MessageView {
+    fn matches_proto(&self, m: &ipc::ChatMessage) -> bool {
+        let next_body = if m.is_deleted { "" } else { m.body_text.as_str() };
+        self.event_id == m.event_id
+            && self.sender == m.sender_name
+            && self.body == next_body
+            && self.is_edited == m.is_edited
+            && self.is_deleted == m.is_deleted
+            && self.is_self == m.is_self
+            && self.reply_to_preview == m.reply_to_preview
+            && self.attachment_local_path == m.attachment_local_path
+            && self.attachment_ready == m.attachment_ready
+    }
+
     fn from_proto(m: &ipc::ChatMessage, cx: &mut Context<WireLoomGpuiView>) -> Self {
         let hex = encode_hex(&m.event_id);
         let short_id: String = hex.chars().take(12).collect();
@@ -387,6 +400,8 @@ enum DaemonCmd {
         search_query: String,
         refresh_adapters: bool,
     },
+    RefreshAdapters,
+    RefreshFiles,
     CreateChannel {
         channel_id: String,
     },
@@ -501,6 +516,8 @@ enum DaemonUpdate {
         messages: Vec<ipc::ChatMessage>,
         has_more: bool,
     },
+    AdaptersOnly(Vec<AdapterView>),
+    FilesOnly(Vec<FileView>),
     ChatReceived(ipc::ChatMessage),
     ChunkProgress(String),
     VoiceState {
@@ -572,6 +589,7 @@ struct WireLoomGpuiView {
     peers: Vec<PeerView>,
     messages: Vec<MessageView>,
     has_older_messages: bool,
+    loading_older: bool,
     expanded_timestamps: HashSet<Vec<u8>>,
     chat_scroll_handle: ScrollHandle,
     chat_at_bottom: bool,
@@ -911,6 +929,7 @@ impl WireLoomGpuiView {
             peers: Vec::new(),
             messages: Vec::new(),
             has_older_messages: false,
+            loading_older: false,
             expanded_timestamps: HashSet::new(),
             chat_scroll_handle: ScrollHandle::new(),
             chat_at_bottom: true,
@@ -1170,11 +1189,9 @@ impl WireLoomGpuiView {
             self.forza.rate.reset();
         }
         if ws == ActiveWorkspace::Settings {
-            let _ = self.cmd_tx.send(DaemonCmd::Refresh {
-                channel_id: self.active_channel.clone(),
-                search_query: self.search_input.read(cx).text().to_string(),
-                refresh_adapters: true,
-            });
+            let _ = self.cmd_tx.send(DaemonCmd::RefreshAdapters);
+        } else if ws == ActiveWorkspace::Files {
+            let _ = self.cmd_tx.send(DaemonCmd::RefreshFiles);
         }
         cx.notify();
     }
@@ -1352,11 +1369,24 @@ impl WireLoomGpuiView {
                     self.channels = channels;
                 }
                 self.peers = peers;
-                self.messages = messages
-                    .iter()
-                    .map(|m| MessageView::from_proto(m, cx))
+                let mut existing_map: HashMap<Vec<u8>, MessageView> = self
+                    .messages
+                    .drain(..)
+                    .map(|mv| (mv.event_id.clone(), mv))
                     .collect();
+                let mut next_msgs = Vec::with_capacity(messages.len());
+                for m in &messages {
+                    if let Some(prev) = existing_map.remove(&m.event_id)
+                        && prev.matches_proto(m)
+                    {
+                        next_msgs.push(prev);
+                    } else {
+                        next_msgs.push(MessageView::from_proto(m, cx));
+                    }
+                }
+                self.messages = next_msgs;
                 self.has_older_messages = has_more_messages;
+                self.loading_older = false;
                 self.files = files;
                 self.adapters = adapters;
                 if self.chat_needs_initial_scroll {
@@ -1366,11 +1396,18 @@ impl WireLoomGpuiView {
                     self.chat_scroll_handle.scroll_to_bottom();
                 }
             }
+            DaemonUpdate::AdaptersOnly(adapters) => {
+                self.adapters = adapters;
+            }
+            DaemonUpdate::FilesOnly(files) => {
+                self.files = files;
+            }
             DaemonUpdate::OlderMessages {
                 channel_id,
                 messages,
                 has_more,
             } => {
+                self.loading_older = false;
                 if channel_id == self.active_channel {
                     let mut existing_ids: HashSet<Vec<u8>> =
                         self.messages.iter().map(|m| m.event_id.clone()).collect();
@@ -1706,21 +1743,18 @@ fn csd_btn(label: &'static str, id: &'static str, is_close: bool) -> gpui::State
         .flex()
         .items_center()
         .justify_center()
-        .w(px(28.0))
-        .h(px(26.0))
-        .rounded(px(6.0))
-        .bg(rgb(0x1b2434))
+        .w(px(32.0))
+        .h(px(28.0))
+        .rounded(px(5.0))
+        .bg(rgba(0x00000000))
         .text_size(px(12.0))
-        .text_color(rgb(0xe2e8f0))
+        .text_color(rgb(0xcbd5e1))
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
         .hover(move |s| {
             if is_close {
                 s.bg(rgb(0xdc2626)).text_color(rgb(0xffffff))
             } else {
-                s.bg(rgb(0x334155))
+                s.bg(rgb(0x1e293b)).text_color(rgb(0xffffff))
             }
         })
         .child(label)
@@ -1769,8 +1803,8 @@ impl Render for WireLoomGpuiView {
         let decorations = window.window_decorations();
         let is_csd = matches!(decorations, Decorations::Client { .. });
         let is_maximized = window.is_maximized();
-        let controls = window.window_controls();
-        let show_resize_handles = is_csd && !is_maximized;
+        let show_csd_controls = cfg!(target_os = "windows") || is_csd;
+        let show_resize_handles = !cfg!(target_os = "windows") && is_csd && !is_maximized;
 
         let is_active = window.is_window_active();
         if is_active && !self.was_window_active && self.chat_at_bottom {
@@ -1824,6 +1858,10 @@ impl Render for WireLoomGpuiView {
         let cur_br = self.share_bitrate_mbps;
         let cur_fps = self.share_fps;
         let is_forza = self.workspace == ActiveWorkspace::Forza;
+        let is_full_pane = matches!(
+            self.workspace,
+            ActiveWorkspace::Settings | ActiveWorkspace::Files
+        );
         let chat_visible = matches!(self.workspace, ActiveWorkspace::Chat | ActiveWorkspace::Forza);
 
         let conn_status_text: SharedString = if let Some(ver) = &self.connected_version {
@@ -1946,86 +1984,35 @@ impl Render for WireLoomGpuiView {
             .text_color(rgb(0xe2e8f0))
             .overflow_hidden();
 
-        if is_csd && !is_maximized {
+        if show_resize_handles {
             root = root.border_1().border_color(rgb(0x334155));
         }
 
-        // Optional Linux Wayland CSD titlebar
-        if is_csd {
-            let mut win_buttons = div().flex().flex_row().items_center().gap(px(6.0));
-            if controls.minimize {
-                win_buttons = win_buttons.child(
-                    csd_btn("−", "csd-min", false)
-                        .window_control_area(WindowControlArea::Min)
-                        .on_click(|_, window, _| window.minimize_window()),
-                );
-            }
-            if controls.maximize {
-                let max_glyph = if is_maximized { "❐" } else { "□" };
-                win_buttons = win_buttons.child(
-                    csd_btn(max_glyph, "csd-max", false)
-                        .window_control_area(WindowControlArea::Max)
-                        .on_click(|_, window, _| window.zoom_window()),
-                );
-            }
-            win_buttons = win_buttons.child(
-                csd_btn("✕", "csd-close", true)
-                    .window_control_area(WindowControlArea::Close)
-                    .on_click(cx.listener(|v, _, window, _| {
-                        v.save_scroll_state();
-                        v.persist_ui_state();
-                        window.remove_window();
-                    })),
-            );
-
-            root = root.child(
-                div()
-                    .id("csd-titlebar")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(px(32.0))
-                    .px(px(10.0))
-                    .bg(rgb(0x0f1520))
-                    .border_b_1()
-                    .border_color(rgb(0x1f2b3e))
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                        if ev.click_count >= 2 {
-                            window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Right, |ev, window, _| {
-                        window.show_window_menu(ev.position);
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(rgb(0x38bdf8)))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(0xcbd5e1))
-                                    .child("WireLoom — GPUI 0.3"),
-                            ),
-                    )
-                    .child(win_buttons),
-            );
-        }
-
         // =========================================================================
-        // FULL CHAT COMPONENT (`center_col`, reused 100% identically in Daily & Forza!)
+        // FULL CHAT COMPONENT (`center_chat`, lazily built ONLY when Chat/Forza is visible!)
         // =========================================================================
+        let center_chat: Option<gpui::Div> = if chat_visible {
         let chat_scroll_list = div()
             .id("chat-scroll")
             .track_scroll(&self.chat_scroll_handle)
-            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_scroll(cx.listener(|v, _, _, cx| {
+                if v.has_older_messages && !v.loading_older {
+                    let max_y: f32 = v.chat_scroll_handle.max_offset().y.into();
+                    let off_y: f32 = v.chat_scroll_handle.offset().y.into();
+                    if max_y > 80.0 && (-off_y) <= 36.0
+                        && let Some(oldest) = v.messages.first()
+                    {
+                        v.loading_older = true;
+                        let _ = v.cmd_tx.send(DaemonCmd::LoadOlderMessages {
+                            channel_id: v.active_channel.clone(),
+                            before_hlc_physical_ms: oldest.hlc_physical_ms,
+                            before_hlc_logical: oldest.hlc_logical,
+                            before_event_id: oldest.event_id.clone(),
+                        });
+                    }
+                }
+                cx.notify();
+            }))
             .flex()
             .flex_col()
             .size_full()
@@ -2037,7 +2024,10 @@ impl Render for WireLoomGpuiView {
                     div().flex().justify_center().child(
                         btn(format!("↑ {}", s.load_older_messages), "btn-load-older").on_click(
                             cx.listener(|v, _, _, cx| {
-                                if let Some(oldest) = v.messages.first() {
+                                if !v.loading_older
+                                    && let Some(oldest) = v.messages.first()
+                                {
+                                    v.loading_older = true;
                                     let _ = v.cmd_tx.send(DaemonCmd::LoadOlderMessages {
                                         channel_id: v.active_channel.clone(),
                                         before_hlc_physical_ms: oldest.hlc_physical_ms,
@@ -2840,130 +2830,198 @@ impl Render for WireLoomGpuiView {
                         }),
                 ),
         );
+        Some(center_chat.on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
+            if let Some(first) = paths.paths().first()
+                && first.is_file()
+            {
+                v.pending_image_path = Some(first.to_string_lossy().into_owned());
+                cx.notify();
+            }
+        })))
+        } else {
+            None
+        };
 
         // =========================================================================
-        // 1. SINGLE-ROW 44px TOP BAR
+        // 1. UNIFIED SINGLE-ROW 44px CUSTOM CSD TITLE & HEADER BAR (Linux + Windows!)
         // =========================================================================
+        #[allow(unused_mut)]
+        let mut drag_region = div()
+            .id("csd-drag-region")
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(10.0))
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(rgb(theme.accent_rgb)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(0xf1f5f9))
+                            .whitespace_nowrap()
+                            .child("WireLoom — GPUI 0.3"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.0))
+                    .text_color(if self.connected_version.is_some() {
+                        rgb(0x38bdf8)
+                    } else {
+                        rgb(0xf87171)
+                    })
+                    .whitespace_nowrap()
+                    .child(conn_status_text),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(11.5))
+                    .text_color(rgb(0x94a3b8))
+                    .child(node_text),
+            );
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            drag_region = drag_region
+                .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                    if ev.click_count >= 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, |ev, window, _| {
+                    window.show_window_menu(ev.position);
+                });
+        }
+
+        let mut right_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(5.0))
+            .when(chat_visible, |el| {
+                el.child(
+                    btn(format!("{} ▾", s.menu_channel), "trig-ch-menu").on_click(
+                        cx.listener(|v, _, _, cx| {
+                            v.context_menu = None;
+                            v.open_menu = if v.open_menu == Some(OpenMenu::Channel) {
+                                None
+                            } else {
+                                Some(OpenMenu::Channel)
+                            };
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+            .child(
+                btn(format!("{} ▾", s.menu_cluster), "trig-cl-menu").on_click(cx.listener(
+                    |v, _, _, cx| {
+                        v.context_menu = None;
+                        v.open_menu = if v.open_menu == Some(OpenMenu::Cluster) {
+                            None
+                        } else {
+                            Some(OpenMenu::Cluster)
+                        };
+                        cx.notify();
+                    },
+                )),
+            )
+            .when(!is_forza && !is_full_pane, |el| {
+                el.child(
+                    btn(
+                        if self.ui_state.left_pane_collapsed {
+                            "◧"
+                        } else {
+                            "●◧"
+                        },
+                        "btn-tog-left",
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.ui_state.left_pane_collapsed = !v.ui_state.left_pane_collapsed;
+                        v.persist_ui_state();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    btn(
+                        if self.ui_state.right_pane_collapsed {
+                            "◨"
+                        } else {
+                            "●◨"
+                        },
+                        "btn-tog-right",
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.ui_state.right_pane_collapsed = !v.ui_state.right_pane_collapsed;
+                        v.persist_ui_state();
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(btn("⋯", "trig-more-menu").on_click(cx.listener(|v, _, _, cx| {
+                v.context_menu = None;
+                v.open_menu = if v.open_menu == Some(OpenMenu::More) {
+                    None
+                } else {
+                    Some(OpenMenu::More)
+                };
+                cx.notify();
+            })));
+
+        if show_csd_controls {
+            let max_glyph = if is_maximized { "❐" } else { "□" };
+            right_bar = right_bar
+                .child(div().w(px(1.0)).h(px(18.0)).mx(px(3.0)).bg(rgb(0x283140)))
+                .child(
+                    csd_btn("─", "csd-min", false)
+                        .on_click(|_, window, _| window.minimize_window()),
+                )
+                .child(
+                    csd_btn(max_glyph, "csd-max", false)
+                        .on_click(|_, window, _| window.zoom_window()),
+                )
+                .child(
+                    csd_btn("✕", "csd-close", true).on_click(cx.listener(|v, _, window, _| {
+                        v.save_scroll_state();
+                        v.persist_ui_state();
+                        window.remove_window();
+                    })),
+                );
+        }
+
         let top_bar = div()
             .flex()
             .flex_row()
             .justify_between()
             .items_center()
             .h(px(44.0))
-            .px(px(10.0))
+            .pl(px(10.0))
+            .pr(px(6.0))
             .gap(px(8.0))
-            .bg(rgb(0x161b26))
+            .bg(rgb(0x101624))
             .border_b_1()
-            .border_color(rgb(0x283140))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(12.0))
-                            .text_color(if self.connected_version.is_some() {
-                                rgb(0x38bdf8)
-                            } else {
-                                rgb(0xf87171)
-                            })
-                            .whitespace_nowrap()
-                            .child(conn_status_text),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(11.5))
-                            .text_color(rgb(0x94a3b8))
-                            .child(node_text),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap(px(5.0))
-                    .when(chat_visible, |el| {
-                        el.child(
-                            btn(format!("{} ▾", s.menu_channel), "trig-ch-menu").on_click(
-                                cx.listener(|v, _, _, cx| {
-                                    v.context_menu = None;
-                                    v.open_menu = if v.open_menu == Some(OpenMenu::Channel) {
-                                        None
-                                    } else {
-                                        Some(OpenMenu::Channel)
-                                    };
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                    })
-                    .child(
-                        btn(format!("{} ▾", s.menu_cluster), "trig-cl-menu").on_click(cx.listener(
-                            |v, _, _, cx| {
-                                v.context_menu = None;
-                                v.open_menu = if v.open_menu == Some(OpenMenu::Cluster) {
-                                    None
-                                } else {
-                                    Some(OpenMenu::Cluster)
-                                };
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .when(!is_forza, |el| {
-                        el.child(
-                            btn(
-                                if self.ui_state.left_pane_collapsed {
-                                    "◧"
-                                } else {
-                                    "●◧"
-                                },
-                                "btn-tog-left",
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.left_pane_collapsed = !v.ui_state.left_pane_collapsed;
-                                v.persist_ui_state();
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            btn(
-                                if self.ui_state.right_pane_collapsed {
-                                    "◨"
-                                } else {
-                                    "●◨"
-                                },
-                                "btn-tog-right",
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.right_pane_collapsed = !v.ui_state.right_pane_collapsed;
-                                v.persist_ui_state();
-                                cx.notify();
-                            })),
-                        )
-                    })
-                    .child(btn("⋯", "trig-more-menu").on_click(cx.listener(|v, _, _, cx| {
-                        v.context_menu = None;
-                        v.open_menu = if v.open_menu == Some(OpenMenu::More) {
-                            None
-                        } else {
-                            Some(OpenMenu::More)
-                        };
-                        cx.notify();
-                    }))),
-            );
+            .border_color(rgb(0x1f2b3e))
+            .child(drag_region)
+            .child(right_bar);
 
         // =========================================================================
         // 2. FIXED 52px LEFT NAV RAIL (Always visible in Daily & Forza!)
@@ -3006,18 +3064,8 @@ impl Render for WireLoomGpuiView {
                 ),
             );
 
-        // Support drag & drop of any file directly onto the chat area (Telegram-style attachment)
-        let center_chat = center_chat.on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
-            if let Some(first) = paths.paths().first()
-                && first.is_file()
-            {
-                v.pending_image_path = Some(first.to_string_lossy().into_owned());
-                cx.notify();
-            }
-        }));
-
         // =========================================================================
-        // 3. WORKSPACE BODY: Daily 3-Pane Resizable OR Forza 2-Pane OR Full-Width Settings!
+        // 3. WORKSPACE BODY: Daily 3-Pane Resizable OR Forza 2-Pane OR Full-Width Settings/Files!
         // =========================================================================
         let workspace_body = if is_forza {
             let avail_forza_w = (log_w - 52.0 - 22.0).max(880.0);
@@ -3179,7 +3227,12 @@ impl Render for WireLoomGpuiView {
                     }),
                 );
 
-            let forza_chat_wrap = div().flex().flex_1().min_w(px(320.0)).h_full().child(center_chat);
+            let forza_chat_wrap = div()
+                .flex()
+                .flex_1()
+                .min_w(px(320.0))
+                .h_full()
+                .child(center_chat.unwrap_or_else(div));
 
             let row = div()
                 .flex()
@@ -3211,8 +3264,8 @@ impl Render for WireLoomGpuiView {
                 .p(px(6.0))
                 .gap(px(2.0));
 
-            // 1. Left Pane (Channels + Vertical Splitter + Peers; hidden in full-width Settings mode!)
-            if !self.ui_state.left_pane_collapsed && self.workspace != ActiveWorkspace::Settings {
+            // 1. Left Pane (Channels + Vertical Splitter + Peers; hidden in full-width Settings/Files mode!)
+            if !self.ui_state.left_pane_collapsed && !is_full_pane {
                 let lw = self
                     .ui_state
                     .left_pane_width
@@ -3458,7 +3511,7 @@ impl Render for WireLoomGpuiView {
 
             // 2. Main Stage (Chat / Files / Settings; flex_1 min_w >= 380)
             let center_stage = match self.workspace {
-                ActiveWorkspace::Chat | ActiveWorkspace::Forza => center_chat,
+                ActiveWorkspace::Chat | ActiveWorkspace::Forza => center_chat.unwrap_or_else(div),
                 ActiveWorkspace::Files => div()
                     .flex()
                     .flex_col()
@@ -4073,8 +4126,8 @@ impl Render for WireLoomGpuiView {
                     .child(center_stage),
             );
 
-            // 3. Right Inspector Drawer (Scrollable! Hidden in full-width Settings mode!)
-            if !self.ui_state.right_pane_collapsed && self.workspace != ActiveWorkspace::Settings {
+            // 3. Right Inspector Drawer (Scrollable! Hidden in full-width Settings/Files mode!)
+            if !self.ui_state.right_pane_collapsed && !is_full_pane {
                 let rw = self
                     .ui_state
                     .right_pane_width
@@ -5380,10 +5433,10 @@ impl Render for WireLoomGpuiView {
             let positioned = match menu {
                 OpenMenu::Voice => panel.absolute().left(px(340.0)).bottom(px(48.0)),
                 OpenMenu::Screen => panel.absolute().left(px(410.0)).bottom(px(48.0)),
-                OpenMenu::Forza => panel.absolute().left(px(420.0)).top(px(120.0)),
-                OpenMenu::Channel => panel.absolute().right(px(210.0)).top(px(80.0)),
-                OpenMenu::Cluster => panel.absolute().right(px(140.0)).top(px(80.0)),
-                OpenMenu::More => panel.absolute().right(px(12.0)).top(px(80.0)),
+                OpenMenu::Forza => panel.absolute().left(px(420.0)).top(px(100.0)),
+                OpenMenu::Channel => panel.absolute().right(px(260.0)).top(px(46.0)),
+                OpenMenu::Cluster => panel.absolute().right(px(190.0)).top(px(46.0)),
+                OpenMenu::More => panel.absolute().right(px(120.0)).top(px(46.0)),
             };
 
             root = root.child(
@@ -6316,6 +6369,61 @@ async fn ipc_worker_loop(
                                 let _ = upd_tx.send(snap).await;
                             }
                         }
+                        DaemonCmd::RefreshAdapters => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::ListAdapters(ListAdaptersRequest {
+                                    refresh: true,
+                                })),
+                            }).await
+                                && r.ok
+                                && let Some(response::Payload::ListAdapters(la)) = r.payload
+                            {
+                                let adapters = la
+                                    .adapters
+                                    .into_iter()
+                                    .map(|a| AdapterView {
+                                        ipv4: a.ipv4_address,
+                                        name: a.name,
+                                        kind_enum: a.kind,
+                                        prefix_len: a.prefix_len,
+                                        mtu: a.mtu,
+                                        is_selected: a.is_selected_bind,
+                                        is_proxy: a.kind == ipc::AdapterKind::ProxyTun as i32,
+                                        is_up: a.is_up,
+                                    })
+                                    .collect();
+                                let _ = upd_tx.send(DaemonUpdate::AdaptersOnly(adapters)).await;
+                            }
+                        }
+                        DaemonCmd::RefreshFiles => {
+                            if let Ok(r) = client.request(Request {
+                                payload: Some(request::Payload::ListFiles(ListFilesRequest {
+                                    channel_id: String::new(),
+                                })),
+                            }).await
+                                && r.ok
+                                && let Some(response::Payload::ListFiles(lf)) = r.payload
+                            {
+                                let files = lf
+                                    .files
+                                    .into_iter()
+                                    .map(|f| {
+                                        let hex = encode_hex(&f.file_id);
+                                        let short_id = hex[..hex.len().min(8)].to_string();
+                                        FileView {
+                                            file_id: f.file_id,
+                                            short_id,
+                                            filename: f.filename,
+                                            size_label: format_bytes(f.total_bytes),
+                                            chunks_present: f.chunks_present_locally,
+                                            total_chunks: f.total_chunks,
+                                            replicas: f.complete_cluster_replicas,
+                                        }
+                                    })
+                                    .collect();
+                                let _ = upd_tx.send(DaemonUpdate::FilesOnly(files)).await;
+                            }
+                        }
                         DaemonCmd::CreateChannel { channel_id } => {
                             current_channel = channel_id.clone();
                             if let Ok(r) = client.request(Request {
@@ -6383,7 +6491,7 @@ async fn ipc_worker_loop(
                             if let Ok(r) = client.request(Request {
                                 payload: Some(request::Payload::ListMessages(ListMessagesRequest {
                                     channel_id: channel_id.clone(),
-                                    limit: 200,
+                                    limit: 40,
                                     search_query: String::new(),
                                     before_hlc_physical_ms,
                                     before_hlc_logical,
@@ -6797,6 +6905,23 @@ async fn ipc_worker_loop(
                         | Some(ipc_event::Payload::PeerBookUpdated(_))
                         | Some(ipc_event::Payload::ClusterStateChanged(_))
                         | Some(ipc_event::Payload::AdaptersChanged(_)) => {
+                            // Drain any additional queued refresh-triggering events to coalesce storms.
+                            if let Some(rx) = &mut events_rx {
+                                while let Ok(next_ev) = rx.try_recv() {
+                                    match next_ev.payload {
+                                        Some(ipc_event::Payload::PeerPresenceChanged(_))
+                                        | Some(ipc_event::Payload::PeerBookUpdated(_))
+                                        | Some(ipc_event::Payload::ClusterStateChanged(_))
+                                        | Some(ipc_event::Payload::AdaptersChanged(_)) => {}
+                                        Some(ipc_event::Payload::ChatMessageReceived(c)) => {
+                                            if let Some(m) = c.message {
+                                                let _ = upd_tx.send(DaemonUpdate::ChatReceived(m)).await;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             if let Some(snap) = fetch_snapshot(&client, &current_channel, "", false).await {
                                 let _ = upd_tx.send(snap).await;
                             }
@@ -6945,7 +7070,7 @@ async fn fetch_snapshot(
         .request(Request {
             payload: Some(request::Payload::ListMessages(ListMessagesRequest {
                 channel_id: channel_id.to_string(),
-                limit: 200,
+                limit: 40,
                 search_query: search_query.to_string(),
                 ..Default::default()
             })),

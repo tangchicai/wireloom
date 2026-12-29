@@ -46,13 +46,15 @@
 
       <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="6">
         <Button Grid.Column="0" Content="{Binding SendImageLabel}" FontSize="11.5" FontWeight="SemiBold"
-                Padding="10,0" Height="64" Background="#162438" BorderBrush="#2A3F5C" BorderThickness="1"
-                Foreground="#E2E8F0" ToolTip.Tip="{Binding Str.PasteImageHint}" Click="OnPickImageClicked" />
+                Padding="12,0" Height="64" Background="#162438" BorderBrush="#2A3F5C" BorderThickness="1"
+                Foreground="#E2E8F0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                ToolTip.Tip="{Binding Str.PasteImageHint}" Click="OnPickImageClicked" />
         <TextBox Grid.Column="1" x:Name="ComposerBox" AcceptsReturn="True" TextWrapping="Wrap"
                  MinHeight="64" MaxHeight="110" FontSize="13"
                  Text="{Binding ComposerText}" PlaceholderText="{Binding Str.ComposerPlaceholder}" />
-        <Button Grid.Column="2" Content="{Binding SubmitButtonLabel}" Width="74" Height="64"
+        <Button Grid.Column="2" Content="{Binding SubmitButtonLabel}" Width="74" Height="64" Padding="8,0"
                 Background="{Binding AccentColor}" Foreground="White" FontWeight="SemiBold"
+                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
                 Command="{Binding SendMessageCommand}" />
       </Grid>
     </StackPanel>

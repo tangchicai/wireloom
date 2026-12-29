@@ -302,8 +302,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public bool IsForzaWorkspace => ActiveWorkspace == "forza";
     public bool IsFilesWorkspace => ActiveWorkspace == "files";
     public bool IsSettingsWorkspace => ActiveWorkspace == "settings";
+    public bool IsFullRightWorkspace => IsSettingsWorkspace || IsFilesWorkspace;
     public bool IsDailyWorkspace => !IsForzaWorkspace;
     public bool ForzaMode => IsForzaWorkspace;
+    public bool IsLoadingOlderMessages { get; private set; }
+    private bool _refreshInFlight;
+    private bool _refreshQueued;
     public string NavChatBg => IsChatWorkspace ? AccentColor : "#111827";
     public string NavForzaBg => IsForzaWorkspace ? AccentColor : "#111827";
     public string NavFilesBg => IsFilesWorkspace ? AccentColor : "#111827";
@@ -345,6 +349,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(IsForzaWorkspace));
         OnPropertyChanged(nameof(IsFilesWorkspace));
         OnPropertyChanged(nameof(IsSettingsWorkspace));
+        OnPropertyChanged(nameof(IsFullRightWorkspace));
         OnPropertyChanged(nameof(IsDailyWorkspace));
         OnPropertyChanged(nameof(ForzaMode));
         OnPropertyChanged(nameof(NavChatBg));
@@ -657,11 +662,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         }
         else if (IsSettingsWorkspace)
         {
-            await RefreshCoreAsync(refreshAdapters: true, restoreScroll: false);
+            await RefreshAdaptersOnlyAsync(refreshAdapters: true);
         }
-        else
+        else if (IsFilesWorkspace)
         {
-            await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
+            await RefreshFilesOnlyAsync();
         }
     }
 
@@ -1411,7 +1416,73 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private async Task RefreshAllAsync() => await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
 
     [RelayCommand]
-    private async Task RefreshAdaptersAsync() => await RefreshCoreAsync(refreshAdapters: true, restoreScroll: false);
+    private async Task RefreshAdaptersAsync() => await RefreshAdaptersOnlyAsync(refreshAdapters: true);
+
+    private async Task RefreshFilesOnlyAsync()
+    {
+        if (_client is null) return;
+        try
+        {
+            Response filesResp = await _client.RequestAsync(new Request { ListFiles = new ListFilesRequest { ChannelId = string.Empty } });
+            if (filesResp.Ok && filesResp.ListFiles is { } lf)
+            {
+                Files.Clear();
+                foreach (FileManifestInfo f in lf.Files)
+                {
+                    string hex = Convert.ToHexString(f.FileId.Span).ToLowerInvariant();
+                    string shortId = hex.Length >= 8 ? hex[..8] : hex;
+                    string meta = $"{shortId} | {FormatBytes(f.TotalBytes)} | {f.ChunksPresentLocally}/{f.TotalChunks} | RF={f.CompleteClusterReplicas}";
+                    Files.Add(new FileRow(hex, shortId, f.Filename, meta));
+                }
+            }
+        }
+        catch { }
+    }
+
+    private async Task RefreshAdaptersOnlyAsync(bool refreshAdapters)
+    {
+        if (_client is null) return;
+        try
+        {
+            Response adResp = await _client.RequestAsync(new Request { ListAdapters = new ListAdaptersRequest { Refresh = refreshAdapters } });
+            if (adResp.Ok && adResp.ListAdapters is { } la)
+            {
+                Adapters.Clear();
+                foreach (NetworkAdapterInfo a in la.Adapters)
+                {
+                    bool isProxy = a.Kind == AdapterKind.ProxyTun;
+                    string kind = isProxy ? Str.AdapterProxyExcluded : Str.AdapterKindLabel((int)a.Kind);
+                    string name = a.IsSelectedBind ? $"★ {a.Name} [BIND]" : a.Name;
+                    string ipMtu = $"{a.Ipv4Address}/{a.PrefixLen} | MTU {a.Mtu} | {(a.IsUp ? Str.AdapterUp : Str.AdapterDown)}";
+                    Adapters.Add(new AdapterRow(a.Ipv4Address, a.Name, name, kind, ipMtu, a.IsSelectedBind, isProxy, a.IsUp && !isProxy && !a.IsSelectedBind));
+                }
+            }
+        }
+        catch { }
+    }
+
+    private async Task RequestCoalescedRefreshAsync()
+    {
+        if (_refreshInFlight)
+        {
+            _refreshQueued = true;
+            return;
+        }
+        _refreshInFlight = true;
+        try
+        {
+            do
+            {
+                _refreshQueued = false;
+                await RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
+            }
+            while (_refreshQueued);
+        }
+        finally
+        {
+            _refreshInFlight = false;
+        }
+    }
 
     private async Task RefreshCoreAsync(bool refreshAdapters, bool restoreScroll)
     {
@@ -1570,15 +1641,40 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             ListMessages = new ListMessagesRequest
             {
                 ChannelId = ActiveChannel,
-                Limit = 200,
+                Limit = 40,
                 SearchQuery = SearchQuery
             }
         });
         if (msgResp.Ok && msgResp.ListMessages is { } lm)
         {
             HasMoreMessages = lm.HasMore;
-            Messages.Clear();
-            foreach (ChatMessage m in lm.Messages) Messages.Add(ToMessageRow(m));
+            bool identical = !restoreScroll && Messages.Count == lm.Messages.Count;
+            if (identical)
+            {
+                for (int i = 0; i < lm.Messages.Count; i++)
+                {
+                    ChatMessage m = lm.Messages[i];
+                    MessageRow cur = Messages[i];
+                    string hex = Convert.ToHexString(m.EventId.Span).ToLowerInvariant();
+                    string body = m.IsDeleted ? Str.MsgDeleted : m.BodyText;
+                    if (cur.EventIdHex != hex
+                        || cur.Body != body
+                        || cur.IsDeleted != m.IsDeleted
+                        || cur.AttachmentLocalPath != m.AttachmentLocalPath
+                        || cur.AttachmentReady != m.AttachmentReady
+                        || cur.Sender != m.SenderName)
+                    {
+                        identical = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!identical)
+            {
+                Messages.Clear();
+                foreach (ChatMessage m in lm.Messages) Messages.Add(ToMessageRow(m));
+            }
 
             if (restoreScroll)
             {
@@ -1586,7 +1682,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 if (saved is null || saved.AtBottom) NativeNotifier.DismissChannel(ActiveChannel);
                 RestoreChannelScrollRequested?.Invoke(ActiveChannel, saved);
             }
-            else if (IsAtBottom)
+            else if (!identical && IsAtBottom)
             {
                 ScrollToBottomRequested?.Invoke();
             }
@@ -1596,42 +1692,50 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [RelayCommand]
     private async Task LoadOlderMessagesAsync()
     {
-        if (_client is null || Messages.Count == 0) return;
-        MessageRow oldest = Messages[0];
-        Response resp = await _client.RequestAsync(new Request
+        if (_client is null || Messages.Count == 0 || IsLoadingOlderMessages) return;
+        IsLoadingOlderMessages = true;
+        try
         {
-            ListMessages = new ListMessagesRequest
+            MessageRow oldest = Messages[0];
+            Response resp = await _client.RequestAsync(new Request
             {
-                ChannelId = ActiveChannel,
-                Limit = 200,
-                BeforeHlcPhysicalMs = oldest.HlcPhysicalMs,
-                BeforeHlcLogical = oldest.HlcLogical,
-                BeforeEventId = ByteString.CopyFrom(Convert.FromHexString(oldest.EventIdHex))
+                ListMessages = new ListMessagesRequest
+                {
+                    ChannelId = ActiveChannel,
+                    Limit = 40,
+                    BeforeHlcPhysicalMs = oldest.HlcPhysicalMs,
+                    BeforeHlcLogical = oldest.HlcLogical,
+                    BeforeEventId = ByteString.CopyFrom(Convert.FromHexString(oldest.EventIdHex))
+                }
+            });
+            if (resp.Ok && resp.ListMessages is { } lm)
+            {
+                HasMoreMessages = lm.HasMore;
+                var existing = new HashSet<string>(Messages.Select(x => x.EventIdHex), StringComparer.Ordinal);
+                int insertIdx = 0;
+                foreach (ChatMessage m in lm.Messages)
+                {
+                    MessageRow row = ToMessageRow(m);
+                    if (existing.Add(row.EventIdHex)) Messages.Insert(insertIdx++, row);
+                }
+                if (!string.IsNullOrEmpty(_pendingJumpEventIdHex))
+                {
+                    MessageRow? target = Messages.FirstOrDefault(x => x.EventIdHex == _pendingJumpEventIdHex);
+                    if (target is not null)
+                    {
+                        _pendingJumpEventIdHex = string.Empty;
+                        HighlightAndScrollTo(target);
+                    }
+                    else if (!HasMoreMessages)
+                    {
+                        _pendingJumpEventIdHex = string.Empty;
+                    }
+                }
             }
-        });
-        if (resp.Ok && resp.ListMessages is { } lm)
+        }
+        finally
         {
-            HasMoreMessages = lm.HasMore;
-            var existing = new HashSet<string>(Messages.Select(x => x.EventIdHex), StringComparer.Ordinal);
-            int insertIdx = 0;
-            foreach (ChatMessage m in lm.Messages)
-            {
-                MessageRow row = ToMessageRow(m);
-                if (existing.Add(row.EventIdHex)) Messages.Insert(insertIdx++, row);
-            }
-            if (!string.IsNullOrEmpty(_pendingJumpEventIdHex))
-            {
-                MessageRow? target = Messages.FirstOrDefault(x => x.EventIdHex == _pendingJumpEventIdHex);
-                if (target is not null)
-                {
-                    _pendingJumpEventIdHex = string.Empty;
-                    HighlightAndScrollTo(target);
-                }
-                else if (!HasMoreMessages)
-                {
-                    _pendingJumpEventIdHex = string.Empty;
-                }
-            }
+            IsLoadingOlderMessages = false;
         }
     }
 
@@ -2294,7 +2398,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 case Event.PayloadOneofCase.PeerBookUpdated:
                 case Event.PayloadOneofCase.ClusterStateChanged:
                 case Event.PayloadOneofCase.AdaptersChanged:
-                    _ = RefreshCoreAsync(refreshAdapters: false, restoreScroll: false);
+                    _ = RequestCoalescedRefreshAsync();
                     break;
                 case Event.PayloadOneofCase.ChatMessageReceived when ev.ChatMessageReceived.Message is { } msg:
                     string msgHex = Convert.ToHexString(msg.EventId.Span).ToLowerInvariant();

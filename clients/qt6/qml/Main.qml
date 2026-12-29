@@ -45,6 +45,7 @@ ApplicationWindow {
     property var forzaDriverList: []
 
     function switchWorkspace(ws) {
+        if (root.activeWorkspace === ws) return
         if (root.activeWorkspace === 1 && ws !== 1) {
             forzaDash.resetRates()
         }
@@ -52,20 +53,19 @@ ApplicationWindow {
         reparentChatWorkspace()
         if (ws === 1) {
             wireloom.forzaAction("get_state", wireloom.forzaDemoHz)
+        } else if (ws === 2) {
+            wireloom.refreshFiles()
         } else if (ws === 3) {
-            wireloom.refreshAll(searchField.text, true)
-        } else {
-            wireloom.refreshAll(searchField.text, false)
+            wireloom.refreshAdapters(true)
         }
     }
 
     function reparentChatWorkspace() {
-        if (root.activeWorkspace === 1) {
-            chatWorkspace.parent = forzaChatHost
-        } else {
-            chatWorkspace.parent = dailyChatHost
+        var target = (root.activeWorkspace === 1) ? forzaChatHost : dailyChatHost
+        if (chatWorkspace.parent !== target) {
+            chatWorkspace.parent = target
+            chatWorkspace.anchors.fill = target
         }
-        chatWorkspace.anchors.fill = chatWorkspace.parent
     }
 
     function persistSplitSizes() {
@@ -518,7 +518,7 @@ ApplicationWindow {
                     text: "◧"
                     font.pixelSize: 12
                     checked: !wireloom.leftPaneCollapsed
-                    visible: root.activeWorkspace !== 3
+                    visible: root.activeWorkspace !== 2 && root.activeWorkspace !== 3
                     ToolTip.visible: hovered
                     ToolTip.text: wireloom.tr.toggleLeftPane
                     onClicked: wireloom.leftPaneCollapsed = !wireloom.leftPaneCollapsed
@@ -528,7 +528,7 @@ ApplicationWindow {
                     text: "◨"
                     font.pixelSize: 12
                     checked: !wireloom.rightPaneCollapsed
-                    visible: root.activeWorkspace !== 3
+                    visible: root.activeWorkspace !== 2 && root.activeWorkspace !== 3
                     ToolTip.visible: hovered
                     ToolTip.text: wireloom.tr.toggleRightPane
                     onClicked: wireloom.rightPaneCollapsed = !wireloom.rightPaneCollapsed
@@ -548,17 +548,32 @@ ApplicationWindow {
                     }
                 }
 
-                // Custom CSD Window Controls
-                Button { text: "─"; implicitWidth: 32; implicitHeight: 28; flat: true; onClicked: root.showMinimized() }
+                // Custom CSD Window Controls (neutral default, slate hover for Min/Max, danger-red hover for Close; never accent-tinted)
+                Rectangle { width: 1; height: 18; color: "#283140" }
                 Button {
-                    text: root.visibility === Window.Maximized ? "❐" : "□"
-                    implicitWidth: 32; implicitHeight: 28; flat: true
+                    id: winMinBtn
+                    implicitWidth: 32; implicitHeight: 28; flat: true; hoverEnabled: true
+                    background: Rectangle { radius: 5; color: winMinBtn.pressed ? "#334155" : (winMinBtn.hovered ? "#1e293b" : "transparent") }
+                    contentItem: Label { text: "─"; font.pixelSize: 12; color: winMinBtn.hovered ? "#ffffff" : "#cbd5e1"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    onClicked: root.showMinimized()
+                }
+                Button {
+                    id: winMaxBtn
+                    implicitWidth: 32; implicitHeight: 28; flat: true; hoverEnabled: true
+                    background: Rectangle { radius: 5; color: winMaxBtn.pressed ? "#334155" : (winMaxBtn.hovered ? "#1e293b" : "transparent") }
+                    contentItem: Label { text: root.visibility === Window.Maximized ? "❐" : "□"; font.pixelSize: 12; color: winMaxBtn.hovered ? "#ffffff" : "#cbd5e1"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                     onClicked: {
                         if (root.visibility === Window.Maximized) root.showNormal()
                         else root.showMaximized()
                     }
                 }
-                Button { text: "✕"; implicitWidth: 32; implicitHeight: 28; flat: true; onClicked: root.close() }
+                Button {
+                    id: winCloseBtn
+                    implicitWidth: 32; implicitHeight: 28; flat: true; hoverEnabled: true
+                    background: Rectangle { radius: 5; color: winCloseBtn.pressed ? "#b91c1c" : (winCloseBtn.hovered ? "#dc2626" : "transparent") }
+                    contentItem: Label { text: "✕"; font.pixelSize: 12; color: winCloseBtn.hovered ? "#ffffff" : "#cbd5e1"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    onClicked: root.close()
+                }
             }
         }
 
@@ -641,10 +656,10 @@ ApplicationWindow {
                         }
                     }
 
-                    // Left Sidebar (hidden automatically in full-width Settings workspace!)
+                    // Left Sidebar (hidden automatically in full-width Files & Settings workspaces!)
                     Rectangle {
                         id: leftPane
-                        visible: !wireloom.leftPaneCollapsed && root.activeWorkspace !== 3
+                        visible: !wireloom.leftPaneCollapsed && root.activeWorkspace !== 2 && root.activeWorkspace !== 3
                         SplitView.preferredWidth: wireloom.leftPaneWidth
                         SplitView.minimumWidth: 200
                         SplitView.maximumWidth: 380
@@ -1084,10 +1099,10 @@ ApplicationWindow {
                         }
                     }
 
-                    // Right Inspector Drawer (hidden in full-width Settings workspace!)
+                    // Right Inspector Drawer (hidden in full-width Files & Settings workspaces!)
                     Rectangle {
                         id: rightInspector
-                        visible: !wireloom.rightPaneCollapsed && root.activeWorkspace !== 3
+                        visible: !wireloom.rightPaneCollapsed && root.activeWorkspace !== 2 && root.activeWorkspace !== 3
                         SplitView.preferredWidth: wireloom.rightPaneWidth
                         SplitView.minimumWidth: 280
                         SplitView.maximumWidth: 480
@@ -1479,6 +1494,9 @@ ApplicationWindow {
                             var maxS = Math.max(0, contentHeight - height)
                             root.pinnedToBottom = (maxS <= 2 || atYEnd || contentY >= maxS - 18)
                             wireloom.setWindowReadState(root.active, root.pinnedToBottom)
+                            if (wireloom.hasMoreMessages && maxS > 60 && contentY <= 36) {
+                                wireloom.loadOlderMessages()
+                            }
                         }
                     }
                     onMovementEnded: {

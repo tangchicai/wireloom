@@ -454,7 +454,7 @@ impl CoreStore {
     ) -> Result<(Vec<StoredMessage>, bool, u64), StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let name_map = load_display_name_map(&conn)?;
-        let lim = if limit == 0 { 200 } else { limit.min(5000) } as usize;
+        let lim = if limit == 0 { 50 } else { limit.min(5000) } as usize;
         let fetch_lim = (lim + 1) as i64;
         let trimmed_channel = channel_id.trim();
 
