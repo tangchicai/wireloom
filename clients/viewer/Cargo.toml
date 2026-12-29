@@ -35,3 +35,6 @@ wgpu = { version = "27.0", default-features = false, features = [
 ] }
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time"] }
 clap = { version = "4.5", features = ["derive", "env"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
