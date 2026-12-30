@@ -1,13 +1,13 @@
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 
 use crate::CancelToken;
 
 use super::models::{
-    CandidateMove, GameAnalysisSummary, MoveGrade, MoveGradeResult, PvStep, XiangqiMode,
+    CandidateMove, GameAnalysisSummary, MoveGrade, MoveGradeResult, MoveList, PvStep, XiangqiMode,
     XiangqiMoveRecord, XiangqiSnapshot, XiangqiThinkOptions, XiangqiThinkResult, consts::*,
 };
 use super::rules::{
@@ -348,6 +348,48 @@ struct TtEntry {
     flag: u8,
 }
 
+/// Reusable per-worker search memory so rayon workers allocate TT & history ONCE across all PIMC worlds.
+struct SearchScratch {
+    tt: Vec<TtEntry>,
+    killer0: [i32; 64],
+    killer1: [i32; 64],
+    history: Vec<i32>,
+    pv_table: [[i32; PV_MAX]; PV_MAX],
+    pv_len: [usize; PV_MAX],
+}
+
+impl SearchScratch {
+    fn new(use_tt: bool) -> Self {
+        Self {
+            tt: if use_tt {
+                vec![TtEntry::default(); TT_SIZE]
+            } else {
+                Vec::new()
+            },
+            killer0: [-1; 64],
+            killer1: [-1; 64],
+            history: vec![0; 128 * 90],
+            pv_table: [[0; PV_MAX]; PV_MAX],
+            pv_len: [0; PV_MAX],
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, use_tt: bool) {
+        if use_tt {
+            if self.tt.len() != TT_SIZE {
+                self.tt.resize(TT_SIZE, TtEntry::default());
+            } else {
+                self.tt.fill(TtEntry::default());
+            }
+        }
+        self.killer0.fill(-1);
+        self.killer1.fill(-1);
+        self.history.fill(0);
+        self.pv_len.fill(0);
+    }
+}
+
 struct SearchContext<'a> {
     mode: XiangqiMode,
     use_tt: bool,
@@ -355,12 +397,7 @@ struct SearchContext<'a> {
     cancel: &'a CancelToken,
     q_depth: i32,
     max_ext_ply: i32,
-    tt: Vec<TtEntry>,
-    killer0: [i32; 64],
-    killer1: [i32; 64],
-    history: Vec<i32>,
-    pv_table: [[i32; PV_MAX]; PV_MAX],
-    pv_len: [usize; PV_MAX],
+    scratch: &'a mut SearchScratch,
     nodes: u64,
     aborted: bool,
 }
@@ -372,7 +409,9 @@ impl<'a> SearchContext<'a> {
         time_ms: u64,
         max_depth: i32,
         cancel: &'a CancelToken,
+        scratch: &'a mut SearchScratch,
     ) -> Self {
+        scratch.reset(use_tt);
         Self {
             mode,
             use_tt,
@@ -386,16 +425,7 @@ impl<'a> SearchContext<'a> {
                 2
             },
             max_ext_ply: max_depth + 4,
-            tt: if use_tt {
-                vec![TtEntry::default(); TT_SIZE]
-            } else {
-                Vec::new()
-            },
-            killer0: [-1; 64],
-            killer1: [-1; 64],
-            history: vec![0; 128 * 90],
-            pv_table: [[0; PV_MAX]; PV_MAX],
-            pv_len: [0; PV_MAX],
+            scratch,
             nodes: 0,
             aborted: false,
         }
@@ -413,13 +443,30 @@ impl<'a> SearchContext<'a> {
     }
 }
 
-#[derive(Default)]
+/// Zero-heap-allocation root search result aligned 1-to-1 with caller's `legal: &MoveList`.
+#[derive(Clone, Copy)]
 struct RootSearchResult {
-    move_scores: Vec<(i32, i32)>,
+    scores: [i32; 128],
+    scored_len: usize,
     best_move: i32,
     depth: i32,
     nodes: u64,
-    pv_moves: Vec<i32>,
+    pv_moves: [i32; PV_MAX],
+    pv_len: usize,
+}
+
+impl Default for RootSearchResult {
+    fn default() -> Self {
+        Self {
+            scores: [0; 128],
+            scored_len: 0,
+            best_move: -1,
+            depth: 0,
+            nodes: 0,
+            pv_moves: [0; PV_MAX],
+            pv_len: 0,
+        }
+    }
 }
 
 #[inline]
@@ -469,63 +516,61 @@ fn search_root(
     mode: XiangqiMode,
     time_ms: u64,
     max_depth: i32,
+    legal: &MoveList,
     cancel: &CancelToken,
+    scratch: &mut SearchScratch,
 ) -> RootSearchResult {
     let use_tt = mode == XiangqiMode::Normal;
-    let mut ctx = SearchContext::new(mode, use_tt, time_ms, max_depth, cancel);
-    let mut moves = get_legal_moves(b, side, mode);
-    if moves.is_empty() {
-        return RootSearchResult {
-            best_move: -1,
-            ..Default::default()
-        };
+    let mut ctx = SearchContext::new(mode, use_tt, time_ms, max_depth, cancel, scratch);
+    let move_count = legal.len;
+    if move_count == 0 {
+        return RootSearchResult::default();
     }
 
-    moves.sort_by(|&x, &y| {
-        let bx = if b[move_to(x)] != 0 {
-            100_000 + capture_value(b, x)
+    // Order indices 0..move_count directly on stack (zero HashMap, zero Vec!)
+    let mut order: [usize; 128] = [0; 128];
+    let mut init_prio: [i32; 128] = [0; 128];
+    for i in 0..move_count {
+        order[i] = i;
+        let m = legal.moves[i];
+        init_prio[i] = if b[move_to(m)] != 0 {
+            100_000 + capture_value(b, m)
         } else {
             0
         };
-        let by = if b[move_to(y)] != 0 {
-            100_000 + capture_value(b, y)
-        } else {
-            0
-        };
-        by.cmp(&bx)
-    });
+    }
+    order[..move_count].sort_unstable_by(|&a, &b_idx| init_prio[b_idx].cmp(&init_prio[a]));
 
     let h0 = compute_zobrist_hash(b, side);
     let (ref zp, zs) = ZOBRIST_TABLE;
-    let mut prev_scores: Option<HashMap<i32, i32>> = None;
+    let mut prev_scores = [0i32; 128];
+    let mut has_prev = false;
     let mut best_depth = 0;
-    let mut best_pv: Vec<i32> = Vec::new();
+    let mut best_pv = [0i32; PV_MAX];
+    let mut best_pv_len = 0usize;
 
     for d in 1..=max_depth {
-        if d > 1
-            && let Some(ref ps) = prev_scores
-        {
-            moves.sort_by(|&x, &y| {
-                let sx = ps.get(&x).copied().unwrap_or(-MATE_SCORE);
-                let sy = ps.get(&y).copied().unwrap_or(-MATE_SCORE);
-                sy.cmp(&sx)
-            });
+        if d > 1 && has_prev {
+            order[..move_count].sort_unstable_by(|&a, &b_idx| prev_scores[b_idx].cmp(&prev_scores[a]));
         }
 
         ctx.aborted = false;
-        let mut cur_scores = HashMap::with_capacity(moves.len());
+        let mut cur_scores = [0i32; 128];
+        let mut scored_any = false;
         let mut best_sc = -MATE_SCORE;
         let mut best_m = -1;
-        let mut iter_pv: Vec<i32> = Vec::new();
+        let mut iter_pv = [0i32; PV_MAX];
+        let mut iter_pv_len = 0usize;
 
-        for &m in &moves {
+        for &idx in &order[..move_count] {
+            let m = legal.moves[idx];
             let from = move_from(m);
             let to = move_to(m);
             let old_from = b[from];
             let old_to = b[to];
             let u = do_move(b, t, m);
 
-            ctx.pv_len[1] = 1;
+            ctx.scratch.pv_len[1] = 1;
             let sc = if u.captured == (-side * 11) as i8 {
                 MATE_SCORE - 1
             } else {
@@ -544,43 +589,46 @@ fn search_root(
                 break;
             }
 
-            cur_scores.insert(m, sc);
+            cur_scores[idx] = sc;
+            scored_any = true;
             if sc > best_sc {
                 best_sc = sc;
                 best_m = m;
                 let rlen = if sc < MATE_SCORE - 1 {
-                    ctx.pv_len[1].min(6).max(1)
+                    ctx.scratch.pv_len[1].min(6).max(1)
                 } else {
                     1
                 };
-                iter_pv.clear();
-                iter_pv.push(m);
+                iter_pv[0] = m;
                 for pi in 1..rlen {
-                    iter_pv.push(ctx.pv_table[1][pi]);
+                    iter_pv[pi] = ctx.scratch.pv_table[1][pi];
                 }
+                iter_pv_len = rlen;
             }
         }
 
-        if ctx.aborted || cur_scores.is_empty() {
+        if ctx.aborted || !scored_any {
             break;
         }
 
-        prev_scores = Some(cur_scores);
+        prev_scores = cur_scores;
+        has_prev = true;
         best_depth = d;
-        if !iter_pv.is_empty() {
+        if iter_pv_len > 0 {
             best_pv = iter_pv;
+            best_pv_len = iter_pv_len;
         }
         if use_tt && best_m >= 0 {
-            store_tt(&mut ctx.tt, h0, d, best_sc, TT_EXACT, best_m, 0);
+            store_tt(&mut ctx.scratch.tt, h0, d, best_sc, TT_EXACT, best_m, 0);
         }
         if best_sc >= MATE_SCORE - 50 || Instant::now() >= ctx.deadline {
             break;
         }
     }
 
-    let final_scores = prev_scores.unwrap_or_else(|| {
-        let mut map = HashMap::with_capacity(moves.len());
-        for &m in &moves {
+    if !has_prev {
+        for i in 0..move_count {
+            let m = legal.moves[i];
             let u = do_move(b, t, m);
             let sc = if u.captured == (-side * 11) as i8 {
                 MATE_SCORE - 1
@@ -588,31 +636,29 @@ fn search_root(
                 side * evaluate(b, t, mode)
             };
             undo_move(b, t, &u);
-            map.insert(m, sc);
+            prev_scores[i] = sc;
         }
         best_depth = 1;
-        map
-    });
+    }
 
-    let mut result_arr = Vec::with_capacity(final_scores.len());
     let mut final_best_m = -1;
     let mut final_best_sc = -MATE_SCORE;
-    for &m in &moves {
-        if let Some(&sc) = final_scores.get(&m) {
-            result_arr.push((m, sc));
-            if sc > final_best_sc {
-                final_best_sc = sc;
-                final_best_m = m;
-            }
+    for i in 0..move_count {
+        let sc = prev_scores[i];
+        if sc > final_best_sc {
+            final_best_sc = sc;
+            final_best_m = legal.moves[i];
         }
     }
 
     RootSearchResult {
-        move_scores: result_arr,
+        scores: prev_scores,
+        scored_len: move_count,
         best_move: final_best_m,
         depth: best_depth,
         nodes: ctx.nodes,
         pv_moves: best_pv,
+        pv_len: best_pv_len,
     }
 }
 
@@ -633,7 +679,7 @@ fn negamax(
     }
     let ply_u = ply as usize;
     if ply_u < PV_MAX {
-        ctx.pv_len[ply_u] = ply_u;
+        ctx.scratch.pv_len[ply_u] = ply_u;
     }
 
     let orig_alpha = alpha;
@@ -641,7 +687,7 @@ fn negamax(
     let mut tt_best = -1;
 
     if use_tt {
-        let entry = ctx.tt[(hash as usize) & TT_MASK];
+        let entry = ctx.scratch.tt[(hash as usize) & TT_MASK];
         if entry.flag != 0 && entry.key == hash {
             tt_best = entry.mv;
             if (entry.depth as i32) >= depth {
@@ -673,8 +719,8 @@ fn negamax(
     let pseudo_count = generate_pseudo_legal_moves(b, side, ctx.mode, &mut pseudo);
     let mut order_scores = [0i32; 128];
 
-    let k0 = if ply_u < 64 { ctx.killer0[ply_u] } else { -1 };
-    let k1 = if ply_u < 64 { ctx.killer1[ply_u] } else { -1 };
+    let k0 = if ply_u < 64 { ctx.scratch.killer0[ply_u] } else { -1 };
+    let k1 = if ply_u < 64 { ctx.scratch.killer1[ply_u] } else { -1 };
     for i in 0..pseudo_count {
         let m = pseudo[i];
         let to = move_to(m);
@@ -687,7 +733,7 @@ fn negamax(
         } else if m == k1 {
             800_000
         } else {
-            ctx.history.get(m as usize).copied().unwrap_or(0)
+            ctx.scratch.history.get(m as usize).copied().unwrap_or(0)
         };
     }
 
@@ -792,25 +838,25 @@ fn negamax(
         if sc > alpha {
             alpha = sc;
             if ply_u + 1 < PV_MAX {
-                ctx.pv_table[ply_u][ply_u] = mm;
-                let nl = ctx.pv_len[ply_u + 1].min(PV_MAX);
+                ctx.scratch.pv_table[ply_u][ply_u] = mm;
+                let nl = ctx.scratch.pv_len[ply_u + 1].min(PV_MAX);
                 for pi in (ply_u + 1)..nl {
-                    ctx.pv_table[ply_u][pi] = ctx.pv_table[ply_u + 1][pi];
+                    ctx.scratch.pv_table[ply_u][pi] = ctx.scratch.pv_table[ply_u + 1][pi];
                 }
-                ctx.pv_len[ply_u] = nl;
+                ctx.scratch.pv_len[ply_u] = nl;
             }
             if alpha >= beta {
                 if u.captured == 0 && ply_u < 64 {
-                    if ctx.killer0[ply_u] != mm {
-                        ctx.killer1[ply_u] = ctx.killer0[ply_u];
-                        ctx.killer0[ply_u] = mm;
+                    if ctx.scratch.killer0[ply_u] != mm {
+                        ctx.scratch.killer1[ply_u] = ctx.scratch.killer0[ply_u];
+                        ctx.scratch.killer0[ply_u] = mm;
                     }
-                    if let Some(h) = ctx.history.get_mut(mm as usize) {
+                    if let Some(h) = ctx.scratch.history.get_mut(mm as usize) {
                         *h += depth * depth;
                     }
                 }
                 if use_tt {
-                    store_tt(&mut ctx.tt, hash, depth, beta, TT_LOWER, mm, ply);
+                    store_tt(&mut ctx.scratch.tt, hash, depth, beta, TT_LOWER, mm, ply);
                 }
                 return beta;
             }
@@ -822,7 +868,7 @@ fn negamax(
     }
     if use_tt {
         store_tt(
-            &mut ctx.tt,
+            &mut ctx.scratch.tt,
             hash,
             depth,
             best,
@@ -991,6 +1037,7 @@ fn build_spoiler_safe_pv(
     }
 
     let mut cs = snapshot.side_to_move;
+    let mut pv_scratch = SearchScratch::new(false);
     for p2 in 0..max_plies {
         if cancel.is_cancelled() {
             break;
@@ -998,7 +1045,19 @@ fn build_spoiler_safe_pv(
         let mm = if p2 == 0 {
             best_move
         } else {
-            search_root(&mut bw, &mut bt, cs, snapshot.mode, 60, 2, cancel).best_move
+            let step_legal = get_legal_moves(&bw, cs, snapshot.mode);
+            search_root(
+                &mut bw,
+                &mut bt,
+                cs,
+                snapshot.mode,
+                60,
+                2,
+                &step_legal,
+                cancel,
+                &mut pv_scratch,
+            )
+            .best_move
         };
         if mm < 0 {
             break;
@@ -1103,12 +1162,7 @@ pub fn think(
     }
 
     let sample_seeds: Vec<u64> = (0..samples).map(|_| master_rng.r#gen()).collect();
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(8)
-        .min(samples)
-        .max(1);
+    let cores = rayon::current_num_threads().min(samples).max(1);
     let per_sample_budget = if samples == 1 {
         time_total
     } else {
@@ -1117,98 +1171,95 @@ pub fn think(
             .max(70.0) as u64
     };
 
-    let mut world_results: Vec<RootSearchResult> = (0..samples)
-        .map(|_| RootSearchResult::default())
-        .collect();
+    let board_arr = snapshot.board;
+    let seen_red = snapshot.seen_red;
+    let seen_black = snapshot.seen_black;
+    let use_tt = mode == XiangqiMode::Normal;
 
-    if samples == 1 {
+    // Lock-free rayon parallel PIMC search:
+    // Each rayon worker initializes ONE reusable `SearchScratch` via `map_init`
+    // (eliminating per-world 1.6 MiB TT/history allocations), searches independent
+    // stack-allocated `[i8; 90]` boards, and returns stack `RootSearchResult`s for final reduction.
+    let world_results: Vec<RootSearchResult> = if samples == 1 {
+        let mut scratch = SearchScratch::new(use_tt);
         let mut rng = StdRng::seed_from_u64(sample_seeds[0]);
-        let (mut wb, mut wt) = build_sampled_world(
-            &snapshot.board,
-            &snapshot.seen_red,
-            &snapshot.seen_black,
-            mode,
-            &mut rng,
-        );
-        world_results[0] = search_root(
+        let (mut wb, mut wt) =
+            build_sampled_world(&board_arr, &seen_red, &seen_black, mode, &mut rng);
+        vec![search_root(
             &mut wb,
             &mut wt,
             side,
             mode,
             per_sample_budget,
             max_depth,
+            &legal,
             cancel,
-        );
+            &mut scratch,
+        )]
     } else {
         let global_deadline = start + Duration::from_millis((time_total as f64 * 1.35) as u64);
-        let chunk_size = samples.div_ceil(cores);
-        std::thread::scope(|scope| {
-            for (chunk_idx, chunk) in world_results.chunks_mut(chunk_size).enumerate() {
-                let start_k = chunk_idx * chunk_size;
-                let seeds = &sample_seeds[start_k..start_k + chunk.len()];
-                let board = &snapshot.board;
-                let seen_red = &snapshot.seen_red;
-                let seen_black = &snapshot.seen_black;
-                scope.spawn(move || {
-                    for (offset, slot) in chunk.iter_mut().enumerate() {
-                        let k = start_k + offset;
-                        if cancel.is_cancelled() || (k > 0 && Instant::now() > global_deadline) {
-                            break;
-                        }
-                        let mut rng = StdRng::seed_from_u64(seeds[offset]);
-                        let (mut wb, mut wt) =
-                            build_sampled_world(board, seen_red, seen_black, mode, &mut rng);
-                        *slot = search_root(
-                            &mut wb,
-                            &mut wt,
-                            side,
-                            mode,
-                            per_sample_budget,
-                            max_depth,
-                            cancel,
-                        );
+        sample_seeds
+            .into_par_iter()
+            .enumerate()
+            .map_init(
+                || SearchScratch::new(use_tt),
+                |scratch, (k, seed)| {
+                    if cancel.is_cancelled() || (k > 0 && Instant::now() > global_deadline) {
+                        return RootSearchResult::default();
                     }
-                });
-            }
-        });
-    }
+                    let mut rng = StdRng::seed_from_u64(seed);
+                    let (mut wb, mut wt) =
+                        build_sampled_world(&board_arr, &seen_red, &seen_black, mode, &mut rng);
+                    search_root(
+                        &mut wb,
+                        &mut wt,
+                        side,
+                        mode,
+                        per_sample_budget,
+                        max_depth,
+                        &legal,
+                        cancel,
+                        scratch,
+                    )
+                },
+            )
+            .collect()
+    };
 
-    let mut move_index = HashMap::with_capacity(legal.len());
-    for (i, &mv) in legal.iter().enumerate() {
-        move_index.insert(mv, i);
-    }
-
-    let mut sum_score = vec![0.0f64; legal.len()];
-    let mut sum_wr = vec![0.0f64; legal.len()];
+    let move_count = legal.len;
+    let mut sum_score = [0.0f64; 128];
+    let mut sum_wr = [0.0f64; 128];
     let mut done = 0u32;
     let mut total_nodes = 0u64;
     let mut depth_sum = 0.0f64;
-    let mut best_pv_moves: Vec<i32> = Vec::new();
+    let mut best_pv_moves = [0i32; PV_MAX];
+    let mut best_pv_len = 0usize;
 
     for res in &world_results {
-        if res.move_scores.is_empty() {
+        if res.scored_len == 0 {
             continue;
         }
-        for &(mv, sc) in &res.move_scores {
-            if let Some(&idx) = move_index.get(&mv) {
-                let clamped = if mode == XiangqiMode::Normal {
-                    sc
-                } else {
-                    sc.clamp(-2400, 2400)
-                };
-                sum_score[idx] += clamped as f64;
-                sum_wr[idx] += sigmoid(sc as f64 / 340.0);
-            }
+        let n = res.scored_len.min(move_count);
+        for i in 0..n {
+            let sc = res.scores[i];
+            let clamped = if mode == XiangqiMode::Normal {
+                sc
+            } else {
+                sc.clamp(-2400, 2400)
+            };
+            sum_score[i] += clamped as f64;
+            sum_wr[i] += sigmoid(sc as f64 / 340.0);
         }
-        if best_pv_moves.is_empty() && !res.pv_moves.is_empty() {
-            best_pv_moves = res.pv_moves.clone();
+        if best_pv_len == 0 && res.pv_len > 0 {
+            best_pv_moves = res.pv_moves;
+            best_pv_len = res.pv_len;
         }
         total_nodes += res.nodes;
         depth_sum += res.depth as f64;
         done += 1;
     }
 
-    let mut candidates = Vec::with_capacity(legal.len());
+    let mut candidates = Vec::with_capacity(move_count);
     for (i, &mv) in legal.iter().enumerate() {
         let mut avg = if done > 0 {
             sum_score[i] / done as f64
@@ -1272,7 +1323,7 @@ pub fn think(
         build_spoiler_safe_pv(
             snapshot,
             best_mv,
-            &best_pv_moves,
+            &best_pv_moves[..best_pv_len],
             options.pv_plies,
             &mut pv_rng,
             cancel,

@@ -298,7 +298,9 @@ public partial class MainWindow : Window
 
     private void ReparentChatWorkspace()
     {
-        if (_boundVm is { IsForzaWorkspace: true })
+        if (_boundVm is null) return;
+        _chatView.PrepareForWorkspaceSwitch();
+        if (_boundVm.IsForzaWorkspace)
         {
             if (!ReferenceEquals(ForzaChatHost.Content, _chatView))
             {
@@ -306,8 +308,9 @@ public partial class MainWindow : Window
                 GamesWorkspace.ChatHost.Content = null;
                 ForzaChatHost.Content = _chatView;
             }
+            _chatView.RestoreAfterWorkspaceSwitch();
         }
-        else if (_boundVm is { IsGamesWorkspace: true })
+        else if (_boundVm.IsGamesWorkspace)
         {
             if (!ReferenceEquals(GamesWorkspace.ChatHost.Content, _chatView))
             {
@@ -315,6 +318,7 @@ public partial class MainWindow : Window
                 ForzaChatHost.Content = null;
                 GamesWorkspace.ChatHost.Content = _chatView;
             }
+            _chatView.RestoreAfterWorkspaceSwitch();
         }
         else
         {
@@ -323,6 +327,10 @@ public partial class MainWindow : Window
                 ForzaChatHost.Content = null;
                 GamesWorkspace.ChatHost.Content = null;
                 DailyChatHost.Content = _chatView;
+            }
+            if (_boundVm.IsChatWorkspace)
+            {
+                _chatView.RestoreAfterWorkspaceSwitch();
             }
         }
     }

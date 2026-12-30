@@ -1087,12 +1087,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (IsForzaWorkspace)
         {
             await SendForzaActionAsync($"get_state|{ForzaDemoHz}");
-            ScrollToBottomRequested?.Invoke();
         }
         else if (IsGamesWorkspace)
         {
             await SendGameActionAsync(new GameActionRequest { Action = "get_state", ChannelId = ActiveChannel });
-            ScrollToBottomRequested?.Invoke();
         }
         else if (IsSettingsWorkspace)
         {

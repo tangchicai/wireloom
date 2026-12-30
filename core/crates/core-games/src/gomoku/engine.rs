@@ -10,7 +10,7 @@ use crate::xiangqi::models::{
 
 use super::rules::{
     BLACK, BOARD_CELLS, BOARD_SIZE, GomokuMoveRecord, GomokuRuleSet, GomokuSnapshot,
-    check_renju_forbidden, coord_name, find_winning_line,
+    check_renju_forbidden, coord_name, has_winning_line,
 };
 
 const WIN_SCORE: i32 = 10_000_000;
@@ -388,12 +388,48 @@ fn eval_line(board: &[i8], mut r: i32, mut c: i32, dr: i32, dc: i32) -> i32 {
     score
 }
 
-fn generate_candidates(
+/// Stack-allocated candidate list (zero heap allocation inside Alpha-Beta search!).
+#[derive(Clone, Copy)]
+struct GomokuMoveList {
+    items: [(u8, i32); BOARD_CELLS],
+    len: usize,
+}
+
+impl GomokuMoveList {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            items: [(0, 0); BOARD_CELLS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, cell: usize, score: i32) {
+        if self.len < BOARD_CELLS {
+            self.items[self.len] = (cell as u8, score);
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u8, i32)] {
+        &self.items[..self.len]
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [(u8, i32)] {
+        &mut self.items[..self.len]
+    }
+}
+
+fn generate_candidates_stack(
     board: &mut [i8; BOARD_CELLS],
     side: i32,
     rules: GomokuRuleSet,
     limit: usize,
-) -> Vec<(usize, i32)> {
+) -> GomokuMoveList {
+    let mut out = GomokuMoveList::new();
     let mut has_any = false;
     let mut near = [false; BOARD_CELLS];
 
@@ -402,18 +438,16 @@ fn generate_candidates(
             has_any = true;
             let r = (idx / BOARD_SIZE) as i32;
             let c = (idx % BOARD_SIZE) as i32;
-            for dr in -2..=2 {
-                let nr = r + dr;
-                if !(0..BOARD_SIZE as i32).contains(&nr) {
-                    continue;
-                }
-                for dc in -2..=2 {
-                    let nc = c + dc;
-                    if (0..BOARD_SIZE as i32).contains(&nc) {
-                        let nidx = (nr as usize) * BOARD_SIZE + (nc as usize);
-                        if board[nidx] == 0 {
-                            near[nidx] = true;
-                        }
+            let r0 = (r - 2).max(0);
+            let r1 = (r + 2).min(BOARD_SIZE as i32 - 1);
+            let c0 = (c - 2).max(0);
+            let c1 = (c + 2).min(BOARD_SIZE as i32 - 1);
+            for nr in r0..=r1 {
+                let row_off = (nr as usize) * BOARD_SIZE;
+                for nc in c0..=c1 {
+                    let nidx = row_off + (nc as usize);
+                    if board[nidx] == 0 {
+                        near[nidx] = true;
                     }
                 }
             }
@@ -421,10 +455,10 @@ fn generate_candidates(
     }
 
     if !has_any {
-        return vec![(7 * BOARD_SIZE + 7, 1000)];
+        out.push(7 * BOARD_SIZE + 7, 1000);
+        return out;
     }
 
-    let mut cands = Vec::with_capacity(48);
     for idx in 0..BOARD_CELLS {
         if !near[idx] {
             continue;
@@ -444,14 +478,14 @@ fn generate_candidates(
         } else {
             atk + (def * 9 / 10)
         };
-        cands.push((idx, prio));
+        out.push(idx, prio);
     }
 
-    cands.sort_by(|a, b| b.1.cmp(&a.1));
-    if cands.len() > limit {
-        cands.truncate(limit);
+    out.as_mut_slice().sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    if out.len > limit {
+        out.len = limit;
     }
-    cands
+    out
 }
 
 #[derive(Clone, Copy, Default)]
@@ -540,25 +574,25 @@ fn negamax(
         return side * evaluate_board(board);
     }
 
-    let mut cands = generate_candidates(board, side, ctx.rules, ctx.max_branch);
-    if cands.is_empty() {
+    let mut cands = generate_candidates_stack(board, side, ctx.rules, ctx.max_branch);
+    if cands.len == 0 {
         return 0;
     }
 
     if tt_move >= 0
-        && let Some(pos) = cands.iter().position(|&(c, _)| c as i16 == tt_move)
+        && let Some(pos) = cands.as_slice().iter().position(|&(c, _)| c as i16 == tt_move)
     {
-        let item = cands.remove(pos);
-        cands.insert(0, item);
+        cands.as_mut_slice()[..=pos].rotate_right(1);
     }
 
     let s_idx = side_idx(side);
     let mut best = -WIN_SCORE * 2;
-    let mut best_cell = cands[0].0 as i16;
+    let mut best_cell = cands.items[0].0 as i16;
 
-    for (i, &(cell, _)) in cands.iter().enumerate() {
+    for i in 0..cands.len {
+        let cell = cands.items[i].0 as usize;
         board[cell] = side as i8;
-        let sc = if find_winning_line(board, cell, side, ctx.rules).is_some() {
+        let sc = if has_winning_line(board, cell, side, ctx.rules) {
             WIN_SCORE - ply
         } else {
             let nh = hash ^ ZOBRIST.0[s_idx][cell] ^ ZOBRIST.1;
@@ -622,10 +656,9 @@ pub fn think(
     let jitter = options.jitter.unwrap_or(tier.jitter);
     let side = snapshot.side_to_move;
 
-    let mut board = [0i8; BOARD_CELLS];
-    board.copy_from_slice(&snapshot.board[..BOARD_CELLS]);
+    let mut board = snapshot.board;
 
-    let root_cands = generate_candidates(
+    let root_cands = generate_candidates_stack(
         &mut board,
         side,
         snapshot.rules,
@@ -635,7 +668,7 @@ pub fn think(
             tier.max_branch
         },
     );
-    if root_cands.is_empty() {
+    if root_cands.len == 0 {
         return GomokuThinkResult {
             best_cell: -1,
             score: 0.0,
@@ -657,16 +690,17 @@ pub fn think(
     let h0 = compute_hash(&board, side);
     let s_idx = side_idx(side);
 
-    let mut ordered: Vec<(usize, i32)> = root_cands;
-    let mut final_scores: Vec<(usize, i32)> = ordered.clone();
+    let mut ordered = root_cands;
+    let mut final_scores = root_cands;
     let mut completed_depth = 1i32;
 
     for d in 1..=max_depth {
         ctx.aborted = false;
-        let mut iter_scores = Vec::with_capacity(ordered.len());
-        for &(cell, _) in &ordered {
+        let mut iter_scores = GomokuMoveList::new();
+        for &(cell_u8, _) in ordered.as_slice() {
+            let cell = cell_u8 as usize;
             board[cell] = side as i8;
-            let sc = if find_winning_line(&board, cell, side, snapshot.rules).is_some() {
+            let sc = if has_winning_line(&board, cell, side, snapshot.rules) {
                 WIN_SCORE - 1
             } else {
                 let nh = h0 ^ ZOBRIST.0[s_idx][cell] ^ ZOBRIST.1;
@@ -676,25 +710,27 @@ pub fn think(
             if ctx.aborted {
                 break;
             }
-            iter_scores.push((cell, sc));
+            iter_scores.push(cell, sc);
         }
 
-        if ctx.aborted || iter_scores.is_empty() {
+        if ctx.aborted || iter_scores.len == 0 {
             break;
         }
-        iter_scores.sort_by(|a, b| b.1.cmp(&a.1));
-        final_scores = iter_scores.clone();
+        iter_scores.as_mut_slice().sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        final_scores = iter_scores;
         ordered = iter_scores;
         completed_depth = d;
 
-        if final_scores[0].1 >= WIN_SCORE - 100 || Instant::now() >= ctx.deadline {
+        if final_scores.items[0].1 >= WIN_SCORE - 100 || Instant::now() >= ctx.deadline {
             break;
         }
     }
 
     let mut candidates: Vec<CandidateMove> = final_scores
+        .as_slice()
         .iter()
-        .map(|&(cell, raw_sc)| {
+        .map(|&(cell_u8, raw_sc)| {
+            let cell = cell_u8 as usize;
             let mut sc = raw_sc as f64;
             if jitter > 0 && raw_sc.abs() < WIN_SCORE / 2 {
                 sc += (rng.r#gen::<f64>() * 2.0 - 1.0) * jitter as f64;
@@ -748,7 +784,7 @@ pub fn think(
                 break;
             }
             pb[c] = ps as i8;
-            let won = find_winning_line(&pb, c, ps, snapshot.rules).is_some();
+            let won = has_winning_line(&pb, c, ps, snapshot.rules);
             let cn = coord_name(c);
             pv.push(PvStep {
                 side: ps,

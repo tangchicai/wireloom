@@ -686,6 +686,9 @@ mod wayland_app {
         let msg_timestamps: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
         let chat_at_bottom = Rc::new(Cell::new(true));
         let chat_fraction = Rc::new(Cell::new(1.0f32));
+        let re_pinning_bottom = Rc::new(Cell::new(false));
+        let saved_ws_at_bottom = Rc::new(Cell::new(true));
+        let saved_ws_fraction = Rc::new(Cell::new(1.0f32));
         let chat_needs_initial_scroll = Rc::new(Cell::new(true));
         let unread_below = Rc::new(Cell::new(0u32));
         let voice_active_cell = Rc::new(Cell::new(false));
@@ -1997,8 +2000,34 @@ mod wayland_app {
             let r_box = right_inspector.clone();
             let lc_cell = left_collapsed_cell.clone();
             let rc_cell = right_collapsed_cell.clone();
+            let at_bot_sw = chat_at_bottom.clone();
+            let frac_sw = chat_fraction.clone();
+            let repin_sw = re_pinning_bottom.clone();
+            let saved_bot_sw = saved_ws_at_bottom.clone();
+            let saved_frac_sw = saved_ws_fraction.clone();
+            let ms_sw = msg_scroll.clone();
             Rc::new(move |target: ActiveWorkspace| {
                 let prev = aw.get();
+                // Strict no-op when re-clicking the already-active workspace: never rebuild or reset scroll!
+                if prev == target {
+                    return;
+                }
+                let prev_had_chat = matches!(
+                    prev,
+                    ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+                );
+                if prev_had_chat && ms_sw.is_mapped() {
+                    let adj = ms_sw.vadjustment();
+                    let max_v = (adj.upper() - adj.page_size()).max(0.0);
+                    let is_bot = at_bot_sw.get() || max_v <= 2.0 || adj.value() >= max_v - 24.0;
+                    saved_bot_sw.set(is_bot);
+                    saved_frac_sw.set(if is_bot || max_v <= 2.0 {
+                        1.0
+                    } else {
+                        (adj.value() / max_v).clamp(0.0, 1.0) as f32
+                    });
+                }
+                repin_sw.set(true);
                 aw.set(target);
                 for b in [&b_chat, &b_forza, &b_games, &b_files, &b_settings] {
                     b.remove_css_class("wl-nav-active");
@@ -2102,6 +2131,46 @@ mod wayland_app {
                         ActiveWorkspace::Forza | ActiveWorkspace::Games => "chat",
                     };
                     daily_stack.set_visible_child_name(page);
+                }
+
+                // Restore exact scroll position instantaneously without animation (no jump to top!)
+                let next_has_chat = matches!(
+                    target,
+                    ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+                );
+                let target_bot = saved_bot_sw.get();
+                let target_frac = saved_frac_sw.get();
+                at_bot_sw.set(target_bot);
+                frac_sw.set(target_frac);
+                if next_has_chat {
+                    let adj_now = ms_sw.vadjustment();
+                    let max_now = (adj_now.upper() - adj_now.page_size()).max(0.0);
+                    adj_now.set_value(if target_bot {
+                        max_now
+                    } else {
+                        (target_frac as f64 * max_now).clamp(0.0, max_now)
+                    });
+                    let ms_c = ms_sw.clone();
+                    let ab_c = at_bot_sw.clone();
+                    let fr_c2 = frac_sw.clone();
+                    let rp_c = repin_sw.clone();
+                    glib::idle_add_local_once(move || {
+                        let adj = ms_c.vadjustment();
+                        let mv = (adj.upper() - adj.page_size()).max(0.0);
+                        adj.set_value(if target_bot {
+                            mv
+                        } else {
+                            (target_frac as f64 * mv).clamp(0.0, mv)
+                        });
+                        ab_c.set(target_bot);
+                        fr_c2.set(target_frac);
+                        rp_c.set(false);
+                    });
+                } else {
+                    let rp_c = repin_sw.clone();
+                    glib::idle_add_local_once(move || {
+                        rp_c.set(false);
+                    });
                 }
             })
         };
@@ -2767,9 +2836,9 @@ mod wayland_app {
 
         let last_vadj_page = Rc::new(Cell::new(0.0f64));
         let last_vadj_upper = Rc::new(Cell::new(0.0f64));
-        let re_pinning_bottom = Rc::new(Cell::new(false));
 
         let update_sticky_date = {
+            let ms_vis = msg_scroll.clone();
             let adj = msg_scroll.vadjustment();
             let ts_vec = msg_timestamps.clone();
             let lbl = sticky_date_lbl.clone();
@@ -2785,7 +2854,7 @@ mod wayland_app {
             let lp = last_vadj_page.clone();
             let lu = last_vadj_upper.clone();
             Rc::new(move || {
-                if repin.get() {
+                if repin.get() || !ms_vis.is_mapped() || adj.page_size() <= 2.0 {
                     return;
                 }
                 let upper = adj.upper();

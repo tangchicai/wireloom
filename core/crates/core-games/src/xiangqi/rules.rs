@@ -1,8 +1,8 @@
 use rand::Rng;
 
 use super::models::{
-    MoveDescription, MoveUndo, PostMoveStatus, XiangqiMode, XiangqiMoveRecord, XiangqiSnapshot,
-    XiangqiTier, consts::*,
+    MoveDescription, MoveList, MoveUndo, PostMoveStatus, XiangqiMode, XiangqiMoveRecord,
+    XiangqiSnapshot, XiangqiTier, consts::*,
 };
 
 const ORTH: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
@@ -216,8 +216,8 @@ fn fill_side_pool(dst: &mut [i8], side: i32) {
 }
 
 pub fn create_new_game<R: Rng + ?Sized>(mode: XiangqiMode, rng: &mut R) -> XiangqiSnapshot {
-    let mut b = vec![0i8; 90];
-    let mut t = vec![0i8; 90];
+    let mut b = [0i8; 90];
+    let mut t = [0i8; 90];
 
     match mode {
         XiangqiMode::Normal => {
@@ -690,14 +690,14 @@ pub fn undo_move(board: &mut [i8], truth: &mut [i8], undo: &MoveUndo) {
     }
 }
 
-/// Strictly non-leaking legal move generator (never inspects hidden Truth).
-pub fn get_legal_moves(board: &[i8], side: i32, mode: XiangqiMode) -> Vec<i32> {
+/// Strictly non-leaking zero-allocation legal move generator (never inspects hidden Truth).
+pub fn get_legal_moves(board: &[i8], side: i32, mode: XiangqiMode) -> MoveList {
     let mut scratch = [0i8; 90];
     scratch.copy_from_slice(&board[..90]);
 
     let mut pseudo = [0i32; 128];
     let pseudo_count = generate_pseudo_legal_moves(&scratch, side, mode, &mut pseudo);
-    let mut legal = Vec::with_capacity(pseudo_count);
+    let mut legal = MoveList::new();
 
     for &m in &pseudo[..pseudo_count] {
         let from = move_from(m);
@@ -846,13 +846,15 @@ pub fn apply_move_to_new_snapshot(
     if !over
         && let Some(hist) = prior_history
     {
-        let key = position_key(&next.board, next.side_to_move, next.mode);
-        let mut rep_count = 1;
-        for h in hist {
-            if position_key(&h.board, h.side_to_move, h.mode) == key {
-                rep_count += 1;
-            }
-        }
+        let rep_count = 1
+            + hist
+                .iter()
+                .filter(|h| {
+                    h.mode == next.mode
+                        && h.side_to_move == next.side_to_move
+                        && h.board == next.board
+                })
+                .count();
         if rep_count >= 3 {
             over = true;
             winner = 0;

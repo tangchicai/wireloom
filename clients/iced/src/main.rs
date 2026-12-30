@@ -1194,6 +1194,7 @@ struct App {
     chat_at_bottom: bool,
     chat_scroll_fraction: f32,
     chat_needs_initial_scroll: bool,
+    suppress_next_chat_scroll_reset: bool,
     last_chat_vp_h: f32,
     window_focused: bool,
     highlighted_event_id: Option<(Vec<u8>, Instant)>,
@@ -1631,6 +1632,7 @@ impl App {
             chat_at_bottom: true,
             chat_scroll_fraction: 1.0,
             chat_needs_initial_scroll: true,
+            suppress_next_chat_scroll_reset: false,
             last_chat_vp_h: 0.0,
             window_focused: true,
             highlighted_event_id: None,
@@ -1824,9 +1826,31 @@ impl App {
         self.send_cmd(DaemonCmd::GameAction(req));
     }
 
-    fn switch_workspace(&mut self, next: ActiveWorkspace) {
+    fn restore_live_chat_scroll_task(&mut self) -> Task<Message> {
+        if self.chat_at_bottom || self.messages.is_empty() {
+            self.chat_scroll_fraction = 1.0;
+            self.unread_below = 0;
+            self.sticky_date_label.clear();
+            operation::snap_to_end(self.chat_scroll_id.clone())
+        } else {
+            self.recompute_sticky_date();
+            operation::snap_to(
+                self.chat_scroll_id.clone(),
+                scrollable::RelativeOffset {
+                    x: 0.0,
+                    y: self.chat_scroll_fraction.clamp(0.0, 1.0),
+                },
+            )
+        }
+    }
+
+    fn switch_workspace(&mut self, next: ActiveWorkspace) -> Task<Message> {
         self.open_menu = None;
         self.context_menu = None;
+        // Strict no-op when re-clicking the already-active workspace: never rebuild or reset scroll!
+        if self.workspace == next {
+            return Task::none();
+        }
         if self.workspace == ActiveWorkspace::Forza && next != ActiveWorkspace::Forza {
             self.forza.rate.reset();
         }
@@ -1847,6 +1871,14 @@ impl App {
             ActiveWorkspace::Files => self.send_cmd(DaemonCmd::RefreshFiles),
             ActiveWorkspace::Chat => {}
         }
+        if matches!(
+            next,
+            ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+        ) {
+            self.suppress_next_chat_scroll_reset = true;
+            return self.restore_live_chat_scroll_task();
+        }
+        Task::none()
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -2160,8 +2192,13 @@ impl App {
                 self.refresh_now(true);
             }
             Message::SwitchWorkspace(ws) => {
+                if self.workspace == ws {
+                    self.open_menu = None;
+                    self.context_menu = None;
+                    return Task::none();
+                }
                 self.action_banner.clear();
-                self.switch_workspace(ws);
+                return self.switch_workspace(ws);
             }
             Message::GameAction(req) => {
                 self.send_game_action(req);
@@ -2836,14 +2873,25 @@ impl App {
                 let vp_h = vp.bounds().height;
                 let vp_changed = (vp_h - self.last_chat_vp_h).abs() > 1.5;
                 self.last_chat_vp_h = vp_h;
+                let rel_y = vp.relative_offset().y.clamp(0.0, 1.0);
+                let fits = vp.content_bounds().height <= vp_h + 2.0;
+                if self.suppress_next_chat_scroll_reset {
+                    self.suppress_next_chat_scroll_reset = false;
+                    let expected = if self.chat_at_bottom {
+                        1.0
+                    } else {
+                        self.chat_scroll_fraction
+                    };
+                    if !fits && (rel_y - expected).abs() > 0.04 {
+                        return self.restore_live_chat_scroll_task();
+                    }
+                }
                 if vp_changed && self.chat_at_bottom {
                     self.chat_scroll_fraction = 1.0;
                     self.unread_below = 0;
                     self.sticky_date_label.clear();
                     return operation::snap_to_end(self.chat_scroll_id.clone());
                 }
-                let rel_y = vp.relative_offset().y.clamp(0.0, 1.0);
-                let fits = vp.content_bounds().height <= vp_h + 2.0;
                 self.chat_scroll_fraction = if fits { 1.0 } else { rel_y };
                 let was_at_bottom = self.chat_at_bottom;
                 self.chat_at_bottom = fits || rel_y >= 0.985;
@@ -3454,11 +3502,11 @@ impl App {
                         self.refresh_now(false);
                     } else if modifiers.command() {
                         match key.as_ref() {
-                            Key::Character("1") => self.switch_workspace(ActiveWorkspace::Chat),
-                            Key::Character("2") => self.switch_workspace(ActiveWorkspace::Forza),
-                            Key::Character("3") => self.switch_workspace(ActiveWorkspace::Games),
-                            Key::Character("4") => self.switch_workspace(ActiveWorkspace::Files),
-                            Key::Character(",") => self.switch_workspace(ActiveWorkspace::Settings),
+                            Key::Character("1") => return self.switch_workspace(ActiveWorkspace::Chat),
+                            Key::Character("2") => return self.switch_workspace(ActiveWorkspace::Forza),
+                            Key::Character("3") => return self.switch_workspace(ActiveWorkspace::Games),
+                            Key::Character("4") => return self.switch_workspace(ActiveWorkspace::Files),
+                            Key::Character(",") => return self.switch_workspace(ActiveWorkspace::Settings),
                             Key::Character("b") | Key::Character("B") => {
                                 if modifiers.shift() {
                                     self.ui_state.right_pane_collapsed =

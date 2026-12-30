@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 rand = { workspace = true }
+rayon = "1.12"
 serde = { version = "1.0", features = ["derive"] }

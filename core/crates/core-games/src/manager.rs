@@ -217,7 +217,7 @@ impl HostedRoom {
                     pending_undo_from: self.pending_undo_from,
                     pending_draw_from: self.pending_draw_from,
                     notice: self.notice.clone(),
-                    xiangqi_board: cur.board.clone(),
+                    xiangqi_board: cur.board.to_vec(),
                     xiangqi_seen_red: cur.seen_red,
                     xiangqi_seen_black: cur.seen_black,
                     xiangqi_in_check: cur.in_check,
@@ -259,7 +259,7 @@ impl HostedRoom {
                     xiangqi_in_check: false,
                     xiangqi_self_exposed: false,
                     xiangqi_moves: Vec::new(),
-                    gomoku_board: cur.board.clone(),
+                    gomoku_board: cur.board.to_vec(),
                     gomoku_winning_line: cur.winning_line.clone(),
                     gomoku_moves: moves,
                 }
@@ -1163,7 +1163,7 @@ impl GamesManager {
                     review_cursor: s.review_cursor.map(|i| i as i32).unwrap_or(-1),
                     total_plies: moves.len() as u32,
                     notice: s.notice.clone(),
-                    xiangqi_board: viewed.board.clone(),
+                    xiangqi_board: viewed.board.to_vec(),
                     xiangqi_seen_red: viewed.seen_red,
                     xiangqi_seen_black: viewed.seen_black,
                     xiangqi_moves: moves,
@@ -1372,7 +1372,7 @@ impl GamesManager {
                     xiangqi_moves: Vec::new(),
                     xiangqi_red_counts: (0, 0, 0),
                     xiangqi_black_counts: (0, 0, 0),
-                    gomoku_board: viewed.board.clone(),
+                    gomoku_board: viewed.board.to_vec(),
                     gomoku_winning_line: viewed.winning_line.clone(),
                     gomoku_forbidden_cells: forbidden,
                     gomoku_moves: moves,
@@ -1703,6 +1703,100 @@ mod tests {
             res.best_cell,
             (7 * 15 + 8) as i32,
             "AI should block immediate rush-4 at (7,8)"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_engine_perf() {
+        use rand::SeedableRng;
+        let cancel = CancelToken::new();
+
+        // 1. Xiangqi Normal fixed depth=5
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let xq_norm = x_rules::create_new_game(XiangqiMode::Normal, &mut rng);
+        let t0 = std::time::Instant::now();
+        let r1 = x_engine::think(
+            &xq_norm,
+            &XiangqiThinkOptions {
+                level: 8,
+                max_depth: Some(5),
+                time_ms: Some(15_000),
+                samples: Some(1),
+                jitter: Some(0),
+                with_pv: true,
+                seed: Some(12345),
+                ..Default::default()
+            },
+            &cancel,
+        );
+        let e1 = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH_XQ_NORMAL_D5: nodes={} elapsed_ms={:.2} knps={:.1} depth={:.1}",
+            r1.nodes,
+            e1,
+            (r1.nodes as f64) / e1.max(0.01),
+            r1.average_depth
+        );
+
+        // 2. Xiangqi SemiBlind PIMC 16 worlds fixed depth=3
+        let mut rng2 = rand::rngs::StdRng::seed_from_u64(99);
+        let xq_semi = x_rules::create_new_game(XiangqiMode::SemiBlind, &mut rng2);
+        let t1 = std::time::Instant::now();
+        let r2 = x_engine::think(
+            &xq_semi,
+            &XiangqiThinkOptions {
+                level: 10,
+                max_depth: Some(3),
+                time_ms: Some(15_000),
+                samples: Some(16),
+                jitter: Some(0),
+                with_pv: false,
+                seed: Some(54321),
+                ..Default::default()
+            },
+            &cancel,
+        );
+        let e2 = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH_XQ_SEMIBLIND_16W_D3: nodes={} elapsed_ms={:.2} knps={:.1} samples={}",
+            r2.nodes,
+            e2,
+            (r2.nodes as f64) / e2.max(0.01),
+            r2.samples_completed
+        );
+
+        // 3. Gomoku Renju fixed depth=4 on midgame position
+        let mut gm = g_rules::create_new_game(GomokuRuleSet::RenjuForbidden);
+        for &(r, c, s) in &[
+            (7, 7, 1i8), (7, 8, -1), (8, 7, 1), (6, 7, -1),
+            (8, 8, 1), (9, 9, -1), (6, 8, 1), (6, 6, -1),
+            (8, 6, 1), (5, 7, -1), (7, 6, 1), (7, 5, -1),
+        ] {
+            gm.board[r * 15 + c] = s;
+        }
+        gm.side_to_move = g_rules::BLACK;
+        let t2 = std::time::Instant::now();
+        let r3 = crate::gomoku::engine::think(
+            &gm,
+            &GomokuThinkOptions {
+                level: 6,
+                max_depth: Some(4),
+                time_ms: Some(15_000),
+                jitter: Some(0),
+                with_pv: true,
+                seed: Some(777),
+                ..Default::default()
+            },
+            &cancel,
+        );
+        let e3 = t2.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BENCH_GOMOKU_RENJU_D4: nodes={} elapsed_ms={:.2} knps={:.1} depth={:.1}",
+            r3.nodes,
+            e3,
+            (r3.nodes as f64) / e3.max(0.01),
+            r3.depth
         );
     }
 }

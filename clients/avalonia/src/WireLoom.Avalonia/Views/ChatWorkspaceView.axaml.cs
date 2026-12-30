@@ -15,6 +15,9 @@ public partial class ChatWorkspaceView : UserControl
 {
     private MainWindowViewModel? _boundVm;
     private bool _programmaticScroll;
+    private bool _suppressScrollTracking;
+    private bool _savedWorkspaceAtBottom = true;
+    private double _savedWorkspaceFraction = 1.0;
     private bool _imeComposing;
     private bool _composerExpanded;
 
@@ -501,9 +504,47 @@ public partial class ChatWorkspaceView : UserControl
         if (_boundVm is not null) _boundVm.ActionBanner = bannerText;
     }
 
+    public void PrepareForWorkspaceSwitch()
+    {
+        if (!_suppressScrollTracking && ChatScrollViewer.Viewport.Height > 2.0)
+        {
+            double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
+            bool atBot = (_boundVm?.IsAtBottom ?? true) || maxY <= 2.0 || ChatScrollViewer.Offset.Y >= maxY - 24.0;
+            _savedWorkspaceAtBottom = atBot;
+            _savedWorkspaceFraction = (atBot || maxY <= 1.0)
+                ? 1.0
+                : Math.Clamp(ChatScrollViewer.Offset.Y / maxY, 0.0, 1.0);
+        }
+        _suppressScrollTracking = true;
+    }
+
+    public void RestoreAfterWorkspaceSwitch()
+    {
+        bool targetBottom = _savedWorkspaceAtBottom;
+        double targetFrac = _savedWorkspaceFraction;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _programmaticScroll = true;
+            try
+            {
+                ChatScrollViewer.UpdateLayout();
+                double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
+                ChatScrollViewer.Offset = targetBottom
+                    ? new Vector(0, maxY)
+                    : new Vector(0, Math.Clamp(targetFrac, 0.0, 1.0) * maxY);
+            }
+            finally
+            {
+                _programmaticScroll = false;
+                _suppressScrollTracking = false;
+                UpdateScrollTelemetryNow();
+            }
+        }, DispatcherPriority.Render);
+    }
+
     private void OnChatScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
-        if (_programmaticScroll) return;
+        if (_programmaticScroll || _suppressScrollTracking || !IsVisible || ChatScrollViewer.Viewport.Height <= 2.0) return;
         if (_boundVm is { IsAtBottom: true }
             && (Math.Abs(e.ViewportDelta.Y) > 0.5 || Math.Abs(e.ExtentDelta.Y) > 0.5))
         {

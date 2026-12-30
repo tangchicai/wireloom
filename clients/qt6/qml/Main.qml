@@ -45,6 +45,8 @@ ApplicationWindow {
     property string lastSavedChannel: "general"
     property bool pinnedToBottom: true
     property bool programmaticScroll: false
+    property bool savedChatPinned: true
+    property real savedChatFraction: 1.0
     property string highlightedEventId: ""
     property string pendingJumpEventId: ""
     property bool composerExpanded: false
@@ -103,11 +105,26 @@ ApplicationWindow {
 
     function switchWorkspace(ws) {
         if (root.activeWorkspace === ws) return
+        var prevHadChat = (root.activeWorkspace === 0 || root.activeWorkspace === 1 || root.activeWorkspace === 4)
+        if (prevHadChat && chatList.height > 2) {
+            root.savedChatPinned = root.pinnedToBottom
+            var ms = Math.max(0, chatList.contentHeight - chatList.height)
+            root.savedChatFraction = (ms > 2)
+                ? Math.max(0, Math.min(1, (chatList.contentY - chatList.originY) / ms))
+                : 1.0
+        }
         if (root.activeWorkspace === 1 && ws !== 1) {
             forzaDash.resetRates()
         }
+        root.programmaticScroll = true
         root.activeWorkspace = ws
         reparentChatWorkspace()
+        var nextHasChat = (ws === 0 || ws === 1 || ws === 4)
+        if (nextHasChat) {
+            Qt.callLater(restoreChatScrollAfterWorkspaceSwitch)
+        } else {
+            Qt.callLater(function() { root.programmaticScroll = false })
+        }
         if (ws === 1) {
             wireloom.forzaAction("get_state", wireloom.forzaDemoHz)
         } else if (ws === 4) {
@@ -117,6 +134,23 @@ ApplicationWindow {
         } else if (ws === 3) {
             wireloom.refreshAdapters(true)
         }
+    }
+
+    function restoreChatScrollAfterWorkspaceSwitch() {
+        root.programmaticScroll = true
+        root.pinnedToBottom = root.savedChatPinned
+        if (root.savedChatPinned) {
+            chatList.positionViewAtEnd()
+        } else {
+            var ms = Math.max(0, chatList.contentHeight - chatList.height)
+            chatList.contentY = chatList.originY + root.savedChatFraction * ms
+        }
+        Qt.callLater(function() {
+            if (root.savedChatPinned) {
+                chatList.positionViewAtEnd()
+            }
+            root.programmaticScroll = false
+        })
     }
 
     function reparentChatWorkspace() {
@@ -2076,7 +2110,7 @@ ApplicationWindow {
                     // without requiring `moving || flicking`, compute true distance using `originY`,
                     // and NEVER snap back on contentHeight changes while reading history!
                     onContentYChanged: {
-                        if (root.programmaticScroll) return
+                        if (root.programmaticScroll || !chatList.visible || chatList.height <= 2) return
                         var maxS = Math.max(0, contentHeight - height)
                         var dist = root.chatDistFromBottom()
                         if (maxS <= 2) {

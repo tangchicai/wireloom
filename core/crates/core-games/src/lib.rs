@@ -7,66 +7,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-/// Extensible mini-game plugin metadata (faithful Rust port of Homealo `MiniGameDescriptor`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Static metadata for a built-in mini-game module (zero heap allocation, static dispatch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MiniGameDescriptor {
-    pub id: String,
-    pub name: String,
-    pub icon: String,
-    pub subtitle: String,
-    pub description: String,
+    pub id: &'static str,
+    pub name: &'static str,
+    pub icon: &'static str,
+    pub subtitle: &'static str,
+    pub description: &'static str,
     pub supports_single_player: bool,
     pub supports_local_two_player: bool,
     pub supports_authoritative_multiplayer: bool,
 }
 
-/// Rust trait equivalent of Homealo's `IMiniGameModule`.
-/// All game rules and AI engines live strictly inside `core-games` and plug into `MiniGameRegistry`.
-pub trait MiniGameModule: Send + Sync {
-    fn descriptor(&self) -> MiniGameDescriptor;
-}
-
-/// Thread-safe registry of built-in and extensible mini-game modules.
-pub struct MiniGameRegistry {
-    modules: Vec<Arc<dyn MiniGameModule>>,
-}
-
-impl Default for MiniGameRegistry {
-    fn default() -> Self {
-        Self::new_default()
-    }
-}
+/// Static registry of built-in mini-game modules (replaces C#-style `Arc<dyn IMiniGameModule>`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MiniGameRegistry;
 
 impl MiniGameRegistry {
-    pub fn new_default() -> Self {
-        let mut reg = Self {
-            modules: Vec::with_capacity(2),
-        };
-        reg.register(Arc::new(xiangqi::XiangqiGameModule));
-        reg.register(Arc::new(gomoku::GomokuGameModule));
-        reg
-    }
+    pub const ALL: [GameKind; 2] = [GameKind::Xiangqi, GameKind::Gomoku];
 
-    pub fn register(&mut self, module: Arc<dyn MiniGameModule>) {
-        let id = module.descriptor().id;
-        if !self
-            .modules
-            .iter()
-            .any(|m| m.descriptor().id.eq_ignore_ascii_case(&id))
-        {
-            self.modules.push(module);
-        }
+    pub const fn new_default() -> Self {
+        Self
     }
 
     pub fn list_descriptors(&self) -> Vec<MiniGameDescriptor> {
-        self.modules.iter().map(|m| m.descriptor()).collect()
+        Self::ALL.iter().map(|&k| *k.descriptor()).collect()
     }
 
-    pub fn find(&self, id: &str) -> Option<Arc<dyn MiniGameModule>> {
-        self.modules
-            .iter()
-            .find(|m| m.descriptor().id.eq_ignore_ascii_case(id))
-            .cloned()
+    pub fn find(&self, id: &str) -> Option<&'static MiniGameDescriptor> {
+        GameKind::from_id(id).map(GameKind::descriptor)
     }
 }
 
@@ -101,7 +71,7 @@ pub enum GameKind {
 }
 
 impl GameKind {
-    pub fn as_id(self) -> &'static str {
+    pub const fn as_id(self) -> &'static str {
         match self {
             Self::Xiangqi => "xiangqi",
             Self::Gomoku => "gomoku",
@@ -113,6 +83,13 @@ impl GameKind {
             "xiangqi" | "chess" => Some(Self::Xiangqi),
             "gomoku" | "gobang" | "renju" => Some(Self::Gomoku),
             _ => None,
+        }
+    }
+
+    pub const fn descriptor(self) -> &'static MiniGameDescriptor {
+        match self {
+            Self::Xiangqi => &xiangqi::XIANGQI_DESCRIPTOR,
+            Self::Gomoku => &gomoku::GOMOKU_DESCRIPTOR,
         }
     }
 }
@@ -134,11 +111,55 @@ pub enum SeatRole {
 }
 
 impl SeatRole {
-    pub fn side_sign(self) -> i32 {
+    #[inline]
+    pub const fn side_sign(self) -> i32 {
         match self {
             Self::First => 1,
             Self::Second => -1,
             Self::Spectator => 0,
         }
+    }
+}
+
+/// Serde adapter for fixed-size `[i8; N]` boards (preserves JSON array compatibility with saves).
+pub(crate) mod serde_fixed_board {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<const N: usize, S: Serializer>(
+        board: &[i8; N],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(N))?;
+        for &v in board {
+            seq.serialize_element(&v)?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, const N: usize, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[i8; N], D::Error> {
+        struct BoardVisitor<const N: usize>;
+        impl<'de, const N: usize> Visitor<'de> for BoardVisitor<N> {
+            type Value = [i8; N];
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a sequence of up to {N} board i8 cells")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<[i8; N], A::Error> {
+                let mut out = [0i8; N];
+                let mut i = 0;
+                while let Some(v) = seq.next_element::<i8>()? {
+                    if i < N {
+                        out[i] = v;
+                    }
+                    i += 1;
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_seq(BoardVisitor::<N>)
     }
 }

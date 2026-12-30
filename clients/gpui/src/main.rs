@@ -709,6 +709,9 @@ struct WireLoomGpuiView {
     game_target_peer: Option<(Vec<u8>, String)>,
     game_board_bounds: Arc<Mutex<Bounds<Pixels>>>,
     chat_at_bottom: bool,
+    saved_chat_at_bottom: bool,
+    saved_chat_offset_y: f32,
+    pending_chat_scroll_restore: bool,
     composer_expanded: bool,
     chat_needs_initial_scroll: bool,
     unread_below: u32,
@@ -1113,6 +1116,9 @@ impl WireLoomGpuiView {
             game_target_peer: None,
             game_board_bounds: Arc::new(Mutex::new(Bounds::default())),
             chat_at_bottom: true,
+            saved_chat_at_bottom: true,
+            saved_chat_offset_y: 0.0,
+            pending_chat_scroll_restore: false,
             composer_expanded: false,
             chat_needs_initial_scroll: true,
             unread_below: 0,
@@ -1361,6 +1367,23 @@ impl WireLoomGpuiView {
 
     fn set_workspace(&mut self, ws: ActiveWorkspace, cx: &mut Context<Self>) {
         let prev = self.workspace;
+        // Strict no-op when re-clicking the already-active workspace: never rebuild or reset scroll!
+        if prev == ws {
+            if self.open_menu.is_some() || self.context_menu.is_some() {
+                self.open_menu = None;
+                self.context_menu = None;
+                cx.notify();
+            }
+            return;
+        }
+        let prev_had_chat = matches!(
+            prev,
+            ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+        );
+        if prev_had_chat {
+            self.saved_chat_at_bottom = self.chat_at_bottom;
+            self.saved_chat_offset_y = self.chat_scroll_handle.offset().y.into();
+        }
         self.workspace = ws;
         self.open_menu = None;
         self.context_menu = None;
@@ -1391,6 +1414,20 @@ impl WireLoomGpuiView {
                 action: "get_state".into(),
                 ..Default::default()
             });
+        }
+        let next_has_chat = matches!(
+            ws,
+            ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+        );
+        if next_has_chat {
+            self.chat_at_bottom = self.saved_chat_at_bottom;
+            self.pending_chat_scroll_restore = true;
+            if self.saved_chat_at_bottom {
+                self.chat_scroll_handle.scroll_to_bottom();
+            } else {
+                self.chat_scroll_handle
+                    .set_offset(gpui::point(px(0.0), px(self.saved_chat_offset_y)));
+            }
         }
         cx.notify();
     }
@@ -2326,22 +2363,54 @@ impl Render for WireLoomGpuiView {
         }
         self.was_window_active = is_active;
 
+        let chat_visible_now = matches!(
+            self.workspace,
+            ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+        );
         let chat_vp_h: f32 = self.chat_scroll_handle.bounds().size.height.into();
         let size_changed = (log_w - self.last_win_size.0).abs() > 1.5
             || (log_h - self.last_win_size.1).abs() > 1.5
-            || (chat_vp_h - self.last_chat_vp_h).abs() > 1.5;
+            || (chat_visible_now && (chat_vp_h - self.last_chat_vp_h).abs() > 1.5);
         if size_changed {
             self.last_win_size = (log_w, log_h);
-            self.last_chat_vp_h = chat_vp_h;
-            if self.chat_at_bottom {
-                self.chat_scroll_handle.scroll_to_bottom();
+            if chat_visible_now {
+                self.last_chat_vp_h = chat_vp_h;
+                if self.chat_at_bottom {
+                    self.chat_scroll_handle.scroll_to_bottom();
+                }
             }
         }
 
-        let (at_bottom_now, _) = if size_changed && self.chat_at_bottom {
-            (true, 1.0)
+        let at_bottom_now = if !chat_visible_now {
+            // Never inspect unmounted scroll handle when on Files/Settings!
+            self.chat_at_bottom
+        } else if self.pending_chat_scroll_restore {
+            if self.saved_chat_at_bottom {
+                self.chat_scroll_handle.scroll_to_bottom();
+            } else {
+                self.chat_scroll_handle
+                    .set_offset(gpui::point(px(0.0), px(self.saved_chat_offset_y)));
+            }
+            let max_y: f32 = self.chat_scroll_handle.max_offset().y.into();
+            if chat_vp_h > 1.0 && (max_y > 0.5 || self.messages.is_empty()) {
+                self.pending_chat_scroll_restore = false;
+            } else {
+                // Re-apply immediately after layout computes real bounds (zero visible jump!)
+                let saved_bot = self.saved_chat_at_bottom;
+                let saved_off = self.saved_chat_offset_y;
+                window.on_next_frame(move |_win, _cx| {
+                    let _ = (saved_bot, saved_off);
+                });
+                cx.notify();
+            }
+            self.saved_chat_at_bottom
+        } else if size_changed && self.chat_at_bottom {
+            true
         } else {
-            self.compute_scroll_metrics()
+            let (ab, _) = self.compute_scroll_metrics();
+            self.saved_chat_at_bottom = ab;
+            self.saved_chat_offset_y = self.chat_scroll_handle.offset().y.into();
+            ab
         };
         let became_at_bottom = at_bottom_now && !self.chat_at_bottom;
         self.chat_at_bottom = at_bottom_now;

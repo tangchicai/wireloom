@@ -119,13 +119,74 @@ pub struct PostMoveStatus {
     pub self_exposed: bool,
 }
 
+/// Compact stack-allocated move list (zero heap allocation in search & move generation).
+#[derive(Clone, Copy, Debug)]
+pub struct MoveList {
+    pub moves: [i32; 128],
+    pub len: usize,
+}
+
+impl Default for MoveList {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MoveList {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            moves: [0; 128],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, mv: i32) {
+        debug_assert!(self.len < 128);
+        if self.len < 128 {
+            self.moves[self.len] = mv;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[i32] {
+        &self.moves[..self.len]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [i32] {
+        &mut self.moves[..self.len]
+    }
+}
+
+impl std::ops::Deref for MoveList {
+    type Target = [i32];
+    #[inline]
+    fn deref(&self) -> &[i32] {
+        &self.moves[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for MoveList {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [i32] {
+        &mut self.moves[..self.len]
+    }
+}
+
 /// Full authoritative Xiangqi snapshot (contains `truth[90]`; kept strictly in local/host RAM,
 /// NEVER serialized into public multiplayer snapshots!).
+/// Uses compact stack-allocated `[i8; 90]` arrays instead of heap `Vec<i8>`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct XiangqiSnapshot {
     pub mode: XiangqiMode,
-    pub board: Vec<i8>,
-    pub truth: Vec<i8>,
+    #[serde(with = "crate::serde_fixed_board")]
+    pub board: [i8; 90],
+    #[serde(with = "crate::serde_fixed_board")]
+    pub truth: [i8; 90],
     pub seen_red: [i32; 8],
     pub seen_black: [i32; 8],
     pub side_to_move: i32,
