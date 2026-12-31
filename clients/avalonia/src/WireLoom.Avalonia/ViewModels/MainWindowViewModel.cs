@@ -53,10 +53,17 @@ public sealed partial class PendingAttachmentItem : ObservableObject
 
     private async Task LoadThumbAsync()
     {
-        Bitmap? bmp = await ImageBitmapCache.LoadDecodedAsync(LocalPath, 128).ConfigureAwait(false);
-        if (bmp is not null)
+        try
         {
-            Dispatcher.UIThread.Post(() => Thumbnail = bmp);
+            Bitmap? bmp = await ImageBitmapCache.LoadDecodedAsync(LocalPath, 128).ConfigureAwait(false);
+            if (bmp is not null)
+            {
+                Dispatcher.UIThread.Post(() => Thumbnail = bmp);
+            }
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("PendingAttachmentItem.LoadThumbAsync", ex);
         }
     }
 }
@@ -69,6 +76,8 @@ public sealed partial class MessageAttachmentTile : ObservableObject
         string mime,
         string sizeText,
         string localPath,
+        string thumbPath,
+        string previewPath,
         int imageIndex,
         double tileWidth,
         double tileHeight,
@@ -81,6 +90,8 @@ public sealed partial class MessageAttachmentTile : ObservableObject
         Mime = mime;
         SizeText = sizeText;
         LocalPath = localPath;
+        ThumbPath = string.IsNullOrEmpty(thumbPath) ? localPath : thumbPath;
+        PreviewPath = string.IsNullOrEmpty(previewPath) ? ThumbPath : previewPath;
         ImageIndex = imageIndex;
         TileWidth = tileWidth;
         TileHeight = tileHeight;
@@ -95,6 +106,8 @@ public sealed partial class MessageAttachmentTile : ObservableObject
     public string Mime { get; }
     public string SizeText { get; }
     public string LocalPath { get; }
+    public string ThumbPath { get; }
+    public string PreviewPath { get; }
     public int ImageIndex { get; }
     public double TileWidth { get; }
     public double TileHeight { get; }
@@ -106,14 +119,38 @@ public sealed partial class MessageAttachmentTile : ObservableObject
     public IReadOnlyList<MessageAttachmentTile> AlbumSiblings { get; }
 
     [ObservableProperty] private Bitmap? _bitmap;
+    [ObservableProperty] private bool _isLoading = true;
+    [ObservableProperty] private bool _loadFailed;
 
     private async Task LoadBitmapAsync()
     {
-        int decodeW = Math.Clamp((int)Math.Ceiling(TileWidth * 2.0), 240, 880);
-        Bitmap? bmp = await ImageBitmapCache.LoadDecodedAsync(LocalPath, decodeW).ConfigureAwait(false);
-        if (bmp is not null)
+        try
         {
-            Dispatcher.UIThread.Post(() => Bitmap = bmp);
+            // Chat bubble strictly decodes Core's lightweight <=1024px thumbnail!
+            int decodeW = Math.Clamp((int)Math.Ceiling(TileWidth * 2.0), 240, 1024);
+            Bitmap? bmp = await ImageBitmapCache.LoadDecodedAsync(ThumbPath, decodeW).ConfigureAwait(false);
+            Dispatcher.UIThread.Post(() =>
+            {
+                IsLoading = false;
+                if (bmp is not null)
+                {
+                    Bitmap = bmp;
+                    LoadFailed = false;
+                }
+                else
+                {
+                    LoadFailed = true;
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("MessageAttachmentTile.LoadBitmapAsync", ex);
+            Dispatcher.UIThread.Post(() =>
+            {
+                IsLoading = false;
+                LoadFailed = true;
+            });
         }
     }
 }
@@ -125,13 +162,21 @@ public sealed record MessageFileCardItem(
     string Filename,
     string Mime,
     string SizeText,
+    string LocalPath,
     bool IsImage,
     bool Ready,
-    string DownloadingLabel)
+    bool ImageTooLarge,
+    uint ImageWidth,
+    uint ImageHeight,
+    string DownloadingLabel,
+    string TooLargeLabel)
 {
     public string CardTitle => $"📎 {(string.IsNullOrEmpty(Filename) ? "attachment" : Filename)}";
-    public string CardSub => $"{SizeText} · {(string.IsNullOrEmpty(Mime) ? "file" : Mime)}{(IsImage && !Ready ? $" · {DownloadingLabel}" : string.Empty)}";
+    public string CardSub => ImageTooLarge
+        ? $"{SizeText} · {ImageWidth}×{ImageHeight} · {TooLargeLabel}"
+        : $"{SizeText} · {(string.IsNullOrEmpty(Mime) ? "file" : Mime)}{(IsImage && !Ready ? $" · {DownloadingLabel}" : string.Empty)}";
     public bool CanSave => !string.IsNullOrEmpty(FileIdHex);
+    public bool CanOpenExternal => ImageTooLarge && !string.IsNullOrEmpty(LocalPath);
 }
 
 public sealed record PeerRow(
@@ -554,13 +599,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     private async Task LoadLightboxBitmapAsync()
     {
-        if (CurrentLightboxImage is not { } img) return;
-        Bitmap? bmp = await ImageBitmapCache.LoadDecodedAsync(img.LocalPath, 1920).ConfigureAwait(false);
-        Dispatcher.UIThread.Post(() =>
+        try
         {
-            if (IsLightboxOpen && CurrentLightboxImage?.LocalPath == img.LocalPath)
-                LightboxBitmap = bmp;
-        });
+            if (CurrentLightboxImage is not { } img) return;
+            // Lightbox loads GPU-safe PreviewPath (<= 4096px) decoded cleanly to <= 2048px width
+            Bitmap? bmp = await ImageBitmapCache.LoadDecodedAsync(img.PreviewPath, 2048).ConfigureAwait(false);
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (IsLightboxOpen && CurrentLightboxImage?.LocalPath == img.LocalPath)
+                    LightboxBitmap = bmp;
+            });
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("MainWindowViewModel.LoadLightboxBitmapAsync", ex);
+        }
     }
 
     partial void OnSidebarFilterChanged(string value) => ApplySidebarFilter();
@@ -672,13 +725,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (_avatarBitmapCache.TryGetValue(path, out Bitmap? cached)) return cached;
         try
         {
-            using FileStream fs = File.OpenRead(path);
+            var fi = new FileInfo(path);
+            if (fi.Length <= 0 || fi.Length > 8L * 1024 * 1024) return null;
+            using FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             Bitmap bmp = Bitmap.DecodeToWidth(fs, 96);
+            if (_avatarBitmapCache.Count >= 64) _avatarBitmapCache.Clear();
             _avatarBitmapCache[path] = bmp;
             return bmp;
         }
-        catch
+        catch (Exception ex)
         {
+            CrashLogger.LogException($"GetOrLoadAvatarBitmap({path})", ex);
             return null;
         }
     }
@@ -2350,6 +2407,13 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
+    private void OpenFileCardAttachment(MessageFileCardItem? card)
+    {
+        if (card is null || string.IsNullOrEmpty(card.LocalPath)) return;
+        OpenImage(card.LocalPath);
+    }
+
+    [RelayCommand]
     private async Task FetchFileCardAttachmentAsync(MessageFileCardItem? card)
     {
         if (card is null || string.IsNullOrEmpty(card.FileIdHex)) return;
@@ -3087,16 +3151,30 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         bool isImg = AlbumLayoutHelper.IsLikelyImagePath(attName, attMime);
         string attSize = FormatBytes(m.AttachmentBytes);
 
-        // Multi-attachment album & file cards (with full legacy single-attachment backward compatibility)
-        List<(string Fid, string Name, string Mime, string Size, string LocalPath)> rawImages = [];
+        // Multi-attachment album & file cards (two-tier: ThumbPath <=1024px in chat bubble, PreviewPath <=4096px in lightbox)
+        List<(string Fid, string Name, string Mime, string Size, string LocalPath, string ThumbPath, string PreviewPath)> rawImages = [];
         List<MessageFileCardItem> fileCards = [];
-        void CollectAtt(string fid, string fname, string mime, ulong bytes, string localPath, bool ready, bool isImgHint)
+        void CollectAtt(
+            string fid,
+            string fname,
+            string mime,
+            ulong bytes,
+            string localPath,
+            string thumbPath,
+            string previewPath,
+            uint imgW,
+            uint imgH,
+            bool tooLarge,
+            bool ready,
+            bool isImgHint)
         {
             bool imgFlag = isImgHint || AlbumLayoutHelper.IsLikelyImagePath(fname, mime);
             string sz = FormatBytes(bytes);
-            if (!m.IsDeleted && imgFlag && ready && !string.IsNullOrEmpty(localPath) && File.Exists(localPath))
+            if (!m.IsDeleted && imgFlag && ready && !tooLarge && !string.IsNullOrEmpty(thumbPath) && File.Exists(thumbPath))
             {
-                rawImages.Add((fid, string.IsNullOrEmpty(fname) ? "image" : fname, mime, sz, localPath));
+                string safeOrig = string.IsNullOrEmpty(localPath) ? thumbPath : localPath;
+                string safePrev = (!string.IsNullOrEmpty(previewPath) && File.Exists(previewPath)) ? previewPath : thumbPath;
+                rawImages.Add((fid, string.IsNullOrEmpty(fname) ? "image" : fname, mime, sz, safeOrig, thumbPath, safePrev));
             }
             else if (!m.IsDeleted)
             {
@@ -3105,9 +3183,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     string.IsNullOrEmpty(fname) ? "attachment" : fname,
                     string.IsNullOrEmpty(mime) ? "file" : mime,
                     sz,
+                    localPath,
                     imgFlag,
                     ready,
-                    Str.AttachmentDownloading));
+                    tooLarge,
+                    imgW,
+                    imgH,
+                    Str.AttachmentDownloading,
+                    Str.ImageTooLargeNote));
             }
         }
 
@@ -3116,12 +3199,25 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             foreach (MessageAttachment a in m.Attachments)
             {
                 string fid = a.FileId.IsEmpty ? string.Empty : Convert.ToHexString(a.FileId.Span).ToLowerInvariant();
-                CollectAtt(fid, a.Filename ?? string.Empty, a.Mime ?? string.Empty, a.Bytes, a.LocalPath ?? string.Empty, a.Ready, a.IsImage);
+                CollectAtt(
+                    fid,
+                    a.Filename ?? string.Empty,
+                    a.Mime ?? string.Empty,
+                    a.Bytes,
+                    a.LocalPath ?? string.Empty,
+                    a.ThumbPath ?? string.Empty,
+                    a.PreviewPath ?? string.Empty,
+                    a.ImageWidth,
+                    a.ImageHeight,
+                    a.ImageTooLarge,
+                    a.Ready,
+                    a.IsImage);
             }
         }
         else if (!m.AttachmentFileId.IsEmpty || !string.IsNullOrEmpty(m.AttachmentLocalPath) || !string.IsNullOrEmpty(m.AttachmentFilename))
         {
-            CollectAtt(attFileIdHex, attName, attMime, m.AttachmentBytes, m.AttachmentLocalPath ?? string.Empty, m.AttachmentReady, isImg);
+            string lp = m.AttachmentLocalPath ?? string.Empty;
+            CollectAtt(attFileIdHex, attName, attMime, m.AttachmentBytes, lp, lp, lp, 0, 0, false, m.AttachmentReady, isImg);
         }
 
         List<MessageAttachmentTile> readyTiles = [];
@@ -3147,7 +3243,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     }
                 }
                 string badge = (i == AlbumLayoutHelper.MaxVisibleTiles - 1 && overflow > 0) ? $"+{overflow}" : string.Empty;
-                readyTiles.Add(new MessageAttachmentTile(r.Fid, r.Name, r.Mime, r.Size, r.LocalPath, i, tw, th, isSingle, badge, readyTiles));
+                readyTiles.Add(new MessageAttachmentTile(r.Fid, r.Name, r.Mime, r.Size, r.LocalPath, r.ThumbPath, r.PreviewPath, i, tw, th, isSingle, badge, readyTiles));
             }
             foreach (AlbumRowSpec sp in specs)
             {

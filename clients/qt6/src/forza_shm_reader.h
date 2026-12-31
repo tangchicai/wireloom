@@ -15,11 +15,11 @@
 #include <windows.h>
 #endif
 
-// Exact binary layout matching `core/crates/core-forza/src/shm.rs` & `parser.rs`.
-constexpr uint32_t WL_FORZA_SHM_VERSION = 1;
+// Exact binary layout matching `core/crates/core-forza/src/shm.rs` & `parser.rs` (SHM v2: 60Hz x 60s trace ring).
+constexpr uint32_t WL_FORZA_SHM_VERSION = 2;
 constexpr size_t WL_FORZA_MAX_DRIVERS = 16;
 constexpr size_t WL_FORZA_TRACK_POINTS = 2048;
-constexpr size_t WL_FORZA_TRACE_POINTS = 600;
+constexpr size_t WL_FORZA_TRACE_POINTS = 3600;
 constexpr size_t WL_FORZA_G_TRAIL_POINTS = 64;
 constexpr size_t WL_FORZA_HEADER_SIZE = 128;
 
@@ -117,6 +117,13 @@ constexpr size_t WL_TRACE_RING_BYTES = 32 + WL_FORZA_TRACE_POINTS * sizeof(Forza
 constexpr size_t WL_OFFSET_G_TRAIL = WL_OFFSET_TRACE + WL_TRACE_RING_BYTES;
 constexpr size_t WL_G_TRAIL_BYTES = 16 + WL_FORZA_G_TRAIL_POINTS * sizeof(ForzaGPoint);
 constexpr size_t WL_FORZA_SHM_TOTAL_BYTES = WL_OFFSET_G_TRAIL + WL_G_TRAIL_BYTES;
+static_assert(WL_OFFSET_DRIVERS == 128, "SHM v2 OFFSET_DRIVERS mismatch");
+static_assert(WL_OFFSET_TRACK_A == 17280, "SHM v2 OFFSET_TRACK_A mismatch");
+static_assert(WL_OFFSET_TRACK_B == 41888, "SHM v2 OFFSET_TRACK_B mismatch");
+static_assert(WL_OFFSET_TRACE == 66496, "SHM v2 OFFSET_TRACE mismatch");
+static_assert(WL_TRACE_RING_BYTES == 57632, "SHM v2 TRACE_RING_BYTES mismatch");
+static_assert(WL_OFFSET_G_TRAIL == 124128, "SHM v2 OFFSET_G_TRAIL mismatch");
+static_assert(WL_FORZA_SHM_TOTAL_BYTES == 124656, "SHM v2 TOTAL_BYTES mismatch");
 
 struct ForzaShmHeader {
     uint32_t active_flags = 0;

@@ -410,6 +410,7 @@ pub struct Strings {
     pub save_file: &'static str,
     pub open_file: &'static str,
     pub attachment_downloading: &'static str,
+    pub image_too_large_note: &'static str,
     pub expand_composer: &'static str,
     pub collapse_composer: &'static str,
     // Sidebar Filter, Create Channel Modal & Peer Detail Popover
@@ -776,6 +777,7 @@ pub const EN_US: Strings = Strings {
     save_file: "Save",
     open_file: "Open",
     attachment_downloading: "Syncing attachment...",
+    image_too_large_note: "Image resolution too large — click to open externally",
     expand_composer: "Expand input",
     collapse_composer: "Collapse input",
     sidebar_filter_placeholder: "Filter channels & peers...",
@@ -1138,6 +1140,7 @@ pub const ZH_HANS: Strings = Strings {
     save_file: "保存",
     open_file: "打开",
     attachment_downloading: "正在同步附件...",
+    image_too_large_note: "图片分辨率过大，点击用外部程序打开",
     expand_composer: "展开输入",
     collapse_composer: "收起输入",
     sidebar_filter_placeholder: "筛选频道与节点...",

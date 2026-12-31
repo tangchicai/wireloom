@@ -351,6 +351,7 @@ enum PromptKind {
 #[derive(Clone, Debug)]
 struct LightboxItem {
     local_path: String,
+    preview_path: String,
     filename: String,
     bytes: u64,
     file_id: Vec<u8>,
@@ -369,6 +370,11 @@ struct MessageAttachmentView {
     mime: String,
     bytes: u64,
     local_path: String,
+    thumb_path: String,
+    preview_path: String,
+    image_width: u32,
+    image_height: u32,
+    image_too_large: bool,
     ready: bool,
     is_image: bool,
     preview_handle: Option<iced_image::Handle>,
@@ -581,13 +587,17 @@ impl MessageView {
         let att_match = if !m.attachments.is_empty() {
             self.attachments.len() == m.attachments.len()
                 && self.attachments.iter().zip(m.attachments.iter()).all(|(a, b)| {
-                    a.file_id == b.file_id && a.ready == b.ready && a.local_path == b.local_path
+                    a.file_id == b.file_id
+                        && a.ready == b.ready
+                        && a.local_path == b.local_path
+                        && a.thumb_path == b.thumb_path
+                        && a.image_too_large == b.image_too_large
                 })
         } else if !m.attachment_file_id.is_empty() || !m.attachment_filename.is_empty() {
             self.attachments.len() == 1
                 && self.attachments[0].file_id == m.attachment_file_id
                 && self.attachments[0].ready == m.attachment_ready
-                && self.attachments[0].local_path == m.attachment_local_path
+                && self.attachments[0].thumb_path == m.attachment_local_path
         } else {
             self.attachments.is_empty()
         };
@@ -611,12 +621,22 @@ impl MessageView {
         let mut attachments: Vec<MessageAttachmentView> = Vec::new();
         if !m.attachments.is_empty() {
             for att in &m.attachments {
+                let thumb = att.thumb_path.clone();
+                let preview = if !att.preview_path.is_empty() {
+                    att.preview_path.clone()
+                } else if !thumb.is_empty() {
+                    thumb.clone()
+                } else {
+                    att.local_path.clone()
+                };
+                // Chat bubble strictly loads <=1024px Core thumbnail (never full-res raw image!)
                 let handle = if att.ready
                     && att.is_image
-                    && !att.local_path.is_empty()
-                    && Path::new(&att.local_path).is_file()
+                    && !att.image_too_large
+                    && !thumb.is_empty()
+                    && Path::new(&thumb).is_file()
                 {
-                    Some(iced_image::Handle::from_path(&att.local_path))
+                    Some(iced_image::Handle::from_path(&thumb))
                 } else {
                     None
                 };
@@ -626,8 +646,13 @@ impl MessageView {
                     mime: att.mime.clone(),
                     bytes: att.bytes,
                     local_path: att.local_path.clone(),
+                    thumb_path: thumb,
+                    preview_path: preview,
+                    image_width: att.image_width,
+                    image_height: att.image_height,
+                    image_too_large: att.image_too_large,
                     ready: att.ready,
-                    is_image: att.is_image,
+                    is_image: att.is_image && !att.image_too_large,
                     preview_handle: handle,
                 });
             }
@@ -648,6 +673,11 @@ impl MessageView {
                 mime: m.attachment_mime.clone(),
                 bytes: m.attachment_bytes,
                 local_path: m.attachment_local_path.clone(),
+                thumb_path: m.attachment_local_path.clone(),
+                preview_path: m.attachment_local_path.clone(),
+                image_width: 0,
+                image_height: 0,
+                image_too_large: false,
                 ready: m.attachment_ready,
                 is_image: is_img && handle.is_some(),
                 preview_handle: handle,
@@ -4744,7 +4774,18 @@ impl App {
                     let lb_items: Vec<LightboxItem> = img_atts
                         .iter()
                         .map(|a| LightboxItem {
-                            local_path: a.local_path.clone(),
+                            local_path: if a.local_path.is_empty() {
+                                a.thumb_path.clone()
+                            } else {
+                                a.local_path.clone()
+                            },
+                            preview_path: if !a.preview_path.is_empty()
+                                && Path::new(&a.preview_path).is_file()
+                            {
+                                a.preview_path.clone()
+                            } else {
+                                a.thumb_path.clone()
+                            },
                             filename: a.filename.clone(),
                             bytes: a.bytes,
                             file_id: a.file_id.clone(),
@@ -4862,38 +4903,85 @@ impl App {
                     } else {
                         a.mime.as_str()
                     };
-                    let extra = if is_likely_image_path(&a.filename) && !a.ready {
+                    let is_img_file = is_likely_image_path(&a.filename)
+                        || a.mime.to_ascii_lowercase().starts_with("image/");
+                    if is_img_file && !a.image_too_large && a.ready && a.thumb_path.is_empty() {
+                        let (sk_w, sk_h) = if a.image_width > 0 && a.image_height > 0 {
+                            let w = (a.image_width as f32).min(ALBUM_MAX_WIDTH_PX);
+                            let h = (w * (a.image_height as f32 / a.image_width as f32))
+                                .clamp(96.0, 260.0);
+                            (w.max(140.0), h)
+                        } else {
+                            (240.0, 140.0)
+                        };
+                        card_col = card_col.push(
+                            container(
+                                text(format!("⏳ {}", a.filename))
+                                    .size(11)
+                                    .color(rgb_col(tok.text_muted_rgb)),
+                            )
+                            .width(Length::Fixed(sk_w))
+                            .height(Length::Fixed(sk_h))
+                            .center_x(Fill)
+                            .center_y(Fill)
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
+                                border: Border {
+                                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                                    width: 1.0,
+                                    radius: ALBUM_RADIUS_PX.into(),
+                                },
+                                ..Default::default()
+                            }),
+                        );
+                        continue;
+                    }
+                    let extra = if a.image_too_large {
+                        format!(
+                            " · {}×{} · {}",
+                            a.image_width, a.image_height, s.image_too_large_note
+                        )
+                    } else if is_img_file && !a.ready {
                         format!(" · {}", s.attachment_downloading)
                     } else {
                         String::new()
                     };
-                    let file_card = container(
-                        row![
-                            column![
-                                text(format!("📎 {}", a.filename))
-                                    .size(12)
-                                    .color(rgb_col(tok.text_primary_rgb)),
-                                text(format!(
-                                    "{} · {mime_tag}{extra}",
-                                    format_bytes(a.bytes)
-                                ))
-                                .size(10.5)
-                                .color(rgb_col(tok.text_secondary_rgb)),
-                            ]
-                            .spacing(2),
-                            iced::widget::space::horizontal(),
-                            button(text(s.save_file).size(11))
+                    let mut actions_row = row![
+                        column![
+                            text(format!("📎 {}", a.filename))
+                                .size(12)
+                                .color(rgb_col(tok.text_primary_rgb)),
+                            text(format!(
+                                "{} · {mime_tag}{extra}",
+                                format_bytes(a.bytes)
+                            ))
+                            .size(10.5)
+                            .color(rgb_col(tok.text_secondary_rgb)),
+                        ]
+                        .spacing(2),
+                        iced::widget::space::horizontal(),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    if a.image_too_large && !a.local_path.is_empty() {
+                        actions_row = actions_row.push(
+                            button(text(s.open_file).size(11))
                                 .padding([4, 10])
                                 .style(iced_neutral_btn(false, tok))
-                                .on_press(Message::FetchFile {
-                                    file_id: a.file_id.clone(),
-                                    filename: a.filename.clone(),
-                                }),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                    )
-                    .max_width(400.0)
+                                .on_press(Message::OpenImage(a.local_path.clone())),
+                        );
+                    }
+                    actions_row = actions_row.push(
+                        button(text(s.save_file).size(11))
+                            .padding([4, 10])
+                            .style(iced_neutral_btn(false, tok))
+                            .on_press(Message::FetchFile {
+                                file_id: a.file_id.clone(),
+                                filename: a.filename.clone(),
+                            }),
+                    );
+                    let file_card = container(actions_row)
+                    .max_width(420.0)
                     .padding([7, 10])
                     .style(move |_| container::Style {
                         background: Some(Background::Color(rgb_col(tok.bg_l2_rgb))),
@@ -7077,7 +7165,7 @@ impl App {
 
         let stage = column![
             toolbar,
-            canvas(self.forza.view_program(s)).width(Fill).height(Fill),
+            canvas(self.forza.view_program(s, self.theme_tokens())).width(Fill).height(Fill),
         ]
         .width(Fill)
         .height(Fill);
@@ -8115,7 +8203,11 @@ impl App {
         let total = lb.items.len().max(1);
         let idx = lb.index.min(total - 1);
         let item = &lb.items[idx];
-        let handle = iced_image::Handle::from_path(&item.local_path);
+        let handle = iced_image::Handle::from_path(if !item.preview_path.is_empty() {
+            &item.preview_path
+        } else {
+            &item.local_path
+        });
 
         let top_bar = row![
             text(format!("{} / {}", idx + 1, total))

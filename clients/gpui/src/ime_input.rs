@@ -376,20 +376,8 @@ impl ImeInput {
             return;
         }
         if let Some(item) = cx.read_from_clipboard() {
+            // 1. Existing local files copied from Explorer/file manager -> pass through untouched!
             for entry in item.entries() {
-                if let ClipboardEntry::Image(img) = entry {
-                    let ext = match img.format {
-                        ImageFormat::Jpeg => "jpg",
-                        ImageFormat::Webp => "webp",
-                        ImageFormat::Gif => "gif",
-                        ImageFormat::Bmp => "bmp",
-                        _ => "png",
-                    };
-                    if let Some(path) = save_clipboard_image_bytes(&img.bytes, ext) {
-                        cx.emit(ImeInputEvent::PastedImage(path));
-                        return;
-                    }
-                }
                 if let ClipboardEntry::ExternalPaths(paths) = entry {
                     for p in paths.paths() {
                         if let Some(s) = p.to_str()
@@ -399,6 +387,32 @@ impl ImeInput {
                             return;
                         }
                     }
+                }
+            }
+            // 2. Raw clipboard bitmap/screenshot stream -> encode lossless JXL on background pool!
+            for entry in item.entries() {
+                if let ClipboardEntry::Image(img) = entry {
+                    let ext: &'static str = match img.format {
+                        ImageFormat::Jpeg => "jpg",
+                        ImageFormat::Webp => "webp",
+                        ImageFormat::Gif => "gif",
+                        ImageFormat::Bmp => "bmp",
+                        _ => "png",
+                    };
+                    let raw_bytes = img.bytes.clone();
+                    cx.spawn(async move |this, cx| {
+                        let encoded = cx
+                            .background_executor()
+                            .spawn(async move { save_clipboard_image_bytes(&raw_bytes, ext) })
+                            .await;
+                        if let Some(path) = encoded {
+                            let _ = this.update(cx, |_, cx| {
+                                cx.emit(ImeInputEvent::PastedImage(path));
+                            });
+                        }
+                    })
+                    .detach();
+                    return;
                 }
             }
             if let Some(text) = item.text() {

@@ -50,7 +50,8 @@ mod wayland_app {
         UI_GIT_SHA, UiState, avatar_bg_rgb, code_to_pango, compute_album_rows, contrast_fg_rgb,
         format_date_pill, format_full_time, format_short_time, is_likely_image_path,
         normalize_accent_hex, open_file_native, open_url_native, parse_markdown,
-        save_clipboard_image_bytes, spawn_forza_hud_process_with_options,
+        extract_file_paths_from_text, save_clipboard_image_bytes,
+        spawn_forza_hud_process_with_options,
         spawn_screen_viewer_process_with_exit, spans_to_pango,
     };
 
@@ -3855,6 +3856,20 @@ mod wayland_app {
                 {
                     let clipboard = cv_for_paste.clipboard();
                     let fmts = clipboard.formats();
+                    // 1. Existing local files copied from file manager -> pass through untouched!
+                    if fmts.contain_mime_type("text/uri-list") {
+                        let add_c = add_paste.clone();
+                        clipboard.read_text_async(gio::Cancellable::NONE, move |res| {
+                            if let Ok(Some(txt)) = res {
+                                let paths = extract_file_paths_from_text(txt.as_str());
+                                if !paths.is_empty() {
+                                    add_c(paths);
+                                }
+                            }
+                        });
+                        return glib::Propagation::Stop;
+                    }
+                    // 2. Raw clipboard bitmap/image stream -> encode lossless JXL on background thread!
                     if fmts.contain_mime_type("image/png")
                         || fmts.contain_mime_type("image/jpeg")
                         || fmts.contain_mime_type("image/webp")
@@ -3863,11 +3878,22 @@ mod wayland_app {
                         let add_c = add_paste.clone();
                         clipboard.read_texture_async(gio::Cancellable::NONE, move |res| {
                             if let Ok(Some(tex)) = res {
-                                let bytes = tex.save_to_png_bytes();
-                                if let Some(path) = save_clipboard_image_bytes(bytes.as_ref(), "png")
-                                {
-                                    add_c(vec![path]);
-                                }
+                                let raw = tex.save_to_png_bytes().to_vec();
+                                let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+                                std::thread::Builder::new()
+                                    .name("wl-clip-jxl".into())
+                                    .spawn(move || {
+                                        if let Some(path) = save_clipboard_image_bytes(&raw, "png") {
+                                            let _ = tx.send(path);
+                                        }
+                                    })
+                                    .ok();
+                                let add_ui = add_c.clone();
+                                glib::MainContext::default().spawn_local(async move {
+                                    if let Ok(path) = rx.await {
+                                        add_ui(vec![path]);
+                                    }
+                                });
                             }
                         });
                         return glib::Propagation::Stop;
@@ -6968,6 +6994,11 @@ mod wayland_app {
                     local_path: m.attachment_local_path.clone(),
                     ready: m.attachment_ready,
                     is_image: is_img,
+                    thumb_path: m.attachment_local_path.clone(),
+                    image_width: 0,
+                    image_height: 0,
+                    image_too_large: false,
+                    preview_path: m.attachment_local_path.clone(),
                 }]
             } else {
                 Vec::new()
@@ -6981,10 +7012,12 @@ mod wayland_app {
                     let is_img = att.is_image
                         || (mime_l.starts_with("image/") && mime_l != "image/svg+xml")
                         || is_likely_image_path(&att.filename);
+                    // Chat bubble strictly uses Core's <=1024px thumb_path (never full-res raw image!)
                     let has_preview = is_img
                         && att.ready
-                        && !att.local_path.is_empty()
-                        && std::path::Path::new(&att.local_path).is_file();
+                        && !att.image_too_large
+                        && !att.thumb_path.is_empty()
+                        && std::path::Path::new(&att.thumb_path).is_file();
                     if has_preview {
                         ready_images.push(att);
                     } else {
@@ -6997,7 +7030,18 @@ mod wayland_app {
                     let lightbox_items: Vec<dialogs::LightboxItem> = ready_images
                         .iter()
                         .map(|a| dialogs::LightboxItem {
-                            local_path: a.local_path.clone(),
+                            local_path: if a.local_path.is_empty() {
+                                a.thumb_path.clone()
+                            } else {
+                                a.local_path.clone()
+                            },
+                            preview_path: if !a.preview_path.is_empty()
+                                && std::path::Path::new(&a.preview_path).is_file()
+                            {
+                                a.preview_path.clone()
+                            } else {
+                                a.thumb_path.clone()
+                            },
                             filename: if a.filename.is_empty() {
                                 "image".to_string()
                             } else {
@@ -7035,7 +7079,7 @@ mod wayland_app {
                             let scale_w = (cell_w * 2).min(640);
                             let scale_h = (cell_h * 2).min(480);
                             let pic = match gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
-                                &att.local_path,
+                                &att.thumb_path,
                                 scale_w,
                                 scale_h,
                                 true,
@@ -7055,7 +7099,7 @@ mod wayland_app {
                                     );
                                     gtk4::Picture::for_paintable(&tex)
                                 }
-                                Err(_) => gtk4::Picture::for_filename(&att.local_path),
+                                Err(_) => gtk4::Picture::for_filename(&att.thumb_path),
                             };
                             pic.set_can_shrink(true);
                             pic.set_content_fit(fit_mode);
@@ -7105,17 +7149,38 @@ mod wayland_app {
                     box_row.append(&album_box);
                 }
 
-                // 2) Non-image or downloading attachments rendered cleanly below the album
+                // 2) Non-image, decoding skeleton, or oversize-guard attachments rendered cleanly below the album
                 for (att, is_img) in file_cards {
-                    let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                    card.add_css_class("wl-file-card");
-                    card.set_halign(gtk4::Align::Start);
-                    let info = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
                     let fname = if att.filename.is_empty() {
                         "attachment".to_string()
                     } else {
                         att.filename.clone()
                     };
+                    if is_img && !att.image_too_large && att.ready && att.thumb_path.is_empty() {
+                        let sk = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                        sk.add_css_class("wl-file-card");
+                        let (sk_w, sk_h) = if att.image_width > 0 && att.image_height > 0 {
+                            let w = (att.image_width as f32).min(ALBUM_MAX_WIDTH_PX);
+                            let h = (w * (att.image_height as f32 / att.image_width as f32))
+                                .clamp(96.0, 260.0);
+                            (w.max(140.0) as i32, h as i32)
+                        } else {
+                            (240, 140)
+                        };
+                        sk.set_size_request(sk_w, sk_h);
+                        sk.set_halign(gtk4::Align::Start);
+                        let lbl = gtk4::Label::new(Some(&format!("⏳ {fname}")));
+                        lbl.add_css_class("dim-label");
+                        lbl.set_valign(gtk4::Align::Center);
+                        lbl.set_vexpand(true);
+                        sk.append(&lbl);
+                        box_row.append(&sk);
+                        continue;
+                    }
+                    let card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                    card.add_css_class("wl-file-card");
+                    card.set_halign(gtk4::Align::Start);
+                    let info = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
                     let name_lbl = gtk4::Label::new(Some(&format!("📎 {fname}")));
                     name_lbl.set_halign(gtk4::Align::Start);
                     let mime_tag = if att.mime.is_empty() {
@@ -7123,7 +7188,12 @@ mod wayland_app {
                     } else {
                         att.mime.as_str()
                     };
-                    let extra = if is_img && !att.ready {
+                    let extra = if att.image_too_large {
+                        format!(
+                            " · {}×{} · {}",
+                            att.image_width, att.image_height, s.image_too_large_note
+                        )
+                    } else if is_img && !att.ready {
                         format!(" · {}", s.attachment_downloading)
                     } else {
                         String::new()
@@ -7137,6 +7207,14 @@ mod wayland_app {
                     info.append(&name_lbl);
                     info.append(&sub_lbl);
                     card.append(&info);
+                    if att.image_too_large && !att.local_path.is_empty() {
+                        let obtn = gtk4::Button::with_label(s.open_file);
+                        let op = att.local_path.clone();
+                        obtn.connect_clicked(move |_| {
+                            wireloom_ui_common::open_file_native(&op);
+                        });
+                        card.append(&obtn);
+                    }
                     if !att.file_id.is_empty() {
                         let fbtn = gtk4::Button::with_label(s.save_file);
                         let tx = cmd_tx.clone();

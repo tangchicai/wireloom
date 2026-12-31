@@ -11,6 +11,7 @@ use wireloom_ui_common::open_file_native;
 #[derive(Clone, Debug)]
 pub struct LightboxItem {
     pub local_path: String,
+    pub preview_path: String,
     pub filename: String,
     pub size_label: String,
 }
@@ -201,7 +202,12 @@ pub fn show_image_lightbox(
             let it = &items_c[i];
             cl.set_text(&format!("{} / {}", i + 1, items_c.len()));
             fl.set_text(&format!("{} ({})", it.filename, it.size_label));
-            match gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&it.local_path, 1920, 1200, true) {
+            let disp_path = if !it.preview_path.is_empty() {
+                &it.preview_path
+            } else {
+                &it.local_path
+            };
+            match gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(disp_path, 1920, 1200, true) {
                 Ok(pb) => {
                     let fmt = if pb.has_alpha() {
                         gdk::MemoryFormat::R8g8b8a8
@@ -217,7 +223,7 @@ pub fn show_image_lightbox(
                     );
                     pic_c.set_paintable(Some(&tex));
                 }
-                Err(_) => pic_c.set_filename(Some(&it.local_path)),
+                Err(_) => pic_c.set_filename(Some(disp_path)),
             }
         })
     };

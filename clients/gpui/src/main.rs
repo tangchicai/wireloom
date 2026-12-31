@@ -183,6 +183,7 @@ enum PromptKind {
 #[derive(Clone, Debug)]
 struct LightboxItem {
     local_path: String,
+    preview_path: String,
     filename: String,
     bytes: u64,
 }
@@ -200,6 +201,11 @@ struct MessageAttachmentView {
     mime: String,
     bytes: u64,
     local_path: String,
+    thumb_path: String,
+    preview_path: String,
+    image_width: u32,
+    image_height: u32,
+    image_too_large: bool,
     ready: bool,
     is_image: bool,
 }
@@ -273,13 +279,17 @@ impl MessageView {
         let att_match = if !m.attachments.is_empty() {
             self.attachments.len() == m.attachments.len()
                 && self.attachments.iter().zip(m.attachments.iter()).all(|(a, b)| {
-                    a.file_id == b.file_id && a.ready == b.ready && a.local_path == b.local_path
+                    a.file_id == b.file_id
+                        && a.ready == b.ready
+                        && a.local_path == b.local_path
+                        && a.thumb_path == b.thumb_path
+                        && a.image_too_large == b.image_too_large
                 })
         } else if !m.attachment_file_id.is_empty() || !m.attachment_filename.is_empty() {
             self.attachments.len() == 1
                 && self.attachments[0].file_id == m.attachment_file_id
                 && self.attachments[0].ready == m.attachment_ready
-                && self.attachments[0].local_path == m.attachment_local_path
+                && self.attachments[0].thumb_path == m.attachment_local_path
         } else {
             self.attachments.is_empty()
         };
@@ -376,14 +386,31 @@ impl MessageView {
         let mut attachments: Vec<MessageAttachmentView> = Vec::new();
         if !m.attachments.is_empty() {
             for att in &m.attachments {
+                let thumb = if !att.thumb_path.is_empty() {
+                    att.thumb_path.clone()
+                } else {
+                    String::new()
+                };
+                let preview = if !att.preview_path.is_empty() {
+                    att.preview_path.clone()
+                } else if !thumb.is_empty() {
+                    thumb.clone()
+                } else {
+                    att.local_path.clone()
+                };
                 attachments.push(MessageAttachmentView {
                     file_id: att.file_id.clone(),
                     filename: att.filename.clone(),
                     mime: att.mime.clone(),
                     bytes: att.bytes,
                     local_path: att.local_path.clone(),
+                    thumb_path: thumb,
+                    preview_path: preview,
+                    image_width: att.image_width,
+                    image_height: att.image_height,
+                    image_too_large: att.image_too_large,
                     ready: att.ready,
-                    is_image: att.is_image,
+                    is_image: att.is_image && !att.image_too_large,
                 });
             }
         } else if !m.attachment_file_id.is_empty() || !m.attachment_filename.is_empty() {
@@ -395,6 +422,11 @@ impl MessageView {
                 mime: m.attachment_mime.clone(),
                 bytes: m.attachment_bytes,
                 local_path: m.attachment_local_path.clone(),
+                thumb_path: m.attachment_local_path.clone(),
+                preview_path: m.attachment_local_path.clone(),
+                image_width: 0,
+                image_height: 0,
+                image_too_large: false,
                 ready: m.attachment_ready,
                 is_image: is_img && !m.attachment_local_path.is_empty(),
             });
@@ -2251,6 +2283,7 @@ impl Render for WireLoomGpuiView {
                 s,
                 &self.forza_udp_ports,
                 forza_visible,
+                theme,
                 cx,
             );
         });
@@ -2720,8 +2753,9 @@ impl Render for WireLoomGpuiView {
                         .filter(|a| {
                             a.is_image
                                 && a.ready
-                                && !a.local_path.is_empty()
-                                && Path::new(&a.local_path).is_file()
+                                && !a.image_too_large
+                                && !a.thumb_path.is_empty()
+                                && Path::new(&a.thumb_path).is_file()
                         })
                         .collect();
                     let file_atts: Vec<&MessageAttachmentView> = m
@@ -2730,8 +2764,9 @@ impl Render for WireLoomGpuiView {
                         .filter(|a| {
                             !(a.is_image
                                 && a.ready
-                                && !a.local_path.is_empty()
-                                && Path::new(&a.local_path).is_file())
+                                && !a.image_too_large
+                                && !a.thumb_path.is_empty()
+                                && Path::new(&a.thumb_path).is_file())
                         })
                         .collect();
 
@@ -2739,7 +2774,18 @@ impl Render for WireLoomGpuiView {
                         let lb_items: Vec<LightboxItem> = img_atts
                             .iter()
                             .map(|a| LightboxItem {
-                                local_path: a.local_path.clone(),
+                                local_path: if a.local_path.is_empty() {
+                                    a.thumb_path.clone()
+                                } else {
+                                    a.local_path.clone()
+                                },
+                                preview_path: if !a.preview_path.is_empty()
+                                    && Path::new(&a.preview_path).is_file()
+                                {
+                                    a.preview_path.clone()
+                                } else {
+                                    a.thumb_path.clone()
+                                },
                                 filename: a.filename.clone(),
                                 bytes: a.bytes,
                             })
@@ -2764,7 +2810,7 @@ impl Render for WireLoomGpuiView {
                                         cx.notify();
                                     }))
                                     .child(
-                                        img(PathBuf::from(&a.local_path))
+                                        img(PathBuf::from(&a.thumb_path))
                                             .max_w(px(ALBUM_MAX_WIDTH_PX))
                                             .max_h(px(300.0))
                                             .object_fit(ObjectFit::Contain),
@@ -2809,7 +2855,7 @@ impl Render for WireLoomGpuiView {
                                             cx.notify();
                                         }))
                                         .child(
-                                            img(PathBuf::from(&a.local_path))
+                                            img(PathBuf::from(&a.thumb_path))
                                                 .size_full()
                                                 .object_fit(ObjectFit::Cover),
                                         );
@@ -2849,11 +2895,47 @@ impl Render for WireLoomGpuiView {
                             a.mime.clone()
                         };
                         let size_str = format_bytes(a.bytes);
-                        let status_suffix = if is_likely_image_path(&fname) && !a.ready {
+                        let is_img_file = is_likely_image_path(&fname)
+                            || a.mime.to_ascii_lowercase().starts_with("image/");
+                        // Aspect-ratio skeleton placeholder while Core bounded worker generates <=1024px thumbnail!
+                        if is_img_file && !a.image_too_large && a.ready && a.thumb_path.is_empty() {
+                            let (sk_w, sk_h) = if a.image_width > 0 && a.image_height > 0 {
+                                let w = (a.image_width as f32).min(ALBUM_MAX_WIDTH_PX);
+                                let h = (w * (a.image_height as f32 / a.image_width as f32))
+                                    .clamp(96.0, 260.0);
+                                (w.max(140.0), h)
+                            } else {
+                                (240.0, 140.0)
+                            };
+                            body_col = body_col.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(sk_w))
+                                    .h(px(sk_h))
+                                    .rounded(px(ALBUM_RADIUS_PX))
+                                    .bg(rgb(theme.bg_l2_rgb))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff12))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(theme.text_muted_rgb))
+                                    .child(format!("⏳ {fname}")),
+                            );
+                            continue;
+                        }
+                        let status_suffix = if a.image_too_large {
+                            format!(
+                                " · {}×{} · {}",
+                                a.image_width, a.image_height, s.image_too_large_note
+                            )
+                        } else if is_img_file && !a.ready {
                             format!(" · {}", s.attachment_downloading)
                         } else {
                             String::new()
                         };
+                        let open_ext_path = a.local_path.clone();
+                        let show_open_ext = a.image_too_large && !open_ext_path.is_empty();
                         body_col = body_col.child(
                             div()
                                 .flex()
@@ -2861,7 +2943,7 @@ impl Render for WireLoomGpuiView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.0))
-                                .max_w(px(400.0))
+                                .max_w(px(420.0))
                                 .px(px(10.0))
                                 .py(px(8.0))
                                 .rounded(px(8.0))
@@ -2892,6 +2974,18 @@ impl Render for WireLoomGpuiView {
                                                 .child(format!("{size_str} · {mime_tag}{status_suffix}")),
                                         ),
                                 )
+                                .when(show_open_ext, |el| {
+                                    let op = open_ext_path.clone();
+                                    el.child(
+                                        btn(
+                                            s.open_file,
+                                            SharedString::from(format!("msg-file-open-{idx}-{fi}")),
+                                        )
+                                        .on_click(move |_, _, _| {
+                                            open_file_native(&op);
+                                        }),
+                                    )
+                                })
                                 .when(!fid.is_empty(), |el| {
                                     el.child(
                                         btn(
@@ -4839,9 +4933,9 @@ impl Render for WireLoomGpuiView {
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
-                        .bg(rgb(0x131720))
+                        .bg(rgb(theme.bg_l2_rgb))
                         .border_1()
-                        .border_color(rgb(0x283140))
+                        .border_color(rgb(theme.border_rgb))
                         .child(
                             btn(
                                 if self.forza.udp_listening {
@@ -8491,10 +8585,14 @@ impl Render for WireLoomGpuiView {
                     .min_w_0()
                     .h_full()
                     .child(
-                        img(PathBuf::from(&item.local_path))
-                            .max_w_full()
-                            .max_h_full()
-                            .object_fit(ObjectFit::Contain),
+                        img(PathBuf::from(if !item.preview_path.is_empty() {
+                            &item.preview_path
+                        } else {
+                            &item.local_path
+                        }))
+                        .max_w_full()
+                        .max_h_full()
+                        .object_fit(ObjectFit::Contain),
                     ),
             );
             if total > 1 {

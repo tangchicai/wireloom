@@ -1029,7 +1029,9 @@ QVariantMap WireLoomBridge::strings() const {
     put("accentCustomPlaceholder", "Custom #RRGGBB", "自定义 #RRGGBB");
     put("accentApply", "Apply", "应用");
     put("saveFile", "Save", "保存");
+    put("openFile", "Open", "打开");
     put("attachmentDownloading", "Syncing attachment...", "正在同步附件...");
+    put("imageTooLargeNote", "Image resolution too large — click to open externally", "图片分辨率过大，点击用外部程序打开");
     put("expandComposer", "Expand input", "展开输入");
     put("collapseComposer", "Collapse input", "收起输入");
     put("sidebarFilterPlaceholder", "Filter channels & peers...", "筛选频道与节点...");
@@ -2809,19 +2811,27 @@ QVariantMap WireLoomBridge::messageToVariant(const ChatMessage& m) const {
     row.insert(QStringLiteral("attachmentLocalPath"), QString::fromStdString(m.attachment_local_path()));
     row.insert(QStringLiteral("attachmentReady"), m.attachment_ready());
 
-    // Multi-attachment album & file card projection (with legacy single-attachment fallback)
+    // Multi-attachment album & file card projection (two-tier: thumb_path <=1024px in bubble, preview_path <=4096px in lightbox)
     QVariantList readyImages;
     QVariantList fileCards;
-    auto pushAtt = [&](const QString& fidHex, const QString& fname, const QString& mime, quint64 bytes, const QString& lpath, bool ready, bool isImgHint) {
+    auto pushAtt = [&](const QString& fidHex, const QString& fname, const QString& mime, quint64 bytes,
+                       const QString& lpath, const QString& thumbPath, const QString& previewPath,
+                       quint32 imgW, quint32 imgH, bool tooLarge, bool ready, bool isImgHint) {
         const bool isI = isImgHint || isImageFileNameOrMime(fname, mime);
         const QString sz = formatBytes(bytes);
-        if (isI && ready && !lpath.isEmpty() && QFileInfo::exists(lpath)) {
+        const QString safeThumb = !thumbPath.isEmpty() ? thumbPath : QString();
+        const QString safePrev = !previewPath.isEmpty() ? previewPath : safeThumb;
+        if (isI && ready && !tooLarge && !safeThumb.isEmpty() && QFileInfo::exists(safeThumb)) {
             QVariantMap im;
             im.insert(QStringLiteral("fileIdHex"), fidHex);
             im.insert(QStringLiteral("filename"), fname.isEmpty() ? QStringLiteral("image") : fname);
             im.insert(QStringLiteral("mime"), mime);
             im.insert(QStringLiteral("sizeLabel"), sz);
-            im.insert(QStringLiteral("localPath"), lpath);
+            im.insert(QStringLiteral("localPath"), lpath.isEmpty() ? safeThumb : lpath);
+            im.insert(QStringLiteral("thumbPath"), safeThumb);
+            im.insert(QStringLiteral("previewPath"), safePrev.isEmpty() ? safeThumb : safePrev);
+            im.insert(QStringLiteral("imageWidth"), imgW);
+            im.insert(QStringLiteral("imageHeight"), imgH);
             readyImages.append(im);
         } else {
             QVariantMap fc;
@@ -2829,6 +2839,10 @@ QVariantMap WireLoomBridge::messageToVariant(const ChatMessage& m) const {
             fc.insert(QStringLiteral("filename"), fname.isEmpty() ? QStringLiteral("attachment") : fname);
             fc.insert(QStringLiteral("mime"), mime.isEmpty() ? QStringLiteral("file") : mime);
             fc.insert(QStringLiteral("sizeLabel"), sz);
+            fc.insert(QStringLiteral("localPath"), lpath);
+            fc.insert(QStringLiteral("imageWidth"), imgW);
+            fc.insert(QStringLiteral("imageHeight"), imgH);
+            fc.insert(QStringLiteral("imageTooLarge"), tooLarge);
             fc.insert(QStringLiteral("isImage"), isI);
             fc.insert(QStringLiteral("ready"), ready);
             fileCards.append(fc);
@@ -2842,16 +2856,27 @@ QVariantMap WireLoomBridge::messageToVariant(const ChatMessage& m) const {
                 QString::fromStdString(a.mime()),
                 a.bytes(),
                 QString::fromStdString(a.local_path()),
+                QString::fromStdString(a.thumb_path()),
+                QString::fromStdString(a.preview_path()),
+                a.image_width(),
+                a.image_height(),
+                a.image_too_large(),
                 a.ready(),
                 a.is_image());
         }
     } else if (!m.attachment_file_id().empty() || !m.attachment_local_path().empty() || !m.attachment_filename().empty()) {
+        const QString lp = QString::fromStdString(m.attachment_local_path());
         pushAtt(
             toHexFull(m.attachment_file_id()),
             attName,
             attMime,
             attBytes,
-            QString::fromStdString(m.attachment_local_path()),
+            lp,
+            lp,
+            lp,
+            0,
+            0,
+            false,
             m.attachment_ready(),
             isImg);
     }

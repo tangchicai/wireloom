@@ -2329,11 +2329,13 @@ ApplicationWindow {
                                                     clip: true
                                                     Image {
                                                         anchors.fill: parent
-                                                        source: modelData.localPath && modelData.localPath.length > 0 ? ("file://" + modelData.localPath) : ""
+                                                        source: (modelData.thumbPath && modelData.thumbPath.length > 0)
+                                                            ? ("file://" + modelData.thumbPath)
+                                                            : (modelData.localPath && modelData.localPath.length > 0 ? ("file://" + modelData.localPath) : "")
                                                         fillMode: (msgCard.ListView.view && modelData && parent.parent.rowItems.length === 1 && (msgDelegate.parent ? true : true)) ? (msgCard.albumIsSingle ? Image.PreserveAspectFit : Image.PreserveAspectCrop) : Image.PreserveAspectCrop
                                                         asynchronous: true
                                                         cache: true
-                                                        sourceSize.width: 440
+                                                        sourceSize.width: 512
                                                     }
                                                     Rectangle {
                                                         visible: modelData.overflowText && modelData.overflowText.length > 0
@@ -2388,9 +2390,19 @@ ApplicationWindow {
                                             Label {
                                                 text: (modelData.sizeLabel || "")
                                                     + " · " + (modelData.mime || "file")
-                                                    + (modelData.isImage && !modelData.ready ? (" · " + wireloom.tr.attachmentDownloading) : "")
+                                                    + (modelData.imageTooLarge
+                                                        ? (" · " + (modelData.imageWidth || 0) + "×" + (modelData.imageHeight || 0) + " · " + wireloom.tr.imageTooLargeNote)
+                                                        : (modelData.isImage && !modelData.ready ? (" · " + wireloom.tr.attachmentDownloading) : ""))
                                                 color: wireloom.theme.textSecondary; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true
                                             }
+                                        }
+                                        Button {
+                                            visible: modelData.imageTooLarge && modelData.localPath && modelData.localPath.length > 0
+                                            text: wireloom.tr.openFile
+                                            font.pixelSize: 11
+                                            palette.button: wireloom.theme.badgeBg
+                                            palette.buttonText: wireloom.theme.badgeText
+                                            onClicked: wireloom.openImage(modelData.localPath)
                                         }
                                         Button {
                                             visible: modelData.fileIdHex && modelData.fileIdHex.length > 0
@@ -2760,9 +2772,12 @@ ApplicationWindow {
                     Layout.fillHeight: true
                     Image {
                         anchors.fill: parent
-                        source: lightboxOverlay.curImg.localPath ? ("file://" + lightboxOverlay.curImg.localPath) : ""
+                        source: (lightboxOverlay.curImg.previewPath && lightboxOverlay.curImg.previewPath.length > 0)
+                            ? ("file://" + lightboxOverlay.curImg.previewPath)
+                            : (lightboxOverlay.curImg.localPath ? ("file://" + lightboxOverlay.curImg.localPath) : "")
                         fillMode: Image.PreserveAspectFit
                         asynchronous: true
+                        sourceSize.width: 2048
                     }
                     MouseArea {
                         anchors.fill: parent

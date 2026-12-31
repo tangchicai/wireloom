@@ -170,6 +170,7 @@ pub struct WireLoomCore {
     image_cache_dir: PathBuf,
     image_fetch_inflight: Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
     image_fetch_sem: Arc<tokio::sync::Semaphore>,
+    media_lru: Arc<wireloom_media::BoundedMediaLru>,
     adapter_settings: Arc<RwLock<AdapterSettings>>,
     adapters_cache: Arc<RwLock<Vec<AdapterInfo>>>,
     events_tx: broadcast::Sender<Event>,
@@ -431,6 +432,9 @@ impl WireLoomCore {
             image_cache_dir,
             image_fetch_inflight: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             image_fetch_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            media_lru: Arc::new(wireloom_media::BoundedMediaLru::new(
+                wireloom_media::DEFAULT_MEDIA_LRU_BYTES,
+            )),
             adapter_settings: Arc::new(RwLock::new(settings)),
             adapters_cache: Arc::new(RwLock::new(adapters)),
             events_tx,
@@ -1770,19 +1774,21 @@ impl WireLoomCore {
         self.store.load_local_state().ok().map(|s| s.identity.node_id())
     }
 
-    /// Resolves cached local preview paths for all attachments of a message.
-    /// When `allow_blocking_transcode` is false (e.g. `list_messages`), already-cached paths
-    /// are returned immediately while uncached JXL/HEIC previews are scheduled asynchronously
-    /// so UI listing never blocks.
+    /// Resolves two-tier cached image metadata & paths for all attachments of a message.
+    ///
+    /// - When `allow_blocking_transcode` is false (e.g. `list_messages`), returns LRU/disk-cached
+    ///   thumbnails immediately and schedules uncached images onto the bounded background worker
+    ///   pool (`max_concurrent_decodes = 2`) so UI listing never blocks.
+    /// - Header precheck rejects >16384px / >100MP images before decoding pixels (`image_too_large = true`).
     fn resolve_message_attachment_paths(
         &self,
         msg: &StoredMessage,
         allow_blocking_transcode: bool,
-    ) -> Vec<String> {
+    ) -> Vec<ResolvedAttachmentAssets> {
         msg.attachments
             .iter()
             .map(|att| {
-                self.ensure_cached_image_path_for_att(
+                self.ensure_cached_image_assets_for_att(
                     msg.event_id,
                     att,
                     allow_blocking_transcode,
@@ -1791,59 +1797,195 @@ impl WireLoomCore {
             .collect()
     }
 
-    fn ensure_cached_image_path_for_att(
+    fn ensure_cached_image_assets_for_att(
         &self,
         mid: [u8; 32],
         att: &StoredAttachment,
         allow_blocking_transcode: bool,
-    ) -> String {
+    ) -> ResolvedAttachmentAssets {
         if !att.ready || !is_image_attachment(&att.mime, &att.filename) {
-            return String::new();
+            return ResolvedAttachmentAssets::default();
         }
         let ext = image_extension_for(&att.mime, &att.filename);
         let hex = wireloom_crypto::encode_hex(&att.file_id);
         let raw_dest = self.image_cache_dir.join(format!("{hex}.{ext}"));
-        let preview_dest = self.image_cache_dir.join(format!("{hex}.preview.png"));
+        let raw_str = if raw_dest.is_file() {
+            raw_dest.to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
 
-        // Fast-path: check already-cached modern preview PNG first (zero I/O overhead).
-        if preview_dest.is_file()
-            && std::fs::metadata(&preview_dest)
-                .map(|m| m.len() > 8)
-                .unwrap_or(false)
-        {
-            return preview_dest.to_string_lossy().into_owned();
+        // 1. Fast path: bounded 192 MiB in-memory LRU hit (zero disk I/O).
+        if let Some(cached) = self.media_lru.get(&att.file_id) {
+            let thumb_valid = cached.too_large
+                || (!cached.thumb_path.is_empty() && Path::new(&cached.thumb_path).is_file());
+            if thumb_valid {
+                return ResolvedAttachmentAssets {
+                    local_path: raw_str,
+                    thumb_path: cached.thumb_path,
+                    preview_path: cached.preview_path,
+                    width: cached.width,
+                    height: cached.height,
+                    too_large: cached.too_large,
+                };
+            }
         }
 
+        // 2. Ensure raw original file is exported from Mini ChunkStore (off UI thread).
         if !raw_dest.is_file() {
             if !allow_blocking_transcode {
                 self.schedule_attachment_preview_prepare(mid, att.clone());
-                return String::new();
+                return ResolvedAttachmentAssets::default();
             }
             if std::fs::create_dir_all(&self.image_cache_dir).is_err()
                 || self.chunks.export_file(&att.file_id, &raw_dest).is_err()
             {
-                return String::new();
+                return ResolvedAttachmentAssets::default();
             }
         }
-        // Inspect actual magic header so mislabeled/corrupt files never produce broken image thumbnails.
+        let raw_str = raw_dest.to_string_lossy().into_owned();
+
+        // 3. Fast header-only dimension precheck (ZERO full-pixel allocation!).
+        let hdr = wireloom_media::probe_image_header(&raw_dest);
+        if let Some(h) = hdr
+            && h.too_large
+        {
+            let assets = wireloom_media::PreparedImageAssets {
+                width: h.width,
+                height: h.height,
+                too_large: true,
+                thumb_path: String::new(),
+                preview_path: String::new(),
+            };
+            self.media_lru.insert(att.file_id, assets, 4096);
+            return ResolvedAttachmentAssets {
+                local_path: raw_str,
+                thumb_path: String::new(),
+                preview_path: String::new(),
+                width: h.width,
+                height: h.height,
+                too_large: true,
+            };
+        }
+
+        // 4. Check if disk Level 1 thumbnail is already present on disk (non-blocking).
+        let thumb_jpg = self.image_cache_dir.join(format!("{hex}.thumb.jpg"));
+        let thumb_png = self.image_cache_dir.join(format!("{hex}.thumb.png"));
+        let prev_jpg = self.image_cache_dir.join(format!("{hex}.preview.jpg"));
+        let prev_png = self.image_cache_dir.join(format!("{hex}.preview.png"));
         let detected = detect_attachment_mime(&raw_dest);
-        match detected {
-            "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" => {
-                raw_dest.to_string_lossy().into_owned()
+        let native_fmt = matches!(
+            detected,
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp"
+        );
+        let existing_thumb = if thumb_png.is_file() {
+            Some(thumb_png.to_string_lossy().into_owned())
+        } else if thumb_jpg.is_file() {
+            Some(thumb_jpg.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let existing_prev = if prev_png.is_file() {
+            Some(prev_png.to_string_lossy().into_owned())
+        } else if prev_jpg.is_file() {
+            Some(prev_jpg.to_string_lossy().into_owned())
+        } else if native_fmt
+            && hdr.is_some_and(|h| {
+                h.width <= wireloom_media::LIGHTBOX_PREVIEW_MAX_SIDE
+                    && h.height <= wireloom_media::LIGHTBOX_PREVIEW_MAX_SIDE
+            })
+        {
+            Some(raw_str.clone())
+        } else {
+            None
+        };
+        if let (Some(tp), Some(pp)) = (existing_thumb, existing_prev) {
+            let (w, h) = hdr.map(|x| (x.width, x.height)).unwrap_or((0, 0));
+            let assets = wireloom_media::PreparedImageAssets {
+                width: w,
+                height: h,
+                too_large: false,
+                thumb_path: tp.clone(),
+                preview_path: pp.clone(),
+            };
+            let est = wireloom_media::estimate_thumb_mem_bytes(&assets);
+            self.media_lru.insert(att.file_id, assets, est);
+            return ResolvedAttachmentAssets {
+                local_path: raw_str,
+                thumb_path: tp,
+                preview_path: pp,
+                width: w,
+                height: h,
+                too_large: false,
+            };
+        }
+
+        // 5. Not cached yet: if non-blocking call, return header dimensions for skeleton & schedule worker!
+        if !allow_blocking_transcode {
+            self.schedule_attachment_preview_prepare(mid, att.clone());
+            let (w, h) = hdr.map(|x| (x.width, x.height)).unwrap_or((0, 0));
+            return ResolvedAttachmentAssets {
+                local_path: raw_str,
+                thumb_path: String::new(),
+                preview_path: String::new(),
+                width: w,
+                height: h,
+                too_large: false,
+            };
+        }
+
+        // 6. Blocking bounded-pool worker decode + Level 1 (<=1024px) & Level 2 (<=4096px) generation.
+        let prepared = match detected {
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" | "image/jxl" => {
+                wireloom_media::prepare_two_tier_image_cache(
+                    &raw_dest,
+                    &self.image_cache_dir,
+                    &hex,
+                    native_fmt,
+                )
+                .ok()
             }
-            "image/jxl" | "image/heic" | "image/heif" | "image/avif" => {
-                if !allow_blocking_transcode {
-                    self.schedule_attachment_preview_prepare(mid, att.clone());
-                    return String::new();
-                }
-                if transcode_modern_image_to_png(&raw_dest, &preview_dest, detected) {
-                    preview_dest.to_string_lossy().into_owned()
+            "image/heic" | "image/heif" | "image/avif" => {
+                let decoded_png = self.image_cache_dir.join(format!("{hex}.decoded.tmp.png"));
+                let out = if transcode_modern_image_to_png(&raw_dest, &decoded_png, detected) {
+                    wireloom_media::prepare_two_tier_image_cache(
+                        &decoded_png,
+                        &self.image_cache_dir,
+                        &hex,
+                        false,
+                    )
+                    .ok()
                 } else {
-                    // Smooth fallback: return empty path so all GUIs render a standard File Message Card.
-                    String::new()
-                }
+                    None
+                };
+                let _ = std::fs::remove_file(&decoded_png);
+                out
             }
-            _ => String::new(),
+            _ => None,
+        };
+
+        if let Some(assets) = prepared {
+            let est = wireloom_media::estimate_thumb_mem_bytes(&assets);
+            self.media_lru.insert(att.file_id, assets.clone(), est);
+            ResolvedAttachmentAssets {
+                local_path: raw_str,
+                thumb_path: assets.thumb_path,
+                preview_path: assets.preview_path,
+                width: assets.width,
+                height: assets.height,
+                too_large: assets.too_large,
+            }
+        } else {
+            // Smooth fallback: keep original local_path so GUIs render a safe File Card.
+            let (w, h) = hdr.map(|x| (x.width, x.height)).unwrap_or((0, 0));
+            ResolvedAttachmentAssets {
+                local_path: raw_str,
+                thumb_path: String::new(),
+                preview_path: String::new(),
+                width: w,
+                height: h,
+                too_large: false,
+            }
         }
     }
 
@@ -1863,17 +2005,17 @@ impl WireLoomCore {
             rt.spawn(async move {
                 let _permit = core_img.image_fetch_sem.acquire().await.ok();
                 let core_cache = core_img.clone();
-                let path = tokio::task::spawn_blocking(move || {
-                    core_cache.ensure_cached_image_path_for_att(mid, &att, true)
+                let resolved = tokio::task::spawn_blocking(move || {
+                    core_cache.ensure_cached_image_assets_for_att(mid, &att, true)
                 })
                 .await
                 .unwrap_or_default();
-                if !path.is_empty()
+                if (!resolved.thumb_path.is_empty() || resolved.too_large)
                     && let Ok(Some(updated)) = core_img.store.get_message(&mid)
                 {
                     let core_cache2 = core_img.clone();
                     let updated_clone = updated.clone();
-                    let paths = tokio::task::spawn_blocking(move || {
+                    let assets = tokio::task::spawn_blocking(move || {
                         core_cache2.resolve_message_attachment_paths(&updated_clone, false)
                     })
                     .await
@@ -1881,7 +2023,7 @@ impl WireLoomCore {
                     let lid = core_img.local_node_id();
                     core_img.emit_event(event::Payload::ChatMessageReceived(
                         ipc::ChatMessageReceived {
-                            message: Some(message_to_proto(&updated, true, lid, &paths)),
+                            message: Some(message_to_proto(&updated, true, lid, &assets)),
                         },
                     ));
                 }
@@ -3140,7 +3282,16 @@ fn transcode_modern_image_to_png(src: &Path, dst: &Path, mime: &str) -> bool {
     let s = src.as_os_str();
     let t = tmp.as_os_str();
     let converted = if mime == "image/jxl" {
-        try_cmd("djxl", &[s, t])
+        // Pure-Rust cross-platform JXL decode first (works on Windows/Linux/macOS with zero external CLI!)
+        let native_ok = wireloom_media::decode_jxl_path(src)
+            .and_then(|img| {
+                img.save(&tmp)
+                    .map_err(|e| wireloom_media::MediaError::Encode(e.to_string()))
+            })
+            .is_ok()
+            && ok_png(&tmp);
+        native_ok
+            || try_cmd("djxl", &[s, t])
             || try_cmd("magick", &[s, t])
             || try_cmd(
                 "ffmpeg",
@@ -3490,36 +3641,51 @@ fn image_extension_for(mime: &str, filename: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ResolvedAttachmentAssets {
+    local_path: String,
+    thumb_path: String,
+    preview_path: String,
+    width: u32,
+    height: u32,
+    too_large: bool,
+}
+
 fn message_to_proto(
     msg: &StoredMessage,
     synced: bool,
     local_node_id: Option<NodeId>,
-    attachment_local_paths: &[String],
+    attachment_assets: &[ResolvedAttachmentAssets],
 ) -> ipc::ChatMessage {
     let attachments: Vec<ipc::MessageAttachment> = msg
         .attachments
         .iter()
         .enumerate()
         .map(|(idx, att)| {
-            let local_path = attachment_local_paths
-                .get(idx)
-                .cloned()
-                .unwrap_or_default();
-            let is_img = is_image_attachment(&att.mime, &att.filename) && !local_path.is_empty();
+            let resolved = attachment_assets.get(idx).cloned().unwrap_or_default();
+            let is_img = is_image_attachment(&att.mime, &att.filename)
+                && !resolved.too_large
+                && !resolved.thumb_path.is_empty();
             ipc::MessageAttachment {
                 file_id: att.file_id.to_vec(),
                 filename: att.filename.clone(),
                 mime: att.mime.clone(),
                 bytes: att.bytes,
-                local_path,
+                local_path: resolved.local_path,
                 ready: att.ready,
                 is_image: is_img,
+                thumb_path: resolved.thumb_path,
+                image_width: resolved.width,
+                image_height: resolved.height,
+                image_too_large: resolved.too_large,
+                preview_path: resolved.preview_path,
             }
         })
         .collect();
-    let first_local_path = attachment_local_paths
+    // Legacy single-attachment preview path points strictly to the safe <=1024px thumbnail!
+    let first_thumb_path = attachment_assets
         .first()
-        .cloned()
+        .map(|a| a.thumb_path.clone())
         .unwrap_or_default();
 
     ipc::ChatMessage {
@@ -3548,7 +3714,7 @@ fn message_to_proto(
         attachment_filename: msg.attachment_filename.clone(),
         attachment_mime: msg.attachment_mime.clone(),
         attachment_bytes: msg.attachment_bytes,
-        attachment_local_path: first_local_path,
+        attachment_local_path: first_thumb_path,
         attachment_ready: msg.attachment_ready,
         attachments,
     }

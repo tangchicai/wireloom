@@ -1,0 +1,12 @@
+[package]
+name = "wireloom-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+imagesize = "0.15"
+jxl-encoder = { version = "0.4.1", default-features = false, features = ["std"] }
+jxl-oxide = { version = "0.12", default-features = false }
+tracing = { workspace = true }

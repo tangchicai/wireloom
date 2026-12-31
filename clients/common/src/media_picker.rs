@@ -650,7 +650,12 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Saves raw pasted image bytes into WireLoom's local clipboard-images cache directory.
+/// Encodes raw pasted clipboard bitmap/image bytes into **JPEG XL Modular Lossless** (`effort = 3`,
+/// `clip-<timestamp>.jxl`) inside WireLoom's local clipboard-images cache directory.
+///
+/// Only falls back to saving the raw extension if the input cannot be encoded (e.g. animated GIF).
+/// NOTE: Never call this on existing local files picked/dropped/copied via URI/CF_HDROP — those
+/// must pass through in their original format untouched.
 pub fn save_clipboard_image_bytes(bytes: &[u8], ext: &str) -> Option<String> {
     if bytes.is_empty() {
         return None;
@@ -660,6 +665,7 @@ pub fn save_clipboard_image_bytes(bytes: &[u8], ext: &str) -> Option<String> {
         "webp" => "webp",
         "gif" => "gif",
         "bmp" => "bmp",
+        "jxl" => "jxl",
         _ => "png",
     };
     let dir = dirs::cache_dir()
@@ -671,6 +677,17 @@ pub fn save_clipboard_image_bytes(bytes: &[u8], ext: &str) -> Option<String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+
+    // Keep animated GIF untouched if pasted as image/gif; otherwise encode lossless JXL.
+    if clean_ext != "gif" {
+        if let Ok(jxl_bytes) = wireloom_media::encode_clipboard_bytes_to_jxl_lossless(bytes) {
+            let jxl_path = wireloom_media::clipboard_jxl_cache_path(&dir, ts);
+            if std::fs::write(&jxl_path, &jxl_bytes).is_ok() {
+                return Some(jxl_path.to_string_lossy().into_owned());
+            }
+        }
+    }
+
     let path: PathBuf = dir.join(format!("clip-{ts}.{clean_ext}"));
     std::fs::write(&path, bytes).ok()?;
     Some(path.to_string_lossy().into_owned())
@@ -719,8 +736,11 @@ pub fn extract_file_path_from_text(text: &str) -> Option<String> {
     extract_file_paths_from_text(text).into_iter().next()
 }
 
-/// Checks if the system clipboard currently holds an image or file URI (Wayland `wl-paste` / Windows Forms)
-/// and returns a local file path ready to attach via Core.
+/// Checks if the system clipboard currently holds a local file URI (`CF_HDROP` / `text/uri-list`)
+/// or raw clipboard image bitmap (Wayland `wl-paste` / Windows Forms).
+///
+/// - Existing local files copied from a file manager are returned **as-is** (zero re-encoding).
+/// - Raw clipboard bitmap/screenshot data is encoded into **JXL Lossless** (`clip-<ts>.jxl`).
 pub fn read_clipboard_image_to_file() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -728,18 +748,31 @@ pub fn read_clipboard_image_to_file() -> Option<String> {
             && types_out.status.success()
         {
             let types = String::from_utf8_lossy(&types_out.stdout);
-            let picked = if types.lines().any(|l| l.trim() == "image/png") {
-                Some(("image/png", "png"))
-            } else if types.lines().any(|l| l.trim() == "image/jpeg") {
-                Some(("image/jpeg", "jpg"))
-            } else if types.lines().any(|l| l.trim() == "image/webp") {
-                Some(("image/webp", "webp"))
-            } else if types.lines().any(|l| l.trim() == "image/jxl") {
+            // 1. Existing local files copied from file manager -> pass through untouched!
+            if types.lines().any(|l| l.trim() == "text/uri-list")
+                && let Ok(uri_out) = Command::new("wl-paste")
+                    .args(["--no-newline", "--type", "text/uri-list"])
+                    .output()
+                && uri_out.status.success()
+            {
+                let text = String::from_utf8_lossy(&uri_out.stdout);
+                if let Some(p) = extract_file_path_from_text(&text) {
+                    return Some(p);
+                }
+            }
+            // 2. Raw clipboard bitmap/image stream -> encode as JXL Lossless!
+            let picked = if types.lines().any(|l| l.trim() == "image/jxl") {
                 Some(("image/jxl", "jxl"))
-            } else if types.lines().any(|l| l.trim() == "image/heic") {
-                Some(("image/heic", "heic"))
+            } else if types.lines().any(|l| l.trim() == "image/png") {
+                Some(("image/png", "png"))
             } else if types.lines().any(|l| l.trim() == "image/bmp") {
                 Some(("image/bmp", "bmp"))
+            } else if types.lines().any(|l| l.trim() == "image/webp") {
+                Some(("image/webp", "webp"))
+            } else if types.lines().any(|l| l.trim() == "image/jpeg") {
+                Some(("image/jpeg", "jpg"))
+            } else if types.lines().any(|l| l.trim() == "image/gif") {
+                Some(("image/gif", "gif"))
             } else {
                 None
             };
@@ -751,17 +784,6 @@ pub fn read_clipboard_image_to_file() -> Option<String> {
                 && !img_out.stdout.is_empty()
             {
                 return save_clipboard_image_bytes(&img_out.stdout, ext);
-            }
-            if types.lines().any(|l| l.trim() == "text/uri-list")
-                && let Ok(uri_out) = Command::new("wl-paste")
-                    .args(["--no-newline", "--type", "text/uri-list"])
-                    .output()
-                && uri_out.status.success()
-            {
-                let text = String::from_utf8_lossy(&uri_out.stdout);
-                if let Some(p) = extract_file_path_from_text(&text) {
-                    return Some(p);
-                }
             }
         }
         None
@@ -779,17 +801,18 @@ pub fn read_clipboard_image_to_file() -> Option<String> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let dest = dir.join(format!("clip-{ts}.png"));
-        let dest_str = dest.to_string_lossy().replace('\'', "''");
+        let tmp_png = dir.join(format!("clip-raw-{ts}.png"));
+        let dest_str = tmp_png.to_string_lossy().replace('\'', "''");
+        // Check CF_HDROP (FileDropList) FIRST so copied local files stay untouched in original format!
         let script = format!(
             "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; \
-             if ([System.Windows.Forms.Clipboard]::ContainsImage()) {{ \
+             if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {{ \
+               $f = [System.Windows.Forms.Clipboard]::GetFileDropList(); \
+               if ($f.Count -gt 0) {{ Write-Output ('FILE:' + $f[0]) }} \
+             }} elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {{ \
                $img = [System.Windows.Forms.Clipboard]::GetImage(); \
                $img.Save('{dest_str}', [System.Drawing.Imaging.ImageFormat]::Png); \
                Write-Output 'IMG' \
-             }} elseif ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {{ \
-               $f = [System.Windows.Forms.Clipboard]::GetFileDropList(); \
-               if ($f.Count -gt 0) {{ Write-Output ('FILE:' + $f[0]) }} \
              }}"
         );
         if let Ok(out) = Command::new("powershell")
@@ -799,13 +822,17 @@ pub fn read_clipboard_image_to_file() -> Option<String> {
             && out.status.success()
         {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s == "IMG" && dest.is_file() {
-                return Some(dest.to_string_lossy().into_owned());
-            }
             if let Some(fp) = s.strip_prefix("FILE:") {
                 let fp = fp.trim();
                 if Path::new(fp).is_file() {
                     return Some(fp.to_string());
+                }
+            }
+            if s == "IMG" && tmp_png.is_file() {
+                let raw = std::fs::read(&tmp_png).ok();
+                let _ = std::fs::remove_file(&tmp_png);
+                if let Some(bytes) = raw {
+                    return save_clipboard_image_bytes(&bytes, "png");
                 }
             }
         }

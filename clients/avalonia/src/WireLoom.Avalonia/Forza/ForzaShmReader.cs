@@ -4,13 +4,13 @@ using System.Text;
 
 namespace WireLoom.Avalonia.Forza;
 
-// Exact binary layout matching `core/crates/core-forza/src/shm.rs` & `parser.rs`.
+// Exact binary layout matching `core/crates/core-forza/src/shm.rs` & `parser.rs` (SHM v2: 60Hz x 60s trace ring).
 public static class ForzaShmConstants
 {
-    public const uint Version = 1;
+    public const uint Version = 2;
     public const int MaxDrivers = 16;
     public const int TrackPoints = 2048;
-    public const int TracePoints = 600;
+    public const int TracePoints = 3600;
     public const int GTrailPoints = 64;
     public const int HeaderSize = 128;
     public const int TelemetrySize = 384;

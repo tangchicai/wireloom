@@ -7,10 +7,11 @@ use memmap2::{Mmap, MmapMut};
 use crate::parser::{DetectedGame, ForzaError, ForzaTelemetryFrame, GameProfile};
 
 pub const FORZA_SHM_MAGIC: [u8; 4] = *b"WLFZ";
-pub const FORZA_SHM_VERSION: u32 = 1;
+pub const FORZA_SHM_VERSION: u32 = 2;
 pub const FORZA_MAX_DRIVERS: usize = 16;
 pub const FORZA_TRACK_POINTS: usize = 2048;
-pub const FORZA_TRACE_POINTS: usize = 600;
+/// 60 Hz × 60 seconds = 3600 trace samples (1 full minute at native telemetry cadence).
+pub const FORZA_TRACE_POINTS: usize = 3600;
 pub const FORZA_G_TRAIL_POINTS: usize = 64;
 
 pub const FORZA_ACTIVE_STREAMING: u32 = 1 << 0;
@@ -151,6 +152,184 @@ const _: () = assert!(std::mem::size_of::<ForzaDriverSlot>() == FORZA_DRIVER_SLO
 const _: () = assert!(std::mem::size_of::<ForzaTrackPoint>() == 12);
 const _: () = assert!(std::mem::size_of::<ForzaTracePoint>() == 16);
 const _: () = assert!(std::mem::size_of::<ForzaGPoint>() == 8);
+// Cross-language ABI layout invariants (must match clients/qt6/src/forza_shm_reader.h & Avalonia ForzaShmReader.cs):
+const _: () = assert!(OFFSET_DRIVERS == 128);
+const _: () = assert!(OFFSET_TRACK_PRIMARY == 17_280);
+const _: () = assert!(OFFSET_TRACK_SECONDARY == 41_888);
+const _: () = assert!(OFFSET_TRACE_PRIMARY == 66_496);
+const _: () = assert!(TRACE_RING_BYTES == 57_632);
+const _: () = assert!(OFFSET_G_TRAIL_PRIMARY == 124_128);
+const _: () = assert!(FORZA_SHM_TOTAL_BYTES == 124_656);
+
+/// Peak-preserving Min-Max bucket decimation for 60Hz telemetry line charts.
+///
+/// Reduces up to 3600 raw samples into `buckets` (typically 240–360) time buckets,
+/// emitting each bucket's local minimum and maximum in chronological order.
+/// Preserves every rev-limiter sawtooth and instant throttle spike while eliminating
+/// stride-sampling aliasing flicker and cutting stroke tessellation cost by ~85–90%.
+pub fn decimate_trace_minmax(
+    trace: &[ForzaTracePoint],
+    buckets: usize,
+    imperial: bool,
+    spd_out: &mut Vec<(f32, f32)>,
+    rpm_out: &mut Vec<(f32, f32)>,
+    thr_out: &mut Vec<(f32, f32)>,
+) {
+    spd_out.clear();
+    rpm_out.clear();
+    thr_out.clear();
+    let n = trace.len();
+    if n == 0 {
+        return;
+    }
+    let scale = if imperial { 0.621_371_f32 } else { 1.0_f32 };
+    let denom = (n.saturating_sub(1)).max(1) as f32;
+    let buckets = buckets.clamp(64, 480);
+
+    if n <= buckets * 2 {
+        spd_out.reserve(n);
+        rpm_out.reserve(n);
+        thr_out.reserve(n);
+        for (i, p) in trace.iter().enumerate() {
+            let x = i as f32 / denom;
+            spd_out.push((x, (p.speed_kph * scale).max(0.0)));
+            rpm_out.push((x, p.rpm_norm.clamp(0.0, 1.0)));
+            thr_out.push((x, p.throttle.clamp(0.0, 1.0)));
+        }
+        return;
+    }
+
+    spd_out.reserve(buckets * 2);
+    rpm_out.reserve(buckets * 2);
+    thr_out.reserve(buckets * 2);
+
+    #[inline]
+    fn push_extrema(
+        out: &mut Vec<(f32, f32)>,
+        min_i: usize,
+        min_v: f32,
+        max_i: usize,
+        max_v: f32,
+        denom: f32,
+    ) {
+        if min_i == max_i || (max_v - min_v).abs() < 1e-4 {
+            out.push((min_i as f32 / denom, min_v));
+        } else if min_i < max_i {
+            out.push((min_i as f32 / denom, min_v));
+            out.push((max_i as f32 / denom, max_v));
+        } else {
+            out.push((max_i as f32 / denom, max_v));
+            out.push((min_i as f32 / denom, min_v));
+        }
+    }
+
+    for b in 0..buckets {
+        let start = b * n / buckets;
+        let end = ((b + 1) * n / buckets).max(start + 1).min(n);
+        if start >= end {
+            continue;
+        }
+        let first = trace[start];
+        let mut s_min_v = (first.speed_kph * scale).max(0.0);
+        let mut s_max_v = s_min_v;
+        let mut s_min_i = start;
+        let mut s_max_i = start;
+
+        let mut r_min_v = first.rpm_norm.clamp(0.0, 1.0);
+        let mut r_max_v = r_min_v;
+        let mut r_min_i = start;
+        let mut r_max_i = start;
+
+        let mut t_min_v = first.throttle.clamp(0.0, 1.0);
+        let mut t_max_v = t_min_v;
+        let mut t_min_i = start;
+        let mut t_max_i = start;
+
+        for (i, p) in trace.iter().enumerate().take(end).skip(start + 1) {
+            let sv = (p.speed_kph * scale).max(0.0);
+            if sv < s_min_v {
+                s_min_v = sv;
+                s_min_i = i;
+            }
+            if sv > s_max_v {
+                s_max_v = sv;
+                s_max_i = i;
+            }
+
+            let rv = p.rpm_norm.clamp(0.0, 1.0);
+            if rv < r_min_v {
+                r_min_v = rv;
+                r_min_i = i;
+            }
+            if rv > r_max_v {
+                r_max_v = rv;
+                r_max_i = i;
+            }
+
+            let tv = p.throttle.clamp(0.0, 1.0);
+            if tv < t_min_v {
+                t_min_v = tv;
+                t_min_i = i;
+            }
+            if tv > t_max_v {
+                t_max_v = tv;
+                t_max_i = i;
+            }
+        }
+
+        push_extrema(spd_out, s_min_i, s_min_v, s_max_i, s_max_v, denom);
+        push_extrema(rpm_out, r_min_i, r_min_v, r_max_i, r_max_v, denom);
+        push_extrema(thr_out, t_min_i, t_min_v, t_max_i, t_max_v, denom);
+    }
+}
+
+/// Damped speed Y-axis ceiling that expands smoothly for fast cars without snapping
+/// when a momentary spike leaves the 1-minute sliding window.
+#[derive(Clone, Copy, Debug)]
+pub struct SpeedScaleDamper {
+    current_max: f32,
+    last_imperial: bool,
+}
+
+impl Default for SpeedScaleDamper {
+    fn default() -> Self {
+        Self {
+            current_max: 320.0,
+            last_imperial: false,
+        }
+    }
+}
+
+impl SpeedScaleDamper {
+    pub fn update(&mut self, trace: &[ForzaTracePoint], imperial: bool) -> f32 {
+        let floor = if imperial { 200.0_f32 } else { 320.0_f32 };
+        let step = if imperial { 20.0_f32 } else { 40.0_f32 };
+        if self.last_imperial != imperial {
+            self.last_imperial = imperial;
+            self.current_max = floor;
+        }
+        let scale = if imperial { 0.621_371_f32 } else { 1.0_f32 };
+        let mut peak = 0.0_f32;
+        for p in trace {
+            let v = p.speed_kph * scale;
+            if v.is_finite() && v > peak {
+                peak = v;
+            }
+        }
+        let target = (((peak * 1.08) / step).ceil() * step).max(floor);
+        if target > self.current_max {
+            // Expand quickly so peaks never clip off the top
+            self.current_max += (target - self.current_max) * 0.35;
+            if (target - self.current_max).abs() < 2.0 {
+                self.current_max = target;
+            }
+        } else if target < self.current_max - step {
+            // Decay very gently with hysteresis so exiting spikes never cause Y-axis flicker
+            self.current_max += (target - self.current_max) * 0.03;
+        }
+        self.current_max.max(floor)
+    }
+}
 
 impl Default for ForzaDriverSlot {
     fn default() -> Self {
@@ -706,5 +885,33 @@ mod tests {
         assert_eq!(reader.read_trace_into(&mut tr), 1);
         let mut gp = [ForzaGPoint::default(); 8];
         assert_eq!(reader.read_g_trail_into(&mut gp), 1);
+    }
+
+    #[test]
+    fn decimate_trace_minmax_preserves_spikes_and_reduces_vertices() {
+        let mut trace = Vec::with_capacity(FORZA_TRACE_POINTS);
+        for i in 0..FORZA_TRACE_POINTS {
+            let saw = (i % 20) as f32 / 19.0;
+            let spike = if i == 1234 { 385.0 } else { 150.0 + saw * 40.0 };
+            let thr = if i == 2345 { 0.0 } else { 1.0 };
+            trace.push(ForzaTracePoint {
+                t_sec: i as f32 / 60.0,
+                speed_kph: spike,
+                rpm_norm: if i == 500 { 1.0 } else { 0.4 + saw * 0.5 },
+                throttle: thr,
+            });
+        }
+        let mut spd = Vec::new();
+        let mut rpm = Vec::new();
+        let mut thr = Vec::new();
+        decimate_trace_minmax(&trace, 300, false, &mut spd, &mut rpm, &mut thr);
+        assert!(spd.len() <= 600 && spd.len() >= 300);
+        assert!(spd.iter().any(|&(_, v)| (v - 385.0).abs() < 0.01), "speed spike lost");
+        assert!(rpm.iter().any(|&(_, v)| (v - 1.0).abs() < 0.01), "rpm peak lost");
+        assert!(thr.iter().any(|&(_, v)| v.abs() < 0.01), "throttle drop lost");
+
+        let mut damper = SpeedScaleDamper::default();
+        let s1 = damper.update(&trace, false);
+        assert!(s1 >= 320.0);
     }
 }

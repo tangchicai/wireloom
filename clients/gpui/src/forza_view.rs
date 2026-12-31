@@ -1,17 +1,22 @@
 use std::f32::consts::PI;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    BorderStyle, Bounds, Context, Edges, PathBuilder, Pixels, Point, Render, Rgba, Window, canvas,
-    div, fill, point, prelude::*, px, quad, rgb, rgba, size, transparent_black,
+    BorderStyle, Bounds, Context, Edges, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point,
+    Render, Rgba, StrokeOptions, Window, canvas, div, fill, point, prelude::*, px, quad, rgb, rgba,
+    size, transparent_black,
 };
 use wireloom_ui_common::forza_shm::{
     DetectedGame, FORZA_G_TRAIL_POINTS, FORZA_MAX_DRIVERS, FORZA_TRACE_POINTS, FORZA_TRACK_POINTS,
     ForzaDriverSlot, ForzaGPoint, ForzaShmHeader, ForzaShmReader, ForzaTracePoint,
-    ForzaTrackBounds, ForzaTrackPoint, car_class_to_str, drivetrain_to_str, format_lap_time,
-    tire_temp_rgb,
+    ForzaTrackBounds, ForzaTrackPoint, SpeedScaleDamper, car_class_to_str, decimate_trace_minmax,
+    drivetrain_to_str, format_lap_time, tire_temp_rgb,
 };
-use wireloom_ui_common::{RefreshRateMeter, Strings};
+use wireloom_ui_common::{RefreshRateMeter, Strings, ThemeTokens};
+
+/// 30 Hz chart/dashboard repaint throttle (~33.3ms) decoupled from 60 Hz SHM ingestion.
+const FORZA_DRAW_INTERVAL: Duration = Duration::from_millis(33);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForzaPanelMode {
@@ -40,8 +45,12 @@ pub struct ForzaFrameData {
     pub track_b: Vec<ForzaTrackPoint>,
     pub bounds_a: ForzaTrackBounds,
     pub bounds_b: ForzaTrackBounds,
-    pub trace: Vec<ForzaTracePoint>,
+    pub trace_spd: Vec<(f32, f32)>,
+    pub trace_rpm: Vec<(f32, f32)>,
+    pub trace_thr: Vec<(f32, f32)>,
+    pub speed_scale_max: f32,
     pub g_trail: Vec<ForzaGPoint>,
+    pub theme: ThemeTokens,
 }
 
 impl Default for ForzaFrameData {
@@ -58,8 +67,12 @@ impl Default for ForzaFrameData {
             track_b: Vec::new(),
             bounds_a: ForzaTrackBounds::empty(),
             bounds_b: ForzaTrackBounds::empty(),
-            trace: Vec::new(),
+            trace_spd: Vec::new(),
+            trace_rpm: Vec::new(),
+            trace_thr: Vec::new(),
+            speed_scale_max: 320.0,
             g_trail: Vec::new(),
+            theme: ThemeTokens::from_hex("#52525B"),
         }
     }
 }
@@ -94,6 +107,10 @@ pub struct ForzaGpuiState {
     trace_len: usize,
     g_trail: Vec<ForzaGPoint>,
     g_trail_len: usize,
+    speed_damper: SpeedScaleDamper,
+    speed_scale_max: f32,
+    last_draw_at: Instant,
+    pub theme: ThemeTokens,
     pub rate: RefreshRateMeter,
     cached_frame: Arc<ForzaFrameData>,
     scratch_slot: ForzaDriverSlot,
@@ -131,6 +148,10 @@ impl Default for ForzaGpuiState {
             trace_len: 0,
             g_trail: vec![ForzaGPoint::default(); FORZA_G_TRAIL_POINTS],
             g_trail_len: 0,
+            speed_damper: SpeedScaleDamper::default(),
+            speed_scale_max: 320.0,
+            last_draw_at: Instant::now() - Duration::from_secs(1),
+            theme: ThemeTokens::from_hex("#52525B"),
             rate: RefreshRateMeter::new(),
             cached_frame: Arc::new(ForzaFrameData::default()),
             scratch_slot: ForzaDriverSlot::default(),
@@ -154,7 +175,15 @@ impl ForzaGpuiState {
             self.rate.tick(false);
             return false;
         }
+        // Decouple 60Hz SHM ring updates from 30Hz chart repaint to eliminate flicker & tessellation stalls.
+        let now = Instant::now();
+        let force_first = self.last_gen == 0;
+        if !force_first && now.duration_since(self.last_draw_at) < FORZA_DRAW_INTERVAL {
+            self.rate.tick(false);
+            return false;
+        }
         self.last_gen = g;
+        self.last_draw_at = now;
         self.hdr = reader.read_header();
         self.streaming = self.hdr.is_streaming();
         self.use_imperial = self.hdr.use_imperial;
@@ -167,8 +196,14 @@ impl ForzaGpuiState {
             let (na, ba) = reader.read_track_into(false, &mut self.track_a);
             self.track_a_len = na;
             self.bounds_a = ba;
-            self.trace_len = reader.read_trace_into(&mut self.trace);
+            let next_trace_len = reader.read_trace_into(&mut self.trace);
+            if next_trace_len > 0 || !self.streaming {
+                self.trace_len = next_trace_len;
+            }
             self.g_trail_len = reader.read_g_trail_into(&mut self.g_trail);
+            self.speed_scale_max = self
+                .speed_damper
+                .update(&self.trace[..self.trace_len], self.use_imperial);
         } else {
             self.track_a_len = 0;
             self.trace_len = 0;
@@ -187,8 +222,8 @@ impl ForzaGpuiState {
     }
 
     pub fn rebuild_cached_frame(&mut self) {
-        // Decimate rings ONCE on SHM update so GPU stroke tessellation stays <= 220/160/28 primitives
-        // even at 240Hz VSync (eliminates CPU path tessellation bottleneck).
+        // Decimate track/g-trail rings, and use peak-preserving Min-Max bucketing (300 buckets)
+        // for the 1-minute 60Hz trace ring so rev-limiter sawtooths & spikes never alias or strobe!
         fn decimate_into<T: Copy>(src: &[T], dst: &mut Vec<T>, max_pts: usize) {
             dst.clear();
             let n = src.len();
@@ -207,6 +242,7 @@ impl ForzaGpuiState {
             }
         }
 
+        const TRACE_BUCKETS: usize = 300;
         if let Some(prev) = Arc::get_mut(&mut self.cached_frame) {
             prev.has_primary = self.has_primary;
             prev.has_secondary = self.has_secondary;
@@ -217,9 +253,18 @@ impl ForzaGpuiState {
             prev.secondary = self.secondary;
             prev.bounds_a = self.bounds_a;
             prev.bounds_b = self.bounds_b;
+            prev.speed_scale_max = self.speed_scale_max;
+            prev.theme = self.theme;
             decimate_into(&self.track_a[..self.track_a_len], &mut prev.track_a, 220);
             decimate_into(&self.track_b[..self.track_b_len], &mut prev.track_b, 220);
-            decimate_into(&self.trace[..self.trace_len], &mut prev.trace, 160);
+            decimate_trace_minmax(
+                &self.trace[..self.trace_len],
+                TRACE_BUCKETS,
+                self.use_imperial,
+                &mut prev.trace_spd,
+                &mut prev.trace_rpm,
+                &mut prev.trace_thr,
+            );
             decimate_into(&self.g_trail[..self.g_trail_len], &mut prev.g_trail, 28);
         } else {
             let mut frame = ForzaFrameData {
@@ -234,12 +279,23 @@ impl ForzaGpuiState {
                 track_b: Vec::with_capacity(224),
                 bounds_a: self.bounds_a,
                 bounds_b: self.bounds_b,
-                trace: Vec::with_capacity(164),
+                trace_spd: Vec::with_capacity(TRACE_BUCKETS * 2),
+                trace_rpm: Vec::with_capacity(TRACE_BUCKETS * 2),
+                trace_thr: Vec::with_capacity(TRACE_BUCKETS * 2),
+                speed_scale_max: self.speed_scale_max,
                 g_trail: Vec::with_capacity(32),
+                theme: self.theme,
             };
             decimate_into(&self.track_a[..self.track_a_len], &mut frame.track_a, 220);
             decimate_into(&self.track_b[..self.track_b_len], &mut frame.track_b, 220);
-            decimate_into(&self.trace[..self.trace_len], &mut frame.trace, 160);
+            decimate_trace_minmax(
+                &self.trace[..self.trace_len],
+                TRACE_BUCKETS,
+                self.use_imperial,
+                &mut frame.trace_spd,
+                &mut frame.trace_rpm,
+                &mut frame.trace_thr,
+            );
             decimate_into(&self.g_trail[..self.g_trail_len], &mut frame.g_trail, 28);
             self.cached_frame = Arc::new(frame);
         }
@@ -332,7 +388,13 @@ fn paint_stroke_poly(window: &mut Window, pts: &[Point<Pixels>], width: f32, col
     if pts.len() < 2 {
         return;
     }
-    let mut b = PathBuilder::stroke(px(width));
+    // Bevel line join + Round cap prevent miter spike explosions on sharp vertical RPM/throttle edges!
+    let mut b = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Bevel,
+        miter_limit: 1.0,
+    }));
     b.move_to(pts[0]);
     for &p in &pts[1..] {
         b.line_to(p);
@@ -401,6 +463,7 @@ impl ForzaStageEntity {
         strings: &'static Strings,
         udp_ports: &[u32],
         visible: bool,
+        theme: ThemeTokens,
         cx: &mut Context<Self>,
     ) {
         self.strings = strings;
@@ -413,17 +476,22 @@ impl ForzaStageEntity {
             self.state.shm_path = shm_path.map(|s| s.to_string());
             self.state.reader = None;
         }
+        let theme_changed = self.state.theme.bg_l0_rgb != theme.bg_l0_rgb
+            || self.state.theme.accent_rgb != theme.accent_rgb
+            || self.state.theme.border_rgb != theme.border_rgb;
         let mode_changed = self.state.dual_pk_mode != dual_pk_mode
             || self.state.panel_mode != panel_mode
             || self.state.use_imperial != use_imperial
             || self.state.streaming != streaming
             || self.state.udp_listening != udp_listening
-            || self.visible != visible;
+            || self.visible != visible
+            || theme_changed;
         self.state.streaming = streaming;
         self.state.udp_listening = udp_listening;
         self.state.dual_pk_mode = dual_pk_mode;
         self.state.panel_mode = panel_mode;
         self.state.use_imperial = use_imperial;
+        self.state.theme = theme;
         self.visible = visible;
         if !streaming || !visible {
             self.state.rate.reset();
@@ -431,6 +499,7 @@ impl ForzaStageEntity {
         if mode_changed || path_changed {
             if visible {
                 self.state.last_gen = 0;
+                self.state.last_draw_at = Instant::now() - Duration::from_secs(1);
                 let _ = self.state.on_vsync_frame();
                 self.state.rebuild_cached_frame();
             }
@@ -486,6 +555,7 @@ impl Render for ForzaStageEntity {
         let snap = self.state.frame_arc();
         let car_badge = self.state.car_badge();
 
+        let theme = self.state.theme;
         div()
             .flex()
             .flex_col()
@@ -500,9 +570,9 @@ impl Render for ForzaStageEntity {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(5.0))
-                    .bg(rgb(0x101622))
+                    .bg(rgb(theme.bg_l2_rgb))
                     .border_1()
-                    .border_color(rgb(0x243347))
+                    .border_color(rgb(theme.border_rgb))
                     .child(
                         div()
                             .flex_1()
@@ -510,7 +580,7 @@ impl Render for ForzaStageEntity {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(px(11.0))
-                            .text_color(rgb(0xe2e8f0))
+                            .text_color(rgb(theme.text_primary_rgb))
                             .child(car_badge),
                     )
                     .child(
@@ -518,7 +588,7 @@ impl Render for ForzaStageEntity {
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_size(px(10.5))
-                            .text_color(if is_live { rgb(0x23e685) } else { rgb(0x94a3b8) })
+                            .text_color(if is_live { rgb(0x23e685) } else { rgb(theme.text_secondary_rgb) })
                             .child(live_txt),
                     ),
             )
@@ -530,7 +600,7 @@ impl Render for ForzaStageEntity {
                     .rounded(px(8.0))
                     .overflow_hidden()
                     .border_1()
-                    .border_color(rgb(0x283140))
+                    .border_color(rgb(theme.border_rgb))
                     .child(render_forza_canvas(snap, self.strings, &self.udp_ports)),
             )
     }
@@ -541,6 +611,7 @@ pub fn render_forza_canvas(
     s: &'static Strings,
     udp_ports: &[u32],
 ) -> impl IntoElement {
+    let theme = snap.theme;
     let f = &snap.primary.curr;
     let unit = if snap.imperial {
         s.forza_units_imperial
@@ -580,7 +651,7 @@ pub fn render_forza_canvas(
             for i in 0..24 {
                 let frac = (i as f32 + 0.5) / 24.0;
                 let col = if rn < frac || !active {
-                    rgb(0x1b2333)
+                    rgb(theme.bg_l3_rgb)
                 } else if frac < 0.65 {
                     rgb(0x23e685)
                 } else if frac < 0.86 {
@@ -605,7 +676,7 @@ pub fn render_forza_canvas(
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x090c13))
+            .bg(rgb(theme.bg_l0_rgb))
             .p(px(12.0))
             .gap(px(10.0))
             .child(shift_strip)
@@ -618,9 +689,9 @@ pub fn render_forza_canvas(
                     .justify_center()
                     .gap(px(6.0))
                     .rounded(px(8.0))
-                    .bg(rgb(0x101622))
+                    .bg(rgb(theme.bg_l2_rgb))
                     .border_1()
-                    .border_color(rgb(0x243347))
+                    .border_color(rgb(theme.border_rgb))
                     .child(
                         div()
                             .text_size(px(16.0))
@@ -631,7 +702,7 @@ pub fn render_forza_canvas(
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(rgb(0x94a3b8))
+                            .text_color(rgb(theme.text_secondary_rgb))
                             .child(format!("{} (UDP {ports_str})", s.forza_waiting_hint)),
                     ),
             );
@@ -702,13 +773,13 @@ pub fn render_forza_canvas(
         .px(px(8.0))
         .py(px(3.0))
         .rounded(px(5.0))
-        .bg(rgb(0x101622))
+        .bg(rgb(theme.bg_l2_rgb))
         .border_1()
-        .border_color(rgb(0x1e2c40))
+        .border_color(rgb(theme.border_rgb))
         .child(
             div()
                 .text_size(px(10.5))
-                .text_color(rgb(0x94a3b8))
+                .text_color(rgb(theme.text_secondary_rgb))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .child(format!(
@@ -759,7 +830,7 @@ pub fn render_forza_canvas(
                 let oy: f32 = b.origin.y.into();
                 let bw: f32 = b.size.width.into();
                 let bh: f32 = b.size.height.into();
-                paint_rect(w, ox, oy, bw, bh, rgb(0x1b2333));
+                paint_rect(w, ox, oy, bw, bh, rgb(theme.bg_l3_rgb));
                 paint_rect(w, ox, oy, (bw * norm).max(1.0), bh, bar_col);
             },
         )
@@ -774,9 +845,9 @@ pub fn render_forza_canvas(
             .p(px(10.0))
             .gap(px(5.0))
             .rounded(px(8.0))
-            .bg(rgb(0x101622))
+            .bg(rgb(theme.bg_l2_rgb))
             .border_1()
-            .border_color(rgb(0x243347))
+            .border_color(rgb(theme.border_rgb))
             .overflow_hidden()
             .child(
                 div()
@@ -787,7 +858,7 @@ pub fn render_forza_canvas(
                     .child(
                         div()
                             .text_size(px(11.0))
-                            .text_color(rgb(0x94a3b8))
+                            .text_color(rgb(theme.text_secondary_rgb))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(slot.name_str().to_string()),
@@ -811,14 +882,14 @@ pub fn render_forza_canvas(
                     .child(
                         div()
                             .text_size(px(34.0))
-                            .text_color(rgb(0xf8fafc))
+                            .text_color(rgb(theme.text_primary_rgb))
                             .whitespace_nowrap()
                             .child(format!("{spd:.0}")),
                     )
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(rgb(0x94a3b8))
+                            .text_color(rgb(theme.text_secondary_rgb))
                             .whitespace_nowrap()
                             .child(unit),
                     )
@@ -827,7 +898,7 @@ pub fn render_forza_canvas(
                             .px(px(8.0))
                             .py(px(2.0))
                             .rounded(px(5.0))
-                            .bg(rgb(0x0b2533))
+                            .bg(rgb(theme.bg_l3_rgb))
                             .border_1()
                             .border_color(rgb(accent))
                             .text_size(px(20.0))
@@ -843,7 +914,7 @@ pub fn render_forza_canvas(
                     .flex_row()
                     .justify_between()
                     .text_size(px(10.5))
-                    .text_color(rgb(0x94a3b8))
+                    .text_color(rgb(theme.text_secondary_rgb))
                     .child(
                         div()
                             .whitespace_nowrap()
@@ -938,13 +1009,13 @@ pub fn render_forza_canvas(
         .p(px(8.0))
         .gap(px(5.0))
         .rounded(px(8.0))
-        .bg(rgb(0x101622))
+        .bg(rgb(theme.bg_l2_rgb))
         .border_1()
-        .border_color(rgb(0x243347))
+        .border_color(rgb(theme.border_rgb))
         .child(
             div()
                 .text_size(px(10.5))
-                .text_color(rgb(0x94a3b8))
+                .text_color(rgb(theme.text_secondary_rgb))
                 .whitespace_nowrap()
                 .child(s.forza_tires),
         )
@@ -993,10 +1064,10 @@ pub fn render_forza_canvas(
             let rcx = ox + bw * 0.5;
             let rcy = oy + bh * 0.5;
             let rr = (bw.min(bh) * 0.42).max(16.0);
-            paint_circle_ring(w, rcx, rcy, rr, 1.0, rgb(0x28364a));
-            paint_circle_ring(w, rcx, rcy, rr * 0.5, 1.0, rgb(0x1f2c3f));
-            paint_rect(w, rcx - rr, rcy - 0.5, rr * 2.0, 1.0, rgb(0x28364a));
-            paint_rect(w, rcx - 0.5, rcy - rr, 1.0, rr * 2.0, rgb(0x28364a));
+            paint_circle_ring(w, rcx, rcy, rr, 1.0, rgb(fs.theme.border_rgb));
+            paint_circle_ring(w, rcx, rcy, rr * 0.5, 1.0, rgb(fs.theme.bg_l3_rgb));
+            paint_rect(w, rcx - rr, rcy - 0.5, rr * 2.0, 1.0, rgb(fs.theme.border_rgb));
+            paint_rect(w, rcx - 0.5, rcy - rr, 1.0, rr * 2.0, rgb(fs.theme.border_rgb));
             for (idx, gp) in fs.g_trail.iter().enumerate() {
                 let px_g = rcx + (gp.g_lat / 2.5).clamp(-1.0, 1.0) * rr;
                 let py_g = rcy - (gp.g_long / 2.5).clamp(-1.0, 1.0) * rr;
@@ -1019,9 +1090,9 @@ pub fn render_forza_canvas(
             let oy: f32 = b.origin.y.into();
             let bw: f32 = b.size.width.into();
             let bh: f32 = b.size.height.into();
-            paint_rect(w, ox, oy, bw, bh, rgb(0x1b2333));
+            paint_rect(w, ox, oy, bw, bh, rgb(theme.bg_l3_rgb));
             let mid = ox + bw * 0.5;
-            paint_rect(w, mid - 0.5, oy, 1.0, bh, rgb(0x475569));
+            paint_rect(w, mid - 0.5, oy, 1.0, bh, rgb(theme.border_rgb));
             let span = (sv.abs() * bw * 0.5).max(1.0);
             if sv >= 0.0 {
                 paint_rect(w, mid, oy, span, bh, rgb(0x38bdf8));
@@ -1044,7 +1115,7 @@ pub fn render_forza_canvas(
                 div()
                     .w(px(28.0))
                     .text_size(px(9.5))
-                    .text_color(rgb(0x94a3b8))
+                    .text_color(rgb(theme.text_secondary_rgb))
                     .whitespace_nowrap()
                     .child(lbl),
             )
@@ -1057,7 +1128,7 @@ pub fn render_forza_canvas(
                             let oy: f32 = b.origin.y.into();
                             let bw: f32 = b.size.width.into();
                             let bh: f32 = b.size.height.into();
-                            paint_rect(w, ox, oy, bw, bh, rgb(0x1b2333));
+                            paint_rect(w, ox, oy, bw, bh, rgb(theme.bg_l3_rgb));
                             if v > 0.01 {
                                 paint_rect(w, ox, oy, bw * v, bh, rgb(col));
                             }
@@ -1070,7 +1141,7 @@ pub fn render_forza_canvas(
                 div()
                     .w(px(28.0))
                     .text_size(px(9.5))
-                    .text_color(rgb(0xcbd5e1))
+                    .text_color(rgb(theme.text_primary_rgb))
                     .whitespace_nowrap()
                     .child(format!("{:.0}%", clamped * 100.0)),
             )
@@ -1084,16 +1155,16 @@ pub fn render_forza_canvas(
         .p(px(8.0))
         .gap(px(3.0))
         .rounded(px(8.0))
-        .bg(rgb(0x101622))
+        .bg(rgb(theme.bg_l2_rgb))
         .border_1()
-        .border_color(rgb(0x243347))
+        .border_color(rgb(theme.border_rgb))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .justify_between()
                 .text_size(px(10.5))
-                .text_color(rgb(0x94a3b8))
+                .text_color(rgb(theme.text_secondary_rgb))
                 .child(div().whitespace_nowrap().child(s.forza_pedals))
                 .child(
                     div()
@@ -1127,9 +1198,9 @@ pub fn render_forza_canvas(
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x101622))
+                    .bg(rgb(theme.bg_l2_rgb))
                     .border_1()
-                    .border_color(rgb(0x243347))
+                    .border_color(rgb(theme.border_rgb))
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -1196,19 +1267,19 @@ pub fn render_forza_canvas(
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(4.0))
-        .bg(rgb(0x101622))
+        .bg(rgb(theme.bg_l2_rgb))
         .border_1()
-        .border_color(rgb(0x243347))
+        .border_color(rgb(theme.border_rgb))
         .overflow_hidden()
         .child(info_cell(80.0, 0x00d9f5, format!("{spd_a:3.0} {unit}")))
         .child(info_cell(36.0, 0x23e685, format!("G {:>2}", f.gear_str())))
         .child(info_cell(
             118.0,
-            0xe2e8f0,
+            theme.text_primary_rgb,
             format!("RPM {:5.0}/{:5.0}", f.rpm, f.max_rpm),
         ))
-        .child(info_cell(66.0, 0x93c5fd, format!("{:4.0} HP", f.power_hp)))
-        .child(info_cell(76.0, 0x93c5fd, format!("{:+.2} bar", f.boost_bar)))
+        .child(info_cell(66.0, theme.text_secondary_rgb, format!("{:4.0} HP", f.power_hp)))
+        .child(info_cell(76.0, theme.text_secondary_rgb, format!("{:+.2} bar", f.boost_bar)))
         .child(info_cell(
             82.0,
             0xffb824,
@@ -1224,7 +1295,7 @@ pub fn render_forza_canvas(
         .flex()
         .flex_col()
         .size_full()
-        .bg(rgb(0x090c13))
+        .bg(rgb(theme.bg_l0_rgb))
         .p(px(8.0))
         .gap(px(6.0))
         .child(shift_strip)
@@ -1243,7 +1314,7 @@ pub fn render_forza_canvas(
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(4.0))
-                    .bg(rgb(0x101622))
+                    .bg(rgb(theme.bg_l2_rgb))
                     .text_size(px(10.5))
                     .text_color(rgb(0x00d9f5))
                     .whitespace_nowrap()
@@ -1268,7 +1339,7 @@ pub fn render_forza_canvas(
 }
 
 fn paint_track_panel(window: &mut Window, fs: &ForzaFrameData, ox: f32, oy: f32, w: f32, h: f32) {
-    paint_rect(window, ox, oy, w, h, rgb(0x101622));
+    paint_rect(window, ox, oy, w, h, rgb(fs.theme.bg_l2_rgb));
     let tbounds = if fs.dual_pk {
         fs.bounds_a.merge(&fs.bounds_b)
     } else {
@@ -1305,52 +1376,43 @@ fn paint_track_panel(window: &mut Window, fs: &ForzaFrameData, ox: f32, oy: f32,
 }
 
 fn paint_trace_panel(window: &mut Window, fs: &ForzaFrameData, ox: f32, oy: f32, w: f32, h: f32) {
-    paint_rect(window, ox, oy, w, h, rgb(0x101622));
-    if fs.trace.len() >= 2 {
-        let max_spd = fs
-            .trace
-            .iter()
-            .map(|p| if fs.imperial { p.speed_kph * 0.621_371 } else { p.speed_kph })
-            .fold(if fs.imperial { 200.0_f32 } else { 320.0_f32 }, f32::max);
-        let tx = ox + 8.0;
-        let tw_i = (w - 16.0).max(10.0);
-        let denom = (fs.trace.len() - 1) as f32;
-        let mut spd_pts = Vec::with_capacity(fs.trace.len());
-        let mut rpm_pts = Vec::with_capacity(fs.trace.len());
-        let mut thr_pts = Vec::with_capacity(fs.trace.len());
-        for (i, p) in fs.trace.iter().enumerate() {
-            let px_t = tx + tw_i * (i as f32 / denom);
-            let sv = if fs.imperial {
-                p.speed_kph * 0.621_371
-            } else {
-                p.speed_kph
-            };
-            spd_pts.push(point(
-                px(px_t),
-                px(oy + 8.0 + (h - 16.0) * (1.0 - (sv / max_spd).clamp(0.0, 1.0))),
-            ));
-            rpm_pts.push(point(
-                px(px_t),
-                px(oy + 8.0 + (h - 16.0) * (1.0 - p.rpm_norm.clamp(0.0, 1.0))),
-            ));
-            thr_pts.push(point(
-                px(px_t),
-                px(oy + 8.0 + (h - 16.0) * (1.0 - p.throttle.clamp(0.0, 1.0))),
+    paint_rect(window, ox, oy, w, h, rgb(fs.theme.bg_l2_rgb));
+    if fs.trace_spd.len() < 2 {
+        return;
+    }
+    let max_spd = fs
+        .speed_scale_max
+        .max(if fs.imperial { 200.0 } else { 320.0 });
+    let tx = ox + 8.0;
+    let tw_i = (w - 16.0).max(10.0);
+    let ty = oy + 8.0;
+    let th_i = (h - 16.0).max(10.0);
+
+    let to_pts = |src: &[(f32, f32)], scale: f32| -> Vec<Point<Pixels>> {
+        let mut out = Vec::with_capacity(src.len());
+        for &(xn, v) in src {
+            out.push(point(
+                px(tx + tw_i * xn),
+                px(ty + th_i * (1.0 - (v / scale).clamp(0.0, 1.0))),
             ));
         }
-        paint_stroke_poly(window, &thr_pts, 1.2, rgba(0x23e68577));
-        paint_stroke_poly(window, &rpm_pts, 1.5, rgba(0xffb824aa));
-        paint_stroke_poly(window, &spd_pts, 2.0, rgb(0x00d9f5));
-    }
+        out
+    };
+    let thr_pts = to_pts(&fs.trace_thr, 1.0);
+    let rpm_pts = to_pts(&fs.trace_rpm, 1.0);
+    let spd_pts = to_pts(&fs.trace_spd, max_spd);
+    paint_stroke_poly(window, &thr_pts, 1.3, rgba(0x23e68588));
+    paint_stroke_poly(window, &rpm_pts, 1.6, rgba(0xffb824b8));
+    paint_stroke_poly(window, &spd_pts, 2.0, rgb(0x00d9f5));
 }
 
 fn paint_attitude_panel(window: &mut Window, fs: &ForzaFrameData, ox: f32, oy: f32, w: f32, h: f32) {
-    paint_rect(window, ox, oy, w, h, rgb(0x101622));
+    paint_rect(window, ox, oy, w, h, rgb(fs.theme.bg_l2_rgb));
     let cx = ox + w * 0.5;
     let cy = oy + h * 0.5;
     let r = (w.min(h) * 0.36).max(16.0);
-    paint_circle_ring(window, cx, cy, r, 1.2, rgb(0x28364a));
-    paint_rect(window, cx - r, cy - 0.5, r * 2.0, 1.0, rgb(0x1f2c3f));
+    paint_circle_ring(window, cx, cy, r, 1.2, rgb(fs.theme.border_rgb));
+    paint_rect(window, cx - r, cy - 0.5, r * 2.0, 1.0, rgb(fs.theme.bg_l3_rgb));
     let f = &fs.primary.curr;
     let roll = f.roll_deg * PI / 180.0;
     let po = (f.pitch_deg / 30.0).clamp(-1.0, 1.0) * r * 0.6;

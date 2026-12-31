@@ -7,12 +7,68 @@ using Avalonia.Rendering;
 
 namespace WireLoom.Avalonia;
 
+internal static class CrashLogger
+{
+    private static readonly object Gate = new();
+
+    public static string LogPath
+    {
+        get
+        {
+            string root = OperatingSystem.IsWindows()
+                ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+                : (Environment.GetEnvironmentVariable("XDG_STATE_HOME")
+                    ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "state"));
+            return Path.Combine(root, "wireloom", "crash.log");
+        }
+    }
+
+    public static void LogException(string context, Exception? ex)
+    {
+        if (ex is null) return;
+        try
+        {
+            string path = LogPath;
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string entry = $"[{DateTimeOffset.UtcNow:O}] [{context}] {ex.GetType().FullName}: {ex.Message}\n{ex}\n---\n";
+            lock (Gate)
+            {
+                // Cap crash.log size at ~2 MiB to protect SSD endurance
+                if (File.Exists(path) && new FileInfo(path).Length > 2 * 1024 * 1024)
+                    File.WriteAllText(path, entry);
+                else
+                    File.AppendAllText(path, entry);
+            }
+        }
+        catch
+        {
+            // Never throw from crash logger
+        }
+    }
+}
+
 internal static class Program
 {
     [STAThread]
     public static void Main(string[] args)
     {
-        BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            CrashLogger.LogException("AppDomain.UnhandledException", e.ExceptionObject as Exception);
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            CrashLogger.LogException("TaskScheduler.UnobservedTaskException", e.Exception);
+            e.SetObserved();
+        };
+        try
+        {
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException("Main.Fatal", ex);
+            throw;
+        }
     }
 
     public static AppBuilder BuildAvaloniaApp()

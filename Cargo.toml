@@ -10,6 +10,7 @@ members = [
     "core/crates/core-video",
     "core/crates/core-forza",
     "core/crates/core-games",
+    "core/crates/core-media",
     "core/crates/core-lib",
     "core/crates/core-daemon",
     "cli/crates/wireloom-cli",
@@ -31,6 +32,7 @@ wireloom-audio = { path = "core/crates/core-audio", default-features = false }
 wireloom-video = { path = "core/crates/core-video", default-features = false }
 wireloom-forza = { path = "core/crates/core-forza" }
 wireloom-games = { path = "core/crates/core-games" }
+wireloom-media = { path = "core/crates/core-media" }
 wireloom-core = { path = "core/crates/core-lib", default-features = false }
 wireloom-daemon = { path = "core/crates/core-daemon", default-features = false }
 

@@ -20,7 +20,8 @@ pub use shm::{
     FORZA_G_TRAIL_POINTS, FORZA_HEADER_SIZE, FORZA_MAX_DRIVERS, FORZA_SHM_MAGIC,
     FORZA_SHM_TOTAL_BYTES, FORZA_SHM_VERSION, FORZA_TRACE_POINTS, FORZA_TRACK_POINTS,
     ForzaDriverSlot, ForzaGPoint, ForzaShmHeader, ForzaShmReader, ForzaShmWriter,
-    ForzaTracePoint, ForzaTrackBounds, ForzaTrackPoint, default_forza_shm_path,
+    ForzaTracePoint, ForzaTrackBounds, ForzaTrackPoint, SpeedScaleDamper, decimate_trace_minmax,
+    default_forza_shm_path,
 };
 pub use simulator::{SimulatorCarPreset, TelemetrySimulator};
 pub use udp_hub::{ForzaEdgeState, ForzaHub, ForzaHubConfig, ForzaOutboundCallback, ForzaStateCallback};

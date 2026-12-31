@@ -243,11 +243,12 @@ impl DriverAnalytics {
                 }
             }
 
-            if is_primary && unix_ms.saturating_sub(self.last_trace_ms) >= 100 {
+            // 60 Hz native trace ring capture (~16ms interval × 3600 slots = 1 full minute).
+            if is_primary && unix_ms.saturating_sub(self.last_trace_ms) >= 16 {
                 self.last_trace_ms = unix_ms;
                 let t_sec = now.duration_since(self.start_instant).as_secs_f32();
                 let rpm_norm = if frame.max_rpm > 1.0 {
-                    (frame.rpm / frame.max_rpm).clamp(0.0, 1.05)
+                    (frame.rpm / frame.max_rpm).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };

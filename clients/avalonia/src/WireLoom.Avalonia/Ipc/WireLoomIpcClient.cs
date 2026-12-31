@@ -162,7 +162,14 @@ public sealed class WireLoomIpcClient : IAsyncDisposable
 
                 if (env.CorrelationId == 0 && env.BodyCase == IpcEnvelope.BodyOneofCase.Event)
                 {
-                    EventReceived?.Invoke(env.Event);
+                    try
+                    {
+                        EventReceived?.Invoke(env.Event);
+                    }
+                    catch (Exception evEx)
+                    {
+                        CrashLogger.LogException("WireLoomIpcClient.EventReceived", evEx);
+                    }
                     continue;
                 }
 

@@ -165,7 +165,11 @@
                                           Width="{Binding TileWidth}" Height="{Binding TileHeight}"
                                           Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).OpenLightboxTileCommand}"
                                           CommandParameter="{Binding}">
-                                    <Grid Width="{Binding TileWidth}" Height="{Binding TileHeight}">
+                                    <Grid Width="{Binding TileWidth}" Height="{Binding TileHeight}" Background="{DynamicResource WlBgL1}">
+                                      <TextBlock IsVisible="{Binding IsLoading}" Text="⏳" FontSize="14"
+                                                 Foreground="{DynamicResource WlTextMuted}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                      <TextBlock IsVisible="{Binding LoadFailed}" Text="⚠" FontSize="14"
+                                                 Foreground="{DynamicResource WlTextSecondary}" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                       <Image Source="{Binding Bitmap}" Stretch="{Binding ImageStretch}"
                                              HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
                                       <Border IsVisible="{Binding HasOverflowBadge}" Background="#A609090B">
@@ -194,12 +198,18 @@
                           <Border MaxWidth="420" HorizontalAlignment="Left"
                                   Background="{DynamicResource WlBgL1}" BorderBrush="{DynamicResource WlBorderRest}" BorderThickness="1" CornerRadius="8" Padding="10,7">
                             <DockPanel>
-                              <Button DockPanel.Dock="Right" Margin="10,0,0,0" VerticalAlignment="Center"
-                                      IsVisible="{Binding CanSave}"
-                                      Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.SaveFile}"
-                                      FontSize="11" Padding="8,3"
-                                      Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).FetchFileCardAttachmentCommand}"
-                                      CommandParameter="{Binding}" />
+                              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="6" Margin="10,0,0,0" VerticalAlignment="Center">
+                                <Button IsVisible="{Binding CanOpenExternal}"
+                                        Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.OpenFile}"
+                                        FontSize="11" Padding="8,3"
+                                        Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).OpenFileCardAttachmentCommand}"
+                                        CommandParameter="{Binding}" />
+                                <Button IsVisible="{Binding CanSave}"
+                                        Content="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).Str.SaveFile}"
+                                        FontSize="11" Padding="8,3"
+                                        Command="{Binding $parent[UserControl].((vm:MainWindowViewModel)DataContext).FetchFileCardAttachmentCommand}"
+                                        CommandParameter="{Binding}" />
+                              </StackPanel>
                               <StackPanel Spacing="2">
                                 <TextBlock Text="{Binding CardTitle}" FontSize="12" Foreground="{DynamicResource WlTextPrimary}" TextTrimming="CharacterEllipsis" />
                                 <TextBlock Text="{Binding CardSub}" FontSize="10.5" Foreground="{DynamicResource WlTextSecondary}" TextTrimming="CharacterEllipsis" />

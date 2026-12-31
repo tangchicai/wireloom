@@ -324,43 +324,134 @@ public static class AlbumLayoutHelper
 }
 
 /// <summary>
-/// Thread-safe bounded async thumbnail decoder so multi-image albums decode off the UI thread.
+/// Thread-safe, concurrency-limited (max 2 concurrent decodes), memory-budgeted (128 MiB) LRU
+/// async bitmap decoder. Prevents CLR20r3 / OutOfMemoryException crashes when receiving multiple
+/// large images simultaneously and deduplicates in-flight decodes.
 /// </summary>
 public static class ImageBitmapCache
 {
     private const int MaxEntries = 96;
-    private static readonly ConcurrentDictionary<string, Bitmap> Cache = new(StringComparer.Ordinal);
-    private static readonly ConcurrentQueue<string> Order = new();
+    private const long MaxMemoryBytes = 128L * 1024 * 1024;
+    private const long MaxSingleFileBytes = 64L * 1024 * 1024;
+    private static readonly SemaphoreSlim DecodeGate = new(2, 2);
+    private static readonly object LruLock = new();
+    private static readonly Dictionary<string, (Bitmap Bitmap, long Bytes, LinkedListNode<string> Node)> Entries = new(StringComparer.Ordinal);
+    private static readonly LinkedList<string> LruOrder = new();
+    private static readonly ConcurrentDictionary<string, Task<Bitmap?>> InFlight = new(StringComparer.Ordinal);
+    private static long _usedBytes;
 
     public static Task<Bitmap?> LoadDecodedAsync(string path, int decodeWidth)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
             return Task.FromResult<Bitmap?>(null);
 
-        string key = $"{decodeWidth}|{path}";
-        if (Cache.TryGetValue(key, out Bitmap? cached))
-            return Task.FromResult<Bitmap?>(cached);
+        int safeWidth = Math.Clamp(decodeWidth, 64, 2048);
+        string key = $"{safeWidth}|{path}";
 
-        return Task.Run<Bitmap?>(() =>
+        lock (LruLock)
         {
-            try
+            if (Entries.TryGetValue(key, out var hit))
             {
-                using FileStream fs = File.OpenRead(path);
-                Bitmap bmp = Bitmap.DecodeToWidth(fs, decodeWidth, BitmapInterpolationMode.MediumQuality);
-                if (Cache.TryAdd(key, bmp))
-                {
-                    Order.Enqueue(key);
-                    while (Cache.Count > MaxEntries && Order.TryDequeue(out string? oldKey))
-                    {
-                        Cache.TryRemove(oldKey, out _);
-                    }
-                }
-                return bmp;
+                LruOrder.Remove(hit.Node);
+                LruOrder.AddLast(hit.Node);
+                return Task.FromResult<Bitmap?>(hit.Bitmap);
             }
-            catch
+        }
+
+        return InFlight.GetOrAdd(key, _ => DecodeCoreAsync(key, path, safeWidth));
+    }
+
+    private static async Task<Bitmap?> DecodeCoreAsync(string key, string path, int safeWidth)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var fi = new FileInfo(path);
+            if (fi.Length <= 0 || fi.Length > MaxSingleFileBytes)
             {
                 return null;
             }
-        });
+
+            await DecodeGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                // Re-check cache after acquiring gate
+                lock (LruLock)
+                {
+                    if (Entries.TryGetValue(key, out var hit))
+                    {
+                        LruOrder.Remove(hit.Node);
+                        LruOrder.AddLast(hit.Node);
+                        return hit.Bitmap;
+                    }
+                }
+
+                using FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                Bitmap bmp = Bitmap.DecodeToWidth(fs, safeWidth, BitmapInterpolationMode.MediumQuality);
+                long estBytes = Math.Max(4096L, (long)bmp.PixelSize.Width * bmp.PixelSize.Height * 4L);
+
+                List<Bitmap>? toDispose = null;
+                lock (LruLock)
+                {
+                    if (Entries.TryGetValue(key, out var existing))
+                    {
+                        bmp.Dispose();
+                        return existing.Bitmap;
+                    }
+                    while ((Entries.Count >= MaxEntries || _usedBytes + estBytes > MaxMemoryBytes)
+                           && LruOrder.First is { } oldest)
+                    {
+                        string oldKey = oldest.Value;
+                        LruOrder.RemoveFirst();
+                        if (Entries.Remove(oldKey, out var evicted))
+                        {
+                            _usedBytes = Math.Max(0, _usedBytes - evicted.Bytes);
+                            // Keep evicted bitmap alive briefly if still bound; GC finalizer or deferred cleanup reclaims safely
+                            toDispose ??= [];
+                            toDispose.Add(evicted.Bitmap);
+                        }
+                    }
+                    var node = LruOrder.AddLast(key);
+                    Entries[key] = (bmp, estBytes, node);
+                    _usedBytes += estBytes;
+                }
+                _ = toDispose; // Avoid disposing while an off-screen Image control may still paint it on UI thread
+                return bmp;
+            }
+            finally
+            {
+                DecodeGate.Release();
+            }
+        }
+        catch (OutOfMemoryException oom)
+        {
+            CrashLogger.LogException($"ImageBitmapCache.OOM({path})", oom);
+            ClearAll();
+            return null;
+        }
+        catch (OverflowException ovf)
+        {
+            CrashLogger.LogException($"ImageBitmapCache.Overflow({path})", ovf);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogException($"ImageBitmapCache.Decode({path})", ex);
+            return null;
+        }
+        finally
+        {
+            InFlight.TryRemove(key, out _);
+        }
+    }
+
+    public static void ClearAll()
+    {
+        lock (LruLock)
+        {
+            Entries.Clear();
+            LruOrder.Clear();
+            _usedBytes = 0;
+        }
     }
 }

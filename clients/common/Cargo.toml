@@ -15,6 +15,7 @@ dirs = "6.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 wireloom-forza = { path = "../../core/crates/core-forza" }
+wireloom-media = { path = "../../core/crates/core-media" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

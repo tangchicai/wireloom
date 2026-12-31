@@ -166,7 +166,9 @@ public sealed class UiStrings
     public string AccentCustomPlaceholder { get; init; } = "";
     public string AccentApply { get; init; } = "";
     public string SaveFile { get; init; } = "";
+    public string OpenFile { get; init; } = "";
     public string AttachmentDownloading { get; init; } = "";
+    public string ImageTooLargeNote { get; init; } = "";
     public string ExpandComposer { get; init; } = "";
     public string CollapseComposer { get; init; } = "";
     public string SidebarFilterPlaceholder { get; init; } = "";
@@ -491,7 +493,9 @@ public sealed class UiStrings
         AccentCustomPlaceholder = "Custom #RRGGBB",
         AccentApply = "Apply",
         SaveFile = "Save",
+        OpenFile = "Open",
         AttachmentDownloading = "Syncing attachment...",
+        ImageTooLargeNote = "Image resolution too large — click to open externally",
         ExpandComposer = "Expand input",
         CollapseComposer = "Collapse input",
         SidebarFilterPlaceholder = "Filter channels & peers...",
@@ -795,7 +799,9 @@ public sealed class UiStrings
         AccentCustomPlaceholder = "自定义 #RRGGBB",
         AccentApply = "应用",
         SaveFile = "保存",
+        OpenFile = "打开",
         AttachmentDownloading = "正在同步附件...",
+        ImageTooLargeNote = "图片分辨率过大，点击用外部程序打开",
         ExpandComposer = "展开输入",
         CollapseComposer = "收起输入",
         SidebarFilterPlaceholder = "筛选频道与节点...",

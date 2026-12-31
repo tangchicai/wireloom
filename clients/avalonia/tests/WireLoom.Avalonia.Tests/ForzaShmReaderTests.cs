@@ -10,6 +10,20 @@ namespace WireLoom.Avalonia.Tests;
 public sealed class ForzaShmReaderTests
 {
     [Test]
+    public async Task ForzaShmConstants_MatchRustAndQt6ShmV2LayoutExactOffsets()
+    {
+        await Assert.That(ForzaShmConstants.Version).IsEqualTo(2u);
+        await Assert.That(ForzaShmConstants.TracePoints).IsEqualTo(3600);
+        await Assert.That(ForzaShmConstants.OffsetDrivers).IsEqualTo(128);
+        await Assert.That(ForzaShmConstants.OffsetTrackA).IsEqualTo(17280);
+        await Assert.That(ForzaShmConstants.OffsetTrackB).IsEqualTo(41888);
+        await Assert.That(ForzaShmConstants.OffsetTrace).IsEqualTo(66496);
+        await Assert.That(ForzaShmConstants.TraceRingBytes).IsEqualTo(57632);
+        await Assert.That(ForzaShmConstants.OffsetGTrail).IsEqualTo(124128);
+        await Assert.That(ForzaShmConstants.TotalBytes).IsEqualTo(124656);
+    }
+
+    [Test]
     public async Task ForzaShmReader_OpensConcurrentReadWriteFileAndDecodesDriver()
     {
         string path = Path.Combine(Path.GetTempPath(), $"wireloom-forza-test-{Guid.NewGuid():N}.shm");
