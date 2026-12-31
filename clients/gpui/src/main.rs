@@ -3,6 +3,7 @@
 mod forza_view;
 mod games_view;
 mod ime_input;
+mod scrollbar;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use ime_input::{
     Backspace, Copy, Cut, Delete, Down, End, Home, ImeInput, ImeInputEvent, Left, Newline, Paste,
     Redo, Right, SelectAll, SelectEnd, SelectHome, SelectLeft, SelectRight, Submit, Undo, Up,
 };
+use scrollbar::{Scrollbar, ScrollbarState};
 use tokio::sync::mpsc;
 use wireloom_daemon::{IpcClient, default_socket_path};
 use wireloom_proto::ipc::v1::{
@@ -645,26 +647,6 @@ enum DaemonUpdate {
     InviteGenerated(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScrollbarTarget {
-    Chat,
-    Files,
-    Settings,
-    Inspector,
-    Channels,
-    Peers,
-    GamesSide,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ActiveScrollbarDrag {
-    target: ScrollbarTarget,
-    track_top: f32,
-    travel: f32,
-    grab_offset: f32,
-    max_y: f32,
-}
-
 struct WireLoomGpuiView {
     cmd_tx: mpsc::UnboundedSender<DaemonCmd>,
     ui_state: UiState,
@@ -686,7 +668,6 @@ struct WireLoomGpuiView {
     lightbox: Option<LightboxState>,
     prompt_dialog: Option<PromptDialog>,
     active_splitter: Option<ActiveSplitter>,
-    active_scrollbar_drag: Option<ActiveScrollbarDrag>,
     active_channel: String,
     channels: Vec<ChannelView>,
     peers: Vec<PeerView>,
@@ -701,6 +682,13 @@ struct WireLoomGpuiView {
     channels_scroll_handle: ScrollHandle,
     peers_scroll_handle: ScrollHandle,
     games_side_scroll_handle: ScrollHandle,
+    chat_scrollbar_state: ScrollbarState,
+    files_scrollbar_state: ScrollbarState,
+    settings_scrollbar_state: ScrollbarState,
+    inspector_scrollbar_state: ScrollbarState,
+    channels_scrollbar_state: ScrollbarState,
+    peers_scrollbar_state: ScrollbarState,
+    games_side_scrollbar_state: ScrollbarState,
     game_state: ipc::GameStateSnapshot,
     game_selected_sq: Option<i32>,
     game_panel_tab: GamesPanelTab,
@@ -1080,7 +1068,6 @@ impl WireLoomGpuiView {
             lightbox: None,
             prompt_dialog: None,
             active_splitter: None,
-            active_scrollbar_drag: None,
             active_channel: "general".into(),
             channels: vec![ChannelView {
                 id: "general".into(),
@@ -1098,6 +1085,13 @@ impl WireLoomGpuiView {
             channels_scroll_handle: ScrollHandle::new(),
             peers_scroll_handle: ScrollHandle::new(),
             games_side_scroll_handle: ScrollHandle::new(),
+            chat_scrollbar_state: ScrollbarState::new(),
+            files_scrollbar_state: ScrollbarState::new(),
+            settings_scrollbar_state: ScrollbarState::new(),
+            inspector_scrollbar_state: ScrollbarState::new(),
+            channels_scrollbar_state: ScrollbarState::new(),
+            peers_scrollbar_state: ScrollbarState::new(),
+            games_side_scrollbar_state: ScrollbarState::new(),
             game_state: ipc::GameStateSnapshot {
                 active_game: "xiangqi".into(),
                 ai_level: 5,
@@ -1432,18 +1426,6 @@ impl WireLoomGpuiView {
         cx.notify();
     }
 
-    fn scroll_handle_for(&self, target: ScrollbarTarget) -> &ScrollHandle {
-        match target {
-            ScrollbarTarget::Chat => &self.chat_scroll_handle,
-            ScrollbarTarget::Files => &self.files_scroll_handle,
-            ScrollbarTarget::Settings => &self.settings_scroll_handle,
-            ScrollbarTarget::Inspector => &self.inspector_scroll_handle,
-            ScrollbarTarget::Channels => &self.channels_scroll_handle,
-            ScrollbarTarget::Peers => &self.peers_scroll_handle,
-            ScrollbarTarget::GamesSide => &self.games_side_scroll_handle,
-        }
-    }
-
     fn send_game_action(&self, mut req: ipc::GameActionRequest) {
         if req.channel_id.is_empty() {
             req.channel_id = self.active_channel.clone();
@@ -1454,106 +1436,31 @@ impl WireLoomGpuiView {
         let _ = self.cmd_tx.send(DaemonCmd::GameAction(req));
     }
 
-    fn apply_scrollbar_offset(&mut self, target: ScrollbarTarget, target_scroll: f32, max_y: f32) {
-        let clamped = target_scroll.clamp(0.0, max_y.max(0.0));
-        self.scroll_handle_for(target)
-            .set_offset(gpui::point(px(0.0), px(-clamped)));
-        if target == ScrollbarTarget::Chat {
-            let at_bottom = max_y <= 2.0 || (max_y - clamped) <= 24.0;
-            self.chat_at_bottom = at_bottom;
-            if at_bottom {
-                self.unread_below = 0;
-                self.notifier.dismiss_channel(&self.active_channel);
-            }
+    fn sync_chat_scroll_position(&mut self) {
+        let max_y: f32 = self.chat_scroll_handle.max_offset().y.into();
+        let off_y: f32 = self.chat_scroll_handle.offset().y.into();
+        let at_bottom = max_y <= 2.0 || (max_y + off_y) <= 24.0;
+        self.chat_at_bottom = at_bottom;
+        self.saved_chat_at_bottom = at_bottom;
+        self.saved_chat_offset_y = off_y;
+        if at_bottom {
+            self.unread_below = 0;
+            self.notifier.dismiss_channel(&self.active_channel);
         }
-    }
-
-    fn render_interactive_scrollbar(
-        &self,
-        id: &'static str,
-        target: ScrollbarTarget,
-        theme: ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        let handle = self.scroll_handle_for(target);
-        let max_y: f32 = handle.max_offset().y.into();
-        let bounds = handle.bounds();
-        let vp_h: f32 = bounds.size.height.into();
-        let track_origin_y: f32 = bounds.origin.y.into();
-        let off_y: f32 = handle.offset().y.into();
-        if max_y <= 1.0 || vp_h <= 20.0 {
-            return None;
+        if self.has_older_messages
+            && !self.loading_older
+            && max_y > 80.0
+            && (-off_y) <= 36.0
+            && let Some(oldest) = self.messages.first()
+        {
+            self.loading_older = true;
+            let _ = self.cmd_tx.send(DaemonCmd::LoadOlderMessages {
+                channel_id: self.active_channel.clone(),
+                before_hlc_physical_ms: oldest.hlc_physical_ms,
+                before_hlc_logical: oldest.hlc_logical,
+                before_event_id: oldest.event_id.clone(),
+            });
         }
-        let pad_v = 2.0_f32;
-        let track_h = (vp_h - pad_v * 2.0).max(20.0);
-        let total_h = vp_h + max_y;
-        let thumb_h = ((vp_h / total_h) * track_h).clamp(28.0, track_h);
-        let travel = (track_h - thumb_h).max(1.0);
-        let cur_scroll = (-off_y).clamp(0.0, max_y);
-        let frac = (cur_scroll / max_y).clamp(0.0, 1.0);
-        let thumb_top = frac * travel;
-        let is_dragging = matches!(
-            self.active_scrollbar_drag,
-            Some(d) if d.target == target
-        );
-        let thumb_bg = if is_dragging {
-            rgb(theme.accent_rgb)
-        } else {
-            rgba(0xffffff38)
-        };
-        let track_top = track_origin_y + pad_v;
-
-        Some(
-            div()
-                .id(id)
-                .occlude()
-                .absolute()
-                .top_0()
-                .right_0()
-                .bottom_0()
-                .w(px(10.0))
-                .cursor_pointer()
-                .bg(if is_dragging {
-                    rgba(0xffffff0c)
-                } else {
-                    rgba(0x00000000)
-                })
-                .hover(|st| st.bg(rgba(0xffffff0a)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        let click_y: f32 = ev.position.y.into();
-                        let rel_y = (click_y - track_top).clamp(0.0, track_h);
-                        let grab_offset = if rel_y >= thumb_top && rel_y <= thumb_top + thumb_h {
-                            rel_y - thumb_top
-                        } else {
-                            let new_top = (rel_y - thumb_h * 0.5).clamp(0.0, travel);
-                            let new_scroll = (new_top / travel) * max_y;
-                            v.apply_scrollbar_offset(target, new_scroll, max_y);
-                            thumb_h * 0.5
-                        };
-                        v.active_scrollbar_drag = Some(ActiveScrollbarDrag {
-                            target,
-                            track_top,
-                            travel,
-                            grab_offset,
-                            max_y,
-                        });
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(pad_v + thumb_top))
-                        .right(px(2.0))
-                        .w(px(6.0))
-                        .h(px(thumb_h))
-                        .rounded(px(3.0))
-                        .bg(thumb_bg),
-                ),
-        )
     }
 
     fn compute_scroll_metrics(&self) -> (bool, f32) {
@@ -2530,14 +2437,6 @@ impl Render for WireLoomGpuiView {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
-                if let Some(drag) = v.active_scrollbar_drag {
-                    let cur_y: f32 = ev.position.y.into();
-                    let new_top = (cur_y - drag.track_top - drag.grab_offset).clamp(0.0, drag.travel);
-                    let frac = (new_top / drag.travel).clamp(0.0, 1.0);
-                    v.apply_scrollbar_offset(drag.target, frac * drag.max_y, drag.max_y);
-                    cx.notify();
-                    return;
-                }
                 let Some(sp) = v.active_splitter else {
                     return;
                 };
@@ -2578,12 +2477,6 @@ impl Render for WireLoomGpuiView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|v, _: &MouseUpEvent, _, cx| {
-                    if let Some(drag) = v.active_scrollbar_drag.take() {
-                        if drag.target == ScrollbarTarget::Chat {
-                            v.save_scroll_state();
-                        }
-                        cx.notify();
-                    }
                     if v.active_splitter.take().is_some() {
                         v.persist_ui_state();
                         cx.notify();
@@ -2622,27 +2515,7 @@ impl Render for WireLoomGpuiView {
             .id("chat-scroll")
             .track_scroll(&self.chat_scroll_handle)
             .on_scroll(cx.listener(|v, _, _, cx| {
-                let max_y: f32 = v.chat_scroll_handle.max_offset().y.into();
-                let off_y: f32 = v.chat_scroll_handle.offset().y.into();
-                let at_bottom = max_y <= 2.0 || (max_y + off_y) <= 24.0;
-                v.chat_at_bottom = at_bottom;
-                if at_bottom {
-                    v.unread_below = 0;
-                    v.notifier.dismiss_channel(&v.active_channel);
-                }
-                if v.has_older_messages && !v.loading_older {
-                    if max_y > 80.0 && (-off_y) <= 36.0
-                        && let Some(oldest) = v.messages.first()
-                    {
-                        v.loading_older = true;
-                        let _ = v.cmd_tx.send(DaemonCmd::LoadOlderMessages {
-                            channel_id: v.active_channel.clone(),
-                            before_hlc_physical_ms: oldest.hlc_physical_ms,
-                            before_hlc_logical: oldest.hlc_logical,
-                            before_event_id: oldest.event_id.clone(),
-                        });
-                    }
-                }
+                v.sync_chat_scroll_position();
                 cx.notify();
             }))
             .flex()
@@ -3215,16 +3088,33 @@ impl Render for WireLoomGpuiView {
                     .child(body_col)
             }));
 
+        let weak_chat_change = cx.entity().downgrade();
+        let weak_chat_end = cx.entity().downgrade();
+        let chat_scrollbar = Scrollbar::vertical(
+            "chat-scrollbar",
+            &self.chat_scrollbar_state,
+            &self.chat_scroll_handle,
+            theme,
+        )
+        .on_scroll_change(move |_, _, _, cx| {
+            let _ = weak_chat_change.update(cx, |v, cx| {
+                v.sync_chat_scroll_position();
+                cx.notify();
+            });
+        })
+        .on_drag_end(move |_, cx| {
+            let _ = weak_chat_end.update(cx, |v, _| {
+                v.save_scroll_state();
+            });
+        });
+
         let mut chat_viewport = div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(chat_scroll_list);
-
-        if let Some(sb) = self.render_interactive_scrollbar("chat-scrollbar", ScrollbarTarget::Chat, theme, cx) {
-            chat_viewport = chat_viewport.child(sb);
-        }
+            .child(chat_scroll_list)
+            .child(chat_scrollbar);
 
         if !sticky_date.is_empty() {
             chat_viewport = chat_viewport.child(
@@ -4606,7 +4496,6 @@ impl Render for WireLoomGpuiView {
                     let mut list = div()
                         .id("games-side-scroll")
                         .track_scroll(&self.games_side_scroll_handle)
-                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                         .flex()
                         .flex_col()
                         .size_full()
@@ -4877,14 +4766,18 @@ impl Render for WireLoomGpuiView {
                         }
                     }
 
-                    let sb = self.render_interactive_scrollbar("games-side-sb", ScrollbarTarget::GamesSide, theme, cx);
                     div()
                         .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .child(list)
-                        .when_some(sb, |el, s| el.child(s))
+                        .child(Scrollbar::vertical(
+                            "games-side-sb",
+                            &self.games_side_scrollbar_state,
+                            &self.games_side_scroll_handle,
+                            theme,
+                        ))
                 };
 
                 play_row = play_row.child(
@@ -5177,7 +5070,8 @@ impl Render for WireLoomGpuiView {
                     .flex_shrink_0()
                     .h_full()
                     .overflow_hidden()
-                    .p(px(8.0))
+                    .pl(px(8.0))
+                    .py(px(8.0))
                     .gap(px(6.0))
                     .bg(rgb(theme.bg_l1_rgb))
                     // Top bar: sidebar filter + `+` modal button
@@ -5187,6 +5081,7 @@ impl Render for WireLoomGpuiView {
                             .flex_row()
                             .items_center()
                             .flex_shrink_0()
+                            .pr(px(8.0))
                             .gap(px(5.0))
                             .child(div().flex_1().min_w_0().child(self.sidebar_filter_input.clone()))
                             .child(
@@ -5241,11 +5136,11 @@ impl Render for WireLoomGpuiView {
                                 div()
                                     .id("ch-scroll")
                                     .track_scroll(&self.channels_scroll_handle)
-                                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                                     .flex()
                                     .flex_col()
                                     .size_full()
                                     .overflow_y_scroll()
+                                    .pr(px(12.0))
                                     .gap(px(4.0))
                                     .children(filtered_channels.into_iter().enumerate().map(|(idx, c)| {
                                 let is_active = c.id == self.active_channel;
@@ -5335,17 +5230,14 @@ impl Render for WireLoomGpuiView {
                                     .child(format!("# {}", c.name))
                             })),
                             )
-                            .when_some(
-                                self.render_interactive_scrollbar(
-                                    "ch-scrollbar",
-                                    ScrollbarTarget::Channels,
-                                    theme,
-                                    cx,
-                                ),
-                                |el, sb| el.child(sb),
-                            ),
+                            .child(Scrollbar::vertical(
+                                "ch-scrollbar",
+                                &self.channels_scrollbar_state,
+                                &self.channels_scroll_handle,
+                                theme,
+                            )),
                     )
-                    .child(div().flex_shrink_0().h(px(1.0)).w_full().bg(rgba(0xffffff12)))
+                    .child(div().flex_shrink_0().h(px(1.0)).mr(px(8.0)).bg(rgba(0xffffff12)))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -5353,6 +5245,7 @@ impl Render for WireLoomGpuiView {
                             .flex_row()
                             .justify_between()
                             .items_center()
+                            .pr(px(8.0))
                             .child(
                                 div()
                                     .text_size(px(11.5))
@@ -5376,11 +5269,11 @@ impl Render for WireLoomGpuiView {
                                 div()
                                     .id("peers-scroll")
                                     .track_scroll(&self.peers_scroll_handle)
-                                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                                     .flex()
                                     .flex_col()
                                     .size_full()
                                     .overflow_y_scroll()
+                                    .pr(px(12.0))
                                     .gap(px(5.0))
                                     .children(filtered_peers.into_iter().enumerate().map(|(pidx, p)| {
                                 let display = if p.is_self {
@@ -5487,15 +5380,12 @@ impl Render for WireLoomGpuiView {
                                     )
                             })),
                             )
-                            .when_some(
-                                self.render_interactive_scrollbar(
-                                    "peers-scrollbar",
-                                    ScrollbarTarget::Peers,
-                                    theme,
-                                    cx,
-                                ),
-                                |el, sb| el.child(sb),
-                            ),
+                            .child(Scrollbar::vertical(
+                                "peers-scrollbar",
+                                &self.peers_scrollbar_state,
+                                &self.peers_scroll_handle,
+                                theme,
+                            )),
                     );
 
                 let left_sp_active = matches!(
@@ -5546,12 +5436,6 @@ impl Render for WireLoomGpuiView {
                     center_chat.unwrap_or_else(div)
                 }
                 ActiveWorkspace::Files => {
-                    let files_sb = self.render_interactive_scrollbar(
-                        "files-scrollbar",
-                        ScrollbarTarget::Files,
-                        theme,
-                        cx,
-                    );
                     div()
                         .flex()
                         .flex_col()
@@ -5656,7 +5540,6 @@ impl Render for WireLoomGpuiView {
                                     div()
                                         .id("files-scroll")
                                         .track_scroll(&self.files_scroll_handle)
-                                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                                         .flex()
                                         .flex_col()
                                         .size_full()
@@ -5743,7 +5626,12 @@ impl Render for WireLoomGpuiView {
                                     )
                             })),
                                 )
-                                .when_some(files_sb, |el, sb| el.child(sb)),
+                                .child(Scrollbar::vertical(
+                                    "files-scrollbar",
+                                    &self.files_scrollbar_state,
+                                    &self.files_scroll_handle,
+                                    theme,
+                                )),
                         )
                 }
                 ActiveWorkspace::Settings => {
@@ -5785,12 +5673,6 @@ impl Render for WireLoomGpuiView {
                             .child(sender_initial(&self.local_display_name))
                     };
 
-                    let settings_sb = self.render_interactive_scrollbar(
-                        "settings-scrollbar",
-                        ScrollbarTarget::Settings,
-                        theme,
-                        cx,
-                    );
                     div()
                         .relative()
                         .flex()
@@ -5803,7 +5685,6 @@ impl Render for WireLoomGpuiView {
                             div()
                                 .id("settings-scroll")
                                 .track_scroll(&self.settings_scroll_handle)
-                                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                                 .flex()
                                 .flex_col()
                                 .flex_1()
@@ -6246,7 +6127,12 @@ impl Render for WireLoomGpuiView {
                                         .child(s.settings_shortcuts_note),
                                 ),
                         )
-                        .when_some(settings_sb, |el, sb| el.child(sb))
+                        .child(Scrollbar::vertical(
+                            "settings-scrollbar",
+                            &self.settings_scrollbar_state,
+                            &self.settings_scroll_handle,
+                            theme,
+                        ))
                 }
             };
 
@@ -6328,12 +6214,6 @@ impl Render for WireLoomGpuiView {
                         }),
                     );
 
-                let inspector_sb = self.render_interactive_scrollbar(
-                    "inspector-scrollbar",
-                    ScrollbarTarget::Inspector,
-                    theme,
-                    cx,
-                );
                 let right_inspector = div()
                     .relative()
                     .flex()
@@ -6346,7 +6226,6 @@ impl Render for WireLoomGpuiView {
                         div()
                             .id("inspector-scroll")
                             .track_scroll(&self.inspector_scroll_handle)
-                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                             .flex()
                             .flex_col()
                             .size_full()
@@ -6674,7 +6553,12 @@ impl Render for WireLoomGpuiView {
                             ))),
                     )
                     )
-                    .when_some(inspector_sb, |el, sb| el.child(sb));
+                    .child(Scrollbar::vertical(
+                        "inspector-scrollbar",
+                        &self.inspector_scrollbar_state,
+                        &self.inspector_scroll_handle,
+                        theme,
+                    ));
 
                 daily_row = daily_row.child(right_splitter).child(right_inspector);
             }
