@@ -401,8 +401,12 @@ fn dispatch_native_notification_cli(
 #[cfg(windows)]
 fn ensure_windows_aumid_registered(app_id: &str) {
     use std::sync::Once;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    use windows::core::HSTRING;
+
     static REG: Once = Once::new();
     REG.call_once(|| {
+        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(app_id)) };
         let key_path = format!("HKCU\\Software\\Classes\\AppUserModelId\\{app_id}");
         let _ = std::process::Command::new("reg")
             .args([
@@ -422,16 +426,22 @@ fn ensure_windows_aumid_registered(app_id: &str) {
 
 #[cfg(windows)]
 fn sanitize_win_group(channel_id: &str) -> String {
-    let g: String = channel_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(32)
-        .collect();
-    if g.is_empty() {
-        "general".to_string()
-    } else {
-        g
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in channel_id.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    // Always <= 16 ASCII chars so Windows 10/11 WinRT Toast `Group` never fails validation,
+    // and Unicode / long channel IDs never collide.
+    format!("wl{:012x}", hash & 0x0000_ffff_ffff_ffff)
+}
+
+#[cfg(windows)]
+fn next_win_toast_tag() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("m{n:x}")
 }
 
 #[cfg(windows)]
@@ -478,6 +488,7 @@ fn dispatch_native_notification_windows(
         return;
     };
     let _ = toast.SetGroup(&HSTRING::from(sanitize_win_group(channel_id)));
+    let _ = toast.SetTag(&HSTRING::from(next_win_toast_tag()));
     let app_id = HSTRING::from(desktop_entry);
     if let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(&app_id) {
         let _ = notifier.Show(&toast);
@@ -489,6 +500,7 @@ fn dismiss_notifications_windows(desktop_entry: &str, channel_id: Option<&str>) 
     use windows::UI::Notifications::ToastNotificationManager;
     use windows::core::HSTRING;
 
+    ensure_windows_aumid_registered(desktop_entry);
     let app_id = HSTRING::from(desktop_entry);
     if let Ok(history) = ToastNotificationManager::History() {
         match channel_id {

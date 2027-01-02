@@ -44,6 +44,9 @@ pub struct ForzaGtkState {
     pub panel_mode: ForzaPanelMode,
     pub use_imperial: bool,
     pub recording: bool,
+    pub auto_reset_enabled: bool,
+    pub last_auto_reset_seq: u32,
+    pub auto_reset_hint_until: Option<Instant>,
     pub game_profile: String,
     pub udp_ports: Vec<u32>,
     pub driver_count: u32,
@@ -87,6 +90,9 @@ impl Default for ForzaGtkState {
             panel_mode: ForzaPanelMode::Split,
             use_imperial: false,
             recording: false,
+            auto_reset_enabled: true,
+            last_auto_reset_seq: 0,
+            auto_reset_hint_until: None,
             game_profile: "auto".into(),
             udp_ports: vec![5300, 5555],
             driver_count: 0,
@@ -136,6 +142,13 @@ impl ForzaGtkState {
         self.hdr = reader.read_header();
         self.streaming = self.hdr.is_streaming();
         self.use_imperial = self.hdr.use_imperial;
+        self.auto_reset_enabled = self.hdr.is_auto_reset();
+        if self.hdr.auto_reset_seq != self.last_auto_reset_seq {
+            if self.hdr.auto_reset_seq > 0 {
+                self.auto_reset_hint_until = Some(Instant::now() + Duration::from_secs(4));
+            }
+            self.last_auto_reset_seq = self.hdr.auto_reset_seq;
+        }
         self.driver_count = self.hdr.driver_count;
         self.has_primary =
             reader.read_driver_into(self.hdr.primary_driver_idx as usize, &mut self.primary);
@@ -1068,15 +1081,33 @@ impl ForzaGtkDashboard {
             let drew = s_guard.poll_shm();
             let now = Instant::now();
             let tr = strings_fn();
-            if now.duration_since(s_guard.last_badge_at) >= Duration::from_millis(400) {
+            let hint_active = s_guard
+                .auto_reset_hint_until
+                .map(|until| now < until)
+                .unwrap_or(false);
+            if !hint_active && s_guard.auto_reset_hint_until.is_some() {
+                s_guard.auto_reset_hint_until = None;
+            }
+            if now.duration_since(s_guard.last_badge_at) >= Duration::from_millis(400) || hint_active {
                 s_guard.last_badge_at = now;
-                let new_badge = format!(
-                    "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
-                    tr.forza_live,
-                    s_guard.rate.vsync_hz,
-                    s_guard.rate.draw_hz,
-                    s_guard.hdr.udp_hz()
-                );
+                let new_badge = if hint_active {
+                    format!(
+                        "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz · {}",
+                        tr.forza_live,
+                        s_guard.rate.vsync_hz,
+                        s_guard.rate.draw_hz,
+                        s_guard.hdr.udp_hz(),
+                        tr.forza_auto_reset_triggered
+                    )
+                } else {
+                    format!(
+                        "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
+                        tr.forza_live,
+                        s_guard.rate.vsync_hz,
+                        s_guard.rate.draw_hz,
+                        s_guard.hdr.udp_hz()
+                    )
+                };
                 if s_guard.last_badge_text != new_badge {
                     s_guard.last_badge_text = new_badge.clone();
                     badge.set_label(&new_badge);

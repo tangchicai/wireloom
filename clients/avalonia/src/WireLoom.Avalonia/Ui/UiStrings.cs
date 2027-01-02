@@ -246,6 +246,8 @@ public sealed class UiStrings
     public string ForzaSendReport { get; init; } = "";
     public string ForzaMirrorChat { get; init; } = "";
     public string ForzaReset { get; init; } = "";
+    public string ForzaAutoReset { get; init; } = "";
+    public string ForzaAutoResetTriggered { get; init; } = "";
     public string ForzaSyncState { get; init; } = "";
     public string ForzaPanelSplit { get; init; } = "";
     public string ForzaPanelMap { get; init; } = "";
@@ -571,6 +573,8 @@ public sealed class UiStrings
         ForzaSendReport = "Report",
         ForzaMirrorChat = "Mirror Chat",
         ForzaReset = "Reset Stats",
+        ForzaAutoReset = "Auto Reset",
+        ForzaAutoResetTriggered = "Track auto-reset",
         ForzaSyncState = "Sync Forza State",
         ForzaPanelSplit = "Split",
         ForzaPanelMap = "Map",
@@ -879,6 +883,8 @@ public sealed class UiStrings
         ForzaSendReport = "发战报",
         ForzaMirrorChat = "左右镜像",
         ForzaReset = "重置统计",
+        ForzaAutoReset = "自动重置",
+        ForzaAutoResetTriggered = "已自动重置轨迹",
         ForzaSyncState = "同步遥测状态",
         ForzaPanelSplit = "分屏",
         ForzaPanelMap = "赛道",

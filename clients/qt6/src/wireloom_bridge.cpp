@@ -377,6 +377,11 @@ WireLoomBridge::WireLoomBridge(const QString& socketPath, QObject* parent)
     connect(&m_refreshCoalesceTimer, &QTimer::timeout, this, [this]() {
         refreshAll(m_activeSearchQuery, false);
     });
+    m_winStateSaveTimer.setSingleShot(true);
+    m_winStateSaveTimer.setInterval(400);
+    connect(&m_winStateSaveTimer, &QTimer::timeout, this, [this]() {
+        saveUiState();
+    });
     connect(&m_channel, &UnixDomainChannel::envelopeReceived, this, &WireLoomBridge::onEnvelopeReceived);
     connect(&m_channel, &UnixDomainChannel::disconnected, this, &WireLoomBridge::onDisconnected);
     reconnect();
@@ -420,6 +425,7 @@ void WireLoomBridge::loadUiState() {
     m_forzaHudOpacity = obj.value(QStringLiteral("forza_hud_opacity")).toDouble(0.85);
     m_forzaHudLocked = obj.value(QStringLiteral("forza_hud_locked")).toBool(false);
     m_forzaHudShowMinimap = obj.value(QStringLiteral("forza_hud_show_minimap")).toBool(true);
+    m_forzaAutoReset = obj.value(QStringLiteral("forza_auto_reset")).toBool(true);
     m_voiceMasterVolume = obj.value(QStringLiteral("voice_master_volume")).toDouble(1.0);
     m_voiceVadThresholdDb = obj.value(QStringLiteral("voice_vad_threshold_db")).toDouble(-45.0);
     const QString preset = obj.value(QStringLiteral("voice_quality_preset")).toString();
@@ -446,6 +452,7 @@ void WireLoomBridge::saveUiState() const {
     obj.insert(QStringLiteral("forza_hud_opacity"), m_forzaHudOpacity);
     obj.insert(QStringLiteral("forza_hud_locked"), m_forzaHudLocked);
     obj.insert(QStringLiteral("forza_hud_show_minimap"), m_forzaHudShowMinimap);
+    obj.insert(QStringLiteral("forza_auto_reset"), m_forzaAutoReset);
     obj.insert(QStringLiteral("voice_master_volume"), m_voiceMasterVolume);
     obj.insert(QStringLiteral("voice_vad_threshold_db"), m_voiceVadThresholdDb);
     obj.insert(QStringLiteral("voice_quality_preset"), m_voiceQualityPreset);
@@ -1107,6 +1114,8 @@ QVariantMap WireLoomBridge::strings() const {
     put("forzaHudResetPos", "Reset Position", "重置位置");
     put("forzaMirrorChat", "Mirror Chat", "左右镜像");
     put("forzaResetStats", "Reset Stats", "重置统计");
+    put("forzaAutoReset", "Auto Reset", "自动重置");
+    put("forzaAutoResetTriggered", "Track auto-reset", "已自动重置轨迹");
     put("forzaProfileLabel", "Profile", "游戏配置");
     put("forzaCsvRec", "CSV Rec", "CSV 录制");
     put("forzaCsvStop", "Stop CSV", "停止录制");
@@ -1233,12 +1242,85 @@ void WireLoomBridge::saveChannelScroll(const QString& channelId, bool atBottom, 
     saveUiState();
 }
 
-void WireLoomBridge::setWindowReadState(bool active, bool atBottom) {
+void WireLoomBridge::setWindowReadState(bool active, bool atBottom, bool chatVisible) {
     m_windowActive = active;
     m_chatAtBottom = atBottom;
-    if (active && atBottom) {
+    m_chatVisible = chatVisible;
+    if (active && chatVisible && atBottom) {
         dismissChannelNotifications(m_activeChannel);
     }
+}
+
+QVariantMap WireLoomBridge::loadWindowState() const {
+    QVariantMap out;
+    out.insert(QStringLiteral("width"), 1360.0);
+    out.insert(QStringLiteral("height"), 880.0);
+    out.insert(QStringLiteral("maximized"), false);
+    const QJsonObject wsMap = m_rawUiStateJson.value(QStringLiteral("window_state")).toObject();
+#if defined(Q_OS_WIN)
+    const QString key = QStringLiteral("qt6-windows");
+#elif defined(Q_OS_MACOS)
+    const QString key = QStringLiteral("qt6-macos");
+#else
+    const QString key = QStringLiteral("qt6-linux");
+#endif
+    const QJsonObject st = wsMap.value(key).toObject();
+    if (!st.isEmpty()) {
+        const double w = std::clamp(st.value(QStringLiteral("width")).toDouble(1360.0), 640.0, 7680.0);
+        const double h = std::clamp(st.value(QStringLiteral("height")).toDouble(880.0), 480.0, 4320.0);
+        out.insert(QStringLiteral("width"), w);
+        out.insert(QStringLiteral("height"), h);
+        out.insert(QStringLiteral("maximized"), st.value(QStringLiteral("maximized")).toBool(false));
+    }
+    return out;
+}
+
+void WireLoomBridge::scheduleWindowStateSave(double width, double height, bool maximized) {
+    const double w = std::clamp(width, 640.0, 7680.0);
+    const double h = std::clamp(height, 480.0, 4320.0);
+    QJsonObject wsMap = m_rawUiStateJson.value(QStringLiteral("window_state")).toObject();
+#if defined(Q_OS_WIN)
+    const QString key = QStringLiteral("qt6-windows");
+#elif defined(Q_OS_MACOS)
+    const QString key = QStringLiteral("qt6-macos");
+#else
+    const QString key = QStringLiteral("qt6-linux");
+#endif
+    QJsonObject prev = wsMap.value(key).toObject();
+    if (!prev.isEmpty()
+        && std::abs(prev.value(QStringLiteral("width")).toDouble() - w) < 0.5
+        && std::abs(prev.value(QStringLiteral("height")).toDouble() - h) < 0.5
+        && prev.value(QStringLiteral("maximized")).toBool() == maximized) {
+        return;
+    }
+    QJsonObject next;
+    next.insert(QStringLiteral("width"), w);
+    next.insert(QStringLiteral("height"), h);
+    next.insert(QStringLiteral("maximized"), maximized);
+    wsMap.insert(key, next);
+    m_rawUiStateJson.insert(QStringLiteral("window_state"), wsMap);
+    m_winStateSaveTimer.start();
+}
+
+void WireLoomBridge::flushWindowState(double width, double height, bool maximized) {
+    m_winStateSaveTimer.stop();
+    const double w = std::clamp(width, 640.0, 7680.0);
+    const double h = std::clamp(height, 480.0, 4320.0);
+    QJsonObject wsMap = m_rawUiStateJson.value(QStringLiteral("window_state")).toObject();
+#if defined(Q_OS_WIN)
+    const QString key = QStringLiteral("qt6-windows");
+#elif defined(Q_OS_MACOS)
+    const QString key = QStringLiteral("qt6-macos");
+#else
+    const QString key = QStringLiteral("qt6-linux");
+#endif
+    QJsonObject next;
+    next.insert(QStringLiteral("width"), w);
+    next.insert(QStringLiteral("height"), h);
+    next.insert(QStringLiteral("maximized"), maximized);
+    wsMap.insert(key, next);
+    m_rawUiStateJson.insert(QStringLiteral("window_state"), wsMap);
+    saveUiState();
 }
 
 void WireLoomBridge::dismissChannelNotifications(const QString& channelId) {
@@ -1263,7 +1345,7 @@ void WireLoomBridge::dismissChannelNotifications(const QString& channelId) {
 }
 
 void WireLoomBridge::sendNativeNotification(const QString& sender, const QString& channelId, const QString& body) {
-    if (m_windowActive && m_chatAtBottom && channelId == m_activeChannel) {
+    if (m_windowActive && m_chatVisible && m_chatAtBottom && channelId == m_activeChannel) {
         return;
     }
     const QString title = QStringLiteral("%1 · #%2").arg(sender, channelId);
@@ -1980,6 +2062,21 @@ void WireLoomBridge::applyGameStateSnapshot(const wireloom::ipc::v1::GameStateSn
     Q_EMIT gameStateChanged();
 }
 
+void WireLoomBridge::setForzaAutoReset(bool enabled) {
+    if (m_forzaAutoReset != enabled) {
+        m_forzaAutoReset = enabled;
+        saveUiState();
+        Q_EMIT forzaStateChanged();
+    }
+    Request req;
+    auto* fz = req.mutable_forza_action();
+    fz->set_action("set_options");
+    fz->set_demo_hz(static_cast<uint32_t>(std::max(0, m_forzaDemoHz)));
+    fz->set_auto_reset(enabled);
+    fz->set_channel_id(m_activeChannel.toStdString());
+    sendRequest(req);
+}
+
 void WireLoomBridge::forzaSetDemoHz(int demoHz) {
     const QString act = m_forzaDemoDual ? QStringLiteral("start_demo_dual") : QStringLiteral("start_demo");
     forzaAction(act, demoHz);
@@ -2211,6 +2308,15 @@ void WireLoomBridge::onEnvelopeReceived(QByteArray raw) {
         refreshAll(m_activeSearchQuery, true);
         voiceAction(QStringLiteral("status"));
         screenShareAction(QStringLiteral("status"));
+        {
+            Request fzReq;
+            auto* fz = fzReq.mutable_forza_action();
+            fz->set_action("set_options");
+            fz->set_demo_hz(static_cast<uint32_t>(std::max(0, m_forzaDemoHz)));
+            fz->set_auto_reset(m_forzaAutoReset);
+            fz->set_channel_id(m_activeChannel.toStdString());
+            sendRequest(fzReq);
+        }
         forzaAction(QStringLiteral("get_state"), m_forzaDemoHz);
         break;
     }
@@ -2604,6 +2710,7 @@ void WireLoomBridge::handleResponse(const Response& resp) {
         m_forzaPacketsTotal = static_cast<qulonglong>(fz.udp_packets_total());
         m_forzaUseImperial = fz.use_imperial();
         m_forzaRecording = fz.recording();
+        m_forzaAutoReset = fz.auto_reset();
         if (!fz.game_profile().empty()) m_forzaGameProfile = QString::fromStdString(fz.game_profile());
         if (!fz.shm_path().empty()) m_forzaShmPath = QString::fromStdString(fz.shm_path());
         if (fz.udp_ports_size() > 0) {
@@ -2732,6 +2839,7 @@ void WireLoomBridge::handleEvent(const Event& ev) {
         m_forzaPacketsTotal = static_cast<qulonglong>(fz.udp_packets_total());
         m_forzaUseImperial = fz.use_imperial();
         m_forzaRecording = fz.recording();
+        m_forzaAutoReset = fz.auto_reset();
         if (!fz.game_profile().empty()) m_forzaGameProfile = QString::fromStdString(fz.game_profile());
         if (!fz.shm_path().empty()) m_forzaShmPath = QString::fromStdString(fz.shm_path());
         if (fz.udp_ports_size() > 0) {

@@ -101,4 +101,6 @@ private:
     int m_drawCount = 0;
     double m_vsyncHz = 0.0;
     double m_drawHz = 0.0;
+    uint32_t m_lastAutoResetSeq = 0;
+    qint64 m_autoResetHintUntilMs = 0;
 };

@@ -74,6 +74,13 @@ pub struct DriverAnalytics {
     start_instant: Instant,
     impact_until_ms: u64,
     last_g_mag: f32,
+    // Auto-reset detector state (per-driver)
+    last_valid_pos: Option<(f32, f32)>,
+    saw_race_off_since_last_pos: bool,
+    prev_race_time_s: f32,
+    prev_distance_m: f32,
+    prev_lap_number: i32,
+    last_auto_reset_ms: u64,
 }
 
 impl DriverAnalytics {
@@ -101,6 +108,12 @@ impl DriverAnalytics {
             start_instant: now,
             impact_until_ms: 0,
             last_g_mag: 0.0,
+            last_valid_pos: None,
+            saw_race_off_since_last_pos: false,
+            prev_race_time_s: 0.0,
+            prev_distance_m: 0.0,
+            prev_lap_number: 0,
+            last_auto_reset_ms: 0,
         }
     }
 
@@ -112,6 +125,16 @@ impl DriverAnalytics {
         self.measured_hz
     }
 
+    pub fn reset_trajectory_and_buffers(&mut self) {
+        self.track.clear();
+        self.trace_write_idx = 0;
+        self.trace_count = 0;
+        self.g_write_idx = 0;
+        self.g_count = 0;
+        self.last_trace_ms = 0;
+        self.last_g_ms = 0;
+    }
+
     pub fn reset_stats(&mut self) {
         self.slot.top_speed_kph = 0.0;
         self.slot.peak_g = 0.0;
@@ -121,19 +144,92 @@ impl DriverAnalytics {
         self.slot.accel_result_s = 0.0;
         self.slot.accel_phase = 0;
         self.slot.impact_active = 0;
-        self.track.clear();
-        self.trace_write_idx = 0;
-        self.trace_count = 0;
-        self.g_write_idx = 0;
-        self.g_count = 0;
+        self.reset_trajectory_and_buffers();
         self.air_start_ms = 0;
         self.accel_start_ms = 0;
-        self.last_trace_ms = 0;
-        self.last_g_ms = 0;
         self.impact_until_ms = 0;
+        self.last_valid_pos = None;
+        self.saw_race_off_since_last_pos = false;
+        self.prev_race_time_s = 0.0;
+        self.prev_distance_m = 0.0;
+        self.prev_lap_number = 0;
+    }
+
+    fn detect_auto_reset(
+        &mut self,
+        frame: &ForzaTelemetryFrame,
+        unix_ms: u64,
+        auto_reset_enabled: bool,
+    ) -> bool {
+        if !frame.is_race_on() {
+            if self.last_valid_pos.is_some() {
+                self.saw_race_off_since_last_pos = true;
+            }
+            return false;
+        }
+
+        let has_valid_pos = frame.pos_x.is_finite()
+            && frame.pos_z.is_finite()
+            && (frame.pos_x != 0.0 || frame.pos_z != 0.0);
+
+        let has_buffered_data =
+            self.track.count > 0 || self.trace_count > 0 || self.g_count > 0;
+        let cooldown_ok = self.last_auto_reset_ms == 0
+            || unix_ms.saturating_sub(self.last_auto_reset_ms) >= 2500;
+
+        let race_time_reset = self.prev_race_time_s > 3.0
+            && frame.race_time_s.is_finite()
+            && frame.race_time_s >= 0.0
+            && frame.race_time_s < 1.5;
+
+        let distance_reset = self.prev_distance_m > 100.0
+            && frame.distance_m.is_finite()
+            && frame.distance_m >= 0.0
+            && frame.distance_m < 25.0;
+
+        let lap_reset = self.prev_lap_number > 0 && frame.lap_number == 0;
+
+        let grid_teleport = if self.saw_race_off_since_last_pos && has_valid_pos {
+            if let Some((lx, lz)) = self.last_valid_pos {
+                let dx = frame.pos_x - lx;
+                let dz = frame.pos_z - lz;
+                (dx * dx + dz * dz) > (50.0 * 50.0)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // Always advance detector state so toggling auto-reset ON never false-fires on stale history.
+        if frame.race_time_s.is_finite() && frame.race_time_s >= 0.0 {
+            self.prev_race_time_s = frame.race_time_s;
+        }
+        if frame.distance_m.is_finite() && frame.distance_m >= 0.0 {
+            self.prev_distance_m = frame.distance_m;
+        }
+        if frame.lap_number >= 0 {
+            self.prev_lap_number = frame.lap_number;
+        }
+        if has_valid_pos {
+            self.last_valid_pos = Some((frame.pos_x, frame.pos_z));
+        }
+        self.saw_race_off_since_last_pos = false;
+
+        let triggered = auto_reset_enabled
+            && has_buffered_data
+            && cooldown_ok
+            && (race_time_reset || distance_reset || lap_reset || grid_teleport);
+
+        if triggered {
+            self.last_auto_reset_ms = unix_ms;
+        }
+        triggered
     }
 
     /// Ingests a freshly parsed telemetry frame into this driver slot and optionally updates SHM rings.
+    /// Returns `true` if race auto-reset cleared this driver's trajectory/trace buffers on this frame.
+    #[allow(clippy::too_many_arguments)]
     pub fn ingest(
         &mut self,
         mut frame: ForzaTelemetryFrame,
@@ -145,7 +241,19 @@ impl DriverAnalytics {
         slot_idx: usize,
         is_primary: bool,
         is_secondary: bool,
-    ) {
+        auto_reset_enabled: bool,
+    ) -> bool {
+        let auto_reset_fired = self.detect_auto_reset(&frame, unix_ms, auto_reset_enabled);
+        if auto_reset_fired {
+            self.reset_trajectory_and_buffers();
+            if is_primary {
+                shm.clear_track_ring(false);
+                shm.clear_trace_ring();
+                shm.clear_g_ring();
+            } else if is_secondary {
+                shm.clear_track_ring(true);
+            }
+        }
         self.detected_game = detected;
         frame.flags |= FORZA_FLAG_ONLINE;
         if self.is_demo {
@@ -278,6 +386,7 @@ impl DriverAnalytics {
         }
 
         shm.write_driver_slot(slot_idx, &self.slot);
+        auto_reset_fired
     }
 }
 
@@ -330,5 +439,216 @@ pub fn format_battle_report_markdown(
             "🏎️ **Forza Telemetry Snapshot — {name_a}**\n- Car: **{} {}** · `{car_a}`\n- Speed: **{:.0} {unit}** (Peak **{:.0} {unit}**) · RPM: **{:.0}** · Gear: `{}`\n- Peak G: **{:.2}G** · Max Drift: **{:.1}°** · Best Lap: `{best_lap}` · Input: **{:.0} Hz**",
             cls(a), a.curr.car_pi, spd(a.curr.speed_kph), spd(a.top_speed_kph), a.curr.rpm, a.curr.gear_str(), a.peak_g, a.peak_drift_deg, a.driver_hz_x10 as f32 / 10.0,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::FORZA_FLAG_RACE_ON;
+    use crate::shm::ForzaShmReader;
+
+    fn mk_frame(
+        race_on: bool,
+        race_time_s: f32,
+        distance_m: f32,
+        lap_number: i32,
+        pos_x: f32,
+        pos_z: f32,
+        speed_kph: f32,
+    ) -> ForzaTelemetryFrame {
+        ForzaTelemetryFrame {
+            flags: if race_on { FORZA_FLAG_RACE_ON } else { 0 },
+            race_time_s,
+            distance_m,
+            lap_number,
+            pos_x,
+            pos_z,
+            speed_kph,
+            rpm: 6500.0,
+            max_rpm: 9000.0,
+            throttle: 0.9,
+            g_lat: 1.5,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn auto_reset_triggers_on_race_time_distance_lap_and_teleport_preserving_peaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto-reset.shm");
+        let mut shm = ForzaShmWriter::create(&path).unwrap();
+        let reader = ForzaShmReader::open(&path).unwrap();
+        let cars = CarDatabase::load_embedded(None);
+        let now = Instant::now();
+        let mut drv = DriverAnalytics::new("local".into(), "Driver", false, now);
+
+        // Seed initial driving history (5s, 200m, peak 310 km/h)
+        assert!(!drv.ingest(
+            mk_frame(true, 1.0, 20.0, 0, 10.0, 10.0, 150.0),
+            DetectedGame::Fh6,
+            1_000,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+        assert!(!drv.ingest(
+            mk_frame(true, 5.2, 220.0, 1, 40.0, 10.0, 310.0),
+            DetectedGame::Fh6,
+            2_000,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+        assert_eq!(drv.track.count, 2);
+        assert!((drv.slot.top_speed_kph - 310.0).abs() < 0.1);
+
+        // 1) Race time rollback (>3.0s -> <1.5s) clears trajectory & trace but preserves peak speed
+        assert!(drv.ingest(
+            mk_frame(true, 0.2, 220.0, 1, 45.0, 10.0, 80.0),
+            DetectedGame::Fh6,
+            5_000,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+        assert_eq!(drv.track.count, 1, "only new race first point should remain");
+        assert!((drv.slot.top_speed_kph - 310.0).abs() < 0.1, "session peak speed must be preserved");
+        let mut tr = [ForzaTracePoint::default(); 8];
+        assert_eq!(reader.read_trace_into(&mut tr), 1);
+
+        // Debounce prevents immediate re-trigger within 2.5s
+        assert!(!drv.ingest(
+            mk_frame(true, 0.3, 5.0, 0, 50.0, 10.0, 90.0),
+            DetectedGame::Fh6,
+            5_500,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+
+        // 2) Distance traveled drop (>100m -> <25m) after cooldown
+        assert!(!drv.ingest(
+            mk_frame(true, 2.0, 350.0, 0, 60.0, 10.0, 180.0),
+            DetectedGame::Fh6,
+            8_000,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+        assert!(drv.ingest(
+            mk_frame(true, 2.1, 2.0, 0, 65.0, 10.0, 60.0),
+            DetectedGame::Fh6,
+            8_100,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+        assert_eq!(drv.track.count, 1);
+
+        // 3) Lap number reset (>0 -> 0) after cooldown
+        assert!(!drv.ingest(
+            mk_frame(true, 2.2, 50.0, 2, 80.0, 10.0, 140.0),
+            DetectedGame::Fh6,
+            11_000,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+        assert!(drv.ingest(
+            mk_frame(true, 2.3, 55.0, 0, 90.0, 10.0, 100.0),
+            DetectedGame::Fh6,
+            11_100,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+        assert_eq!(drv.track.count, 1);
+
+        // 4) Grid teleport: IsRaceOn 0 -> 1 with >50m jump
+        assert!(!drv.ingest(
+            mk_frame(false, 2.3, 55.0, 0, 90.0, 10.0, 0.0),
+            DetectedGame::Fh6,
+            14_000,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+        assert!(drv.ingest(
+            mk_frame(true, 2.4, 55.0, 0, 260.0, 10.0, 50.0),
+            DetectedGame::Fh6,
+            14_200,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            true,
+        ));
+        assert_eq!(drv.track.count, 1);
+
+        // 5) Disabled toggle suppresses auto-reset
+        assert!(!drv.ingest(
+            mk_frame(true, 10.0, 400.0, 2, 300.0, 10.0, 200.0),
+            DetectedGame::Fh6,
+            17_000,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            false,
+        ));
+        assert!(!drv.ingest(
+            mk_frame(true, 0.1, 0.0, 0, 310.0, 10.0, 50.0),
+            DetectedGame::Fh6,
+            17_200,
+            now,
+            &cars,
+            &mut shm,
+            0,
+            true,
+            false,
+            false,
+        ));
+        assert_eq!(drv.track.count, 3);
     }
 }

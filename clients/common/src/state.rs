@@ -26,6 +26,209 @@ pub const DEFAULT_VOICE_MASTER_VOLUME: f32 = 1.0;
 pub const DEFAULT_VOICE_VAD_THRESHOLD_DB: f32 = -45.0;
 pub const DEFAULT_FORZA_HUD_OPACITY: f32 = 0.85;
 
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 820.0;
+pub const MIN_WINDOW_WIDTH: f32 = 640.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
+pub const MAX_WINDOW_WIDTH: f32 = 7680.0;
+pub const MAX_WINDOW_HEIGHT: f32 = 4320.0;
+
+/// Per-client/platform persisted window geometry and maximized state.
+/// On Linux (Pure Wayland), `x` and `y` are intentionally omitted (`None`) per Wayland protocol.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub width: f32,
+    pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            x: None,
+            y: None,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowState {
+    pub fn sanitize(&mut self) {
+        self.width = if self.width.is_finite() {
+            self.width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)
+        } else {
+            DEFAULT_WINDOW_WIDTH
+        };
+        self.height = if self.height.is_finite() {
+            self.height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)
+        } else {
+            DEFAULT_WINDOW_HEIGHT
+        };
+        if let Some(x) = self.x
+            && !x.is_finite()
+        {
+            self.x = None;
+        }
+        if let Some(y) = self.y
+            && !y.is_finite()
+        {
+            self.y = None;
+        }
+    }
+}
+
+/// Returns the platform tag used for `window_state` keys (`"windows"`, `"macos"`, or `"linux"`).
+pub const fn current_platform_tag() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "linux"
+    }
+}
+
+/// Builds the per-client/platform key for `UiState::window_state`, e.g. `"gpui-windows"` or `"gtk4-linux"`.
+pub fn window_state_key(client: &str) -> String {
+    format!("{client}-{}", current_platform_tag())
+}
+
+/// Validates saved `(x, y, width, height)` against current monitor work areas `(x, y, w, h)`.
+/// - Monitor 0 is treated as the primary display fallback.
+/// - Ensures at least a 120x80px visible intersection and reachable titlebar on some active monitor;
+///   otherwise clamps size and centers the window on the primary display work area.
+/// - When `x`/`y` are `None` (e.g., Linux Wayland) or `work_areas` is empty, returns `(None, w, h)`.
+pub fn resolve_window_bounds(
+    state: &WindowState,
+    work_areas: &[(f32, f32, f32, f32)],
+) -> (Option<(f32, f32)>, f32, f32) {
+    let mut s = state.clone();
+    s.sanitize();
+
+    if work_areas.is_empty() {
+        return (None, s.width, s.height);
+    }
+
+    let (px, py, pw, ph) = work_areas[0];
+    let pw = pw.max(MIN_WINDOW_WIDTH);
+    let ph = ph.max(MIN_WINDOW_HEIGHT);
+
+    let Some((sx, sy)) = s.x.zip(s.y) else {
+        let w = s.width.min(pw).max(MIN_WINDOW_WIDTH.min(pw));
+        let h = s.height.min(ph).max(MIN_WINDOW_HEIGHT.min(ph));
+        return (None, w, h);
+    };
+
+    for &(mx, my, mw, mh) in work_areas {
+        if mw <= 0.0 || mh <= 0.0 {
+            continue;
+        }
+        let ix0 = sx.max(mx);
+        let iy0 = sy.max(my);
+        let ix1 = (sx + s.width).min(mx + mw);
+        let iy1 = (sy + s.height).min(my + mh);
+        let visible_w = ix1 - ix0;
+        let visible_h = iy1 - iy0;
+        let titlebar_visible = sy >= my - 12.0 && sy <= my + mh - 48.0;
+        if visible_w >= 120.0 && visible_h >= 80.0 && titlebar_visible {
+            let w = s.width.min(mw).max(MIN_WINDOW_WIDTH.min(mw));
+            let h = s.height.min(mh).max(MIN_WINDOW_HEIGHT.min(mh));
+            let cx = sx.clamp(mx - w + 120.0, mx + mw - 120.0);
+            let cy = sy.clamp(my, (my + mh - 48.0).max(my));
+            return (Some((cx, cy)), w, h);
+        }
+    }
+
+    // Off-screen (e.g., secondary monitor unplugged): center cleanly inside primary work area.
+    let w = s.width.min(pw).max(MIN_WINDOW_WIDTH.min(pw));
+    let h = s.height.min(ph).max(MIN_WINDOW_HEIGHT.min(ph));
+    let cx = px + ((pw - w) * 0.5).max(0.0);
+    let cy = py + ((ph - h) * 0.5).max(0.0);
+    (Some((cx, cy)), w, h)
+}
+
+/// Enumerates active monitor work areas `(x, y, width, height)` in logical pixels (primary first).
+/// On Linux (Wayland) returns an empty list since global monitor coordinates are not used.
+pub fn enumerate_monitor_work_areas() -> Vec<(f32, f32, f32, f32)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::{LPARAM, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+        };
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+        use windows::core::BOOL;
+
+        unsafe extern "system" fn enum_proc(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            let out = unsafe { &mut *(data.0 as *mut Vec<(bool, (f32, f32, f32, f32))>) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+                let mut dpi_x = 96u32;
+                let mut dpi_y = 96u32;
+                let scale = if unsafe {
+                    GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+                }
+                .is_ok()
+                    && dpi_x > 0
+                {
+                    dpi_x as f32 / 96.0
+                } else {
+                    1.0
+                };
+                let r = mi.rcWork;
+                let is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                out.push((
+                    is_primary,
+                    (
+                        r.left as f32 / scale,
+                        r.top as f32 / scale,
+                        (r.right - r.left) as f32 / scale,
+                        (r.bottom - r.top) as f32 / scale,
+                    ),
+                ));
+            }
+            BOOL(1)
+        }
+
+        let mut entries: Vec<(bool, (f32, f32, f32, f32))> = Vec::new();
+        let _ = unsafe {
+            EnumDisplayMonitors(
+                None,
+                None,
+                Some(enum_proc),
+                LPARAM(&mut entries as *mut _ as isize),
+            )
+        };
+        entries.sort_by_key(|(is_primary, _)| !*is_primary);
+        entries.into_iter().map(|(_, rect)| rect).collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Per-channel saved scroll state (Telegram Desktop behavior).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChannelScrollState {
@@ -73,8 +276,12 @@ pub struct UiState {
     pub forza_hud_locked: bool,
     #[serde(default = "default_forza_hud_show_minimap")]
     pub forza_hud_show_minimap: bool,
+    #[serde(default = "default_forza_auto_reset")]
+    pub forza_auto_reset: bool,
     #[serde(default = "default_accent_color")]
     pub accent_color: String,
+    #[serde(default)]
+    pub window_state: HashMap<String, WindowState>,
     /// Preserves unknown fields written by other GUI heads (Qt6 / Avalonia / future versions).
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -99,7 +306,9 @@ impl Default for UiState {
             forza_hud_opacity: DEFAULT_FORZA_HUD_OPACITY,
             forza_hud_locked: false,
             forza_hud_show_minimap: true,
+            forza_auto_reset: true,
             accent_color: default_accent_color(),
+            window_state: HashMap::new(),
             extra: HashMap::new(),
         }
     }
@@ -133,6 +342,9 @@ fn default_forza_hud_opacity() -> f32 {
     DEFAULT_FORZA_HUD_OPACITY
 }
 fn default_forza_hud_show_minimap() -> bool {
+    true
+}
+fn default_forza_auto_reset() -> bool {
     true
 }
 fn default_accent_color() -> String {
@@ -224,6 +436,9 @@ impl UiState {
             self.voice_quality_preset = default_voice_preset();
         }
         self.accent_color = crate::theme::normalize_accent_hex(&self.accent_color);
+        for ws in self.window_state.values_mut() {
+            ws.sanitize();
+        }
     }
 
     /// Resets sidebar widths, collapse states, and Forza split ratio to schema defaults.
@@ -246,6 +461,26 @@ impl UiState {
             return false;
         }
         self.channel_scroll.insert(channel_id.to_string(), state);
+        true
+    }
+
+    pub fn get_window_state(&self, client: &str) -> Option<&WindowState> {
+        self.window_state.get(&window_state_key(client))
+    }
+
+    pub fn set_window_state(&mut self, client: &str, mut state: WindowState) -> bool {
+        state.sanitize();
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            // Pure Wayland: never persist global (x, y) coordinates.
+            state.x = None;
+            state.y = None;
+        }
+        let key = window_state_key(client);
+        if self.window_state.get(&key) == Some(&state) {
+            return false;
+        }
+        self.window_state.insert(key, state);
         true
     }
 }
@@ -313,5 +548,40 @@ mod tests {
         let reparsed: Value = serde_json::from_str(&out).expect("reparse");
         assert_eq!(reparsed["future_client_flag"], Value::from(42));
         assert_eq!(reparsed["left_pane_width"], Value::from(250.0));
+        assert!(st.forza_auto_reset);
+    }
+
+    #[test]
+    fn resolve_window_bounds_clamps_and_recovers_offscreen_windows() {
+        let monitors = [(0.0, 0.0, 1920.0, 1040.0), (1920.0, 0.0, 2560.0, 1400.0)];
+
+        // On-screen secondary monitor stays intact
+        let on_second = WindowState {
+            width: 1300.0,
+            height: 850.0,
+            x: Some(2100.0),
+            y: Some(120.0),
+            maximized: false,
+        };
+        let (pos, w, h) = resolve_window_bounds(&on_second, &monitors);
+        assert_eq!(pos, Some((2100.0, 120.0)));
+        assert_eq!((w, h), (1300.0, 850.0));
+
+        // Unplugged secondary monitor -> centered on primary monitor
+        let (pos2, w2, h2) = resolve_window_bounds(&on_second, &monitors[..1]);
+        assert_eq!((w2, h2), (1300.0, 850.0));
+        assert_eq!(pos2, Some((310.0, 95.0)));
+
+        // Linux Wayland (x/y None) returns None position with clamped size
+        let wayland = WindowState {
+            width: 1440.0,
+            height: 900.0,
+            x: None,
+            y: None,
+            maximized: true,
+        };
+        let (pos3, w3, h3) = resolve_window_bounds(&wayland, &monitors[..1]);
+        assert_eq!(pos3, None);
+        assert_eq!((w3, h3), (1440.0, 900.0));
     }
 }

@@ -15,6 +15,7 @@ public partial class ChatWorkspaceView : UserControl
 {
     private MainWindowViewModel? _boundVm;
     private bool _programmaticScroll;
+    private long _programmaticBottomUntilMs;
     private bool _suppressScrollTracking;
     private bool _savedWorkspaceAtBottom = true;
     private double _savedWorkspaceFraction = 1.0;
@@ -545,10 +546,24 @@ public partial class ChatWorkspaceView : UserControl
     private void OnChatScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
         if (_programmaticScroll || _suppressScrollTracking || !IsVisible || ChatScrollViewer.Viewport.Height <= 2.0) return;
+        double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
+        if (Environment.TickCount64 < _programmaticBottomUntilMs)
+        {
+            if (maxY > 2.0 && ChatScrollViewer.Offset.Y < maxY - 24.0)
+            {
+                _programmaticScroll = true;
+                try { ChatScrollViewer.Offset = new Vector(ChatScrollViewer.Offset.X, maxY); }
+                finally { _programmaticScroll = false; }
+            }
+            else
+            {
+                _programmaticBottomUntilMs = 0;
+            }
+            return;
+        }
         if (_boundVm is { IsAtBottom: true }
             && (Math.Abs(e.ViewportDelta.Y) > 0.5 || Math.Abs(e.ExtentDelta.Y) > 0.5))
         {
-            double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
             if (Math.Abs(ChatScrollViewer.Offset.Y - maxY) > 1.5)
             {
                 _programmaticScroll = true;
@@ -633,21 +648,24 @@ public partial class ChatWorkspaceView : UserControl
 
     private void OnScrollToBottomRequested()
     {
-        Dispatcher.UIThread.Post(() =>
+        _programmaticBottomUntilMs = Environment.TickCount64 + 280;
+        SnapToBottomImmediate();
+        Dispatcher.UIThread.Post(SnapToBottomImmediate, DispatcherPriority.Render);
+    }
+
+    private void SnapToBottomImmediate()
+    {
+        _programmaticScroll = true;
+        try
         {
-            _programmaticScroll = true;
-            try
-            {
-                ChatScrollViewer.UpdateLayout();
-                double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
-                ChatScrollViewer.Offset = new Vector(0, maxY);
-            }
-            finally
-            {
-                _programmaticScroll = false;
-                UpdateScrollTelemetryNow();
-            }
-        }, DispatcherPriority.Loaded);
+            ChatScrollViewer.UpdateLayout();
+            double maxY = Math.Max(0.0, ChatScrollViewer.Extent.Height - ChatScrollViewer.Viewport.Height);
+            ChatScrollViewer.Offset = new Vector(0, maxY);
+        }
+        finally
+        {
+            _programmaticScroll = false;
+        }
     }
 
     private void OnScrollToMessageRequested(string targetEventIdHex)

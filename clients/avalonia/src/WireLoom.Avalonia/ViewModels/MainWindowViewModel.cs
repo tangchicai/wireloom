@@ -859,12 +859,24 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private string _pendingJumpEventIdHex = string.Empty;
     private bool _isWindowActive = true;
 
+    private bool IsChatVisibleWorkspace => IsChatWorkspace || IsForzaWorkspace || IsGamesWorkspace;
+
     public void SetWindowActive(bool active)
     {
         _isWindowActive = active;
-        if (active && IsAtBottom)
+        if (active && IsAtBottom && IsChatVisibleWorkspace)
         {
             NativeNotifier.DismissChannel(ActiveChannel);
+        }
+    }
+
+    public WindowStateModel? GetSavedWindowState() => _uiState.GetWindowState("avalonia");
+
+    public void PersistWindowState(WindowStateModel state)
+    {
+        if (_uiState.SetWindowState(state, "avalonia"))
+        {
+            UiStateStore.Save(_uiState);
         }
     }
 
@@ -1000,6 +1012,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private bool _forzaUseImperial;
     [ObservableProperty] private bool _forzaDualPkMode;
     [ObservableProperty] private bool _forzaRecording;
+    [ObservableProperty] private bool _forzaAutoReset = true;
     [ObservableProperty] private string _forzaGameProfile = "auto";
     [ObservableProperty] private string _forzaRightMode = "split";
     [ObservableProperty] private int _forzaChartWindowMin = 1;
@@ -1050,6 +1063,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public event Action<int>? ForzaChartWindowChanged;
 
     public string ForzaUdpLabel => ForzaUdpListening ? Str.ForzaUdpStop : Str.ForzaUdpStart;
+    public string ForzaAutoResetLabel => ForzaAutoReset ? $"● {Str.ForzaAutoReset}" : Str.ForzaAutoReset;
     public string ForzaDemoSingleLabel => (ForzaDemoActive && !ForzaDemoDual) ? Str.ForzaDemoStop : Str.ForzaDemoSingle;
     public string ForzaDemoDualLabel => (ForzaDemoActive && ForzaDemoDual) ? Str.ForzaDemoStop : Str.ForzaDemoDual;
     public string ForzaUnitLabel => ForzaUseImperial ? "MPH" : "KM/H";
@@ -1071,6 +1085,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     partial void OnForzaUseImperialChanged(bool value) => OnPropertyChanged(nameof(ForzaUnitLabel));
     partial void OnForzaGameProfileChanged(string value) => OnPropertyChanged(nameof(ForzaProfileLabel));
     partial void OnForzaRecordingChanged(bool value) => OnPropertyChanged(nameof(ForzaCsvLabel));
+    partial void OnForzaAutoResetChanged(bool value) => OnPropertyChanged(nameof(ForzaAutoResetLabel));
     partial void OnForzaDualPkModeChanged(bool value) => OnPropertyChanged(nameof(ForzaPkLabel));
     partial void OnForzaRightModeChanged(string value)
     {
@@ -1109,6 +1124,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         _forzaHudOpacity = _uiState.ForzaHudOpacity;
         _forzaHudLocked = _uiState.ForzaHudLocked;
         _forzaHudShowMinimap = _uiState.ForzaHudShowMinimap;
+        _forzaAutoReset = _uiState.ForzaAutoReset;
         _connectionStatus = _str.ConnectingDaemon;
         _nodeSummary = _str.NotConnected;
         _telemetrySummary = _str.TelemetryIdle;
@@ -1141,6 +1157,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         ActionBanner = string.Empty;
         bool wasForza = IsForzaWorkspace;
         ActiveWorkspace = ws;
+        if (_isWindowActive && IsAtBottom && IsChatVisibleWorkspace)
+        {
+            NativeNotifier.DismissChannel(ActiveChannel);
+        }
         if (wasForza && !IsForzaWorkspace)
         {
             ForzaShmUpdated?.Invoke(ForzaShmPath, false);
@@ -1488,6 +1508,21 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
+    private async Task ToggleForzaAutoResetAsync()
+    {
+        bool next = !ForzaAutoReset;
+        ForzaAutoReset = next;
+        _uiState.ForzaAutoReset = next;
+        UiStateStore.Save(_uiState);
+        if (_client is null) return;
+        Response resp = await _client.RequestAsync(new Request
+        {
+            ForzaAction = new ForzaActionRequest { Action = "set_options", AutoReset = next, ChannelId = ActiveChannel }
+        });
+        if (resp.Ok && resp.ForzaAction is { } fz) ApplyForzaState(fz);
+    }
+
+    [RelayCommand]
     private async Task ApplyForzaUdpPortsAsync()
     {
         if (_client is null) return;
@@ -1760,9 +1795,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     private void ApplyForzaState(ForzaActionResponse fz) =>
-        ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.DemoHz, fz.UseImperial, fz.Recording, fz.GameProfile, fz.ShmPath, fz.UdpPorts);
+        ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.DemoHz, fz.UseImperial, fz.Recording, fz.AutoReset, fz.GameProfile, fz.ShmPath, fz.UdpPorts);
 
-    private void ApplyForzaState(bool active, bool udp, bool demo, bool dual, uint demoHz, bool imperial, bool recording, string? profile, string shmPath, IEnumerable<uint>? udpPorts = null)
+    private void ApplyForzaState(bool active, bool udp, bool demo, bool dual, uint demoHz, bool imperial, bool recording, bool autoReset, string? profile, string shmPath, IEnumerable<uint>? udpPorts = null)
     {
         ForzaStreaming = active;
         ForzaUdpListening = udp;
@@ -1771,6 +1806,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (demoHz > 0) ForzaDemoHz = demoHz;
         ForzaUseImperial = imperial;
         ForzaRecording = recording;
+        ForzaAutoReset = autoReset;
         if (!string.IsNullOrWhiteSpace(profile)) ForzaGameProfile = profile;
         if (udpPorts is not null)
         {
@@ -1836,6 +1872,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(VoiceVadLabel));
         OnPropertyChanged(nameof(CoreVersionText));
         OnPropertyChanged(nameof(ForzaUdpLabel));
+        OnPropertyChanged(nameof(ForzaAutoResetLabel));
         OnPropertyChanged(nameof(ForzaDemoSingleLabel));
         OnPropertyChanged(nameof(ForzaDemoDualLabel));
         OnPropertyChanged(nameof(ForzaProfileLabel));
@@ -1869,7 +1906,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         {
             if (UnreadBelowCount != 0) UnreadBelowCount = 0;
             if (!string.IsNullOrEmpty(StickyDateText)) StickyDateText = string.Empty;
-            if (becameAtBottom && _isWindowActive)
+            if (becameAtBottom && _isWindowActive && IsChatVisibleWorkspace)
                 NativeNotifier.DismissChannel(ActiveChannel);
         }
         else if (!string.IsNullOrEmpty(topVisibleDateLabel))
@@ -1894,7 +1931,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         UnreadBelowCount = 0;
         IsAtBottom = true;
         StickyDateText = string.Empty;
-        NativeNotifier.DismissChannel(ActiveChannel);
+        if (_isWindowActive && IsChatVisibleWorkspace)
+            NativeNotifier.DismissChannel(ActiveChannel);
         ScrollToBottomRequested?.Invoke();
     }
 
@@ -1970,7 +2008,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             await RefreshCoreAsync(refreshAdapters: true, restoreScroll: true);
             await SyncVoiceStatusAsync();
             await TriggerScreenShareAsync("status");
-            await SendForzaActionAsync($"get_state|{ForzaDemoHz}");
+            if (_client is not null)
+            {
+                Response fzSync = await _client.RequestAsync(new Request
+                {
+                    ForzaAction = new ForzaActionRequest
+                    {
+                        Action = "set_options",
+                        DemoHz = ForzaDemoHz,
+                        AutoReset = _uiState.ForzaAutoReset,
+                        ChannelId = ActiveChannel
+                    }
+                });
+                if (fzSync.Ok && fzSync.ForzaAction is { } fzInit) ApplyForzaState(fzInit);
+            }
         }
         catch (Exception ex)
         {
@@ -3092,7 +3143,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     ChunkProgress = $"{shortId}: {p.CompletedChunks}/{p.TotalChunks} ({p.BytesPerSec / 1024} KB/s, {p.ActiveSources} src)";
                     break;
                 case Event.PayloadOneofCase.ForzaStateChanged when ev.ForzaStateChanged is { } fz:
-                    ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.DemoHz, fz.UseImperial, fz.Recording, fz.GameProfile, fz.ShmPath, fz.UdpPorts);
+                    ApplyForzaState(fz.Active, fz.UdpListening, fz.DemoActive, fz.DemoDual, fz.DemoHz, fz.UseImperial, fz.Recording, fz.AutoReset, fz.GameProfile, fz.ShmPath, fz.UdpPorts);
                     break;
                 case Event.PayloadOneofCase.GameStateChanged when ev.GameStateChanged?.State is { } gs:
                     ApplyGameState(gs);

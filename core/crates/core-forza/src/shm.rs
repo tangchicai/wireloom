@@ -20,6 +20,7 @@ pub const FORZA_ACTIVE_DEMO_DUAL: u32 = 1 << 2;
 pub const FORZA_ACTIVE_DUAL_PK: u32 = 1 << 3;
 pub const FORZA_ACTIVE_RECORDING: u32 = 1 << 4;
 pub const FORZA_ACTIVE_UDP_LISTENING: u32 = 1 << 5;
+pub const FORZA_ACTIVE_AUTO_RESET: u32 = 1 << 6;
 
 pub const FORZA_HEADER_SIZE: usize = 128;
 pub const FORZA_DRIVER_SLOT_SIZE: usize = 1072;
@@ -420,6 +421,7 @@ pub struct ForzaShmHeader {
     pub udp_packets_total: u64,
     pub last_packet_unix_ms: u64,
     pub use_imperial: bool,
+    pub auto_reset_seq: u32,
 }
 
 impl ForzaShmHeader {
@@ -437,6 +439,9 @@ impl ForzaShmHeader {
     }
     pub const fn is_udp_listening(&self) -> bool {
         (self.active_flags & FORZA_ACTIVE_UDP_LISTENING) != 0
+    }
+    pub const fn is_auto_reset(&self) -> bool {
+        (self.active_flags & FORZA_ACTIVE_AUTO_RESET) != 0
     }
     pub const fn udp_hz(&self) -> f32 {
         self.udp_hz_x10 as f32 / 10.0
@@ -568,6 +573,7 @@ impl ForzaShmWriter {
         write_u64_le(&mut self.mmap, 48, hdr.udp_packets_total);
         write_u64_le(&mut self.mmap, 56, hdr.last_packet_unix_ms);
         write_u32_le(&mut self.mmap, 108, hdr.use_imperial as u32);
+        write_u32_le(&mut self.mmap, 112, hdr.auto_reset_seq);
     }
 
     pub fn write_driver_slot(&mut self, idx: usize, slot: &ForzaDriverSlot) {
@@ -675,8 +681,14 @@ impl ForzaShmWriter {
         self.generation
     }
 
-    pub fn clear_streaming_flag(&mut self, udp_listening: bool, use_imperial: bool) {
-        let flags = if udp_listening { FORZA_ACTIVE_UDP_LISTENING } else { 0 };
+    pub fn clear_streaming_flag(&mut self, udp_listening: bool, use_imperial: bool, auto_reset: bool) {
+        let mut flags = 0u32;
+        if udp_listening {
+            flags |= FORZA_ACTIVE_UDP_LISTENING;
+        }
+        if auto_reset {
+            flags |= FORZA_ACTIVE_AUTO_RESET;
+        }
         write_u32_le(&mut self.mmap, 8, flags);
         write_u32_le(&mut self.mmap, 32, 0); // udp_hz_x10 = 0
         write_u32_le(&mut self.mmap, 108, use_imperial as u32);
@@ -738,6 +750,7 @@ impl ForzaShmReader {
             udp_packets_total: read_u64_le(&self.mmap, 48),
             last_packet_unix_ms: read_u64_le(&self.mmap, 56),
             use_imperial: read_u32_le(&self.mmap, 108) != 0,
+            auto_reset_seq: read_u32_le(&self.mmap, 112),
         }
     }
 

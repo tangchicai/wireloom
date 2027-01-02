@@ -18,6 +18,7 @@ message ForzaActionRequest {
   string custom_name = 9;
   string channel_id = 10;          // target channel for "send_report"
   repeated uint32 udp_ports = 11;  // custom ports for "set_udp_ports"
+  optional bool auto_reset = 12;   // auto-reset track & trace on new race/restart
 }
 
 message ForzaActionResponse {
@@ -34,6 +35,7 @@ message ForzaActionResponse {
   uint32 driver_count = 11;
   uint64 udp_packets_total = 12;
   string last_source = 13;
+  bool auto_reset = 14;
 }
 
 // Edge-triggered IPC event emitted ONLY on active <-> idle / option transitions (never per frame).
@@ -51,4 +53,5 @@ message ForzaStateChanged {
   repeated uint32 udp_ports = 11;
   uint64 udp_packets_total = 12;
   string last_source = 13;
+  bool auto_reset = 14;
 }

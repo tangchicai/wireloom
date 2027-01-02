@@ -56,6 +56,8 @@ public sealed class ForzaDashboardView : Control
 
     private long _rateStartTs = Stopwatch.GetTimestamp();
     private long _lastHeaderEmitTs;
+    private uint _lastAutoResetSeq;
+    private long _autoResetHintUntilMs;
     private int _vsyncFrames;
     private int _drawFrames;
     private double _vsyncHz;
@@ -290,7 +292,11 @@ public sealed class ForzaDashboardView : Control
         }
 
         double inHz = _primary.DriverHz > 0.5 ? _primary.DriverHz : _hdr.UdpHz;
-        string rateBadge = $"UDP {inHz:0}Hz · VSync {_vsyncHz:0}fps · Draw {_drawHz:0}";
+        bool hintActive = _autoResetHintUntilMs > Environment.TickCount64;
+        if (!hintActive) _autoResetHintUntilMs = 0;
+        string rateBadge = hintActive
+            ? $"UDP {inHz:0}Hz · VSync {_vsyncHz:0}fps · Draw {_drawHz:0} · {_str.ForzaAutoResetTriggered}"
+            : $"UDP {inHz:0}Hz · VSync {_vsyncHz:0}fps · Draw {_drawHz:0}";
 
         TelemetryHeaderUpdated?.Invoke(new ForzaHeaderTelemetryUpdate(
             _primary.CarClassText,
@@ -326,6 +332,15 @@ public sealed class ForzaDashboardView : Control
         if (g == _lastGen && _lastGen != 0) return false;
         _lastGen = g;
         _hdr = _reader.ReadHeader();
+        if (_hdr.AutoResetSeq != _lastAutoResetSeq)
+        {
+            if (_hdr.AutoResetSeq > 0)
+            {
+                _autoResetHintUntilMs = Environment.TickCount64 + 4000;
+                _lastHeaderEmitTs = 0; // force immediate header refresh for transient hint
+            }
+            _lastAutoResetSeq = _hdr.AutoResetSeq;
+        }
         _hasPrimary = _reader.ReadDriver((int)_hdr.PrimaryIdx, out _primary);
         _hasSecondary = _hdr.SecondaryIdx != uint.MaxValue && _reader.ReadDriver((int)_hdr.SecondaryIdx, out _secondary);
         if (_hasPrimary)

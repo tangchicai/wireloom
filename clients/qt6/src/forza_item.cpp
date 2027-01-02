@@ -1,5 +1,6 @@
 #include "forza_item.h"
 
+#include <QDateTime>
 #include <QPainter>
 #include <QPainterPath>
 #include <QVariantMap>
@@ -153,9 +154,17 @@ void ForzaDashboardItem::onVsyncFrame() {
     bool drew = false;
     if (m_reader.isOpen()) {
         uint64_t gen = m_reader.currentGeneration();
+        bool autoResetJustFired = false;
         if (gen != m_lastGen || m_lastGen == 0) {
             m_lastGen = gen;
             m_hdr = m_reader.readHeader();
+            if (m_hdr.auto_reset_seq != m_lastAutoResetSeq) {
+                if (m_hdr.auto_reset_seq > 0) {
+                    m_autoResetHintUntilMs = QDateTime::currentMSecsSinceEpoch() + 4000;
+                    autoResetJustFired = true;
+                }
+                m_lastAutoResetSeq = m_hdr.auto_reset_seq;
+            }
             m_hasPrimary = m_reader.readDriver(m_hdr.primary_idx, m_primary);
             m_hasSecondary = (m_hdr.secondary_idx != UINT32_MAX) && m_reader.readDriver(m_hdr.secondary_idx, m_secondary);
             if (m_hasPrimary) {
@@ -185,17 +194,25 @@ void ForzaDashboardItem::onVsyncFrame() {
     ++m_vsyncCount;
     if (drew) ++m_drawCount;
     const double elapsed = m_rateTimer.elapsed() / 1000.0;
-    if (elapsed >= 0.5) {
-        const double vh = m_vsyncCount / elapsed;
-        const double dh = m_drawCount / elapsed;
-        m_vsyncHz = (m_vsyncHz < 0.1) ? vh : (m_vsyncHz * 0.35 + vh * 0.65);
-        m_drawHz = (m_drawHz < 0.1) ? dh : (m_drawHz * 0.35 + dh * 0.65);
-        m_vsyncCount = 0;
-        m_drawCount = 0;
-        m_rateTimer.restart();
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const bool hintActive = m_autoResetHintUntilMs > nowMs;
+    if (!hintActive) m_autoResetHintUntilMs = 0;
+    if (elapsed >= 0.5 || (drew && hintActive && !m_liveBadge.contains(L("Track auto-reset", "已自动重置轨迹")))) {
+        if (elapsed >= 0.5) {
+            const double vh = m_vsyncCount / elapsed;
+            const double dh = m_drawCount / elapsed;
+            m_vsyncHz = (m_vsyncHz < 0.1) ? vh : (m_vsyncHz * 0.35 + vh * 0.65);
+            m_drawHz = (m_drawHz < 0.1) ? dh : (m_drawHz * 0.35 + dh * 0.65);
+            m_vsyncCount = 0;
+            m_drawCount = 0;
+            m_rateTimer.restart();
+        }
         if (m_hdr.isStreaming()) {
-            m_liveBadge = QStringLiteral("%1 | VSync %2 | Draw %3 | UDP %4 Hz")
+            const QString base = QStringLiteral("%1 | VSync %2 | Draw %3 | UDP %4 Hz")
                 .arg(L("LIVE", "实时")).arg(qRound(m_vsyncHz)).arg(qRound(m_drawHz)).arg(qRound(m_hdr.udpHz()));
+            m_liveBadge = hintActive
+                ? QStringLiteral("%1 · %2").arg(base, L("Track auto-reset", "已自动重置轨迹"))
+                : base;
         } else {
             m_liveBadge = L("IDLE", "空闲");
         }

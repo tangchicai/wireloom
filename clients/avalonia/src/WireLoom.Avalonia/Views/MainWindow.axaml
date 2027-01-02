@@ -645,6 +645,7 @@
 
                     <StackPanel Orientation="Horizontal" Spacing="5">
                       <Button Content="{Binding ForzaUdpLabel}" FontSize="11" Padding="7,3" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_udp|120" />
+                      <Button Content="{Binding ForzaAutoResetLabel}" FontSize="11" Padding="7,3" Command="{Binding ToggleForzaAutoResetCommand}" />
                       <Button Content="{Binding ForzaDemoSingleLabel}" FontSize="11" Padding="7,3" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_demo|120" />
                       <Button Content="{Binding ForzaDemoDualLabel}" FontSize="11" Padding="7,3" Command="{Binding SendForzaActionCommand}" CommandParameter="toggle_dual|120" />
                       <Button Content="{Binding ForzaPkLabel}" FontSize="11" Padding="7,3" Command="{Binding ToggleForzaDualPkCommand}" />

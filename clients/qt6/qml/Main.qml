@@ -7,13 +7,48 @@ import WireLoom 1.0
 ApplicationWindow {
     id: root
     visible: true
-    width: 1360
-    height: 880
+    property var savedWinState: wireloom.loadWindowState()
+    property real normalWinWidth: savedWinState.width || 1360
+    property real normalWinHeight: savedWinState.height || 880
+    property bool winStateReady: false
+    width: normalWinWidth
+    height: normalWinHeight
     minimumWidth: 980
     minimumHeight: 640
     flags: Qt.Window | Qt.FramelessWindowHint
     color: wireloom.theme.bgL0
     title: "WireLoom — Qt 6 QML"
+
+    Component.onCompleted: {
+        reparentChatWorkspace()
+        if (savedWinState.maximized) {
+            root.showMaximized()
+        }
+        Qt.callLater(function() { root.winStateReady = true })
+    }
+    onWidthChanged: {
+        if (!winStateReady) return
+        if (visibility !== Window.Maximized && visibility !== Window.FullScreen && width >= 640) {
+            normalWinWidth = width
+            wireloom.scheduleWindowStateSave(normalWinWidth, normalWinHeight, false)
+        }
+    }
+    onHeightChanged: {
+        if (!winStateReady) return
+        if (visibility !== Window.Maximized && visibility !== Window.FullScreen && height >= 480) {
+            normalWinHeight = height
+            wireloom.scheduleWindowStateSave(normalWinWidth, normalWinHeight, false)
+        }
+    }
+    onVisibilityChanged: {
+        if (!winStateReady) return
+        var isMax = (visibility === Window.Maximized)
+        if (!isMax && visibility !== Window.FullScreen && width >= 640 && height >= 480) {
+            normalWinWidth = width
+            normalWinHeight = height
+        }
+        wireloom.scheduleWindowStateSave(normalWinWidth, normalWinHeight, isMax)
+    }
 
     // Unified dark Obsidian palette for Menus, Dialogs & Popups (zero color-temperature split)
     palette.window: wireloom.theme.bgL3
@@ -45,8 +80,10 @@ ApplicationWindow {
     property string lastSavedChannel: "general"
     property bool pinnedToBottom: true
     property bool programmaticScroll: false
+    property double programmaticBottomUntilMs: 0
     property bool savedChatPinned: true
     property real savedChatFraction: 1.0
+    readonly property bool chatVisibleNow: root.activeWorkspace === 0 || root.activeWorkspace === 1 || root.activeWorkspace === 4
     property string highlightedEventId: ""
     property string pendingJumpEventId: ""
     property bool composerExpanded: false
@@ -140,11 +177,13 @@ ApplicationWindow {
         root.programmaticScroll = true
         root.pinnedToBottom = root.savedChatPinned
         if (root.savedChatPinned) {
+            root.programmaticBottomUntilMs = Date.now() + 280
             chatList.positionViewAtEnd()
         } else {
             var ms = Math.max(0, chatList.contentHeight - chatList.height)
             chatList.contentY = chatList.originY + root.savedChatFraction * ms
         }
+        wireloom.setWindowReadState(root.active, root.pinnedToBottom, root.chatVisibleNow)
         Qt.callLater(function() {
             if (root.savedChatPinned) {
                 chatList.positionViewAtEnd()
@@ -209,8 +248,6 @@ ApplicationWindow {
         root.composerExpanded = false
     }
 
-    Component.onCompleted: reparentChatWorkspace()
-
     Shortcut { sequence: "Ctrl+1"; onActivated: root.switchWorkspace(0) }
     Shortcut { sequence: "Ctrl+2"; onActivated: root.switchWorkspace(1) }
     Shortcut { sequence: "Ctrl+3"; onActivated: root.switchWorkspace(2) }
@@ -245,7 +282,8 @@ ApplicationWindow {
         }
     }
 
-    onActiveChanged: wireloom.setWindowReadState(root.active, root.pinnedToBottom)
+    onActiveChanged: wireloom.setWindowReadState(root.active, root.pinnedToBottom, root.chatVisibleNow)
+    onChatVisibleNowChanged: wireloom.setWindowReadState(root.active, root.pinnedToBottom, root.chatVisibleNow)
 
     function isTimestampExpanded(id) { return !!expandedTimestamps[id] }
     function toggleTimestamp(id) {
@@ -264,10 +302,14 @@ ApplicationWindow {
         root.programmaticScroll = true
         root.pinnedToBottom = true
         root.unreadBelow = 0
+        root.programmaticBottomUntilMs = Date.now() + 280
         chatList.positionViewAtEnd()
-        wireloom.setWindowReadState(root.active, true)
-        if (root.active) wireloom.dismissChannelNotifications(wireloom.activeChannel)
-        Qt.callLater(function() { root.programmaticScroll = false })
+        wireloom.setWindowReadState(root.active, true, root.chatVisibleNow)
+        if (root.active && root.chatVisibleNow) wireloom.dismissChannelNotifications(wireloom.activeChannel)
+        Qt.callLater(function() {
+            if (root.pinnedToBottom) chatList.positionViewAtEnd()
+            root.programmaticScroll = false
+        })
     }
 
     function saveCurrentChannelScroll() {
@@ -291,12 +333,18 @@ ApplicationWindow {
             scrollChatToBottomNow()
             return
         }
-        wireloom.setWindowReadState(root.active, root.pinnedToBottom)
+        wireloom.setWindowReadState(root.active, root.pinnedToBottom, root.chatVisibleNow)
     }
 
     onClosing: {
         saveCurrentChannelScroll()
         persistSplitSizes()
+        var isMax = (visibility === Window.Maximized)
+        if (!isMax && visibility !== Window.FullScreen && width >= 640 && height >= 480) {
+            normalWinWidth = width
+            normalWinHeight = height
+        }
+        wireloom.flushWindowState(normalWinWidth, normalWinHeight, isMax)
     }
 
     Connections {
@@ -1837,6 +1885,12 @@ ApplicationWindow {
                                 spacing: 5
 
                                 Button { text: wireloom.forzaUdpListening ? wireloom.tr.forzaUdpStop : wireloom.tr.forzaUdpStart; font.pixelSize: 11; onClicked: wireloom.forzaAction(wireloom.forzaUdpListening ? "stop_udp" : "start_udp", wireloom.forzaDemoHz) }
+                                Button {
+                                    text: (wireloom.forzaAutoReset ? "● " : "") + wireloom.tr.forzaAutoReset
+                                    font.pixelSize: 11
+                                    checked: wireloom.forzaAutoReset
+                                    onClicked: wireloom.setForzaAutoReset(!wireloom.forzaAutoReset)
+                                }
                                 Button { text: (wireloom.forzaDemoActive && !wireloom.forzaDemoDual) ? wireloom.tr.forzaDemoStop : wireloom.tr.forzaDemoSingle; font.pixelSize: 11; onClicked: wireloom.forzaAction((wireloom.forzaDemoActive && !wireloom.forzaDemoDual) ? "stop_demo" : "start_demo", wireloom.forzaDemoHz) }
                                 Button { text: (wireloom.forzaDemoActive && wireloom.forzaDemoDual) ? wireloom.tr.forzaDemoStop : wireloom.tr.forzaDemoDual; font.pixelSize: 11; onClicked: wireloom.forzaAction((wireloom.forzaDemoActive && wireloom.forzaDemoDual) ? "stop_demo" : "start_demo_dual", wireloom.forzaDemoHz) }
                                 Button { text: forzaDash.dualPkMode ? wireloom.tr.forzaDualPkView : wireloom.tr.forzaSingleView; font.pixelSize: 11; onClicked: forzaDash.dualPkMode = !forzaDash.dualPkMode }
@@ -2098,10 +2152,11 @@ ApplicationWindow {
                         anchors.bottom: parent.bottom
                         onPressedChanged: {
                             if (pressed) {
+                                root.programmaticBottomUntilMs = 0
                                 var dist = root.chatDistFromBottom()
                                 if (dist > 24) {
                                     root.pinnedToBottom = false
-                                    wireloom.setWindowReadState(root.active, false)
+                                    wireloom.setWindowReadState(root.active, false, root.chatVisibleNow)
                                 }
                             }
                         }
@@ -2126,20 +2181,32 @@ ApplicationWindow {
                         if (root.programmaticScroll || !chatList.visible || chatList.height <= 2) return
                         var maxS = Math.max(0, contentHeight - height)
                         var dist = root.chatDistFromBottom()
+                        if (Date.now() < root.programmaticBottomUntilMs) {
+                            root.pinnedToBottom = true
+                            root.unreadBelow = 0
+                            if (maxS > 2 && dist > 24) {
+                                root.programmaticScroll = true
+                                chatList.positionViewAtEnd()
+                                root.programmaticScroll = false
+                            } else {
+                                root.programmaticBottomUntilMs = 0
+                            }
+                            return
+                        }
                         if (maxS <= 2) {
                             root.pinnedToBottom = true
                             root.unreadBelow = 0
                         } else if (dist > 24) {
                             if (root.pinnedToBottom) {
                                 root.pinnedToBottom = false
-                                wireloom.setWindowReadState(root.active, false)
+                                wireloom.setWindowReadState(root.active, false, root.chatVisibleNow)
                             }
                         } else {
                             if (!root.pinnedToBottom) {
                                 root.pinnedToBottom = true
                                 root.unreadBelow = 0
-                                wireloom.setWindowReadState(root.active, true)
-                                if (root.active) wireloom.dismissChannelNotifications(wireloom.activeChannel)
+                                wireloom.setWindowReadState(root.active, true, root.chatVisibleNow)
+                                if (root.active && root.chatVisibleNow) wireloom.dismissChannelNotifications(wireloom.activeChannel)
                             }
                         }
                         if (wireloom.hasMoreMessages && maxS > 60 && (contentY - originY) <= 36) {
@@ -2147,15 +2214,15 @@ ApplicationWindow {
                         }
                     }
                     onMovementEnded: {
-                        if (root.programmaticScroll) return
+                        if (root.programmaticScroll || Date.now() < root.programmaticBottomUntilMs) return
                         var maxS = Math.max(0, contentHeight - height)
                         var dist = root.chatDistFromBottom()
                         root.pinnedToBottom = (maxS <= 2 || dist <= 24)
                         if (root.pinnedToBottom) {
                             root.unreadBelow = 0
-                            if (root.active) wireloom.dismissChannelNotifications(wireloom.activeChannel)
+                            if (root.active && root.chatVisibleNow) wireloom.dismissChannelNotifications(wireloom.activeChannel)
                         }
-                        wireloom.setWindowReadState(root.active, root.pinnedToBottom)
+                        wireloom.setWindowReadState(root.active, root.pinnedToBottom, root.chatVisibleNow)
                     }
 
                     readonly property string topVisibleDate: {

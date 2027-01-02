@@ -22,6 +22,7 @@ public static class ForzaShmConstants
     public const uint ActiveDualPk = 1u << 3;
     public const uint ActiveRecording = 1u << 4;
     public const uint ActiveUdpListening = 1u << 5;
+    public const uint ActiveAutoReset = 1u << 6;
 
     public const uint FlagRaceOn = 1u << 0;
     public const uint FlagAbsLock = 1u << 1;
@@ -68,9 +69,11 @@ public struct ForzaHeaderSnapshot
     public uint SecondaryIdx;
     public uint UdpHzX10;
     public bool UseImperial;
+    public uint AutoResetSeq;
 
     public readonly bool IsStreaming => (ActiveFlags & ForzaShmConstants.ActiveStreaming) != 0;
     public readonly bool IsRecording => (ActiveFlags & ForzaShmConstants.ActiveRecording) != 0;
+    public readonly bool IsAutoReset => (ActiveFlags & ForzaShmConstants.ActiveAutoReset) != 0;
     public readonly float UdpHz => UdpHzX10 / 10.0f;
 }
 
@@ -298,6 +301,7 @@ public sealed unsafe class ForzaShmReader : IDisposable
             SecondaryIdx = *(uint*)(_ptr + 28),
             UdpHzX10 = *(uint*)(_ptr + 32),
             UseImperial = *(uint*)(_ptr + 108) != 0,
+            AutoResetSeq = *(uint*)(_ptr + 112),
         };
     }
 

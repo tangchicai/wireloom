@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace WireLoom.Avalonia.Ui;
@@ -9,17 +11,22 @@ namespace WireLoom.Avalonia.Ui;
 /// Strictly native OS notification publisher with per-channel read-dismissal tracking.
 /// - Linux Wayland: Freedesktop `org.freedesktop.Notifications.Notify` / `CloseNotification`
 ///   via D-Bus (`gdbus`, fallback `notify-send --print-id`).
-/// - Windows: Native Win32 Shell notification (`Shell_NotifyIconW` with valid application icon
-///   and NOTIFYICON_VERSION_4) with balloon clear on read.
-/// - macOS: Native Notification Center via `osascript`.
+/// - Windows: Native WinRT `ToastNotificationManager` toasts grouped by `channel_id` (`Group` + `Tag`)
+///   and cleared per channel via `ToastNotificationHistory.RemoveGroupWithId` (zero NuGet deps).
+/// - macOS: Native `UNUserNotificationCenter` with `threadIdentifier = channel_id` + unique `identifier`,
+///   cleared per channel via `removeDeliveredNotificationsWithIdentifiers:` (safe fallback to `osascript`
+///   when launched outside an `.app` bundle).
 /// Never displays custom popups and never plays custom sounds outside the OS notification API.
 /// </summary>
 public static partial class NativeNotifier
 {
-    private static readonly object WinLock = new();
-    private static nint _winNotifyHwnd;
-    private static bool _winIconCreated;
+    private const string WinAppUserModelId = "org.wireloom.ui.avalonia";
+    private static readonly object WinInitLock = new();
+    private static bool _winAumidRegistered;
+    private static long _toastSeq;
+
     private static readonly ConcurrentDictionary<string, ConcurrentQueue<uint>> ActiveLinuxIds = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, ConcurrentQueue<string>> ActiveMacIds = new(StringComparer.Ordinal);
 
     public static void Notify(string channelId, string title, string body)
     {
@@ -34,11 +41,11 @@ public static partial class NativeNotifier
         }
         else if (OperatingSystem.IsWindows())
         {
-            _ = Task.Run(() => NotifyWindowsShell(cleanTitle, cleanBody));
+            _ = Task.Run(() => NotifyWindowsToast(ch, cleanTitle, cleanBody));
         }
         else if (OperatingSystem.IsMacOS())
         {
-            _ = Task.Run(() => NotifyMacOs(cleanTitle, cleanBody));
+            _ = Task.Run(() => NotifyMacOs(ch, cleanTitle, cleanBody));
         }
     }
 
@@ -61,7 +68,16 @@ public static partial class NativeNotifier
         }
         else if (OperatingSystem.IsWindows())
         {
-            _ = Task.Run(ClearWindowsNotification);
+            string ch = channelId;
+            _ = Task.Run(() => DismissWindowsToastGroup(ch));
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            if (ActiveMacIds.TryRemove(channelId, out ConcurrentQueue<string>? q) && !q.IsEmpty)
+            {
+                string[] ids = q.ToArray();
+                _ = Task.Run(() => DismissMacOsNotifications(ids));
+            }
         }
     }
 
@@ -85,7 +101,12 @@ public static partial class NativeNotifier
         }
         else if (OperatingSystem.IsWindows())
         {
-            _ = Task.Run(ClearWindowsNotification);
+            _ = Task.Run(ClearAllWindowsToasts);
+        }
+        else if (OperatingSystem.IsMacOS())
+        {
+            ActiveMacIds.Clear();
+            _ = Task.Run(ClearAllMacOsNotifications);
         }
     }
 
@@ -97,6 +118,17 @@ public static partial class NativeNotifier
 
     private static string QuoteGVariantString(string s) =>
         "'" + s.Replace("\\", "\\\\").Replace("'", "\\'") + "'";
+
+    public static string SanitizeChannelGroupKey(string channelId)
+    {
+        ulong hash = 0xcbf29ce484222325UL;
+        foreach (byte b in Encoding.UTF8.GetBytes(channelId))
+        {
+            hash ^= b;
+            hash *= 0x00000100000001b3UL;
+        }
+        return $"wl{(hash & 0x0000ffffffffffffUL):x12}";
+    }
 
     private static void RecordLinuxId(string channelId, uint id)
     {
@@ -218,8 +250,157 @@ public static partial class NativeNotifier
         }
     }
 
-    private static void NotifyMacOs(string title, string body)
+    // =========================================================================
+    // macOS Native UNUserNotificationCenter (with safe fallback to osascript)
+    // =========================================================================
+
+    private static readonly object MacInitLock = new();
+    private static bool _macChecked;
+    private static bool _macUserNotifAvailable;
+    private static nint _macBlockPtr;
+
+    private static void RecordMacId(string channelId, string id)
     {
+        ConcurrentQueue<string> q = ActiveMacIds.GetOrAdd(channelId, _ => new ConcurrentQueue<string>());
+        q.Enqueue(id);
+        while (q.Count > 32 && q.TryDequeue(out _)) { }
+    }
+
+    private static unsafe bool EnsureMacUserNotificationsInitialized()
+    {
+        if (!OperatingSystem.IsMacOS()) return false;
+        lock (MacInitLock)
+        {
+            if (_macChecked) return _macUserNotifAvailable;
+            _macChecked = true;
+            try
+            {
+                if (!NativeLibrary.TryLoad("/System/Library/Frameworks/UserNotifications.framework/UserNotifications", out _))
+                    return false;
+
+                // UNUserNotificationCenter throws NSInternalInconsistencyException if process has no CFBundleIdentifier.
+                nint nsBundleCls = ObjC.objc_getClass("NSBundle");
+                if (nsBundleCls == 0) return false;
+                nint mainBundle = ObjC.msgSend(nsBundleCls, ObjC.sel_registerName("mainBundle"));
+                if (mainBundle == 0) return false;
+                nint bundleId = ObjC.msgSend(mainBundle, ObjC.sel_registerName("bundleIdentifier"));
+                if (bundleId == 0) return false;
+
+                nint centerCls = ObjC.objc_getClass("UNUserNotificationCenter");
+                if (centerCls == 0) return false;
+                nint center = ObjC.msgSend(centerCls, ObjC.sel_registerName("currentNotificationCenter"));
+                if (center == 0) return false;
+
+                // Build a minimal valid Clang ABI _NSConcreteGlobalBlock for completionHandler callbacks.
+                if (NativeLibrary.TryLoad("/usr/lib/system/libsystem_blocks.dylib", out nint blocksLib)
+                    && NativeLibrary.TryGetExport(blocksLib, "_NSConcreteGlobalBlock", out nint globalBlockIsa))
+                {
+                    nint desc = Marshal.AllocHGlobal(16);
+                    *(ulong*)desc = 0;       // reserved
+                    *(ulong*)(desc + 8) = 32; // size of block literal
+                    nint blk = Marshal.AllocHGlobal(32);
+                    *(nint*)blk = globalBlockIsa;
+                    *(int*)(blk + 8) = 1 << 28; // BLOCK_IS_GLOBAL
+                    *(int*)(blk + 12) = 0;
+                    *(nint*)(blk + 16) = (nint)(delegate* unmanaged[Cdecl]<nint, void>)&MacNoOpCompletion;
+                    *(nint*)(blk + 24) = desc;
+                    _macBlockPtr = blk;
+                }
+
+                if (_macBlockPtr != 0)
+                {
+                    // UNAuthorizationOptionBadge(1) | UNAuthorizationOptionSound(2) | UNAuthorizationOptionAlert(4) = 7
+                    ObjC.msgSend_nuint_ptr(
+                        center,
+                        ObjC.sel_registerName("requestAuthorizationWithOptions:completionHandler:"),
+                        7,
+                        _macBlockPtr);
+                }
+
+                _macUserNotifAvailable = true;
+                return true;
+            }
+            catch
+            {
+                _macUserNotifAvailable = false;
+                return false;
+            }
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
+    private static void MacNoOpCompletion(nint _) { }
+
+    private static nint CreateNSString(string value)
+    {
+        nint cls = ObjC.objc_getClass("NSString");
+        byte[] utf8 = Encoding.UTF8.GetBytes(value + "\0");
+        unsafe
+        {
+            fixed (byte* p = utf8)
+            {
+                return ObjC.msgSend_ptr(cls, ObjC.sel_registerName("stringWithUTF8String:"), (nint)p);
+            }
+        }
+    }
+
+    private static void NotifyMacOs(string channelId, string title, string body)
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        if (EnsureMacUserNotificationsInitialized())
+        {
+            try
+            {
+                nint centerCls = ObjC.objc_getClass("UNUserNotificationCenter");
+                nint center = ObjC.msgSend(centerCls, ObjC.sel_registerName("currentNotificationCenter"));
+                nint contentCls = ObjC.objc_getClass("UNMutableNotificationContent");
+                nint content = ObjC.msgSend(ObjC.msgSend(contentCls, ObjC.sel_registerName("alloc")), ObjC.sel_registerName("init"));
+                if (center != 0 && content != 0)
+                {
+                    nint nsTitle = CreateNSString(title);
+                    nint nsBody = CreateNSString(body);
+                    nint nsThread = CreateNSString(channelId);
+                    ObjC.msgSend_ptr(content, ObjC.sel_registerName("setTitle:"), nsTitle);
+                    ObjC.msgSend_ptr(content, ObjC.sel_registerName("setBody:"), nsBody);
+                    ObjC.msgSend_ptr(content, ObjC.sel_registerName("setThreadIdentifier:"), nsThread);
+
+                    nint soundCls = ObjC.objc_getClass("UNNotificationSound");
+                    if (soundCls != 0)
+                    {
+                        nint defSound = ObjC.msgSend(soundCls, ObjC.sel_registerName("defaultSound"));
+                        if (defSound != 0)
+                            ObjC.msgSend_ptr(content, ObjC.sel_registerName("setSound:"), defSound);
+                    }
+
+                    long seq = Interlocked.Increment(ref _toastSeq);
+                    string reqId = $"wl-{SanitizeChannelGroupKey(channelId)}-{seq:x}";
+                    nint nsId = CreateNSString(reqId);
+                    nint reqCls = ObjC.objc_getClass("UNNotificationRequest");
+                    nint req = ObjC.msgSend_ptr_ptr_ptr(
+                        reqCls,
+                        ObjC.sel_registerName("requestWithIdentifier:content:trigger:"),
+                        nsId,
+                        content,
+                        0);
+                    if (req != 0)
+                    {
+                        RecordMacId(channelId, reqId);
+                        ObjC.msgSend_ptr_ptr(
+                            center,
+                            ObjC.sel_registerName("addNotificationRequest:withCompletionHandler:"),
+                            req,
+                            _macBlockPtr);
+                    }
+                    ObjC.msgSend(content, ObjC.sel_registerName("release"));
+                    return;
+                }
+            }
+            catch
+            {
+                // Fall through to osascript if UNUserNotificationCenter fails.
+            }
+        }
+
         try
         {
             static string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
@@ -238,120 +419,314 @@ public static partial class NativeNotifier
         catch { }
     }
 
-    private static void NotifyWindowsShell(string title, string body)
+    private static void DismissMacOsNotifications(string[] identifiers)
     {
-        if (!OperatingSystem.IsWindows()) return;
+        if (!OperatingSystem.IsMacOS() || identifiers.Length == 0) return;
+        if (!EnsureMacUserNotificationsInitialized()) return;
         try
         {
-            lock (WinLock)
+            nint centerCls = ObjC.objc_getClass("UNUserNotificationCenter");
+            nint center = ObjC.msgSend(centerCls, ObjC.sel_registerName("currentNotificationCenter"));
+            nint arrCls = ObjC.objc_getClass("NSMutableArray");
+            nint arr = ObjC.msgSend(arrCls, ObjC.sel_registerName("array"));
+            if (center == 0 || arr == 0) return;
+            nint addSel = ObjC.sel_registerName("addObject:");
+            foreach (string id in identifiers)
             {
-                if (_winNotifyHwnd == 0)
-                {
-                    _winNotifyHwnd = CreateWindowExW(
-                        0, "STATIC", "WireLoomNotify", 0, 0, 0, 0, 0,
-                        new nint(-3), // HWND_MESSAGE
-                        0, GetModuleHandleW(null), 0);
-                }
-                if (_winNotifyHwnd == 0) return;
-
-                nint icon = LoadIconW(0, new nint(32512)); // IDI_APPLICATION
-                var nid = new NotifyIconDataW
-                {
-                    cbSize = (uint)Marshal.SizeOf<NotifyIconDataW>(),
-                    hWnd = _winNotifyHwnd,
-                    uID = 0x574C4E54,
-                    hIcon = icon,
-                    uFlags = NifIcon | NifInfo | NifTip,
-                    dwInfoFlags = NiifInfo,
-                    uTimeoutOrVersion = 4, // NOTIFYICON_VERSION_4
-                    szTip = "WireLoom",
-                    szInfoTitle = title.Length > 63 ? title[..63] : title,
-                    szInfo = body.Length > 255 ? body[..255] : body
-                };
-                if (!_winIconCreated)
-                {
-                    _winIconCreated = Shell_NotifyIconW(NimAdd, ref nid);
-                    if (_winIconCreated)
-                    {
-                        Shell_NotifyIconW(NimSetVersion, ref nid);
-                    }
-                }
-                else
-                {
-                    Shell_NotifyIconW(NimModify, ref nid);
-                }
+                nint ns = CreateNSString(id);
+                if (ns != 0) ObjC.msgSend_ptr(arr, addSel, ns);
             }
-        }
-        catch
-        {
-            // Ignore shell notification failures on restricted sessions.
-        }
-    }
-
-    private static void ClearWindowsNotification()
-    {
-        if (!OperatingSystem.IsWindows()) return;
-        try
-        {
-            lock (WinLock)
-            {
-                if (!_winIconCreated || _winNotifyHwnd == 0) return;
-                var nid = new NotifyIconDataW
-                {
-                    cbSize = (uint)Marshal.SizeOf<NotifyIconDataW>(),
-                    hWnd = _winNotifyHwnd,
-                    uID = 0x574C4E54,
-                    uFlags = NifInfo,
-                    szInfo = string.Empty,
-                    szInfoTitle = string.Empty
-                };
-                Shell_NotifyIconW(NimModify, ref nid);
-            }
+            ObjC.msgSend_ptr(center, ObjC.sel_registerName("removeDeliveredNotificationsWithIdentifiers:"), arr);
+            ObjC.msgSend_ptr(center, ObjC.sel_registerName("removePendingNotificationRequestsWithIdentifiers:"), arr);
         }
         catch { }
     }
 
-    private const uint NimAdd = 0x00000000;
-    private const uint NimModify = 0x00000001;
-    private const uint NimSetVersion = 0x00000004;
-    private const uint NifIcon = 0x00000002;
-    private const uint NifTip = 0x00000004;
-    private const uint NifInfo = 0x00000010;
-    private const uint NiifInfo = 0x00000001;
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct NotifyIconDataW
+    private static void ClearAllMacOsNotifications()
     {
-        public uint cbSize;
-        public nint hWnd;
-        public uint uID;
-        public uint uFlags;
-        public uint uCallbackMessage;
-        public nint hIcon;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
-        public string szTip;
-        public uint dwState;
-        public uint dwStateMask;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
-        public string szInfo;
-        public uint uTimeoutOrVersion;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
-        public string szInfoTitle;
-        public uint dwInfoFlags;
+        if (!OperatingSystem.IsMacOS() || !EnsureMacUserNotificationsInitialized()) return;
+        try
+        {
+            nint centerCls = ObjC.objc_getClass("UNUserNotificationCenter");
+            nint center = ObjC.msgSend(centerCls, ObjC.sel_registerName("currentNotificationCenter"));
+            if (center == 0) return;
+            ObjC.msgSend(center, ObjC.sel_registerName("removeAllDeliveredNotifications"));
+            ObjC.msgSend(center, ObjC.sel_registerName("removeAllPendingNotificationRequests"));
+        }
+        catch { }
+    }
+
+    private static class ObjC
+    {
+        private const string Lib = "/usr/lib/libobjc.A.dylib";
+
+        [DllImport(Lib, CharSet = CharSet.Ansi)]
+        public static extern nint objc_getClass(string name);
+
+        [DllImport(Lib, CharSet = CharSet.Ansi)]
+        public static extern nint sel_registerName(string name);
+
+        [DllImport(Lib, EntryPoint = "objc_msgSend")]
+        public static extern nint msgSend(nint receiver, nint selector);
+
+        [DllImport(Lib, EntryPoint = "objc_msgSend")]
+        public static extern nint msgSend_ptr(nint receiver, nint selector, nint a1);
+
+        [DllImport(Lib, EntryPoint = "objc_msgSend")]
+        public static extern nint msgSend_ptr_ptr(nint receiver, nint selector, nint a1, nint a2);
+
+        [DllImport(Lib, EntryPoint = "objc_msgSend")]
+        public static extern nint msgSend_nuint_ptr(nint receiver, nint selector, nuint a1, nint a2);
+
+        [DllImport(Lib, EntryPoint = "objc_msgSend")]
+        public static extern nint msgSend_ptr_ptr_ptr(nint receiver, nint selector, nint a1, nint a2, nint a3);
+    }
+
+    // =========================================================================
+    // Windows Native WinRT ToastNotificationManager + History.RemoveGroupWithId
+    // (Verified WinRT IIDs & vtable slots; zero external NuGet dependencies)
+    // =========================================================================
+
+    private static readonly Guid IidXmlDocumentIo = new("6cd0e74e-ee65-4489-9ebf-ca43e87ba637");
+    private static readonly Guid IidToastNotificationFactory = new("04124b20-82c6-4229-b109-fd9ed4662b53");
+    private static readonly Guid IidToastNotification2 = new("9dfb9fd1-143a-490e-90bf-b9fba7132de7");
+    private static readonly Guid IidToastNotificationManagerStatics = new("50ac103f-d235-4598-bbef-98fe4d1a3ad4");
+    private static readonly Guid IidToastNotificationManagerStatics2 = new("7ab93c52-0e48-4750-ba9d-1a4113981847");
+    private static readonly Guid IidToastNotificationHistory = new("5caddc63-01d3-4c97-986f-0533483fee14");
+
+    private static void EnsureWindowsAumidRegistered()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        lock (WinInitLock)
+        {
+            if (_winAumidRegistered) return;
+            _winAumidRegistered = true;
+            try { _ = SetCurrentProcessExplicitAppUserModelID(WinAppUserModelId); } catch { }
+            try
+            {
+                var psi = new ProcessStartInfo("reg")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                psi.ArgumentList.Add("add");
+                psi.ArgumentList.Add($@"HKCU\Software\Classes\AppUserModelId\{WinAppUserModelId}");
+                psi.ArgumentList.Add("/v");
+                psi.ArgumentList.Add("DisplayName");
+                psi.ArgumentList.Add("/t");
+                psi.ArgumentList.Add("REG_SZ");
+                psi.ArgumentList.Add("/d");
+                psi.ArgumentList.Add("WireLoom");
+                psi.ArgumentList.Add("/f");
+                using Process? p = Process.Start(psi);
+                p?.WaitForExit(1500);
+            }
+            catch { }
+        }
+    }
+
+    private static unsafe nint CreateHString(string s)
+    {
+        fixed (char* ptr = s)
+        {
+            int hr = WindowsCreateString((nint)ptr, (uint)s.Length, out nint hstr);
+            return hr >= 0 ? hstr : 0;
+        }
+    }
+
+    private static void DeleteHString(ref nint hstr)
+    {
+        if (hstr != 0)
+        {
+            _ = WindowsDeleteString(hstr);
+            hstr = 0;
+        }
+    }
+
+    private static unsafe void ReleaseCom(ref nint ptr)
+    {
+        if (ptr != 0)
+        {
+            nint* vtbl = *(nint**)ptr;
+            var release = (delegate* unmanaged[Stdcall]<nint, uint>)vtbl[2];
+            release(ptr);
+            ptr = 0;
+        }
+    }
+
+    private static unsafe int QueryComInterface(nint obj, Guid iid, out nint outPtr)
+    {
+        outPtr = 0;
+        if (obj == 0) return -1;
+        nint* vtbl = *(nint**)obj;
+        var qi = (delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)vtbl[0];
+        nint result = 0;
+        int hr = qi(obj, &iid, &result);
+        outPtr = result;
+        return hr;
+    }
+
+    private static unsafe void NotifyWindowsToast(string channelId, string title, string body)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        EnsureWindowsAumidRegistered();
+        _ = RoInitialize(1); // RO_INIT_MULTITHREADED (harmless if already initialized)
+
+        nint hXmlClass = 0, hXmlText = 0, hToastClass = 0, hMgrClass = 0, hAppId = 0, hGroup = 0, hTag = 0;
+        nint xmlDoc = 0, xmlIo = 0, toastFactory = 0, toast = 0, toast2 = 0, mgrStatics = 0, notifier = 0;
+        try
+        {
+            string xml = $"<toast><visual><binding template=\"ToastGeneric\"><text>{SecurityElement.Escape(title)}</text><text>{SecurityElement.Escape(body)}</text></binding></visual></toast>";
+            hXmlClass = CreateHString("Windows.Data.Xml.Dom.XmlDocument");
+            if (RoActivateInstance(hXmlClass, out xmlDoc) < 0 || xmlDoc == 0) return;
+            if (QueryComInterface(xmlDoc, IidXmlDocumentIo, out xmlIo) < 0 || xmlIo == 0) return;
+
+            hXmlText = CreateHString(xml);
+            nint* xmlIoVtbl = *(nint**)xmlIo;
+            var loadXml = (delegate* unmanaged[Stdcall]<nint, nint, int>)xmlIoVtbl[6];
+            if (loadXml(xmlIo, hXmlText) < 0) return;
+
+            hToastClass = CreateHString("Windows.UI.Notifications.ToastNotification");
+            Guid iidFactory = IidToastNotificationFactory;
+            if (RoGetActivationFactory(hToastClass, ref iidFactory, out toastFactory) < 0 || toastFactory == 0) return;
+
+            nint* tfVtbl = *(nint**)toastFactory;
+            var createToast = (delegate* unmanaged[Stdcall]<nint, nint, nint*, int>)tfVtbl[6];
+            if (createToast(toastFactory, xmlDoc, &toast) < 0 || toast == 0) return;
+
+            if (QueryComInterface(toast, IidToastNotification2, out toast2) >= 0 && toast2 != 0)
+            {
+                nint* t2Vtbl = *(nint**)toast2;
+                var setTag = (delegate* unmanaged[Stdcall]<nint, nint, int>)t2Vtbl[6];
+                var setGroup = (delegate* unmanaged[Stdcall]<nint, nint, int>)t2Vtbl[8];
+                long seq = Interlocked.Increment(ref _toastSeq);
+                hTag = CreateHString($"m{seq:x}");
+                hGroup = CreateHString(SanitizeChannelGroupKey(channelId));
+                _ = setTag(toast2, hTag);
+                _ = setGroup(toast2, hGroup);
+            }
+
+            hMgrClass = CreateHString("Windows.UI.Notifications.ToastNotificationManager");
+            Guid iidMgr = IidToastNotificationManagerStatics;
+            if (RoGetActivationFactory(hMgrClass, ref iidMgr, out mgrStatics) < 0 || mgrStatics == 0) return;
+
+            hAppId = CreateHString(WinAppUserModelId);
+            nint* mgrVtbl = *(nint**)mgrStatics;
+            var createNotifierWithId = (delegate* unmanaged[Stdcall]<nint, nint, nint*, int>)mgrVtbl[7];
+            if (createNotifierWithId(mgrStatics, hAppId, &notifier) < 0 || notifier == 0) return;
+
+            nint* notVtbl = *(nint**)notifier;
+            var show = (delegate* unmanaged[Stdcall]<nint, nint, int>)notVtbl[6];
+            _ = show(notifier, toast);
+        }
+        catch
+        {
+            // Ignore shell notification failures on restricted Windows sessions.
+        }
+        finally
+        {
+            ReleaseCom(ref notifier);
+            ReleaseCom(ref mgrStatics);
+            ReleaseCom(ref toast2);
+            ReleaseCom(ref toast);
+            ReleaseCom(ref toastFactory);
+            ReleaseCom(ref xmlIo);
+            ReleaseCom(ref xmlDoc);
+            DeleteHString(ref hTag);
+            DeleteHString(ref hGroup);
+            DeleteHString(ref hAppId);
+            DeleteHString(ref hMgrClass);
+            DeleteHString(ref hToastClass);
+            DeleteHString(ref hXmlText);
+            DeleteHString(ref hXmlClass);
+        }
+    }
+
+    private static unsafe void DismissWindowsToastGroup(string channelId)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        EnsureWindowsAumidRegistered();
+        _ = RoInitialize(1);
+
+        nint hMgrClass = 0, hAppId = 0, hGroup = 0;
+        nint mgrStatics2 = 0, history = 0;
+        try
+        {
+            hMgrClass = CreateHString("Windows.UI.Notifications.ToastNotificationManager");
+            Guid iidMgr2 = IidToastNotificationManagerStatics2;
+            if (RoGetActivationFactory(hMgrClass, ref iidMgr2, out mgrStatics2) < 0 || mgrStatics2 == 0) return;
+
+            nint* m2Vtbl = *(nint**)mgrStatics2;
+            var getHistory = (delegate* unmanaged[Stdcall]<nint, nint*, int>)m2Vtbl[6];
+            if (getHistory(mgrStatics2, &history) < 0 || history == 0) return;
+
+            hGroup = CreateHString(SanitizeChannelGroupKey(channelId));
+            hAppId = CreateHString(WinAppUserModelId);
+            nint* hVtbl = *(nint**)history;
+            var removeGroupWithId = (delegate* unmanaged[Stdcall]<nint, nint, nint, int>)hVtbl[7];
+            _ = removeGroupWithId(history, hGroup, hAppId);
+        }
+        catch { }
+        finally
+        {
+            ReleaseCom(ref history);
+            ReleaseCom(ref mgrStatics2);
+            DeleteHString(ref hAppId);
+            DeleteHString(ref hGroup);
+            DeleteHString(ref hMgrClass);
+        }
+    }
+
+    private static unsafe void ClearAllWindowsToasts()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        EnsureWindowsAumidRegistered();
+        _ = RoInitialize(1);
+
+        nint hMgrClass = 0, hAppId = 0;
+        nint mgrStatics2 = 0, history = 0;
+        try
+        {
+            hMgrClass = CreateHString("Windows.UI.Notifications.ToastNotificationManager");
+            Guid iidMgr2 = IidToastNotificationManagerStatics2;
+            if (RoGetActivationFactory(hMgrClass, ref iidMgr2, out mgrStatics2) < 0 || mgrStatics2 == 0) return;
+
+            nint* m2Vtbl = *(nint**)mgrStatics2;
+            var getHistory = (delegate* unmanaged[Stdcall]<nint, nint*, int>)m2Vtbl[6];
+            if (getHistory(mgrStatics2, &history) < 0 || history == 0) return;
+
+            hAppId = CreateHString(WinAppUserModelId);
+            nint* hVtbl = *(nint**)history;
+            var clearWithId = (delegate* unmanaged[Stdcall]<nint, nint, int>)hVtbl[12];
+            _ = clearWithId(history, hAppId);
+        }
+        catch { }
+        finally
+        {
+            ReleaseCom(ref history);
+            ReleaseCom(ref mgrStatics2);
+            DeleteHString(ref hAppId);
+            DeleteHString(ref hMgrClass);
+        }
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool Shell_NotifyIconW(uint dwMessage, ref NotifyIconDataW lpData);
+    private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint LoadIconW(nint hInstance, nint lpIconName);
+    [DllImport("combase.dll")]
+    private static extern int RoInitialize(int initType);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint CreateWindowExW(
-        uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
-        int x, int y, int nWidth, int nHeight, nint hWndParent, nint hMenu, nint hInstance, nint lpParam);
+    [DllImport("combase.dll")]
+    private static extern int WindowsCreateString(nint sourceString, uint length, out nint hstring);
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint GetModuleHandleW(string? lpModuleName);
+    [DllImport("combase.dll")]
+    private static extern int WindowsDeleteString(nint hstring);
+
+    [DllImport("combase.dll")]
+    private static extern int RoActivateInstance(nint activatableClassId, out nint instance);
+
+    [DllImport("combase.dll")]
+    private static extern int RoGetActivationFactory(nint activatableClassId, ref Guid iid, out nint factory);
 }

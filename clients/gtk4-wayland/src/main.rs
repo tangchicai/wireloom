@@ -18,7 +18,7 @@ mod wayland_app {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use clap::Parser;
     use gtk4::gdk;
@@ -47,7 +47,7 @@ mod wayland_app {
         MAX_PENDING_ATTACHMENTS, MAX_RIGHT_PANE_WIDTH, MD_CODE_BG, MD_CODE_BORDER, MD_QUOTE_BAR,
         MD_QUOTE_BG, MD_QUOTE_FG, MIN_FORZA_SPLIT_RATIO, MIN_LEFT_PANE_WIDTH,
         MIN_RIGHT_PANE_WIDTH, MdBlock, OsNotifier, Strings, ThemeTokens, UI_BUILD_VERSION,
-        UI_GIT_SHA, UiState, avatar_bg_rgb, code_to_pango, compute_album_rows, contrast_fg_rgb,
+        UI_GIT_SHA, UiState, WindowState, avatar_bg_rgb, code_to_pango, compute_album_rows, contrast_fg_rgb,
         format_date_pill, format_full_time, format_short_time, is_likely_image_path,
         normalize_accent_hex, open_file_native, open_url_native, parse_markdown,
         extract_file_paths_from_text, save_clipboard_image_bytes,
@@ -452,6 +452,7 @@ mod wayland_app {
             game_profile: String,
             use_imperial: Option<bool>,
             recording: Option<bool>,
+            auto_reset: Option<bool>,
             primary_driver_id: String,
             secondary_driver_id: String,
             car_ordinal: i32,
@@ -507,6 +508,7 @@ mod wayland_app {
             demo_hz: u32,
             use_imperial: bool,
             recording: bool,
+            auto_reset: bool,
             game_profile: String,
             shm_path: String,
             udp_ports: Vec<u32>,
@@ -722,13 +724,33 @@ mod wayland_app {
         let forza_ratio_cell = Rc::new(Cell::new(ui_state.borrow().forza_split_ratio));
         let suppress_paned_notify = Rc::new(Cell::new(false));
 
+        let saved_win = ui_state.borrow().get_window_state("gtk4").cloned();
+        let init_win_w = saved_win
+            .as_ref()
+            .map(|w| w.width.round() as i32)
+            .unwrap_or(1360)
+            .clamp(980, 7680);
+        let init_win_h = saved_win
+            .as_ref()
+            .map(|w| w.height.round() as i32)
+            .unwrap_or(880)
+            .clamp(640, 4320);
+        let init_win_max = saved_win.as_ref().map(|w| w.maximized).unwrap_or(false);
+
+        let normal_win_size = Rc::new(Cell::new((init_win_w as f32, init_win_h as f32)));
+        let win_maximized_cell = Rc::new(Cell::new(init_win_max));
+        let win_save_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("WireLoom — GTK 4 (Wayland)")
-            .default_width(1360)
-            .default_height(880)
+            .default_width(init_win_w)
+            .default_height(init_win_h)
             .build();
         window.set_size_request(980, 640);
+        if init_win_max {
+            window.maximize();
+        }
 
         let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
 
@@ -1626,7 +1648,11 @@ mod wayland_app {
         workspace_stack.add_named(&outer_paned, Some("daily"));
 
         // --- FORZA COLLABORATIVE 2-PANE WORKSPACE (Native gtk4::Paned, Mirrorable, Full Chat Reuse!) ---
-        let forza_state = Rc::new(RefCell::new(forza_view::ForzaGtkState::default()));
+        let forza_state = Rc::new(RefCell::new({
+            let mut st = forza_view::ForzaGtkState::default();
+            st.auto_reset_enabled = ui_state.borrow().forza_auto_reset;
+            st
+        }));
         let forza_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         forza_panel.set_hexpand(true);
         forza_panel.set_vexpand(true);
@@ -1642,6 +1668,11 @@ mod wayland_app {
         forza_car_lbl.set_halign(gtk4::Align::Start);
         forza_car_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         let fz_udp_btn = gtk4::Button::with_label(s0.forza_udp_start);
+        let fz_auto_reset_btn = gtk4::Button::with_label(&if ui_state.borrow().forza_auto_reset {
+            format!("● {}", s0.forza_auto_reset)
+        } else {
+            s0.forza_auto_reset.to_string()
+        });
         let forza_pk_btn = gtk4::Button::with_label(s0.forza_dual_pk_view);
         let forza_report_btn = gtk4::Button::with_label(s0.forza_send_report);
         let forza_hud_btn = gtk4::Button::with_label(s0.forza_hud);
@@ -1652,6 +1683,7 @@ mod wayland_app {
         forza_badge_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         forza_topbar.append(&forza_car_lbl);
         forza_topbar.append(&fz_udp_btn);
+        forza_topbar.append(&fz_auto_reset_btn);
         forza_topbar.append(&forza_pk_btn);
         forza_topbar.append(&forza_report_btn);
         forza_topbar.append(&forza_hud_btn);
@@ -1792,7 +1824,23 @@ mod wayland_app {
             let vv = voice_vol_cell.clone();
             let vad = voice_vad_cell.clone();
             let vq = voice_quality_cell.clone();
+            let norm_sz = normal_win_size.clone();
+            let win_max = win_maximized_cell.clone();
+            let win_ref = window.clone();
+            let save_tmr = win_save_timer.clone();
             Rc::new(move || {
+                if let Some(src) = save_tmr.borrow_mut().take() {
+                    src.remove();
+                }
+                let is_max = win_ref.is_maximized();
+                win_max.set(is_max);
+                if !is_max {
+                    let (w, h) = (win_ref.width(), win_ref.height());
+                    if w >= 640 && h >= 480 {
+                        norm_sz.set((w as f32, h as f32));
+                    }
+                }
+                let (nw, nh) = norm_sz.get();
                 let mut st = ui_st.borrow_mut();
                 st.left_pane_width = lw.get();
                 st.left_channels_height = lch.get();
@@ -1803,6 +1851,16 @@ mod wayland_app {
                 st.voice_master_volume = vv.get();
                 st.voice_vad_threshold_db = vad.get();
                 st.voice_quality_preset = vq.borrow().clone();
+                st.set_window_state(
+                    "gtk4",
+                    WindowState {
+                        width: nw,
+                        height: nh,
+                        x: None,
+                        y: None,
+                        maximized: is_max,
+                    },
+                );
                 st.set_scroll(
                     &ch.borrow(),
                     ChannelScrollState {
@@ -1815,6 +1873,62 @@ mod wayland_app {
                 st.save();
             })
         };
+
+        // Debounced one-shot window geometry persistence (400ms, strictly 0 wakeups when idle).
+        let schedule_win_state_save = {
+            let ui_st = ui_state.clone();
+            let norm_sz = normal_win_size.clone();
+            let win_max = win_maximized_cell.clone();
+            let save_tmr = win_save_timer.clone();
+            Rc::new(move || {
+                if let Some(prev) = save_tmr.borrow_mut().take() {
+                    prev.remove();
+                }
+                let ui_c = ui_st.clone();
+                let norm_c = norm_sz.clone();
+                let max_c = win_max.clone();
+                let tmr_c = save_tmr.clone();
+                let id = glib::timeout_add_local_once(Duration::from_millis(400), move || {
+                    *tmr_c.borrow_mut() = None;
+                    let (nw, nh) = norm_c.get();
+                    let mut st = ui_c.borrow_mut();
+                    if st.set_window_state(
+                        "gtk4",
+                        WindowState {
+                            width: nw,
+                            height: nh,
+                            x: None,
+                            y: None,
+                            maximized: max_c.get(),
+                        },
+                    ) {
+                        st.save();
+                    }
+                });
+                *save_tmr.borrow_mut() = Some(id);
+            })
+        };
+        {
+            let norm_sz = normal_win_size.clone();
+            let win_max = win_maximized_cell.clone();
+            let sched = schedule_win_state_save.clone();
+            let on_geom = move |w: &adw::ApplicationWindow| {
+                let is_max = w.is_maximized();
+                win_max.set(is_max);
+                if !is_max {
+                    let (ww, wh) = (w.width(), w.height());
+                    if ww >= 640 && wh >= 480 {
+                        norm_sz.set((ww as f32, wh as f32));
+                    }
+                }
+                sched();
+            };
+            let g1 = on_geom.clone();
+            window.connect_notify_local(Some("default-width"), move |w, _| g1(w));
+            let g2 = on_geom.clone();
+            window.connect_notify_local(Some("default-height"), move |w, _| g2(w));
+            window.connect_notify_local(Some("maximized"), move |w, _| on_geom(w));
+        }
 
         let save_scroll_now = {
             let ui_st = ui_state.clone();
@@ -2007,6 +2121,8 @@ mod wayland_app {
             let saved_bot_sw = saved_ws_at_bottom.clone();
             let saved_frac_sw = saved_ws_fraction.clone();
             let ms_sw = msg_scroll.clone();
+            let win_sw = window.clone();
+            let notif_sw = os_notifier.clone();
             Rc::new(move |target: ActiveWorkspace| {
                 let prev = aw.get();
                 // Strict no-op when re-clicking the already-active workspace: never rebuild or reset scroll!
@@ -2103,6 +2219,7 @@ mod wayland_app {
                             game_profile: String::new(),
                             use_imperial: None,
                             recording: None,
+                            auto_reset: None,
                             primary_driver_id: String::new(),
                             secondary_driver_id: String::new(),
                             car_ordinal: 0,
@@ -2144,6 +2261,9 @@ mod wayland_app {
                 at_bot_sw.set(target_bot);
                 frac_sw.set(target_frac);
                 if next_has_chat {
+                    if target_bot && win_sw.is_active() {
+                        notif_sw.dismiss_channel(&ch.borrow());
+                    }
                     let adj_now = ms_sw.vadjustment();
                     let max_now = (adj_now.upper() - adj_now.page_size()).max(0.0);
                     adj_now.set_value(if target_bot {
@@ -2837,6 +2957,7 @@ mod wayland_app {
 
         let last_vadj_page = Rc::new(Cell::new(0.0f64));
         let last_vadj_upper = Rc::new(Cell::new(0.0f64));
+        let programmatic_bottom_until: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
 
         let update_sticky_date = {
             let ms_vis = msg_scroll.clone();
@@ -2851,9 +2972,11 @@ mod wayland_app {
             let win_ref = window.clone();
             let notif = os_notifier.clone();
             let ch_ref = active_channel.clone();
+            let ws_ref = active_workspace.clone();
             let repin = re_pinning_bottom.clone();
             let lp = last_vadj_page.clone();
             let lu = last_vadj_upper.clone();
+            let prog_guard = programmatic_bottom_until.clone();
             Rc::new(move || {
                 if repin.get() || !ms_vis.is_mapped() || adj.page_size() <= 2.0 {
                     return;
@@ -2865,6 +2988,25 @@ mod wayland_app {
                 lp.set(page);
                 lu.set(upper);
                 let max_scroll = (upper - page).max(0.0);
+                if let Some(until) = prog_guard.get() {
+                    if Instant::now() < until {
+                        if max_scroll > 2.0 && val < max_scroll - 24.0 {
+                            repin.set(true);
+                            adj.set_value(max_scroll);
+                            repin.set(false);
+                        } else {
+                            prog_guard.set(None);
+                        }
+                        at_bot.set(true);
+                        frac.set(1.0);
+                        unread.set(0);
+                        lbl.set_visible(false);
+                        upd_fab();
+                        return;
+                    } else {
+                        prog_guard.set(None);
+                    }
+                }
                 if geom_changed && at_bot.get() && (val - max_scroll).abs() > 1.5 {
                     repin.set(true);
                     adj.set_value(max_scroll);
@@ -2874,7 +3016,7 @@ mod wayland_app {
                     upd_fab();
                     return;
                 }
-                let is_bot = max_scroll <= 2.0 || val >= max_scroll - 16.0;
+                let is_bot = max_scroll <= 2.0 || val >= max_scroll - 24.0;
                 let became_bot = is_bot && !at_bot.get();
                 at_bot.set(is_bot);
                 let f = if max_scroll <= 2.0 {
@@ -2886,7 +3028,11 @@ mod wayland_app {
                 if is_bot {
                     unread.set(0);
                     lbl.set_visible(false);
-                    if became_bot && win_ref.is_active() {
+                    let chat_vis = matches!(
+                        ws_ref.get(),
+                        ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+                    );
+                    if became_bot && win_ref.is_active() && chat_vis {
                         notif.dismiss_channel(&ch_ref.borrow());
                     }
                 } else {
@@ -2948,27 +3094,73 @@ mod wayland_app {
             let notif = os_notifier.clone();
             let ch_ref = active_channel.clone();
             let at_bot = chat_at_bottom.clone();
+            let ws_ref = active_workspace.clone();
             window.connect_is_active_notify(move |win| {
-                if win.is_active() && at_bot.get() {
+                let chat_vis = matches!(
+                    ws_ref.get(),
+                    ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+                );
+                if win.is_active() && at_bot.get() && chat_vis {
                     notif.dismiss_channel(&ch_ref.borrow());
                 }
             });
         }
 
         let jump_bottom_fn = {
+            let ms = msg_scroll.clone();
             let adj = msg_scroll.vadjustment();
             let at_bot = chat_at_bottom.clone();
+            let frac = chat_fraction.clone();
             let unread = unread_below.clone();
-            let upd = update_sticky_date.clone();
+            let fab = jump_fab.clone();
+            let date_lbl = sticky_date_lbl.clone();
+            let repin = re_pinning_bottom.clone();
+            let prog_guard = programmatic_bottom_until.clone();
             let notif = os_notifier.clone();
             let ch_ref = active_channel.clone();
+            let win_ref = window.clone();
+            let ws_ref = active_workspace.clone();
             Rc::new(move || {
+                // Optimistic immediate UI update so the jump button hides on the very first click.
                 at_bot.set(true);
+                frac.set(1.0);
                 unread.set(0);
+                fab.set_visible(false);
+                date_lbl.set_visible(false);
+                prog_guard.set(Some(Instant::now() + Duration::from_millis(280)));
+
+                // Halt any active kinetic deceleration and snap cleanly to bottom.
+                repin.set(true);
+                let was_kinetic = ms.is_kinetic_scrolling();
+                if was_kinetic {
+                    ms.set_kinetic_scrolling(false);
+                }
                 let max_val = (adj.upper() - adj.page_size()).max(0.0);
                 adj.set_value(max_val);
-                notif.dismiss_channel(&ch_ref.borrow());
-                upd();
+                if was_kinetic {
+                    ms.set_kinetic_scrolling(true);
+                }
+                repin.set(false);
+
+                let chat_vis = matches!(
+                    ws_ref.get(),
+                    ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+                );
+                if win_ref.is_active() && chat_vis {
+                    notif.dismiss_channel(&ch_ref.borrow());
+                }
+
+                let adj2 = adj.clone();
+                let at_bot2 = at_bot.clone();
+                let repin2 = repin.clone();
+                glib::idle_add_local_once(move || {
+                    if at_bot2.get() {
+                        let mv = (adj2.upper() - adj2.page_size()).max(0.0);
+                        repin2.set(true);
+                        adj2.set_value(mv);
+                        repin2.set(false);
+                    }
+                });
             })
         };
         {
@@ -3141,6 +3333,7 @@ mod wayland_app {
             let mo_reconnect_btn = mo_reconnect_btn.clone();
             // Forza buttons
             let fz_udp_btn = fz_udp_btn.clone();
+            let fz_auto_reset_btn = fz_auto_reset_btn.clone();
             let forza_pk_btn = forza_pk_btn.clone();
             let forza_report_btn = forza_report_btn.clone();
             let forza_hud_btn = forza_hud_btn.clone();
@@ -3360,6 +3553,11 @@ mod wayland_app {
                     s.forza_udp_stop
                 } else {
                     s.forza_udp_start
+                });
+                fz_auto_reset_btn.set_label(&if fg.auto_reset_enabled {
+                    format!("● {}", s.forza_auto_reset)
+                } else {
+                    s.forza_auto_reset.to_string()
                 });
                 forza_pk_btn.set_label(if fg.dual_pk_mode {
                     s.forza_single_view
@@ -4331,6 +4529,7 @@ mod wayland_app {
                     game_profile: String::new(),
                     use_imperial: None,
                     recording: None,
+                    auto_reset: None,
                     primary_driver_id: String::new(),
                     secondary_driver_id: String::new(),
                     car_ordinal: 0,
@@ -4347,6 +4546,40 @@ mod wayland_app {
             fz_udp_btn.connect_clicked(move |_| {
                 let g = fs.borrow();
                 f(if g.udp_listening { "stop_udp" } else { "start_udp" }, g.demo_hz);
+            });
+        }
+        {
+            let tx = cmd_tx.clone();
+            let fs = forza_state.clone();
+            let ch = active_channel.clone();
+            let ui_st = ui_state.clone();
+            let apply_fn = apply_language_labels.clone();
+            fz_auto_reset_btn.connect_clicked(move |_| {
+                let (next, hz) = {
+                    let mut g = fs.borrow_mut();
+                    g.auto_reset_enabled = !g.auto_reset_enabled;
+                    (g.auto_reset_enabled, g.demo_hz)
+                };
+                {
+                    let mut st = ui_st.borrow_mut();
+                    st.forza_auto_reset = next;
+                    st.save();
+                }
+                apply_fn();
+                let _ = tx.send(DaemonCmd::ForzaAction {
+                    action: "set_options".into(),
+                    demo_hz: hz,
+                    game_profile: String::new(),
+                    use_imperial: None,
+                    recording: None,
+                    auto_reset: Some(next),
+                    primary_driver_id: String::new(),
+                    secondary_driver_id: String::new(),
+                    car_ordinal: 0,
+                    custom_name: String::new(),
+                    channel_id: ch.borrow().clone(),
+                    udp_ports: vec![],
+                });
             });
         }
         {
@@ -4540,6 +4773,7 @@ mod wayland_app {
                             game_profile: String::new(),
                             use_imperial: None,
                             recording: None,
+                            auto_reset: None,
                             primary_driver_id: primary,
                             secondary_driver_id: secondary,
                             car_ordinal: 0,
@@ -4580,6 +4814,7 @@ mod wayland_app {
                         game_profile: String::new(),
                         use_imperial: None,
                         recording: None,
+                        auto_reset: None,
                         primary_driver_id: s_id,
                         secondary_driver_id: p,
                         car_ordinal: 0,
@@ -4629,6 +4864,7 @@ mod wayland_app {
                             game_profile: String::new(),
                             use_imperial: None,
                             recording: None,
+                            auto_reset: None,
                             primary_driver_id: pid.clone(),
                             secondary_driver_id: String::new(),
                             car_ordinal: 0,
@@ -4664,6 +4900,7 @@ mod wayland_app {
                     game_profile: next,
                     use_imperial: None,
                     recording: None,
+                    auto_reset: None,
                     primary_driver_id: String::new(),
                     secondary_driver_id: String::new(),
                     car_ordinal: 0,
@@ -4688,6 +4925,7 @@ mod wayland_app {
                     game_profile: String::new(),
                     use_imperial: Some(next),
                     recording: None,
+                    auto_reset: None,
                     primary_driver_id: String::new(),
                     secondary_driver_id: String::new(),
                     car_ordinal: 0,
@@ -4712,6 +4950,7 @@ mod wayland_app {
                     game_profile: String::new(),
                     use_imperial: None,
                     recording: Some(next),
+                    auto_reset: None,
                     primary_driver_id: String::new(),
                     secondary_driver_id: String::new(),
                     car_ordinal: 0,
@@ -4840,6 +5079,7 @@ mod wayland_app {
                                 game_profile: String::new(),
                                 use_imperial: None,
                                 recording: None,
+                                auto_reset: None,
                                 primary_driver_id: String::new(),
                                 secondary_driver_id: String::new(),
                                 car_ordinal: 0,
@@ -4890,6 +5130,7 @@ mod wayland_app {
                             game_profile: String::new(),
                             use_imperial: None,
                             recording: None,
+                            auto_reset: None,
                             primary_driver_id: String::new(),
                             secondary_driver_id: String::new(),
                             car_ordinal: ord,
@@ -5713,6 +5954,21 @@ mod wayland_app {
                         conn_label.add_css_class("wl-conn-ok");
                         conn_label.set_text(&format!("● {} (v{ver})", s.connected));
                         core_ver_lbl.set_text(&format!("{}: wireloomd v{ver}", s.core_version_label));
+                        let saved_ar = ui_state.borrow().forza_auto_reset;
+                        let _ = cmd_for_ui.send(DaemonCmd::ForzaAction {
+                            action: "set_options".into(),
+                            demo_hz: forza_state.borrow().demo_hz,
+                            game_profile: String::new(),
+                            use_imperial: None,
+                            recording: None,
+                            auto_reset: Some(saved_ar),
+                            primary_driver_id: String::new(),
+                            secondary_driver_id: String::new(),
+                            car_ordinal: 0,
+                            custom_name: String::new(),
+                            channel_id: ch_for_ui.borrow().clone(),
+                            udp_ports: vec![],
+                        });
                     }
                     DaemonUpdate::Disconnected(reason) => {
                         daemon_version_cell.borrow_mut().clear();
@@ -6234,7 +6490,12 @@ mod wayland_app {
                             .borrow()
                             .iter()
                             .any(|x| x.event_id == m.event_id);
+                        let chat_visible = matches!(
+                            active_workspace.get(),
+                            ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+                        );
                         let actively_reading = win_for_ui.is_active()
+                            && chat_visible
                             && chat_at_bottom.get()
                             && m.channel_id == *ch_for_ui.borrow();
                         if !m.is_self
@@ -6368,6 +6629,7 @@ mod wayland_app {
                         demo_hz,
                         use_imperial,
                         recording,
+                        auto_reset,
                         game_profile,
                         shm_path,
                         udp_ports,
@@ -6385,6 +6647,7 @@ mod wayland_app {
                             }
                             g.use_imperial = use_imperial;
                             g.recording = recording;
+                            g.auto_reset_enabled = auto_reset;
                             if !game_profile.is_empty() {
                                 g.game_profile = game_profile;
                             }
@@ -7461,6 +7724,7 @@ mod wayland_app {
                     demo_hz: fz.demo_hz,
                     use_imperial: fz.use_imperial,
                     recording: fz.recording,
+                    auto_reset: fz.auto_reset,
                     game_profile: fz.game_profile,
                     shm_path: fz.shm_path,
                     udp_ports: fz.udp_ports,
@@ -7893,6 +8157,7 @@ mod wayland_app {
                                 game_profile,
                                 use_imperial,
                                 recording,
+                                auto_reset,
                                 primary_driver_id,
                                 secondary_driver_id,
                                 car_ordinal,
@@ -7907,6 +8172,7 @@ mod wayland_app {
                                         game_profile,
                                         use_imperial,
                                         recording,
+                                        auto_reset,
                                         primary_driver_id,
                                         secondary_driver_id,
                                         car_ordinal,
@@ -7924,6 +8190,7 @@ mod wayland_app {
                                             demo_hz: fz.demo_hz,
                                             use_imperial: fz.use_imperial,
                                             recording: fz.recording,
+                                            auto_reset: fz.auto_reset,
                                             game_profile: fz.game_profile,
                                             shm_path: fz.shm_path,
                                             udp_ports: fz.udp_ports,
@@ -8113,6 +8380,7 @@ mod wayland_app {
                                     demo_hz: fz.demo_hz,
                                     use_imperial: fz.use_imperial,
                                     recording: fz.recording,
+                                    auto_reset: fz.auto_reset,
                                     game_profile: fz.game_profile,
                                     shm_path: fz.shm_path,
                                     udp_ports: fz.udp_ports,

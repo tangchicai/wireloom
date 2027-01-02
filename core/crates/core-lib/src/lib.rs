@@ -461,6 +461,7 @@ impl WireLoomCore {
                     udp_ports: st.udp_ports.into_iter().map(|p| p as u32).collect(),
                     udp_packets_total: st.udp_packets_total,
                     last_source: st.last_source,
+                    auto_reset: st.auto_reset,
                 },
             ));
         }));
@@ -2466,7 +2467,8 @@ impl WireLoomCore {
             "set_options" => {
                 let profile = (!req.game_profile.trim().is_empty())
                     .then(|| GameProfile::from_str_lossy(&req.game_profile));
-                self.forza.set_options(profile, req.use_imperial, req.recording)
+                self.forza
+                    .set_options(profile, req.use_imperial, req.recording, req.auto_reset)
             }
             "select_drivers" => {
                 let p = (!req.primary_driver_id.trim().is_empty())
@@ -2553,6 +2555,7 @@ impl WireLoomCore {
             driver_count: st.driver_count,
             udp_packets_total: st.udp_packets_total,
             last_source: st.last_source,
+            auto_reset: st.auto_reset,
         })
     }
 

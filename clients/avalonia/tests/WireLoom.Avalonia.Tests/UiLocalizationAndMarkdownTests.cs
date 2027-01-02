@@ -156,4 +156,49 @@ public sealed class UiLocalizationAndMarkdownTests
         }
         await Assert.That(dangerCount).IsEqualTo(6);
     }
+
+    [Test]
+    public async Task WindowState_ResolveBounds_RecoversOffScreenAndPreservesMultiMonitor()
+    {
+        (double X, double Y, double W, double H)[] twoMonitors =
+        [
+            (0, 0, 1920, 1040),
+            (1920, 0, 2560, 1400)
+        ];
+        var savedOnSecondary = new WindowStateModel { Width = 1360, Height = 880, X = 2100, Y = 120, Maximized = false };
+
+        var (pos1, w1, h1) = UiStateModel.ResolveWindowBounds(savedOnSecondary, twoMonitors);
+        await Assert.That(pos1).IsNotNull();
+        await Assert.That(pos1!.Value.X).IsEqualTo(2100);
+        await Assert.That(pos1!.Value.Y).IsEqualTo(120);
+        await Assert.That(w1).IsEqualTo(1360);
+        await Assert.That(h1).IsEqualTo(880);
+
+        // Secondary unplugged -> centered on primary
+        var (pos2, w2, h2) = UiStateModel.ResolveWindowBounds(savedOnSecondary, [twoMonitors[0]]);
+        await Assert.That(pos2).IsNotNull();
+        await Assert.That(pos2!.Value.X).IsEqualTo(280);
+        await Assert.That(pos2!.Value.Y).IsEqualTo(80);
+        await Assert.That(w2).IsEqualTo(1360);
+        await Assert.That(h2).IsEqualTo(880);
+
+        // Linux Wayland (null X/Y) keeps null position
+        var wayland = new WindowStateModel { Width = 1440, Height = 900, X = null, Y = null, Maximized = true };
+        var (pos3, w3, h3) = UiStateModel.ResolveWindowBounds(wayland, [twoMonitors[0]]);
+        await Assert.That(pos3).IsNull();
+        await Assert.That(w3).IsEqualTo(1440);
+        await Assert.That(h3).IsEqualTo(900);
+    }
+
+    [Test]
+    public async Task NativeNotifier_GroupKey_IsCompactAndDeterministic()
+    {
+        string k1 = NativeNotifier.SanitizeChannelGroupKey("general");
+        string k2 = NativeNotifier.SanitizeChannelGroupKey("general");
+        string k3 = NativeNotifier.SanitizeChannelGroupKey("中文频道-长名称-1234567890");
+        await Assert.That(k1).IsEqualTo(k2);
+        await Assert.That(k1).IsNotEqualTo(k3);
+        await Assert.That(k1.Length).IsLessThanOrEqualTo(16);
+        await Assert.That(k3.Length).IsLessThanOrEqualTo(16);
+    }
 }

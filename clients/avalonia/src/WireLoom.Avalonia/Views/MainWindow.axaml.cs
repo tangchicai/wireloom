@@ -16,6 +16,13 @@ public partial class MainWindow : Window
 {
     private MainWindowViewModel? _boundVm;
     private readonly ChatWorkspaceView _chatView = new();
+    private bool _windowStateReady;
+    private bool _windowStateRestored;
+    private double _normalWinWidth = 1360.0;
+    private double _normalWinHeight = 880.0;
+    private double? _normalWinX;
+    private double? _normalWinY;
+    private CancellationTokenSource? _winSaveDebounceCts;
 
     public MainWindow()
     {
@@ -29,16 +36,19 @@ public partial class MainWindow : Window
 
         Opened += (_, _) =>
         {
+            RestoreWindowGeometryOnce();
             UpdateDiagnostics();
             ApplyLayoutFromVm();
             ReparentChatWorkspace();
             UpdateMaximizedEdgeState();
+            Dispatcher.UIThread.Post(() => _windowStateReady = true, DispatcherPriority.Background);
         };
         PropertyChanged += (_, e) =>
         {
             if (e.Property == WindowStateProperty)
             {
                 UpdateMaximizedEdgeState();
+                CaptureAndScheduleWindowStateSave();
             }
         };
         ScalingChanged += (_, _) => UpdateDiagnostics();
@@ -46,11 +56,14 @@ public partial class MainWindow : Window
         {
             UpdateDiagnostics();
             _chatView.ScrollToBottomIfPinned();
+            CaptureAndScheduleWindowStateSave();
         };
+        PositionChanged += (_, _) => CaptureAndScheduleWindowStateSave();
         Activated += (_, _) => _boundVm?.SetWindowActive(true);
         Deactivated += (_, _) => _boundVm?.SetWindowActive(false);
         Closing += (_, _) =>
         {
+            FlushWindowStateOnClose();
             _boundVm?.PersistCurrentScrollState();
             PersistSplitSizes();
         };
@@ -143,7 +156,140 @@ public partial class MainWindow : Window
             ApplyAccentBrushResource(_boundVm.AccentColor);
             ApplyLayoutFromVm();
             ReparentChatWorkspace();
+            if (!_windowStateRestored && _boundVm.GetSavedWindowState() is { } earlySaved)
+            {
+                earlySaved.Sanitize();
+                _normalWinWidth = earlySaved.Width;
+                _normalWinHeight = earlySaved.Height;
+                _normalWinX = earlySaved.X;
+                _normalWinY = earlySaved.Y;
+                Width = earlySaved.Width;
+                Height = earlySaved.Height;
+            }
         }
+    }
+
+    private void RestoreWindowGeometryOnce()
+    {
+        if (_windowStateRestored) return;
+        _windowStateRestored = true;
+        WindowStateModel? saved = _boundVm?.GetSavedWindowState();
+        if (saved is null)
+        {
+            _normalWinWidth = Width > 640 ? Width : 1360.0;
+            _normalWinHeight = Height > 480 ? Height : 880.0;
+            return;
+        }
+
+        saved.Sanitize();
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+        {
+            var areas = new List<(double X, double Y, double W, double H)>();
+            if (Screens?.Primary is { } prim)
+            {
+                double sc = prim.Scaling > 0.1 ? prim.Scaling : 1.0;
+                PixelRect wa = prim.WorkingArea;
+                areas.Add((wa.X / sc, wa.Y / sc, wa.Width / sc, wa.Height / sc));
+            }
+            if (Screens?.All is { } allScreens)
+            {
+                foreach (var scr in allScreens)
+                {
+                    if (scr.IsPrimary) continue;
+                    double sc = scr.Scaling > 0.1 ? scr.Scaling : 1.0;
+                    PixelRect wa = scr.WorkingArea;
+                    areas.Add((wa.X / sc, wa.Y / sc, wa.Width / sc, wa.Height / sc));
+                }
+            }
+            var (pos, w, h) = UiStateModel.ResolveWindowBounds(saved, areas);
+            _normalWinWidth = w;
+            _normalWinHeight = h;
+            Width = w;
+            Height = h;
+            if (pos is { } p)
+            {
+                _normalWinX = p.X;
+                _normalWinY = p.Y;
+                double scale = RenderScaling > 0.1 ? RenderScaling : 1.0;
+                Position = new PixelPoint((int)Math.Round(p.X * scale), (int)Math.Round(p.Y * scale));
+            }
+        }
+        else
+        {
+            // Pure Wayland: only restore size & maximized state (never force global X/Y coordinates).
+            _normalWinWidth = saved.Width;
+            _normalWinHeight = saved.Height;
+            _normalWinX = null;
+            _normalWinY = null;
+            Width = saved.Width;
+            Height = saved.Height;
+        }
+
+        if (saved.Maximized)
+        {
+            WindowState = WindowState.Maximized;
+        }
+    }
+
+    private WindowStateModel BuildCurrentWindowState()
+    {
+        bool isMax = WindowState == WindowState.Maximized;
+        if (!isMax && WindowState == WindowState.Normal)
+        {
+            if (double.IsFinite(Width) && Width >= 640.0) _normalWinWidth = Width;
+            if (double.IsFinite(Height) && Height >= 480.0) _normalWinHeight = Height;
+            if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+            {
+                double scale = RenderScaling > 0.1 ? RenderScaling : 1.0;
+                _normalWinX = Position.X / scale;
+                _normalWinY = Position.Y / scale;
+            }
+            else
+            {
+                _normalWinX = null;
+                _normalWinY = null;
+            }
+        }
+        return new WindowStateModel
+        {
+            Width = _normalWinWidth,
+            Height = _normalWinHeight,
+            X = (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()) ? _normalWinX : null,
+            Y = (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()) ? _normalWinY : null,
+            Maximized = isMax
+        };
+    }
+
+    private void CaptureAndScheduleWindowStateSave()
+    {
+        if (!_windowStateReady || _boundVm is null || WindowState == WindowState.Minimized) return;
+        WindowStateModel next = BuildCurrentWindowState();
+        _winSaveDebounceCts?.Cancel();
+        _winSaveDebounceCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _winSaveDebounceCts = cts;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(400, cts.Token).ConfigureAwait(false);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!cts.IsCancellationRequested)
+                        _boundVm?.PersistWindowState(next);
+                });
+            }
+            catch (OperationCanceledException) { }
+        });
+    }
+
+    private void FlushWindowStateOnClose()
+    {
+        _winSaveDebounceCts?.Cancel();
+        _winSaveDebounceCts?.Dispose();
+        _winSaveDebounceCts = null;
+        if (_boundVm is null || WindowState == WindowState.Minimized) return;
+        _boundVm.PersistWindowState(BuildCurrentWindowState());
     }
 
     private static void ApplyAccentBrushResource(string hex)

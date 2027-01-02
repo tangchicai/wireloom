@@ -13,9 +13,9 @@ use crate::analytics::DriverAnalytics;
 use crate::cars::CarDatabase;
 use crate::parser::{ForzaTelemetryFrame, GameProfile, parse_forza_packet_into};
 use crate::shm::{
-    FORZA_ACTIVE_DEMO, FORZA_ACTIVE_DEMO_DUAL, FORZA_ACTIVE_DUAL_PK, FORZA_ACTIVE_RECORDING,
-    FORZA_ACTIVE_STREAMING, FORZA_ACTIVE_UDP_LISTENING, FORZA_MAX_DRIVERS, ForzaShmHeader,
-    ForzaShmWriter, default_forza_shm_path,
+    FORZA_ACTIVE_AUTO_RESET, FORZA_ACTIVE_DEMO, FORZA_ACTIVE_DEMO_DUAL, FORZA_ACTIVE_DUAL_PK,
+    FORZA_ACTIVE_RECORDING, FORZA_ACTIVE_STREAMING, FORZA_ACTIVE_UDP_LISTENING, FORZA_MAX_DRIVERS,
+    ForzaShmHeader, ForzaShmWriter, default_forza_shm_path,
 };
 use crate::simulator::{SimulatorCarPreset, TelemetrySimulator};
 
@@ -40,6 +40,7 @@ pub struct ForzaEdgeState {
     pub driver_count: u32,
     pub udp_packets_total: u64,
     pub last_source: String,
+    pub auto_reset: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +75,7 @@ struct ControlState {
     demo_dual: bool,
     demo_hz: u32,
     use_imperial: bool,
+    auto_reset_enabled: bool,
     game_profile: GameProfile,
     recording_enabled: bool,
     primary_driver_id: Option<String>,
@@ -385,6 +387,7 @@ impl ForzaHub {
                     demo_dual: false,
                     demo_hz: 120,
                     use_imperial: false,
+                    auto_reset_enabled: true,
                     game_profile: GameProfile::Auto,
                     recording_enabled: false,
                     primary_driver_id: None,
@@ -547,20 +550,44 @@ impl ForzaHub {
         profile: Option<GameProfile>,
         use_imperial: Option<bool>,
         recording: Option<bool>,
+        auto_reset: Option<bool>,
     ) -> ForzaEdgeState {
-        let mut c = self.inner.ctrl.lock().expect("ctrl lock");
-        if let Some(p) = profile {
-            c.game_profile = p;
+        let mut changed = false;
+        {
+            let mut c = self.inner.ctrl.lock().expect("ctrl lock");
+            if let Some(p) = profile
+                && c.game_profile != p
+            {
+                c.game_profile = p;
+                changed = true;
+            }
+            if let Some(imp) = use_imperial
+                && c.use_imperial != imp
+            {
+                c.use_imperial = imp;
+                changed = true;
+            }
+            if let Some(rec) = recording
+                && c.recording_enabled != rec
+            {
+                c.recording_enabled = rec;
+                changed = true;
+            }
+            if let Some(ar) = auto_reset
+                && c.auto_reset_enabled != ar
+            {
+                c.auto_reset_enabled = ar;
+                changed = true;
+            }
+            self.inner.wake_cv.notify_one();
         }
-        if let Some(imp) = use_imperial {
-            c.use_imperial = imp;
+        let st = self.edge_state();
+        if changed
+            && let Some(cb) = self.inner.on_state.lock().expect("on_state").as_ref()
+        {
+            cb(st.clone());
         }
-        if let Some(rec) = recording {
-            c.recording_enabled = rec;
-        }
-        self.inner.wake_cv.notify_one();
-        drop(c);
-        self.edge_state()
+        st
     }
 
     pub fn select_drivers(&self, primary_id: Option<String>, secondary_id: Option<String>) {
@@ -629,6 +656,7 @@ impl ForzaHub {
             driver_count: c.driver_count,
             udp_packets_total: self.inner.udp_packets_total.load(Ordering::Relaxed),
             last_source: c.last_source.clone(),
+            auto_reset: c.auto_reset_enabled,
         }
     }
 
@@ -695,6 +723,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
     let mut last_demo_dual = false;
     let mut last_outbound_at = Instant::now() - Duration::from_secs(1);
     let mut sticky_fh6 = false;
+    let mut auto_reset_seq: u32 = 0;
     let mut pending_local: Vec<(u16, SocketAddr, Vec<u8>)> = Vec::new();
     let mut pending_remote: Vec<(String, String, Vec<u8>)> = Vec::new();
 
@@ -705,6 +734,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
             mut demo_dual,
             demo_hz,
             use_imperial,
+            auto_reset_enabled,
             game_profile,
             recording_enabled,
             primary_id_opt,
@@ -753,6 +783,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                 c.demo_dual,
                 c.demo_hz.max(60),
                 c.use_imperial,
+                c.auto_reset_enabled,
                 c.game_profile,
                 c.recording_enabled,
                 c.primary_driver_id.clone(),
@@ -897,7 +928,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                         primary_id_opt.as_deref(),
                         secondary_id_opt.as_deref(),
                     );
-                    drivers[i].ingest(
+                    if drivers[i].ingest(
                         frame_scratch,
                         det,
                         unix_ms,
@@ -907,7 +938,11 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                         i,
                         i == p_idx,
                         Some(i) == s_idx,
-                    );
+                        auto_reset_enabled,
+                    ) && i == p_idx
+                    {
+                        auto_reset_seq = auto_reset_seq.wrapping_add(1);
+                    }
                     dirty = true;
                 }
                 // Forward real UDP game telemetry to online WireGuard peers (throttled <= 60Hz).
@@ -953,7 +988,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                         primary_id_opt.as_deref(),
                         secondary_id_opt.as_deref(),
                     );
-                    drivers[i].ingest(
+                    if drivers[i].ingest(
                         frame_scratch,
                         det,
                         unix_ms,
@@ -963,7 +998,11 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                         i,
                         i == p_idx,
                         Some(i) == s_idx,
-                    );
+                        auto_reset_enabled,
+                    ) && i == p_idx
+                    {
+                        auto_reset_seq = auto_reset_seq.wrapping_add(1);
+                    }
                     dirty = true;
                 }
             }
@@ -999,7 +1038,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                             primary_id_opt.as_deref(),
                             secondary_id_opt.as_deref(),
                         );
-                        drivers[i].ingest(
+                        if drivers[i].ingest(
                             frame_scratch,
                             det,
                             unix_ms,
@@ -1009,7 +1048,11 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                             i,
                             i == p_idx,
                             Some(i) == s_idx,
-                        );
+                            auto_reset_enabled,
+                        ) && i == p_idx
+                        {
+                            auto_reset_seq = auto_reset_seq.wrapping_add(1);
+                        }
                         dirty = true;
                     }
                 }
@@ -1032,7 +1075,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                                 primary_id_opt.as_deref(),
                                 secondary_id_opt.as_deref(),
                             );
-                            drivers[i].ingest(
+                            if drivers[i].ingest(
                                 frame_scratch,
                                 det,
                                 unix_ms,
@@ -1042,7 +1085,11 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                                 i,
                                 i == p_idx,
                                 Some(i) == s_idx,
-                            );
+                                auto_reset_enabled,
+                            ) && i == p_idx
+                            {
+                                auto_reset_seq = auto_reset_seq.wrapping_add(1);
+                            }
                             dirty = true;
                         }
                     }
@@ -1091,6 +1138,9 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
             if udp_enabled {
                 flags |= FORZA_ACTIVE_UDP_LISTENING;
             }
+            if auto_reset_enabled {
+                flags |= FORZA_ACTIVE_AUTO_RESET;
+            }
 
             let primary_hz = drivers
                 .get(p_idx)
@@ -1110,6 +1160,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                 udp_packets_total: udp_total,
                 last_packet_unix_ms,
                 use_imperial,
+                auto_reset_seq,
             });
             let _ = shm.commit_generation();
         }
@@ -1118,7 +1169,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
             was_streaming = is_streaming;
             inner.running.store(is_streaming, Ordering::Release);
             if !is_streaming {
-                shm.clear_streaming_flag(udp_enabled, use_imperial);
+                shm.clear_streaming_flag(udp_enabled, use_imperial, auto_reset_enabled);
             }
             let last_src = inner
                 .ctrl
@@ -1140,6 +1191,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
                     driver_count: drivers.len() as u32,
                     udp_packets_total: udp_total,
                     last_source: last_src,
+                    auto_reset: auto_reset_enabled,
                 });
             }
         }
@@ -1177,7 +1229,7 @@ fn forza_hub_thread(inner: Arc<ForzaHubInner>) {
     }
 
     if let Some(mut shm) = shm_opt {
-        shm.clear_streaming_flag(false, false);
+        shm.clear_streaming_flag(false, false, true);
     }
     inner.running.store(false, Ordering::Release);
 }

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use iced::advanced::text::highlighter::{Format, Highlighter};
@@ -42,13 +42,13 @@ use wireloom_ui_common::{
     ForzaHudLaunchOptions, LanguagePref, Locale, MAX_PENDING_ATTACHMENTS, MD_CODE_BG,
     MD_CODE_BORDER, MD_INLINE_CODE_FG, MD_LINK_FG, MD_QUOTE_BAR, MD_QUOTE_BG, MdBlock, MdSpan,
     OsNotifier, SEMANTIC_CONNECTED, SEMANTIC_DANGER, SEMANTIC_DANGER_HOVER, SEMANTIC_DISCONNECTED,
-    SEMANTIC_WARNING, Strings, ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, avatar_bg_rgb,
-    avatar_fg_rgb, compute_album_rows, contrast_fg_rgb, extract_file_paths_from_text,
-    format_date_pill, format_full_time, format_short_time, is_likely_image_path,
-    normalize_accent_hex, open_file_native, open_url_native, parse_markdown, pick_any_file,
-    pick_any_files, pick_image_file, read_clipboard_image_to_file, save_file_as_native,
-    spawn_forza_hud_process_with_options, spawn_screen_viewer_process_with_exit, spans_to_plain,
-    tokenize_code,
+    SEMANTIC_WARNING, Strings, ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA, UiState, WindowState,
+    avatar_bg_rgb, avatar_fg_rgb, compute_album_rows, contrast_fg_rgb,
+    extract_file_paths_from_text, format_date_pill, format_full_time, format_short_time,
+    is_likely_image_path, normalize_accent_hex, open_file_native, open_url_native, parse_markdown,
+    pick_any_file, pick_any_files, pick_image_file, read_clipboard_image_to_file,
+    save_file_as_native, spawn_forza_hud_process_with_options,
+    spawn_screen_viewer_process_with_exit, spans_to_plain, tokenize_code,
 };
 
 use crate::forza_view::ForzaPanelMode;
@@ -68,9 +68,32 @@ fn main() -> iced::Result {
     let args = Args::parse();
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
 
+    let saved_win = UiState::load().get_window_state("iced").cloned();
+    let (init_pos, init_w, init_h, init_max) = if let Some(saved) = saved_win {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            let areas = wireloom_ui_common::enumerate_monitor_work_areas();
+            let (pos_opt, w, h) = wireloom_ui_common::resolve_window_bounds(&saved, &areas);
+            let pos = pos_opt
+                .map(|(x, y)| window::Position::Specific(Point::new(x, y)))
+                .unwrap_or(window::Position::Centered);
+            (pos, w, h, saved.maximized)
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            let mut s = saved;
+            s.sanitize();
+            (window::Position::Default, s.width, s.height, s.maximized)
+        }
+    } else {
+        (window::Position::Default, 1360.0, 880.0, false)
+    };
+
     #[allow(unused_mut)]
     let mut win_settings = window::Settings {
-        size: Size::new(1360.0, 880.0),
+        size: Size::new(init_w, init_h),
+        position: init_pos,
+        maximized: init_max,
         min_size: Some(Size::new(980.0, 640.0)),
         decorations: false,
         icon: window::icon::from_rgba(APP_ICON_RGBA_64.to_vec(), APP_ICON_DIM, APP_ICON_DIM).ok(),
@@ -882,6 +905,7 @@ enum DaemonUpdate {
         demo_hz: u32,
         use_imperial: bool,
         recording: bool,
+        auto_reset: bool,
         game_profile: String,
         shm_path: String,
         udp_ports: Vec<u32>,
@@ -1009,6 +1033,7 @@ enum DaemonCmd {
         game_profile: String,
         use_imperial: Option<bool>,
         recording: Option<bool>,
+        auto_reset: Option<bool>,
         channel_id: String,
         primary_driver_id: String,
         secondary_driver_id: String,
@@ -1134,6 +1159,8 @@ enum Message {
     WindowToggleMaximize,
     WindowClose,
     WindowResize(window::Direction),
+    WindowMaximizedQueried(bool),
+    WindowStateSaveDebounced(u64),
     CursorTracked(Point),
     UploadPathChanged(String),
     UploadFile,
@@ -1174,6 +1201,7 @@ enum Message {
     ForzaCmd(String, u32),
     ForzaToggleUnit,
     ForzaToggleRecord,
+    ForzaToggleAutoReset,
     ForzaSendReport,
     ForzaLaunchHud,
     ForzaSetHudLayout(String),
@@ -1288,6 +1316,10 @@ struct App {
     telemetry_summary: Option<String>,
     action_banner: String,
     ime_preedit_active: bool,
+    programmatic_bottom_until: Option<Instant>,
+    normal_window_state: WindowState,
+    window_maximized: bool,
+    win_save_seq: u64,
 }
 
 fn iced_win_ctrl_btn(is_close: bool, tok: ThemeTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -1622,6 +1654,21 @@ impl App {
         let ui_state_vad_init = ui_state.voice_vad_threshold_db;
         let ui_state_preset_init = ui_state.voice_quality_preset.clone();
         let ui_state_accent_init = ui_state.accent_color.clone();
+        let ui_state_forza_ar_init = ui_state.forza_auto_reset;
+        let init_win_state = ui_state
+            .get_window_state("iced")
+            .cloned()
+            .unwrap_or(WindowState {
+                width: 1360.0,
+                height: 880.0,
+                x: None,
+                y: None,
+                maximized: false,
+            });
+        let init_win_max = init_win_state.maximized;
+        let init_win_size = Size::new(init_win_state.width, init_win_state.height);
+        let mut init_forza = forza_view::ForzaDashboardState::default();
+        init_forza.auto_reset_enabled = ui_state_forza_ar_init;
         let app = Self {
             socket_path,
             app_icon_handle: iced_image::Handle::from_bytes(APP_ICON_PNG_64),
@@ -1633,7 +1680,7 @@ impl App {
             offline_reason: None,
             node_summary: String::new(),
             scale_factor: 1.0,
-            logical_size: Size::new(1360.0, 880.0),
+            logical_size: init_win_size,
             workspace: ActiveWorkspace::Chat,
             open_menu: None,
             context_menu: None,
@@ -1720,7 +1767,7 @@ impl App {
             voice_vad_db: ui_state_vad_init,
             voice_quality: ui_state_preset_init,
             peer_mix: HashMap::new(),
-            forza: forza_view::ForzaDashboardState::default(),
+            forza: init_forza,
             route_diag_lines: Vec::new(),
             route_diag_json: String::new(),
             route_has_hijack: false,
@@ -1736,6 +1783,10 @@ impl App {
             telemetry_summary: None,
             action_banner: String::new(),
             ime_preedit_active: false,
+            programmatic_bottom_until: None,
+            normal_window_state: init_win_state,
+            window_maximized: init_win_max,
+            win_save_seq: 0,
         };
         (app, Task::none())
     }
@@ -1753,6 +1804,7 @@ impl App {
             game_profile: self.forza.game_profile.clone(),
             use_imperial: None,
             recording: None,
+            auto_reset: None,
             channel_id: self.active_channel.clone(),
             primary_driver_id: String::new(),
             secondary_driver_id: String::new(),
@@ -1760,6 +1812,36 @@ impl App {
             custom_name: String::new(),
             udp_ports: Vec::new(),
         });
+    }
+
+    fn is_chat_visible(&self) -> bool {
+        matches!(
+            self.workspace,
+            ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+        )
+    }
+
+    fn schedule_window_state_save(&mut self) -> Task<Message> {
+        let mut st = self.normal_window_state.clone();
+        st.maximized = self.window_maximized;
+        if !self.ui_state.set_window_state("iced", st) {
+            return Task::none();
+        }
+        self.win_save_seq = self.win_save_seq.wrapping_add(1);
+        let seq = self.win_save_seq;
+        Task::perform(
+            async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                seq
+            },
+            Message::WindowStateSaveDebounced,
+        )
+    }
+
+    fn flush_window_state_to_ui_state(&mut self) {
+        let mut st = self.normal_window_state.clone();
+        st.maximized = self.window_maximized;
+        let _ = self.ui_state.set_window_state("iced", st);
     }
 
     fn refresh_now(&self, refresh_adapters: bool) {
@@ -1908,6 +1990,9 @@ impl App {
             next,
             ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
         ) {
+            if self.chat_at_bottom && self.window_focused {
+                self.notifier.dismiss_channel(&self.active_channel);
+            }
             self.suppress_next_chat_scroll_reset = true;
             return self.restore_live_chat_scroll_task();
         }
@@ -1925,6 +2010,20 @@ impl App {
                     self.offline_reason = None;
                     self.cmd_tx = Some(cmd_tx);
                     self.refresh_now(true);
+                    self.send_cmd(DaemonCmd::ForzaAction {
+                        action: "set_options".into(),
+                        demo_hz: self.forza.demo_hz,
+                        game_profile: String::new(),
+                        use_imperial: None,
+                        recording: None,
+                        auto_reset: Some(self.ui_state.forza_auto_reset),
+                        channel_id: self.active_channel.clone(),
+                        primary_driver_id: String::new(),
+                        secondary_driver_id: String::new(),
+                        car_ordinal: 0,
+                        custom_name: String::new(),
+                        udp_ports: Vec::new(),
+                    });
                 }
                 DaemonUpdate::Disconnected(reason) => {
                     self.connected_version = None;
@@ -2046,7 +2145,7 @@ impl App {
                     let actively_reading = self.window_focused
                         && self.chat_at_bottom
                         && raw_msg.channel_id == self.active_channel
-                        && matches!(self.workspace, ActiveWorkspace::Chat | ActiveWorkspace::Forza);
+                        && self.is_chat_visible();
                     if is_remote_new && !already_seen && !actively_reading {
                         let notify_body = if raw_msg.body_text.trim().is_empty()
                             && !raw_msg.attachment_filename.is_empty()
@@ -2116,6 +2215,7 @@ impl App {
                     demo_hz,
                     use_imperial,
                     recording,
+                    auto_reset,
                     game_profile,
                     shm_path,
                     udp_ports,
@@ -2128,6 +2228,7 @@ impl App {
                     self.forza.demo_hz = demo_hz;
                     self.forza.use_imperial = use_imperial;
                     self.forza.recording = recording;
+                    self.forza.auto_reset_enabled = auto_reset;
                     self.forza.game_profile = game_profile;
                     if !udp_ports.is_empty() {
                         self.forza_udp_ports = udp_ports;
@@ -2525,6 +2626,7 @@ impl App {
                                 game_profile: self.forza.game_profile.clone(),
                                 use_imperial: None,
                                 recording: None,
+                                auto_reset: None,
                                 channel_id: self.active_channel.clone(),
                                 primary_driver_id: String::new(),
                                 secondary_driver_id: String::new(),
@@ -2542,6 +2644,7 @@ impl App {
                                 game_profile: self.forza.game_profile.clone(),
                                 use_imperial: None,
                                 recording: None,
+                                auto_reset: None,
                                 channel_id: self.active_channel.clone(),
                                 primary_driver_id: driver_id,
                                 secondary_driver_id: String::new(),
@@ -2564,6 +2667,7 @@ impl App {
                                 game_profile: self.forza.game_profile.clone(),
                                 use_imperial: None,
                                 recording: None,
+                                auto_reset: None,
                                 channel_id: self.active_channel.clone(),
                                 primary_driver_id: String::new(),
                                 secondary_driver_id: String::new(),
@@ -2907,7 +3011,25 @@ impl App {
                 let vp_changed = (vp_h - self.last_chat_vp_h).abs() > 1.5;
                 self.last_chat_vp_h = vp_h;
                 let rel_y = vp.relative_offset().y.clamp(0.0, 1.0);
-                let fits = vp.content_bounds().height <= vp_h + 2.0;
+                let max_y = (vp.content_bounds().height - vp_h).max(0.0);
+                let abs_y = vp.absolute_offset().y;
+                let fits = max_y <= 2.0;
+                let is_at_bottom = fits || (max_y - abs_y) <= 24.0;
+                if let Some(until) = self.programmatic_bottom_until {
+                    if Instant::now() < until {
+                        self.chat_at_bottom = true;
+                        self.chat_scroll_fraction = 1.0;
+                        self.unread_below = 0;
+                        self.sticky_date_label.clear();
+                        if is_at_bottom {
+                            self.programmatic_bottom_until = None;
+                            return Task::none();
+                        }
+                        return operation::snap_to_end(self.chat_scroll_id.clone());
+                    } else {
+                        self.programmatic_bottom_until = None;
+                    }
+                }
                 if self.suppress_next_chat_scroll_reset {
                     self.suppress_next_chat_scroll_reset = false;
                     let expected = if self.chat_at_bottom {
@@ -2927,11 +3049,11 @@ impl App {
                 }
                 self.chat_scroll_fraction = if fits { 1.0 } else { rel_y };
                 let was_at_bottom = self.chat_at_bottom;
-                self.chat_at_bottom = fits || rel_y >= 0.985;
+                self.chat_at_bottom = is_at_bottom;
                 if self.chat_at_bottom {
                     self.unread_below = 0;
                     self.sticky_date_label.clear();
-                    if !was_at_bottom && self.window_focused {
+                    if !was_at_bottom && self.window_focused && self.is_chat_visible() {
                         self.notifier.dismiss_channel(&self.active_channel);
                     }
                 } else {
@@ -2957,7 +3079,11 @@ impl App {
                 self.chat_scroll_fraction = 1.0;
                 self.unread_below = 0;
                 self.sticky_date_label.clear();
-                self.notifier.dismiss_channel(&self.active_channel);
+                self.programmatic_bottom_until =
+                    Some(Instant::now() + Duration::from_millis(280));
+                if self.window_focused && self.is_chat_visible() {
+                    self.notifier.dismiss_channel(&self.active_channel);
+                }
                 return operation::snap_to_end(self.chat_scroll_id.clone());
             }
             Message::JumpToMessage(target_eid) => return self.jump_to_message_task(&target_eid),
@@ -3130,11 +3256,26 @@ impl App {
             }
             Message::WindowClose => {
                 self.save_current_channel_scroll();
+                self.flush_window_state_to_ui_state();
                 self.ui_state.save();
                 return window::latest().and_then(window::close);
             }
             Message::WindowResize(dir) => {
                 return window::latest().and_then(move |id| window::drag_resize(id, dir));
+            }
+            Message::WindowMaximizedQueried(is_max) => {
+                self.window_maximized = is_max;
+                if !is_max && self.logical_size.width >= 640.0 && self.logical_size.height >= 480.0
+                {
+                    self.normal_window_state.width = self.logical_size.width;
+                    self.normal_window_state.height = self.logical_size.height;
+                }
+                return self.schedule_window_state_save();
+            }
+            Message::WindowStateSaveDebounced(seq) => {
+                if seq == self.win_save_seq {
+                    self.ui_state.save();
+                }
             }
             Message::CursorTracked(pos) => {
                 self.last_cursor = pos;
@@ -3309,6 +3450,7 @@ impl App {
                     game_profile: next,
                     use_imperial: None,
                     recording: None,
+                    auto_reset: None,
                     channel_id: self.active_channel.clone(),
                     primary_driver_id: String::new(),
                     secondary_driver_id: String::new(),
@@ -3334,6 +3476,7 @@ impl App {
                         game_profile: self.forza.game_profile.clone(),
                         use_imperial: None,
                         recording: None,
+                        auto_reset: None,
                         channel_id: self.active_channel.clone(),
                         primary_driver_id: b,
                         secondary_driver_id: a,
@@ -3359,6 +3502,7 @@ impl App {
                     game_profile: self.forza.game_profile.clone(),
                     use_imperial: None,
                     recording: None,
+                    auto_reset: None,
                     channel_id: self.active_channel.clone(),
                     primary_driver_id: a,
                     secondary_driver_id: b,
@@ -3394,6 +3538,7 @@ impl App {
                     game_profile: self.forza.game_profile.clone(),
                     use_imperial: Some(next),
                     recording: None,
+                    auto_reset: None,
                     channel_id: self.active_channel.clone(),
                     primary_driver_id: String::new(),
                     secondary_driver_id: String::new(),
@@ -3410,6 +3555,27 @@ impl App {
                     game_profile: self.forza.game_profile.clone(),
                     use_imperial: None,
                     recording: Some(next),
+                    auto_reset: None,
+                    channel_id: self.active_channel.clone(),
+                    primary_driver_id: String::new(),
+                    secondary_driver_id: String::new(),
+                    car_ordinal: 0,
+                    custom_name: String::new(),
+                    udp_ports: Vec::new(),
+                });
+            }
+            Message::ForzaToggleAutoReset => {
+                let next = !self.forza.auto_reset_enabled;
+                self.forza.auto_reset_enabled = next;
+                self.ui_state.forza_auto_reset = next;
+                self.ui_state.save();
+                self.send_cmd(DaemonCmd::ForzaAction {
+                    action: "set_options".into(),
+                    demo_hz: self.forza.demo_hz,
+                    game_profile: String::new(),
+                    use_imperial: None,
+                    recording: None,
+                    auto_reset: Some(next),
                     channel_id: self.active_channel.clone(),
                     primary_driver_id: String::new(),
                     secondary_driver_id: String::new(),
@@ -3497,14 +3663,37 @@ impl App {
             Message::RuntimeEvent(ev) => match ev {
                 IcedEvent::Window(window::Event::Resized(sz)) => {
                     self.logical_size = sz;
+                    let query_max = window::latest()
+                        .and_then(window::is_maximized)
+                        .map(Message::WindowMaximizedQueried);
                     if self.chat_at_bottom {
-                        return operation::snap_to_end(self.chat_scroll_id.clone());
+                        return Task::batch([
+                            operation::snap_to_end(self.chat_scroll_id.clone()),
+                            query_max,
+                        ]);
+                    }
+                    return query_max;
+                }
+                IcedEvent::Window(window::Event::Moved(pt)) => {
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    {
+                        if !self.window_maximized {
+                            self.normal_window_state.x = Some(pt.x);
+                            self.normal_window_state.y = Some(pt.y);
+                        }
+                        return window::latest()
+                            .and_then(window::is_maximized)
+                            .map(Message::WindowMaximizedQueried);
+                    }
+                    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+                    {
+                        let _ = pt;
                     }
                 }
                 IcedEvent::Window(window::Event::Rescaled(scale)) => self.scale_factor = scale,
                 IcedEvent::Window(window::Event::Focused) => {
                     self.window_focused = true;
-                    if self.chat_at_bottom {
+                    if self.chat_at_bottom && self.is_chat_visible() {
                         self.notifier.dismiss_channel(&self.active_channel);
                     }
                 }
@@ -3518,6 +3707,7 @@ impl App {
                 }
                 IcedEvent::Window(window::Event::CloseRequested) => {
                     self.save_current_channel_scroll();
+                    self.flush_window_state_to_ui_state();
                     self.ui_state.save();
                 }
                 IcedEvent::InputMethod(ime) => {
@@ -3597,6 +3787,7 @@ impl App {
             }
             IcedEvent::Window(
                 window::Event::Resized(_)
+                | window::Event::Moved(_)
                 | window::Event::Rescaled(_)
                 | window::Event::Focused
                 | window::Event::Unfocused
@@ -7096,6 +7287,21 @@ impl App {
                     self.forza.demo_hz,
                 )),
                 button(
+                    text(if self.forza.auto_reset_enabled {
+                        format!("● {}", s.forza_auto_reset)
+                    } else {
+                        s.forza_auto_reset.to_string()
+                    })
+                    .size(11),
+                )
+                .padding([4, 8])
+                .style(pill_btn(
+                    self.forza.auto_reset_enabled,
+                    rgb_col(SEMANTIC_CONNECTED),
+                    tok,
+                ))
+                .on_press(Message::ForzaToggleAutoReset),
+                button(
                     text(if self.forza.demo_active && !self.forza.demo_dual {
                         s.forza_demo_stop
                     } else {
@@ -7155,13 +7361,28 @@ impl App {
                 panel_btn(s.forza_panel_chart, ForzaPanelMode::Chart),
                 panel_btn(s.forza_panel_pro, ForzaPanelMode::Pro),
                 iced::widget::space::horizontal(),
-                text(format!(
-                    "{} · {:.0}/{:.0}Hz · {} pkt",
-                    self.forza.current_car_badge(),
-                    self.forza.rate.draw_hz,
-                    self.forza.rate.vsync_hz,
-                    self.forza_packets_total
-                ))
+                text(if self
+                    .forza
+                    .auto_reset_hint_until
+                    .is_some_and(|u| Instant::now() < u)
+                {
+                    format!(
+                        "{} · {:.0}/{:.0}Hz · {} pkt · {}",
+                        self.forza.current_car_badge(),
+                        self.forza.rate.draw_hz,
+                        self.forza.rate.vsync_hz,
+                        self.forza_packets_total,
+                        s.forza_auto_reset_triggered
+                    )
+                } else {
+                    format!(
+                        "{} · {:.0}/{:.0}Hz · {} pkt",
+                        self.forza.current_car_badge(),
+                        self.forza.rate.draw_hz,
+                        self.forza.rate.vsync_hz,
+                        self.forza_packets_total
+                    )
+                })
                 .size(10.5)
                 .color(rgb_col(tok.text_secondary_rgb)),
                 button(
@@ -8465,6 +8686,7 @@ fn daemon_worker_stream(
                         demo_hz: fz.demo_hz,
                         use_imperial: fz.use_imperial,
                         recording: fz.recording,
+                        auto_reset: fz.auto_reset,
                         game_profile: fz.game_profile,
                         shm_path: fz.shm_path,
                         udp_ports: fz.udp_ports,
@@ -8956,6 +9178,7 @@ fn daemon_worker_stream(
                                 game_profile,
                                 use_imperial,
                                 recording,
+                                auto_reset,
                                 channel_id,
                                 primary_driver_id,
                                 secondary_driver_id,
@@ -8970,6 +9193,7 @@ fn daemon_worker_stream(
                                         game_profile,
                                         use_imperial,
                                         recording,
+                                        auto_reset,
                                         channel_id,
                                         primary_driver_id,
                                         secondary_driver_id,
@@ -8987,6 +9211,7 @@ fn daemon_worker_stream(
                                             demo_hz: fz.demo_hz,
                                             use_imperial: fz.use_imperial,
                                             recording: fz.recording,
+                                            auto_reset: fz.auto_reset,
                                             game_profile: fz.game_profile,
                                             shm_path: fz.shm_path,
                                             udp_ports: fz.udp_ports,
@@ -9144,6 +9369,7 @@ fn daemon_worker_stream(
                                     demo_hz: fz.demo_hz,
                                     use_imperial: fz.use_imperial,
                                     recording: fz.recording,
+                                    auto_reset: fz.auto_reset,
                                     game_profile: fz.game_profile,
                                     shm_path: fz.shm_path,
                                     udp_ports: fz.udp_ports,

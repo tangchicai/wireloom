@@ -23,6 +23,44 @@ public sealed class ChannelScrollState
         && string.Equals(AnchorEventId, other.AnchorEventId, StringComparison.Ordinal);
 }
 
+public sealed class WindowStateModel
+{
+    [JsonPropertyName("width")]
+    public double Width { get; set; } = 1360.0;
+
+    [JsonPropertyName("height")]
+    public double Height { get; set; } = 880.0;
+
+    [JsonPropertyName("x")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? X { get; set; }
+
+    [JsonPropertyName("y")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? Y { get; set; }
+
+    [JsonPropertyName("maximized")]
+    public bool Maximized { get; set; }
+
+    public void Sanitize()
+    {
+        Width = double.IsFinite(Width) ? Math.Clamp(Width, 640.0, 7680.0) : 1360.0;
+        Height = double.IsFinite(Height) ? Math.Clamp(Height, 480.0, 4320.0) : 880.0;
+        if (X is { } xv && !double.IsFinite(xv)) X = null;
+        if (Y is { } yv && !double.IsFinite(yv)) Y = null;
+    }
+
+    public bool ValueEquals(WindowStateModel other) =>
+        Math.Abs(Width - other.Width) < 0.5
+        && Math.Abs(Height - other.Height) < 0.5
+        && NullableDoubleEquals(X, other.X)
+        && NullableDoubleEquals(Y, other.Y)
+        && Maximized == other.Maximized;
+
+    private static bool NullableDoubleEquals(double? a, double? b) =>
+        (a is null && b is null) || (a is { } av && b is { } bv && Math.Abs(av - bv) < 0.5);
+}
+
 public sealed class UiStateModel
 {
     [JsonPropertyName("language")]
@@ -73,8 +111,14 @@ public sealed class UiStateModel
     [JsonPropertyName("forza_hud_show_minimap")]
     public bool ForzaHudShowMinimap { get; set; } = true;
 
+    [JsonPropertyName("forza_auto_reset")]
+    public bool ForzaAutoReset { get; set; } = true;
+
     [JsonPropertyName("accent_color")]
     public string AccentColor { get; set; } = "#52525B";
+
+    [JsonPropertyName("window_state")]
+    public Dictionary<string, WindowStateModel> WindowState { get; set; } = new(StringComparer.Ordinal);
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
@@ -93,6 +137,97 @@ public sealed class UiStateModel
         if (string.IsNullOrWhiteSpace(VoiceQualityPreset))
             VoiceQualityPreset = "voip_32k";
         AccentColor = NormalizeAccentHex(AccentColor);
+        WindowState ??= new Dictionary<string, WindowStateModel>(StringComparer.Ordinal);
+        foreach (WindowStateModel ws in WindowState.Values) ws.Sanitize();
+    }
+
+    public static string CurrentPlatformTag() =>
+        OperatingSystem.IsWindows() ? "windows"
+        : OperatingSystem.IsMacOS() ? "macos"
+        : "linux";
+
+    public static string WindowStateKey(string client = "avalonia") =>
+        $"{client}-{CurrentPlatformTag()}";
+
+    public WindowStateModel? GetWindowState(string client = "avalonia")
+    {
+        WindowState ??= new Dictionary<string, WindowStateModel>(StringComparer.Ordinal);
+        return WindowState.TryGetValue(WindowStateKey(client), out WindowStateModel? st) ? st : null;
+    }
+
+    public bool SetWindowState(WindowStateModel state, string client = "avalonia")
+    {
+        state.Sanitize();
+        if (OperatingSystem.IsLinux())
+        {
+            state.X = null;
+            state.Y = null;
+        }
+        WindowState ??= new Dictionary<string, WindowStateModel>(StringComparer.Ordinal);
+        string key = WindowStateKey(client);
+        if (WindowState.TryGetValue(key, out WindowStateModel? prev) && prev.ValueEquals(state))
+            return false;
+        WindowState[key] = state;
+        return true;
+    }
+
+    /// <summary>
+    /// Validates saved window geometry against active display work areas (primary display first).
+    /// Returns null position on Linux Wayland or when no coordinates were saved; centers on primary display if off-screen.
+    /// </summary>
+    public static ((double X, double Y)? Position, double Width, double Height) ResolveWindowBounds(
+        WindowStateModel saved,
+        IReadOnlyList<(double X, double Y, double W, double H)> workAreas)
+    {
+        var copy = new WindowStateModel
+        {
+            Width = saved.Width,
+            Height = saved.Height,
+            X = saved.X,
+            Y = saved.Y,
+            Maximized = saved.Maximized
+        };
+        copy.Sanitize();
+
+        if (workAreas.Count == 0)
+            return (null, copy.Width, copy.Height);
+
+        var (px, py, pw, ph) = workAreas[0];
+        pw = Math.Max(pw, 640.0);
+        ph = Math.Max(ph, 480.0);
+
+        if (copy.X is not { } sx || copy.Y is not { } sy)
+        {
+            double w0 = Math.Clamp(copy.Width, Math.Min(640.0, pw), pw);
+            double h0 = Math.Clamp(copy.Height, Math.Min(480.0, ph), ph);
+            return (null, w0, h0);
+        }
+
+        foreach (var (mx, my, mw, mh) in workAreas)
+        {
+            if (mw <= 0 || mh <= 0) continue;
+            double ix0 = Math.Max(sx, mx);
+            double iy0 = Math.Max(sy, my);
+            double ix1 = Math.Min(sx + copy.Width, mx + mw);
+            double iy1 = Math.Min(sy + copy.Height, my + mh);
+            double visW = ix1 - ix0;
+            double visH = iy1 - iy0;
+            bool titleVisible = sy >= my - 12.0 && sy <= my + mh - 48.0;
+            if (visW >= 120.0 && visH >= 80.0 && titleVisible)
+            {
+                double w = Math.Clamp(copy.Width, Math.Min(640.0, mw), mw);
+                double h = Math.Clamp(copy.Height, Math.Min(480.0, mh), mh);
+                double cx = Math.Clamp(sx, mx - w + 120.0, mx + mw - 120.0);
+                double cy = Math.Clamp(sy, my, Math.Max(my, my + mh - 48.0));
+                return ((cx, cy), w, h);
+            }
+        }
+
+        double fw = Math.Clamp(copy.Width, Math.Min(640.0, pw), pw);
+        double fh = Math.Clamp(copy.Height, Math.Min(480.0, ph), ph);
+        double fx = px + Math.Max(0.0, (pw - fw) * 0.5);
+        double fy = py + Math.Max(0.0, (ph - fh) * 0.5);
+        return ((fx, fy), fw, fh);
     }
 
     public static string NormalizeAccentHex(string? input)

@@ -29,6 +29,7 @@ constexpr uint32_t WL_FORZA_ACTIVE_DEMO_DUAL = 1u << 2;
 constexpr uint32_t WL_FORZA_ACTIVE_DUAL_PK = 1u << 3;
 constexpr uint32_t WL_FORZA_ACTIVE_RECORDING = 1u << 4;
 constexpr uint32_t WL_FORZA_ACTIVE_UDP_LISTENING = 1u << 5;
+constexpr uint32_t WL_FORZA_ACTIVE_AUTO_RESET = 1u << 6;
 
 constexpr uint32_t WL_FORZA_FLAG_RACE_ON = 1u << 0;
 
@@ -135,8 +136,10 @@ struct ForzaShmHeader {
     uint32_t game_profile = 0;
     uint32_t detected_game = 0;
     bool use_imperial = false;
+    uint32_t auto_reset_seq = 0;
 
     bool isStreaming() const { return (active_flags & WL_FORZA_ACTIVE_STREAMING) != 0; }
+    bool isAutoReset() const { return (active_flags & WL_FORZA_ACTIVE_AUTO_RESET) != 0; }
     float udpHz() const { return static_cast<float>(udp_hz_x10) / 10.0f; }
 };
 
@@ -216,6 +219,7 @@ public:
         h.game_profile = readU32(36);
         h.detected_game = readU32(40);
         h.use_imperial = readU32(108) != 0;
+        h.auto_reset_seq = readU32(112);
         return h;
     }
 

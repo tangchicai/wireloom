@@ -1,4 +1,5 @@
 use std::f32::consts::PI;
+use std::time::{Duration, Instant};
 
 use iced::alignment;
 use iced::mouse;
@@ -74,6 +75,9 @@ pub struct ForzaDashboardState {
     pub dual_pk_mode: bool,
     pub use_imperial: bool,
     pub recording: bool,
+    pub auto_reset_enabled: bool,
+    pub last_auto_reset_seq: u32,
+    pub auto_reset_hint_until: Option<Instant>,
     pub game_profile: String,
     pub panel_mode: ForzaPanelMode,
     pub auto_follow: bool,
@@ -116,6 +120,9 @@ impl Default for ForzaDashboardState {
             dual_pk_mode: false,
             use_imperial: false,
             recording: false,
+            auto_reset_enabled: true,
+            last_auto_reset_seq: 0,
+            auto_reset_hint_until: None,
             game_profile: "auto".into(),
             panel_mode: ForzaPanelMode::Split,
             auto_follow: true,
@@ -182,6 +189,15 @@ impl ForzaDashboardState {
         self.hdr = reader.read_header();
         self.streaming = self.hdr.is_streaming();
         self.use_imperial = self.hdr.use_imperial;
+        self.auto_reset_enabled = self.hdr.is_auto_reset();
+        let mut reset_detected = false;
+        if self.hdr.auto_reset_seq != self.last_auto_reset_seq {
+            if self.hdr.auto_reset_seq > 0 {
+                self.auto_reset_hint_until = Some(Instant::now() + Duration::from_secs(4));
+                reset_detected = true;
+            }
+            self.last_auto_reset_seq = self.hdr.auto_reset_seq;
+        }
         self.has_primary =
             reader.read_driver_into(self.hdr.primary_driver_idx as usize, &mut self.primary);
         self.has_secondary = self.hdr.secondary_driver_idx != u32::MAX
@@ -192,7 +208,7 @@ impl ForzaDashboardState {
             self.bounds_a = ba;
             let next_trace_len = reader.read_trace_into(&mut self.trace);
             // Guard against transient empty reads during active session
-            if next_trace_len > 0 || !self.streaming {
+            if next_trace_len > 0 || !self.streaming || reset_detected {
                 self.trace_len = next_trace_len;
             }
             self.g_trail_len = reader.read_g_trail_into(&mut self.g_trail);

@@ -1,5 +1,6 @@
 use std::f32::consts::PI;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     BorderStyle, Bounds, Context, Edges, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point,
@@ -89,6 +90,9 @@ pub struct ForzaGpuiState {
     pub panel_mode: ForzaPanelMode,
     pub use_imperial: bool,
     pub recording: bool,
+    pub auto_reset_enabled: bool,
+    pub last_auto_reset_seq: u32,
+    pub auto_reset_hint_until: Option<Instant>,
     pub driver_count: u32,
     pub last_gen: u64,
     pub hdr: ForzaShmHeader,
@@ -129,6 +133,9 @@ impl Default for ForzaGpuiState {
             panel_mode: ForzaPanelMode::Split,
             use_imperial: false,
             recording: false,
+            auto_reset_enabled: true,
+            last_auto_reset_seq: 0,
+            auto_reset_hint_until: None,
             driver_count: 0,
             last_gen: 0,
             hdr: ForzaShmHeader::default(),
@@ -176,6 +183,15 @@ impl ForzaGpuiState {
         self.hdr = reader.read_header();
         self.streaming = self.hdr.is_streaming();
         self.use_imperial = self.hdr.use_imperial;
+        self.auto_reset_enabled = self.hdr.is_auto_reset();
+        let mut reset_detected = false;
+        if self.hdr.auto_reset_seq != self.last_auto_reset_seq {
+            if self.hdr.auto_reset_seq > 0 {
+                self.auto_reset_hint_until = Some(Instant::now() + Duration::from_secs(4));
+                reset_detected = true;
+            }
+            self.last_auto_reset_seq = self.hdr.auto_reset_seq;
+        }
         self.driver_count = self.hdr.driver_count;
         self.has_primary =
             reader.read_driver_into(self.hdr.primary_driver_idx as usize, &mut self.primary);
@@ -186,7 +202,7 @@ impl ForzaGpuiState {
             self.track_a_len = na;
             self.bounds_a = ba;
             let next_trace_len = reader.read_trace_into(&mut self.trace);
-            if next_trace_len > 0 || !self.streaming {
+            if next_trace_len > 0 || !self.streaming || reset_detected {
                 self.trace_len = next_trace_len;
             }
             self.g_trail_len = reader.read_g_trail_into(&mut self.g_trail);
@@ -532,14 +548,33 @@ impl Render for ForzaStageEntity {
             .map(|p| p.to_string())
             .collect::<Vec<_>>()
             .join(",");
+        let hint_active = self
+            .state
+            .auto_reset_hint_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+        if !hint_active && self.state.auto_reset_hint_until.is_some() {
+            self.state.auto_reset_hint_until = None;
+        }
         let live_txt = if self.state.streaming {
-            format!(
-                "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
-                s.forza_live,
-                self.state.rate.vsync_hz,
-                self.state.rate.draw_hz,
-                self.state.hdr.udp_hz(),
-            )
+            if hint_active {
+                format!(
+                    "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz · {}",
+                    s.forza_live,
+                    self.state.rate.vsync_hz,
+                    self.state.rate.draw_hz,
+                    self.state.hdr.udp_hz(),
+                    s.forza_auto_reset_triggered,
+                )
+            } else {
+                format!(
+                    "● {} | VSync {:.0} | Draw {:.0} | UDP {:.0} Hz",
+                    s.forza_live,
+                    self.state.rate.vsync_hz,
+                    self.state.rate.draw_hz,
+                    self.state.hdr.udp_hz(),
+                )
+            }
         } else if self.state.udp_listening {
             format!("○ {} | UDP {ports_str}", s.forza_idle)
         } else {

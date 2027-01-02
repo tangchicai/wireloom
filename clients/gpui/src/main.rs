@@ -45,10 +45,10 @@ use wireloom_ui_common::{
     MIN_FORZA_SPLIT_RATIO, MIN_LEFT_CHANNELS_HEIGHT, MIN_LEFT_PANE_WIDTH, MIN_RIGHT_PANE_WIDTH,
     MdBlock, MdSpan, OsNotifier, SEMANTIC_CONNECTED, SEMANTIC_DANGER, SEMANTIC_DANGER_HOVER,
     SEMANTIC_DISCONNECTED, SEMANTIC_WARNING, Strings, ThemeTokens, UI_BUILD_VERSION, UI_GIT_SHA,
-    UiState, avatar_bg_rgb, avatar_fg_rgb, compute_album_rows, format_date_pill, format_full_time,
-    format_short_time, is_likely_image_path, normalize_accent_hex, open_file_native,
-    open_url_native, parse_markdown, pick_any_file, pick_any_files, pick_image_file,
-    save_file_as_native, spawn_forza_hud_process_with_options,
+    UiState, WindowState, avatar_bg_rgb, avatar_fg_rgb, compute_album_rows, format_date_pill,
+    format_full_time, format_short_time, is_likely_image_path, normalize_accent_hex,
+    open_file_native, open_url_native, parse_markdown, pick_any_file, pick_any_files,
+    pick_image_file, save_file_as_native, spawn_forza_hud_process_with_options,
     spawn_screen_viewer_process_with_exit, spans_to_plain,
 };
 
@@ -593,6 +593,7 @@ enum DaemonCmd {
         game_profile: String,
         use_imperial: Option<bool>,
         recording: Option<bool>,
+        auto_reset: Option<bool>,
         primary_driver_id: String,
         secondary_driver_id: String,
         car_ordinal: i32,
@@ -649,6 +650,7 @@ enum DaemonUpdate {
         demo_hz: u32,
         use_imperial: bool,
         recording: bool,
+        auto_reset: bool,
         game_profile: String,
         shm_path: String,
         udp_ports: Vec<u32>,
@@ -740,6 +742,9 @@ struct WireLoomGpuiView {
     last_win_size: (f32, f32),
     last_chat_vp_h: f32,
     was_window_active: bool,
+    programmatic_bottom_until: Option<Instant>,
+    normal_window_state: WindowState,
+    win_save_task: Option<gpui::Task<()>>,
     files: Vec<FileView>,
     adapters: Vec<AdapterView>,
     editing_target: Option<(Vec<u8>, String)>,
@@ -787,6 +792,55 @@ struct WireLoomGpuiView {
 impl WireLoomGpuiView {
     fn strings(&self) -> &'static Strings {
         Strings::for_pref(self.ui_state.language)
+    }
+
+    fn is_chat_visible(&self) -> bool {
+        matches!(
+            self.workspace,
+            ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
+        )
+    }
+
+    fn record_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let is_max = window.is_maximized();
+        if !is_max {
+            let b = window.window_bounds().get_bounds();
+            let w: f32 = b.size.width.into();
+            let h: f32 = b.size.height.into();
+            if w >= 640.0 && h >= 480.0 {
+                self.normal_window_state.width = w;
+                self.normal_window_state.height = h;
+                #[cfg(any(target_os = "windows", target_os = "macos"))]
+                {
+                    let x: f32 = b.origin.x.into();
+                    let y: f32 = b.origin.y.into();
+                    self.normal_window_state.x = Some(x);
+                    self.normal_window_state.y = Some(y);
+                }
+                #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+                {
+                    self.normal_window_state.x = None;
+                    self.normal_window_state.y = None;
+                }
+            }
+        }
+        self.normal_window_state.maximized = is_max;
+        let next = self.normal_window_state.clone();
+        if !self.ui_state.set_window_state("gpui", next) {
+            return;
+        }
+        if let Ok(mut guard) = self.shared_state_for_close.lock() {
+            *guard = self.ui_state.clone();
+        }
+        // 400ms debounced one-shot save (dropping previous Task cancels prior timer -> 0 idle wakeups).
+        self.win_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |v, _| {
+                v.ui_state.save();
+            });
+        }));
     }
 
     fn active_channel_display_name(&self) -> String {
@@ -1079,6 +1133,35 @@ impl WireLoomGpuiView {
             })
         };
 
+        let init_win_state = ui_state
+            .get_window_state("gpui")
+            .cloned()
+            .unwrap_or(WindowState {
+                width: 1360.0,
+                height: 880.0,
+                x: None,
+                y: None,
+                maximized: false,
+            });
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            this.was_window_active = active;
+            if active && this.chat_at_bottom && this.is_chat_visible() {
+                this.notifier.dismiss_channel(&this.active_channel);
+            }
+            cx.notify();
+        })
+        .detach();
+
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.record_window_bounds(window, cx);
+        })
+        .detach();
+
+        let mut init_forza = forza_view::ForzaGpuiState::default();
+        init_forza.auto_reset_enabled = ui_state.forza_auto_reset;
+
         Self {
             cmd_tx,
             ui_state,
@@ -1153,6 +1236,9 @@ impl WireLoomGpuiView {
             last_win_size: (0.0, 0.0),
             last_chat_vp_h: 0.0,
             was_window_active: true,
+            programmatic_bottom_until: None,
+            normal_window_state: init_win_state,
+            win_save_task: None,
             files: Vec::new(),
             adapters: Vec::new(),
             editing_target: None,
@@ -1173,7 +1259,7 @@ impl WireLoomGpuiView {
             voice_quality: init_qual,
             peer_mix: HashMap::new(),
             forza_game_profile: "auto".into(),
-            forza: forza_view::ForzaGpuiState::default(),
+            forza: init_forza,
             forza_stage,
             route_diag_summary: String::new(),
             route_diag_json: String::new(),
@@ -1307,6 +1393,7 @@ impl WireLoomGpuiView {
                     game_profile: String::new(),
                     use_imperial: None,
                     recording: None,
+                    auto_reset: None,
                     primary_driver_id: p,
                     secondary_driver_id: sec,
                     car_ordinal: 0,
@@ -1322,6 +1409,7 @@ impl WireLoomGpuiView {
                     game_profile: String::new(),
                     use_imperial: None,
                     recording: None,
+                    auto_reset: None,
                     primary_driver_id: driver_id,
                     secondary_driver_id: String::new(),
                     car_ordinal: 0,
@@ -1337,6 +1425,7 @@ impl WireLoomGpuiView {
                     game_profile: String::new(),
                     use_imperial: None,
                     recording: None,
+                    auto_reset: None,
                     primary_driver_id: String::new(),
                     secondary_driver_id: String::new(),
                     car_ordinal,
@@ -1358,6 +1447,7 @@ impl WireLoomGpuiView {
                         game_profile: String::new(),
                         use_imperial: None,
                         recording: None,
+                        auto_reset: None,
                         primary_driver_id: String::new(),
                         secondary_driver_id: String::new(),
                         car_ordinal: 0,
@@ -1431,6 +1521,7 @@ impl WireLoomGpuiView {
                 game_profile: String::new(),
                 use_imperial: None,
                 recording: None,
+                auto_reset: None,
                 primary_driver_id: String::new(),
                 secondary_driver_id: String::new(),
                 car_ordinal: 0,
@@ -1460,6 +1551,9 @@ impl WireLoomGpuiView {
             self.pending_chat_scroll_restore = true;
             if self.saved_chat_at_bottom {
                 self.chat_scroll_handle.scroll_to_bottom();
+                if self.was_window_active {
+                    self.notifier.dismiss_channel(&self.active_channel);
+                }
             } else {
                 self.chat_scroll_handle
                     .set_offset(gpui::point(px(0.0), px(self.saved_chat_offset_y)));
@@ -1479,6 +1573,15 @@ impl WireLoomGpuiView {
     }
 
     fn sync_chat_scroll_position(&mut self) {
+        if let Some(until) = self.programmatic_bottom_until
+            && Instant::now() < until
+        {
+            self.chat_scroll_handle.scroll_to_bottom();
+            self.chat_at_bottom = true;
+            self.saved_chat_at_bottom = true;
+            self.unread_below = 0;
+            return;
+        }
         let max_y: f32 = self.chat_scroll_handle.max_offset().y.into();
         let off_y: f32 = self.chat_scroll_handle.offset().y.into();
         let at_bottom = max_y <= 2.0 || (max_y + off_y) <= 24.0;
@@ -1487,7 +1590,9 @@ impl WireLoomGpuiView {
         self.saved_chat_offset_y = off_y;
         if at_bottom {
             self.unread_below = 0;
-            self.notifier.dismiss_channel(&self.active_channel);
+            if self.was_window_active && self.is_chat_visible() {
+                self.notifier.dismiss_channel(&self.active_channel);
+            }
         }
         if self.has_older_messages
             && !self.loading_older
@@ -1512,7 +1617,7 @@ impl WireLoomGpuiView {
             return (true, 1.0);
         }
         let scrolled = (-off_y).clamp(0.0, max_y);
-        let at_bottom = scrolled >= max_y - 18.0;
+        let at_bottom = scrolled >= max_y - 24.0;
         (at_bottom, (scrolled / max_y).clamp(0.0, 1.0))
     }
 
@@ -1655,6 +1760,20 @@ impl WireLoomGpuiView {
                     search_query: self.search_input.read(cx).text().to_string(),
                     refresh_adapters: true,
                 });
+                let _ = self.cmd_tx.send(DaemonCmd::ForzaAction {
+                    action: "set_options".into(),
+                    demo_hz: self.forza.demo_hz,
+                    game_profile: String::new(),
+                    use_imperial: None,
+                    recording: None,
+                    auto_reset: Some(self.ui_state.forza_auto_reset),
+                    primary_driver_id: String::new(),
+                    secondary_driver_id: String::new(),
+                    car_ordinal: 0,
+                    custom_name: String::new(),
+                    channel_id: self.active_channel.clone(),
+                    udp_ports: vec![],
+                });
             }
             DaemonUpdate::Disconnected(reason) => {
                 self.connected_version = None;
@@ -1756,6 +1875,7 @@ impl WireLoomGpuiView {
             DaemonUpdate::ChatReceived(raw_msg) => {
                 let already_seen = self.messages.iter().any(|x| x.event_id == raw_msg.event_id);
                 let actively_reading_channel = self.was_window_active
+                    && self.is_chat_visible()
                     && raw_msg.channel_id == self.active_channel
                     && self.chat_at_bottom;
                 if !raw_msg.is_self
@@ -1840,6 +1960,7 @@ impl WireLoomGpuiView {
                 demo_hz,
                 use_imperial,
                 recording,
+                auto_reset,
                 game_profile,
                 shm_path,
                 udp_ports,
@@ -1855,6 +1976,7 @@ impl WireLoomGpuiView {
                 }
                 self.forza.use_imperial = use_imperial;
                 self.forza.recording = recording;
+                self.forza.auto_reset_enabled = auto_reset;
                 self.forza.driver_count = driver_count;
                 if !game_profile.is_empty() {
                     self.forza_game_profile = game_profile;
@@ -2307,16 +2429,12 @@ impl Render for WireLoomGpuiView {
         let show_csd_controls = cfg!(target_os = "windows") || is_csd;
         let show_resize_handles = !cfg!(target_os = "windows") && is_csd && !is_maximized;
 
+        let chat_visible_now = self.is_chat_visible();
         let is_active = window.is_window_active();
-        if is_active && !self.was_window_active && self.chat_at_bottom {
+        if is_active && !self.was_window_active && self.chat_at_bottom && chat_visible_now {
             self.notifier.dismiss_channel(&self.active_channel);
         }
         self.was_window_active = is_active;
-
-        let chat_visible_now = matches!(
-            self.workspace,
-            ActiveWorkspace::Chat | ActiveWorkspace::Forza | ActiveWorkspace::Games
-        );
         let chat_vp_h: f32 = self.chat_scroll_handle.bounds().size.height.into();
         let size_changed = (log_w - self.last_win_size.0).abs() > 1.5
             || (log_h - self.last_win_size.1).abs() > 1.5
@@ -2334,6 +2452,22 @@ impl Render for WireLoomGpuiView {
         let at_bottom_now = if !chat_visible_now {
             // Never inspect unmounted scroll handle when on Files/Settings!
             self.chat_at_bottom
+        } else if let Some(until) = self.programmatic_bottom_until {
+            if Instant::now() < until {
+                self.chat_scroll_handle.scroll_to_bottom();
+                let (ab, _) = self.compute_scroll_metrics();
+                if ab {
+                    self.programmatic_bottom_until = None;
+                }
+                self.saved_chat_at_bottom = true;
+                true
+            } else {
+                self.programmatic_bottom_until = None;
+                let (ab, _) = self.compute_scroll_metrics();
+                self.saved_chat_at_bottom = ab;
+                self.saved_chat_offset_y = self.chat_scroll_handle.offset().y.into();
+                ab
+            }
         } else if self.pending_chat_scroll_restore {
             if self.saved_chat_at_bottom {
                 self.chat_scroll_handle.scroll_to_bottom();
@@ -2366,7 +2500,7 @@ impl Render for WireLoomGpuiView {
         self.chat_at_bottom = at_bottom_now;
         if at_bottom_now {
             self.unread_below = 0;
-            if became_at_bottom && is_active {
+            if became_at_bottom && is_active && chat_visible_now {
                 self.notifier.dismiss_channel(&self.active_channel);
             }
         }
@@ -3277,11 +3411,16 @@ impl Render for WireLoomGpuiView {
                     .text_color(rgb(0xffffff))
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|v, _, _, cx| {
+                    .on_click(cx.listener(|v, _, window, cx| {
                         cx.stop_propagation();
                         v.chat_at_bottom = true;
+                        v.saved_chat_at_bottom = true;
                         v.unread_below = 0;
-                        v.notifier.dismiss_channel(&v.active_channel);
+                        v.programmatic_bottom_until =
+                            Some(Instant::now() + Duration::from_millis(280));
+                        if window.is_window_active() && v.is_chat_visible() {
+                            v.notifier.dismiss_channel(&v.active_channel);
+                        }
                         v.chat_scroll_handle.scroll_to_bottom();
                         cx.notify();
                     }))
@@ -4967,6 +5106,38 @@ impl Render for WireLoomGpuiView {
                                     game_profile: String::new(),
                                     use_imperial: None,
                                     recording: None,
+                                    auto_reset: None,
+                                    primary_driver_id: String::new(),
+                                    secondary_driver_id: String::new(),
+                                    car_ordinal: 0,
+                                    custom_name: String::new(),
+                                    channel_id: v.active_channel.clone(),
+                                    udp_ports: vec![],
+                                });
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            btn(
+                                if self.forza.auto_reset_enabled {
+                                    format!("● {}", s.forza_auto_reset)
+                                } else {
+                                    s.forza_auto_reset.to_string()
+                                },
+                                "fz-top-auto-reset",
+                            )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let next = !v.forza.auto_reset_enabled;
+                                v.forza.auto_reset_enabled = next;
+                                v.ui_state.forza_auto_reset = next;
+                                v.persist_ui_state();
+                                let _ = v.cmd_tx.send(DaemonCmd::ForzaAction {
+                                    action: "set_options".into(),
+                                    demo_hz: v.forza.demo_hz,
+                                    game_profile: String::new(),
+                                    use_imperial: None,
+                                    recording: None,
+                                    auto_reset: Some(next),
                                     primary_driver_id: String::new(),
                                     secondary_driver_id: String::new(),
                                     car_ordinal: 0,
@@ -5000,6 +5171,7 @@ impl Render for WireLoomGpuiView {
                                     game_profile: String::new(),
                                     use_imperial: None,
                                     recording: None,
+                                    auto_reset: None,
                                     primary_driver_id: String::new(),
                                     secondary_driver_id: String::new(),
                                     car_ordinal: 0,
@@ -7042,6 +7214,7 @@ impl Render for WireLoomGpuiView {
                                     game_profile: String::new(),
                                     use_imperial: None,
                                     recording: None,
+                                    auto_reset: None,
                                     primary_driver_id: String::new(),
                                     secondary_driver_id: String::new(),
                                     car_ordinal: 0,
@@ -7062,6 +7235,7 @@ impl Render for WireLoomGpuiView {
                                     game_profile: String::new(),
                                     use_imperial: None,
                                     recording: None,
+                                    auto_reset: None,
                                     primary_driver_id: String::new(),
                                     secondary_driver_id: String::new(),
                                     car_ordinal: 0,
@@ -7081,6 +7255,7 @@ impl Render for WireLoomGpuiView {
                                     game_profile: String::new(),
                                     use_imperial: None,
                                     recording: None,
+                                    auto_reset: None,
                                     primary_driver_id: String::new(),
                                     secondary_driver_id: String::new(),
                                     car_ordinal: 0,
@@ -7119,6 +7294,7 @@ impl Render for WireLoomGpuiView {
                                             game_profile: String::new(),
                                             use_imperial: None,
                                             recording: None,
+                                            auto_reset: None,
                                             primary_driver_id: String::new(),
                                             secondary_driver_id: String::new(),
                                             car_ordinal: 0,
@@ -7187,6 +7363,7 @@ impl Render for WireLoomGpuiView {
                                         game_profile: String::new(),
                                         use_imperial: None,
                                         recording: None,
+                                        auto_reset: None,
                                         primary_driver_id: sec,
                                         secondary_driver_id: p,
                                         car_ordinal: 0,
@@ -7240,6 +7417,7 @@ impl Render for WireLoomGpuiView {
                                     game_profile: next,
                                     use_imperial: None,
                                     recording: None,
+                                    auto_reset: None,
                                     primary_driver_id: String::new(),
                                     secondary_driver_id: String::new(),
                                     car_ordinal: 0,
@@ -7267,6 +7445,7 @@ impl Render for WireLoomGpuiView {
                                     game_profile: String::new(),
                                     use_imperial: Some(!v.forza.use_imperial),
                                     recording: None,
+                                    auto_reset: None,
                                     primary_driver_id: String::new(),
                                     secondary_driver_id: String::new(),
                                     car_ordinal: 0,
@@ -7294,6 +7473,7 @@ impl Render for WireLoomGpuiView {
                                     game_profile: String::new(),
                                     use_imperial: None,
                                     recording: Some(!v.forza.recording),
+                                    auto_reset: None,
                                     primary_driver_id: String::new(),
                                     secondary_driver_id: String::new(),
                                     car_ordinal: 0,
@@ -7418,6 +7598,7 @@ impl Render for WireLoomGpuiView {
                                     game_profile: String::new(),
                                     use_imperial: None,
                                     recording: None,
+                                    auto_reset: None,
                                     primary_driver_id: String::new(),
                                     secondary_driver_id: String::new(),
                                     car_ordinal: 0,
@@ -8317,6 +8498,7 @@ impl Render for WireLoomGpuiView {
                                         game_profile: String::new(),
                                         use_imperial: None,
                                         recording: None,
+                                        auto_reset: None,
                                         primary_driver_id: String::new(),
                                         secondary_driver_id: String::new(),
                                         car_ordinal: 0,
@@ -8813,11 +8995,66 @@ fn main() {
             KeyBinding::new("f5", RefreshSnapshot, Some("WlApp")),
         ]);
 
-        let bounds = Bounds::centered(None, size(px(1360.0), px(880.0)), cx);
+        let saved_win = shared_state
+            .lock()
+            .ok()
+            .and_then(|st| st.get_window_state("gpui").cloned());
+        let win_bounds = if let Some(saved) = saved_win {
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            let resolved = {
+                let mut areas: Vec<(f32, f32, f32, f32)> = Vec::new();
+                if let Some(prim) = cx.primary_display() {
+                    let b = prim.bounds();
+                    areas.push((
+                        b.origin.x.into(),
+                        b.origin.y.into(),
+                        b.size.width.into(),
+                        b.size.height.into(),
+                    ));
+                }
+                for d in cx.displays() {
+                    let b = d.bounds();
+                    let tup = (
+                        b.origin.x.into(),
+                        b.origin.y.into(),
+                        b.size.width.into(),
+                        b.size.height.into(),
+                    );
+                    if !areas.contains(&tup) {
+                        areas.push(tup);
+                    }
+                }
+                let (pos_opt, w, h) = wireloom_ui_common::resolve_window_bounds(&saved, &areas);
+                let rect = if let Some((x, y)) = pos_opt {
+                    Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h)))
+                } else {
+                    Bounds::centered(None, size(px(w), px(h)), cx)
+                };
+                if saved.maximized {
+                    WindowBounds::Maximized(rect)
+                } else {
+                    WindowBounds::Windowed(rect)
+                }
+            };
+            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+            let resolved = {
+                let mut s = saved.clone();
+                s.sanitize();
+                let rect = Bounds::centered(None, size(px(s.width), px(s.height)), cx);
+                if s.maximized {
+                    WindowBounds::Maximized(rect)
+                } else {
+                    WindowBounds::Windowed(rect)
+                }
+            };
+            resolved
+        } else {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1360.0), px(880.0)), cx))
+        };
         let st_view = Arc::clone(&shared_state);
         let opening = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(win_bounds),
                 window_min_size: Some(size(px(980.0), px(640.0))),
                 app_id: Some("org.wireloom.gpui".into()),
                 window_decorations: Some(gpui::WindowDecorations::Client),
@@ -8956,6 +9193,7 @@ async fn ipc_worker_loop(
                     demo_hz: fz.demo_hz,
                     use_imperial: fz.use_imperial,
                     recording: fz.recording,
+                    auto_reset: fz.auto_reset,
                     game_profile: fz.game_profile,
                     shm_path: fz.shm_path,
                     udp_ports: fz.udp_ports,
@@ -9441,6 +9679,7 @@ async fn ipc_worker_loop(
                             game_profile,
                             use_imperial,
                             recording,
+                            auto_reset,
                             primary_driver_id,
                             secondary_driver_id,
                             car_ordinal,
@@ -9455,6 +9694,7 @@ async fn ipc_worker_loop(
                                     game_profile,
                                     use_imperial,
                                     recording,
+                                    auto_reset,
                                     primary_driver_id,
                                     secondary_driver_id,
                                     car_ordinal,
@@ -9472,6 +9712,7 @@ async fn ipc_worker_loop(
                                         demo_hz: fz.demo_hz,
                                         use_imperial: fz.use_imperial,
                                         recording: fz.recording,
+                                        auto_reset: fz.auto_reset,
                                         game_profile: fz.game_profile,
                                         shm_path: fz.shm_path,
                                         udp_ports: fz.udp_ports,
@@ -9656,6 +9897,7 @@ async fn ipc_worker_loop(
                                 demo_hz: fz.demo_hz,
                                 use_imperial: fz.use_imperial,
                                 recording: fz.recording,
+                                auto_reset: fz.auto_reset,
                                 game_profile: fz.game_profile,
                                 shm_path: fz.shm_path,
                                 udp_ports: fz.udp_ports,

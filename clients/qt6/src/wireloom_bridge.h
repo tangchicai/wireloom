@@ -65,6 +65,7 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(qulonglong forzaPacketsTotal READ forzaPacketsTotal NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaUseImperial READ forzaUseImperial NOTIFY forzaStateChanged)
     Q_PROPERTY(bool forzaRecording READ forzaRecording NOTIFY forzaStateChanged)
+    Q_PROPERTY(bool forzaAutoReset READ forzaAutoReset WRITE setForzaAutoReset NOTIFY forzaStateChanged)
     Q_PROPERTY(QString forzaGameProfile READ forzaGameProfile NOTIFY forzaStateChanged)
     Q_PROPERTY(QString forzaShmPath READ forzaShmPath NOTIFY forzaStateChanged)
     Q_PROPERTY(QString forzaUdpPortsText READ forzaUdpPortsText NOTIFY forzaStateChanged)
@@ -231,6 +232,8 @@ public:
     Q_INVOKABLE void watchPeerScreen(const QString& nodeIdHex, const QString& label, int bitrateMbps = 50, int fps = 60);
     Q_INVOKABLE void screenShareAction(const QString& action, int bitrateMbps = 50, int fps = 60);
     Q_INVOKABLE void forzaAction(const QString& action, int demoHz = 120, bool hasImperial = false, bool useImperial = false, const QString& gameProfile = QString(), bool hasRecording = false, bool recording = false);
+    bool forzaAutoReset() const { return m_forzaAutoReset; }
+    Q_INVOKABLE void setForzaAutoReset(bool enabled);
     Q_INVOKABLE void forzaSetDemoHz(int demoHz);
     Q_INVOKABLE void forzaSelectDrivers(const QString& primaryId, const QString& secondaryId);
     Q_INVOKABLE void forzaSetCarName(int carOrdinal, const QString& customName);
@@ -246,8 +249,11 @@ public:
     Q_INVOKABLE void removePeer(const QString& nodeIdHex);
     Q_INVOKABLE QVariantMap getChannelScroll(const QString& channelId) const;
     Q_INVOKABLE void saveChannelScroll(const QString& channelId, bool atBottom, double fraction);
+    Q_INVOKABLE QVariantMap loadWindowState() const;
+    Q_INVOKABLE void scheduleWindowStateSave(double width, double height, bool maximized);
+    Q_INVOKABLE void flushWindowState(double width, double height, bool maximized);
     Q_INVOKABLE void dismissChannelNotifications(const QString& channelId);
-    Q_INVOKABLE void setWindowReadState(bool active, bool atBottom);
+    Q_INVOKABLE void setWindowReadState(bool active, bool atBottom, bool chatVisible = true);
 
 Q_SIGNALS:
     void stateChanged();
@@ -349,6 +355,7 @@ private:
     qulonglong m_forzaPacketsTotal = 0;
     bool m_forzaUseImperial = false;
     bool m_forzaRecording = false;
+    bool m_forzaAutoReset = true;
     QString m_forzaGameProfile = QStringLiteral("auto");
     QString m_forzaShmPath;
     QString m_forzaUdpPortsText = QStringLiteral("5300,5555");
@@ -359,6 +366,8 @@ private:
     bool m_gameTurnAlert = false;
     bool m_windowActive = true;
     bool m_chatAtBottom = true;
+    bool m_chatVisible = true;
     QHash<QString, QList<uint>> m_activeNotifIds;
     QTimer m_refreshCoalesceTimer;
+    QTimer m_winStateSaveTimer;
 };
