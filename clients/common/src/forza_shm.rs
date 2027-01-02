@@ -82,6 +82,8 @@ pub struct ForzaHudLaunchOptions<'a> {
     pub layout: &'a str,
     pub opacity: f32,
     pub locked: bool,
+    pub show_minimap: bool,
+    pub reset_position: bool,
 }
 
 impl Default for ForzaHudLaunchOptions<'_> {
@@ -91,6 +93,8 @@ impl Default for ForzaHudLaunchOptions<'_> {
             layout: "standard",
             opacity: 0.85,
             locked: false,
+            show_minimap: true,
+            reset_position: false,
         }
     }
 }
@@ -165,6 +169,11 @@ pub fn spawn_forza_hud_process_with_options(opts: &ForzaHudLaunchOptions<'_>) {
     cmd.arg("--hud-opacity").arg(format!("{opacity:.2}"));
     if opts.locked {
         cmd.arg("--hud-locked");
+    }
+    cmd.arg("--hud-minimap")
+        .arg(if opts.show_minimap { "true" } else { "false" });
+    if opts.reset_position {
+        cmd.arg("--hud-reset-pos");
     }
     let _ = cmd.spawn();
 }

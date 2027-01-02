@@ -630,7 +630,9 @@
                             <MenuItem Header="{Binding Str.ForzaUdpPorts}" Command="{Binding OpenPromptCommand}" CommandParameter="forza_ports" />
                             <Separator />
                             <MenuItem Header="{Binding Str.ForzaHudLaunch}" Command="{Binding LaunchForzaHudCommand}" />
+                            <MenuItem Header="{Binding ForzaHudMinimapLabel}" Command="{Binding ToggleForzaHudMinimapCommand}" />
                             <MenuItem Header="{Binding Str.ForzaHudLock}" Command="{Binding ToggleForzaHudLockedCommand}" />
+                            <MenuItem Header="{Binding Str.ForzaHudResetPos}" Command="{Binding ResetForzaHudPosCommand}" />
                             <MenuItem Header="{Binding Str.ForzaSendReport}" Command="{Binding SendForzaActionCommand}" CommandParameter="send_report|120" />
                             <MenuItem Header="{Binding Str.ForzaMirrorChat}" Command="{Binding ToggleForzaMirrorCommand}" />
                             <MenuItem Header="{Binding Str.ForzaSyncState}" Command="{Binding SendForzaActionCommand}" CommandParameter="get_state|120" />

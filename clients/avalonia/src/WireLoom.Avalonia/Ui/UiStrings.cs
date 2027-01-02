@@ -241,6 +241,8 @@ public sealed class UiStrings
     public string ForzaHudLayout { get; init; } = "";
     public string ForzaHudOpacity { get; init; } = "";
     public string ForzaHudLock { get; init; } = "";
+    public string ForzaHudMinimap { get; init; } = "";
+    public string ForzaHudResetPos { get; init; } = "";
     public string ForzaSendReport { get; init; } = "";
     public string ForzaMirrorChat { get; init; } = "";
     public string ForzaReset { get; init; } = "";
@@ -564,6 +566,8 @@ public sealed class UiStrings
         ForzaHudLayout = "HUD",
         ForzaHudOpacity = "Opacity",
         ForzaHudLock = "Click-Through Lock",
+        ForzaHudMinimap = "Track Mini-Map",
+        ForzaHudResetPos = "Reset HUD Position",
         ForzaSendReport = "Report",
         ForzaMirrorChat = "Mirror Chat",
         ForzaReset = "Reset Stats",
@@ -870,6 +874,8 @@ public sealed class UiStrings
         ForzaHudLayout = "HUD",
         ForzaHudOpacity = "透明度",
         ForzaHudLock = "锁定穿透",
+        ForzaHudMinimap = "赛道小地图",
+        ForzaHudResetPos = "重置 HUD 位置",
         ForzaSendReport = "发战报",
         ForzaMirrorChat = "左右镜像",
         ForzaReset = "重置统计",

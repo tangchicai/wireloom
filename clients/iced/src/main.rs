@@ -1179,6 +1179,8 @@ enum Message {
     ForzaSetHudLayout(String),
     ForzaSetHudOpacity(f32),
     ForzaToggleHudLocked,
+    ForzaToggleHudMinimap,
+    ForzaResetHudPos,
     DiagnoseRoutes,
     ScreenShareAction(String),
     RefreshAdapters,
@@ -3428,6 +3430,8 @@ impl App {
                     layout: &self.ui_state.forza_hud_layout,
                     opacity: self.ui_state.forza_hud_opacity,
                     locked: self.ui_state.forza_hud_locked,
+                    show_minimap: self.ui_state.forza_hud_show_minimap,
+                    reset_position: false,
                 };
                 spawn_forza_hud_process_with_options(&opts);
             }
@@ -3442,6 +3446,23 @@ impl App {
             Message::ForzaToggleHudLocked => {
                 self.ui_state.forza_hud_locked = !self.ui_state.forza_hud_locked;
                 self.ui_state.save();
+            }
+            Message::ForzaToggleHudMinimap => {
+                self.ui_state.forza_hud_show_minimap = !self.ui_state.forza_hud_show_minimap;
+                self.ui_state.save();
+            }
+            Message::ForzaResetHudPos => {
+                self.open_menu = None;
+                self.prompt_dialog = None;
+                let opts = ForzaHudLaunchOptions {
+                    shm_path: self.forza.shm_path.as_deref(),
+                    layout: &self.ui_state.forza_hud_layout,
+                    opacity: self.ui_state.forza_hud_opacity,
+                    locked: self.ui_state.forza_hud_locked,
+                    show_minimap: self.ui_state.forza_hud_show_minimap,
+                    reset_position: true,
+                };
+                spawn_forza_hud_process_with_options(&opts);
             }
             Message::DiagnoseRoutes => {
                 self.open_menu = None;
@@ -7967,6 +7988,21 @@ impl App {
                         button(
                             text(format!(
                                 "{}: {}",
+                                s.forza_hud_minimap,
+                                if self.ui_state.forza_hud_show_minimap { "ON" } else { "OFF" }
+                            ))
+                            .size(11.5),
+                        )
+                        .padding([5, 10])
+                        .style(pill_btn(
+                            self.ui_state.forza_hud_show_minimap,
+                            accent,
+                            tok,
+                        ))
+                        .on_press(Message::ForzaToggleHudMinimap),
+                        button(
+                            text(format!(
+                                "{}: {}",
                                 s.forza_hud_lock,
                                 if self.ui_state.forza_hud_locked { "ON" } else { "OFF" }
                             ))
@@ -7979,6 +8015,14 @@ impl App {
                             tok,
                         ))
                         .on_press(Message::ForzaToggleHudLocked),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                    row![
+                        button(text(s.forza_hud_reset_pos).size(11.5))
+                            .padding([5, 10])
+                            .style(iced_neutral_btn(false, tok))
+                            .on_press(Message::ForzaResetHudPos),
                         iced::widget::space::horizontal(),
                         button(text(s.cancel).size(11.5))
                             .padding([5, 10])

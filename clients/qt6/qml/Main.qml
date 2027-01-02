@@ -520,12 +520,25 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Button {
                     Layout.fillWidth: true
+                    text: wireloom.tr.forzaHudMinimap + ": " + (wireloom.forzaHudShowMinimap ? "ON" : "OFF")
+                    onClicked: wireloom.forzaHudShowMinimap = !wireloom.forzaHudShowMinimap
+                }
+                Button {
+                    Layout.fillWidth: true
                     text: wireloom.tr.forzaHudLock + ": " + (wireloom.forzaHudLocked ? "ON" : "OFF")
                     onClicked: wireloom.forzaHudLocked = !wireloom.forzaHudLocked
                 }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Button {
+                    text: wireloom.tr.forzaHudResetPos
+                    onClicked: { wireloom.launchForzaHud(true); hudConfigDialog.close() }
+                }
+                Item { Layout.fillWidth: true }
                 Button {
                     text: wireloom.tr.forzaHud
-                    onClicked: { wireloom.launchForzaHud(); hudConfigDialog.close() }
+                    onClicked: { wireloom.launchForzaHud(false); hudConfigDialog.close() }
                 }
             }
         }

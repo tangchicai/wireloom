@@ -89,6 +89,7 @@ class WireLoomBridge : public QObject {
     Q_PROPERTY(QString forzaHudLayout READ forzaHudLayout WRITE setForzaHudLayout NOTIFY layoutChanged)
     Q_PROPERTY(double forzaHudOpacity READ forzaHudOpacity WRITE setForzaHudOpacity NOTIFY layoutChanged)
     Q_PROPERTY(bool forzaHudLocked READ forzaHudLocked WRITE setForzaHudLocked NOTIFY layoutChanged)
+    Q_PROPERTY(bool forzaHudShowMinimap READ forzaHudShowMinimap WRITE setForzaHudShowMinimap NOTIFY layoutChanged)
     Q_PROPERTY(QString accentColor READ accentColor WRITE setAccentColor NOTIFY layoutChanged)
     Q_PROPERTY(QVariantMap theme READ themeTokens NOTIFY layoutChanged)
     Q_PROPERTY(QVariantList accentPresets READ accentPresets CONSTANT)
@@ -172,6 +173,8 @@ public:
     void setForzaHudOpacity(double o);
     bool forzaHudLocked() const { return m_forzaHudLocked; }
     void setForzaHudLocked(bool l);
+    bool forzaHudShowMinimap() const { return m_forzaHudShowMinimap; }
+    void setForzaHudShowMinimap(bool m);
     QString accentColor() const { return m_accentColor; }
     void setAccentColor(const QString& hex);
     QVariantMap themeTokens() const;
@@ -233,7 +236,7 @@ public:
     Q_INVOKABLE void forzaSetCarName(int carOrdinal, const QString& customName);
     Q_INVOKABLE void forzaSetDriverAlias(const QString& driverId, const QString& customName);
     Q_INVOKABLE void forzaSetUdpPorts(const QString& csvPorts);
-    Q_INVOKABLE void launchForzaHud();
+    Q_INVOKABLE void launchForzaHud(bool resetPos = false);
     Q_INVOKABLE void diagnoseRoutes();
     Q_INVOKABLE void copyToClipboard(const QString& text, bool isCode = false);
     Q_INVOKABLE QString clipboardText() const;
@@ -297,6 +300,7 @@ private:
     QString m_forzaHudLayout = QStringLiteral("standard");
     double m_forzaHudOpacity = 0.85;
     bool m_forzaHudLocked = false;
+    bool m_forzaHudShowMinimap = true;
     QString m_accentColor = QStringLiteral("#52525B");
 
     QString m_connectedVersion;

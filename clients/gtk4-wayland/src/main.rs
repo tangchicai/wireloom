@@ -4377,6 +4377,8 @@ mod wayland_app {
                     layout: &st.forza_hud_layout,
                     opacity: st.forza_hud_opacity,
                     locked: st.forza_hud_locked,
+                    show_minimap: st.forza_hud_show_minimap,
+                    reset_position: false,
                 });
             });
         }
@@ -4743,10 +4745,11 @@ mod wayland_app {
                 let cur = {
                     let st = ui_st.borrow();
                     format!(
-                        "{}, {:.2}, {}",
+                        "{}, {:.2}, {}, {}",
                         st.forza_hud_layout,
                         st.forza_hud_opacity,
-                        if st.forza_hud_locked { "locked" } else { "unlocked" }
+                        if st.forza_hud_locked { "locked" } else { "unlocked" },
+                        if st.forza_hud_show_minimap { "map" } else { "nomap" }
                     )
                 };
                 let ui_c = ui_st.clone();
@@ -4754,13 +4757,17 @@ mod wayland_app {
                 dialogs::prompt_text(
                     &win,
                     s.forza_hud_config,
-                    "standard|compact|dual, opacity(0.25..1.0), locked|unlocked",
-                    "standard, 0.85, unlocked",
+                    "standard|compact|dual, opacity(0.25..1.0), locked|unlocked, map|nomap [, reset]",
+                    "standard, 0.85, unlocked, map",
                     &cur,
                     s.save,
                     s.cancel,
                     move |raw| {
                         let parts: Vec<&str> = raw.split(',').map(|x| x.trim()).collect();
+                        let reset_pos = parts
+                            .get(4)
+                            .map(|r| r.eq_ignore_ascii_case("reset"))
+                            .unwrap_or(false);
                         {
                             let mut st = ui_c.borrow_mut();
                             if let Some(l) = parts.first() {
@@ -4772,6 +4779,10 @@ mod wayland_app {
                             if let Some(lk) = parts.get(2) {
                                 st.forza_hud_locked = lk.eq_ignore_ascii_case("locked") || *lk == "true";
                             }
+                            if let Some(mm) = parts.get(3) {
+                                st.forza_hud_show_minimap =
+                                    !(mm.eq_ignore_ascii_case("nomap") || mm.eq_ignore_ascii_case("false") || *mm == "0");
+                            }
                             st.clamp_layout();
                             st.save();
                         }
@@ -4781,6 +4792,8 @@ mod wayland_app {
                             layout: &st.forza_hud_layout,
                             opacity: st.forza_hud_opacity,
                             locked: st.forza_hud_locked,
+                            show_minimap: st.forza_hud_show_minimap,
+                            reset_position: reset_pos,
                         });
                     },
                 );

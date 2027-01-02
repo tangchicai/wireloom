@@ -1035,6 +1035,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _forzaHudLayout = "standard";
     [ObservableProperty] private double _forzaHudOpacity = 0.85;
     [ObservableProperty] private bool _forzaHudLocked;
+    [ObservableProperty] private bool _forzaHudShowMinimap = true;
 
     public ObservableCollection<ForzaDriverPillRow> ForzaDrivers { get; } = [];
     public static string[] ForzaHudLayouts { get; } = ["standard", "compact", "dual"];
@@ -1060,6 +1061,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public string ForzaRightChartLabel => ForzaRightMode == "chart" ? $"[{Str.ForzaPanelChart}]" : Str.ForzaPanelChart;
     public string ForzaRightProLabel => ForzaRightMode == "pro" ? $"[{Str.ForzaPanelPro}]" : Str.ForzaPanelPro;
     public string ForzaHudOpacityLabel => $"{Str.ForzaHudOpacity}: {Math.Round(ForzaHudOpacity * 100):0}%";
+    public string ForzaHudMinimapLabel => $"{Str.ForzaHudMinimap}: {(ForzaHudShowMinimap ? "ON" : "OFF")}";
     public bool HasRouteDiag => !string.IsNullOrEmpty(RouteDiagSummary);
     public bool HasRouteJson => !string.IsNullOrEmpty(RouteDiagJson);
 
@@ -1078,6 +1080,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(ForzaRightProLabel));
     }
     partial void OnForzaHudOpacityChanged(double value) => OnPropertyChanged(nameof(ForzaHudOpacityLabel));
+    partial void OnForzaHudShowMinimapChanged(bool value) => OnPropertyChanged(nameof(ForzaHudMinimapLabel));
     partial void OnRouteDiagSummaryChanged(string value) => OnPropertyChanged(nameof(HasRouteDiag));
     partial void OnRouteDiagJsonChanged(string value) => OnPropertyChanged(nameof(HasRouteJson));
 
@@ -1105,6 +1108,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         _forzaHudLayout = _uiState.ForzaHudLayout;
         _forzaHudOpacity = _uiState.ForzaHudOpacity;
         _forzaHudLocked = _uiState.ForzaHudLocked;
+        _forzaHudShowMinimap = _uiState.ForzaHudShowMinimap;
         _connectionStatus = _str.ConnectingDaemon;
         _nodeSummary = _str.NotConnected;
         _telemetrySummary = _str.TelemetryIdle;
@@ -1649,7 +1653,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
-    private void LaunchForzaHud()
+    private void ToggleForzaHudMinimap()
+    {
+        ForzaHudShowMinimap = !ForzaHudShowMinimap;
+        _uiState.ForzaHudShowMinimap = ForzaHudShowMinimap;
+        UiStateStore.Save(_uiState);
+    }
+
+    [RelayCommand]
+    private void ResetForzaHudPos() => LaunchForzaHudInternal(resetPos: true);
+
+    [RelayCommand]
+    private void LaunchForzaHud() => LaunchForzaHudInternal(resetPos: false);
+
+    private void LaunchForzaHudInternal(bool resetPos)
     {
         string cand = ResolveViewerBinary();
         try
@@ -1662,6 +1679,9 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             psi.ArgumentList.Add("--hud-opacity");
             psi.ArgumentList.Add(ForzaHudOpacity.ToString("0.00", CultureInfo.InvariantCulture));
             if (ForzaHudLocked) psi.ArgumentList.Add("--hud-locked");
+            psi.ArgumentList.Add("--hud-minimap");
+            psi.ArgumentList.Add(ForzaHudShowMinimap ? "true" : "false");
+            if (resetPos) psi.ArgumentList.Add("--hud-reset-pos");
             if (!string.IsNullOrEmpty(ForzaShmPath))
             {
                 psi.ArgumentList.Add("--forza-shm");
@@ -1826,6 +1846,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         OnPropertyChanged(nameof(ForzaRightChartLabel));
         OnPropertyChanged(nameof(ForzaRightProLabel));
         OnPropertyChanged(nameof(ForzaHudOpacityLabel));
+        OnPropertyChanged(nameof(ForzaHudMinimapLabel));
         OnPropertyChanged(nameof(ScreenShareLabel));
         OnPropertyChanged(nameof(ScreenWatchLabel));
         OnPropertyChanged(nameof(ScreenTargetDisplay));

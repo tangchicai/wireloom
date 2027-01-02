@@ -316,10 +316,11 @@ pub fn generate_pseudo_legal_moves(
             continue;
         }
         let mag = (pc as i32).abs();
-        let typ = if mag >= 10 {
-            mag - 10
-        } else {
+        let hidden = mag < 10;
+        let typ = if hidden {
             SLOT_TYPE[s] as i32
+        } else {
+            mag - 10
         };
         let r = (s / 9) as i32;
         let c = (s % 9) as i32;
@@ -426,7 +427,9 @@ pub fn generate_pseudo_legal_moves(
                     if !(0..10).contains(&nr) || !(0..9).contains(&nc) {
                         continue;
                     }
-                    if restricted_ae && !in_palace(side, nr, nc) {
+                    // In SemiBlind / FullBlind, an unflipped dark Advisor's first move must stay
+                    // inside the Nine-Palace; once flipped, a revealed Advisor may leave the palace.
+                    if (restricted_ae || hidden) && !in_palace(side, nr, nc) {
                         continue;
                     }
                     let idx = (nr * 9 + nc) as usize;
@@ -597,7 +600,7 @@ pub fn is_attacked(board: &[i8], sq: usize, by_side: i32, mode: XiangqiMode) -> 
         let idx = (nr * 9 + nc) as usize;
         let q = board[idx];
         if q != 0 && side_of(q) == by_side && effective_type(board, idx) == ADVISOR {
-            if !restricted_ae || in_palace(by_side, r, c) {
+            if (!restricted_ae && !is_hidden(q)) || in_palace(by_side, r, c) {
                 return true;
             }
         }
@@ -1048,4 +1051,77 @@ pub fn count_pieces(board: &[i8], side: i32) -> (i32, i32, i32) {
         }
     }
     (hidden, revealed, hidden + revealed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    #[test]
+    fn dark_advisor_first_move_stays_inside_palace_while_revealed_advisor_can_leave() {
+        for mode in [XiangqiMode::SemiBlind, XiangqiMode::FullBlind] {
+            let mut rng = StdRng::seed_from_u64(42);
+            let snap = create_new_game(mode, &mut rng);
+
+            // Red unflipped dark Advisors start at (9,3)=84 and (9,5)=86 -> ONLY (8,4)=76 is inside palace!
+            let mut buf = [0i32; 128];
+            let n_red = generate_pseudo_legal_moves(&snap.board, RED, mode, &mut buf);
+            let red_d0_targets: Vec<usize> = buf[..n_red]
+                .iter()
+                .filter(|&&mv| move_from(mv) == 84)
+                .map(|&mv| move_to(mv))
+                .collect();
+            let red_f0_targets: Vec<usize> = buf[..n_red]
+                .iter()
+                .filter(|&&mv| move_from(mv) == 86)
+                .map(|&mv| move_to(mv))
+                .collect();
+            assert_eq!(red_d0_targets, vec![76], "{mode:?}: Red left dark Advisor must only move to (8,4)");
+            assert_eq!(red_f0_targets, vec![76], "{mode:?}: Red right dark Advisor must only move to (8,4)");
+            assert!(!is_attacked(&snap.board, 74, RED, mode), "{mode:?}: dark Advisor must not attack (8,2) outside palace");
+            assert!(is_attacked(&snap.board, 76, RED, mode), "{mode:?}: dark Advisor must attack (8,4) inside palace");
+
+            // Black unflipped dark Advisors start at (0,3)=3 and (0,5)=5 -> ONLY (1,4)=13 is inside palace!
+            let n_blk = generate_pseudo_legal_moves(&snap.board, BLACK, mode, &mut buf);
+            let blk_d9_targets: Vec<usize> = buf[..n_blk]
+                .iter()
+                .filter(|&&mv| move_from(mv) == 3)
+                .map(|&mv| move_to(mv))
+                .collect();
+            let blk_f9_targets: Vec<usize> = buf[..n_blk]
+                .iter()
+                .filter(|&&mv| move_from(mv) == 5)
+                .map(|&mv| move_to(mv))
+                .collect();
+            assert_eq!(blk_d9_targets, vec![13], "{mode:?}: Black left dark Advisor must only move to (1,4)");
+            assert_eq!(blk_f9_targets, vec![13], "{mode:?}: Black right dark Advisor must only move to (1,4)");
+            assert!(!is_attacked(&snap.board, 11, BLACK, mode), "{mode:?}: dark Advisor must not attack (1,2) outside palace");
+
+            // Once flipped into a revealed Advisor (10 + ADVISOR = 12), it CAN leave the Nine-Palace in blind modes!
+            let mut board = snap.board;
+            board[84] = (RED * (10 + ADVISOR)) as i8;
+            let n_rev = generate_pseudo_legal_moves(&board, RED, mode, &mut buf);
+            let rev_targets: Vec<usize> = buf[..n_rev]
+                .iter()
+                .filter(|&&mv| move_from(mv) == 84)
+                .map(|&mv| move_to(mv))
+                .collect();
+            assert!(rev_targets.contains(&74), "{mode:?}: revealed Advisor should be able to leave palace to (8,2)");
+            assert!(rev_targets.contains(&76), "{mode:?}: revealed Advisor should still move inside palace to (8,4)");
+        }
+
+        // In Normal mode, even revealed Advisor stays strictly inside the Nine-Palace.
+        let mut rng = StdRng::seed_from_u64(7);
+        let normal = create_new_game(XiangqiMode::Normal, &mut rng);
+        let mut buf = [0i32; 128];
+        let n_norm = generate_pseudo_legal_moves(&normal.board, RED, XiangqiMode::Normal, &mut buf);
+        let norm_targets: Vec<usize> = buf[..n_norm]
+            .iter()
+            .filter(|&&mv| move_from(mv) == 84)
+            .map(|&mv| move_to(mv))
+            .collect();
+        assert_eq!(norm_targets, vec![76]);
+    }
 }

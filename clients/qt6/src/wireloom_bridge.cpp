@@ -419,6 +419,7 @@ void WireLoomBridge::loadUiState() {
     m_forzaHudLayout = obj.value(QStringLiteral("forza_hud_layout")).toString(QStringLiteral("standard"));
     m_forzaHudOpacity = obj.value(QStringLiteral("forza_hud_opacity")).toDouble(0.85);
     m_forzaHudLocked = obj.value(QStringLiteral("forza_hud_locked")).toBool(false);
+    m_forzaHudShowMinimap = obj.value(QStringLiteral("forza_hud_show_minimap")).toBool(true);
     m_voiceMasterVolume = obj.value(QStringLiteral("voice_master_volume")).toDouble(1.0);
     m_voiceVadThresholdDb = obj.value(QStringLiteral("voice_vad_threshold_db")).toDouble(-45.0);
     const QString preset = obj.value(QStringLiteral("voice_quality_preset")).toString();
@@ -444,6 +445,7 @@ void WireLoomBridge::saveUiState() const {
     obj.insert(QStringLiteral("forza_hud_layout"), m_forzaHudLayout);
     obj.insert(QStringLiteral("forza_hud_opacity"), m_forzaHudOpacity);
     obj.insert(QStringLiteral("forza_hud_locked"), m_forzaHudLocked);
+    obj.insert(QStringLiteral("forza_hud_show_minimap"), m_forzaHudShowMinimap);
     obj.insert(QStringLiteral("voice_master_volume"), m_voiceMasterVolume);
     obj.insert(QStringLiteral("voice_vad_threshold_db"), m_voiceVadThresholdDb);
     obj.insert(QStringLiteral("voice_quality_preset"), m_voiceQualityPreset);
@@ -530,6 +532,13 @@ void WireLoomBridge::setForzaHudOpacity(double o) {
 void WireLoomBridge::setForzaHudLocked(bool l) {
     if (m_forzaHudLocked == l) return;
     m_forzaHudLocked = l;
+    saveUiState();
+    Q_EMIT layoutChanged();
+}
+
+void WireLoomBridge::setForzaHudShowMinimap(bool m) {
+    if (m_forzaHudShowMinimap == m) return;
+    m_forzaHudShowMinimap = m;
     saveUiState();
     Q_EMIT layoutChanged();
 }
@@ -1094,6 +1103,8 @@ QVariantMap WireLoomBridge::strings() const {
     put("forzaHudLayout", "Layout", "布局");
     put("forzaHudOpacity", "Opacity", "透明度");
     put("forzaHudLock", "Click-through Lock", "鼠标穿透锁定");
+    put("forzaHudMinimap", "Track Mini-Map", "赛道小地图");
+    put("forzaHudResetPos", "Reset Position", "重置位置");
     put("forzaMirrorChat", "Mirror Chat", "左右镜像");
     put("forzaResetStats", "Reset Stats", "重置统计");
     put("forzaProfileLabel", "Profile", "游戏配置");
@@ -2021,7 +2032,7 @@ void WireLoomBridge::forzaSetUdpPorts(const QString& csvPorts) {
     }
 }
 
-void WireLoomBridge::launchForzaHud() {
+void WireLoomBridge::launchForzaHud(bool resetPos) {
     QStringList args{QStringLiteral("--mode"), QStringLiteral("hud")};
     if (!m_forzaShmPath.isEmpty()) {
         args << QStringLiteral("--forza-shm") << m_forzaShmPath;
@@ -2030,6 +2041,10 @@ void WireLoomBridge::launchForzaHud() {
     args << QStringLiteral("--hud-opacity") << QString::number(std::clamp(m_forzaHudOpacity, 0.25, 1.0), 'f', 2);
     if (m_forzaHudLocked) {
         args << QStringLiteral("--hud-locked");
+    }
+    args << QStringLiteral("--hud-minimap") << (m_forzaHudShowMinimap ? QStringLiteral("true") : QStringLiteral("false"));
+    if (resetPos) {
+        args << QStringLiteral("--hud-reset-pos");
     }
     QProcess::startDetached(resolveViewerBinary(), args);
 }

@@ -137,9 +137,17 @@ struct Args {
     #[arg(long, default_value_t = 0.85)]
     hud_opacity: f32,
 
-    /// Start HUD in click-through locked mode (for --mode hud; press L to toggle)
+    /// Start HUD in click-through locked mode (for --mode hud; press Ctrl+Alt+L / L to toggle)
     #[arg(long)]
     hud_locked: bool,
+
+    /// Show Track Mini-Map inside Standard & Dual PK HUD layouts: "true" | "false"
+    #[arg(long, default_value = "true")]
+    hud_minimap: String,
+
+    /// Reset persisted HUD window position and size to defaults on launch
+    #[arg(long)]
+    hud_reset_pos: bool,
 
     /// Verify WGSL shader & SHM reader configuration and exit without creating a window
     #[arg(long)]
@@ -1122,11 +1130,17 @@ fn main() {
     }
 
     if args.mode.eq_ignore_ascii_case("hud") {
+        let show_minimap = !matches!(
+            args.hud_minimap.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "off" | "no"
+        );
         forza_hud::run_forza_hud(
             args.forza_shm,
             &args.hud_layout,
             args.hud_opacity,
             args.hud_locked,
+            show_minimap,
+            args.hud_reset_pos,
         );
         return;
     }

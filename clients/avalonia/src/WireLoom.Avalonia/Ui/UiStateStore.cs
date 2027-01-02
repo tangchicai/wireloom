@@ -70,6 +70,9 @@ public sealed class UiStateModel
     [JsonPropertyName("forza_hud_locked")]
     public bool ForzaHudLocked { get; set; }
 
+    [JsonPropertyName("forza_hud_show_minimap")]
+    public bool ForzaHudShowMinimap { get; set; } = true;
+
     [JsonPropertyName("accent_color")]
     public string AccentColor { get; set; } = "#52525B";
 

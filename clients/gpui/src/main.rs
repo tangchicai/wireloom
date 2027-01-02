@@ -1379,12 +1379,22 @@ impl WireLoomGpuiView {
                     self.ui_state.forza_hud_locked =
                         lk.eq_ignore_ascii_case("locked") || *lk == "true";
                 }
+                if let Some(mm) = parts.get(3) {
+                    self.ui_state.forza_hud_show_minimap =
+                        !(mm.eq_ignore_ascii_case("nomap") || mm.eq_ignore_ascii_case("false") || *mm == "0");
+                }
+                let reset_pos = parts
+                    .get(4)
+                    .map(|r| r.eq_ignore_ascii_case("reset"))
+                    .unwrap_or(false);
                 self.persist_ui_state();
                 spawn_forza_hud_process_with_options(&ForzaHudLaunchOptions {
                     shm_path: self.forza.shm_path.as_deref(),
                     layout: &self.ui_state.forza_hud_layout,
                     opacity: self.ui_state.forza_hud_opacity,
                     locked: self.ui_state.forza_hud_locked,
+                    show_minimap: self.ui_state.forza_hud_show_minimap,
+                    reset_position: reset_pos,
                 });
             }
         }
@@ -5006,6 +5016,8 @@ impl Render for WireLoomGpuiView {
                                 layout: &v.ui_state.forza_hud_layout,
                                 opacity: v.ui_state.forza_hud_opacity,
                                 locked: v.ui_state.forza_hud_locked,
+                                show_minimap: v.ui_state.forza_hud_show_minimap,
+                                reset_position: false,
                             });
                         })))
                         .child(
@@ -7321,24 +7333,43 @@ impl Render for WireLoomGpuiView {
                         .child(menu_item(s.forza_hud_config, "m-fz-hudcfg", false).on_click(
                             cx.listener(|v, _, win, cx| {
                                 let cur = format!(
-                                    "{}, {:.2}, {}",
+                                    "{}, {:.2}, {}, {}",
                                     v.ui_state.forza_hud_layout,
                                     v.ui_state.forza_hud_opacity,
                                     if v.ui_state.forza_hud_locked {
                                         "locked"
                                     } else {
                                         "unlocked"
+                                    },
+                                    if v.ui_state.forza_hud_show_minimap {
+                                        "map"
+                                    } else {
+                                        "nomap"
                                     }
                                 );
                                 let st = v.strings();
                                 v.open_prompt(
                                     st.forza_hud_config,
-                                    "standard|compact|dual, 0.25..1.0, locked|unlocked",
+                                    "standard|compact|dual, 0.25..1.0, locked|unlocked, map|nomap [, reset]",
                                     cur,
                                     PromptKind::ForzaHudConfig,
                                     win,
                                     cx,
                                 );
+                            }),
+                        ))
+                        .child(menu_item(s.forza_hud_reset_pos, "m-fz-hudreset", false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                v.open_menu = None;
+                                spawn_forza_hud_process_with_options(&ForzaHudLaunchOptions {
+                                    shm_path: v.forza.shm_path.as_deref(),
+                                    layout: &v.ui_state.forza_hud_layout,
+                                    opacity: v.ui_state.forza_hud_opacity,
+                                    locked: v.ui_state.forza_hud_locked,
+                                    show_minimap: v.ui_state.forza_hud_show_minimap,
+                                    reset_position: true,
+                                });
+                                cx.notify();
                             }),
                         ))
                         .child(div_sep())

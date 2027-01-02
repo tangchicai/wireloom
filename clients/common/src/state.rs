@@ -71,6 +71,8 @@ pub struct UiState {
     pub forza_hud_opacity: f32,
     #[serde(default)]
     pub forza_hud_locked: bool,
+    #[serde(default = "default_forza_hud_show_minimap")]
+    pub forza_hud_show_minimap: bool,
     #[serde(default = "default_accent_color")]
     pub accent_color: String,
     /// Preserves unknown fields written by other GUI heads (Qt6 / Avalonia / future versions).
@@ -96,6 +98,7 @@ impl Default for UiState {
             forza_hud_layout: default_forza_hud_layout(),
             forza_hud_opacity: DEFAULT_FORZA_HUD_OPACITY,
             forza_hud_locked: false,
+            forza_hud_show_minimap: true,
             accent_color: default_accent_color(),
             extra: HashMap::new(),
         }
@@ -128,6 +131,9 @@ fn default_forza_hud_layout() -> String {
 }
 fn default_forza_hud_opacity() -> f32 {
     DEFAULT_FORZA_HUD_OPACITY
+}
+fn default_forza_hud_show_minimap() -> bool {
+    true
 }
 fn default_accent_color() -> String {
     crate::theme::DEFAULT_ACCENT_HEX.to_string()
