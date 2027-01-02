@@ -1,6 +1,5 @@
 use std::f32::consts::PI;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use gpui::{
     BorderStyle, Bounds, Context, Edges, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point,
@@ -10,13 +9,13 @@ use gpui::{
 use wireloom_ui_common::forza_shm::{
     DetectedGame, FORZA_G_TRAIL_POINTS, FORZA_MAX_DRIVERS, FORZA_TRACE_POINTS, FORZA_TRACK_POINTS,
     ForzaDriverSlot, ForzaGPoint, ForzaShmHeader, ForzaShmReader, ForzaTracePoint,
-    ForzaTrackBounds, ForzaTrackPoint, SpeedScaleDamper, car_class_to_str, decimate_trace_minmax,
-    drivetrain_to_str, format_lap_time, tire_temp_rgb,
+    ForzaTrackBounds, ForzaTrackPoint, SpeedScaleDamper, car_class_to_str,
+    decimate_trace_time_anchored, drivetrain_to_str, format_lap_time, tire_temp_rgb,
 };
 use wireloom_ui_common::{RefreshRateMeter, Strings, ThemeTokens};
 
-/// 30 Hz chart/dashboard repaint throttle (~33.3ms) decoupled from 60 Hz SHM ingestion.
-const FORZA_DRAW_INTERVAL: Duration = Duration::from_millis(33);
+const FORZA_TRACE_WINDOW_SEC: f32 = 60.0;
+const FORZA_TRACE_BUCKET_SEC: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForzaPanelMode {
@@ -70,7 +69,7 @@ impl Default for ForzaFrameData {
             trace_spd: Vec::new(),
             trace_rpm: Vec::new(),
             trace_thr: Vec::new(),
-            speed_scale_max: 320.0,
+            speed_scale_max: 380.0,
             g_trail: Vec::new(),
             theme: ThemeTokens::from_hex("#52525B"),
         }
@@ -109,7 +108,6 @@ pub struct ForzaGpuiState {
     g_trail_len: usize,
     speed_damper: SpeedScaleDamper,
     speed_scale_max: f32,
-    last_draw_at: Instant,
     pub theme: ThemeTokens,
     pub rate: RefreshRateMeter,
     cached_frame: Arc<ForzaFrameData>,
@@ -149,8 +147,7 @@ impl Default for ForzaGpuiState {
             g_trail: vec![ForzaGPoint::default(); FORZA_G_TRAIL_POINTS],
             g_trail_len: 0,
             speed_damper: SpeedScaleDamper::default(),
-            speed_scale_max: 320.0,
-            last_draw_at: Instant::now() - Duration::from_secs(1),
+            speed_scale_max: 380.0,
             theme: ThemeTokens::from_hex("#52525B"),
             rate: RefreshRateMeter::new(),
             cached_frame: Arc::new(ForzaFrameData::default()),
@@ -175,15 +172,7 @@ impl ForzaGpuiState {
             self.rate.tick(false);
             return false;
         }
-        // Decouple 60Hz SHM ring updates from 30Hz chart repaint to eliminate flicker & tessellation stalls.
-        let now = Instant::now();
-        let force_first = self.last_gen == 0;
-        if !force_first && now.duration_since(self.last_draw_at) < FORZA_DRAW_INTERVAL {
-            self.rate.tick(false);
-            return false;
-        }
         self.last_gen = g;
-        self.last_draw_at = now;
         self.hdr = reader.read_header();
         self.streaming = self.hdr.is_streaming();
         self.use_imperial = self.hdr.use_imperial;
@@ -201,9 +190,6 @@ impl ForzaGpuiState {
                 self.trace_len = next_trace_len;
             }
             self.g_trail_len = reader.read_g_trail_into(&mut self.g_trail);
-            self.speed_scale_max = self
-                .speed_damper
-                .update(&self.trace[..self.trace_len], self.use_imperial);
         } else {
             self.track_a_len = 0;
             self.trace_len = 0;
@@ -222,8 +208,11 @@ impl ForzaGpuiState {
     }
 
     pub fn rebuild_cached_frame(&mut self) {
-        // Decimate track/g-trail rings, and use peak-preserving Min-Max bucketing (300 buckets)
-        // for the 1-minute 60Hz trace ring so rev-limiter sawtooths & spikes never alias or strobe!
+        self.speed_scale_max = self
+            .speed_damper
+            .update(&self.trace[..self.trace_len], self.use_imperial);
+        // Decimate track/g-trail rings, and use time-anchored fixed 0.25s buckets (~240 vertices)
+        // for the 1-minute 60Hz trace ring so sealed historical buckets never shift or flicker!
         fn decimate_into<T: Copy>(src: &[T], dst: &mut Vec<T>, max_pts: usize) {
             dst.clear();
             let n = src.len();
@@ -242,7 +231,6 @@ impl ForzaGpuiState {
             }
         }
 
-        const TRACE_BUCKETS: usize = 300;
         if let Some(prev) = Arc::get_mut(&mut self.cached_frame) {
             prev.has_primary = self.has_primary;
             prev.has_secondary = self.has_secondary;
@@ -257,9 +245,10 @@ impl ForzaGpuiState {
             prev.theme = self.theme;
             decimate_into(&self.track_a[..self.track_a_len], &mut prev.track_a, 220);
             decimate_into(&self.track_b[..self.track_b_len], &mut prev.track_b, 220);
-            decimate_trace_minmax(
+            decimate_trace_time_anchored(
                 &self.trace[..self.trace_len],
-                TRACE_BUCKETS,
+                FORZA_TRACE_WINDOW_SEC,
+                FORZA_TRACE_BUCKET_SEC,
                 self.use_imperial,
                 &mut prev.trace_spd,
                 &mut prev.trace_rpm,
@@ -279,18 +268,19 @@ impl ForzaGpuiState {
                 track_b: Vec::with_capacity(224),
                 bounds_a: self.bounds_a,
                 bounds_b: self.bounds_b,
-                trace_spd: Vec::with_capacity(TRACE_BUCKETS * 2),
-                trace_rpm: Vec::with_capacity(TRACE_BUCKETS * 2),
-                trace_thr: Vec::with_capacity(TRACE_BUCKETS * 2),
+                trace_spd: Vec::with_capacity(256),
+                trace_rpm: Vec::with_capacity(256),
+                trace_thr: Vec::with_capacity(256),
                 speed_scale_max: self.speed_scale_max,
                 g_trail: Vec::with_capacity(32),
                 theme: self.theme,
             };
             decimate_into(&self.track_a[..self.track_a_len], &mut frame.track_a, 220);
             decimate_into(&self.track_b[..self.track_b_len], &mut frame.track_b, 220);
-            decimate_trace_minmax(
+            decimate_trace_time_anchored(
                 &self.trace[..self.trace_len],
-                TRACE_BUCKETS,
+                FORZA_TRACE_WINDOW_SEC,
+                FORZA_TRACE_BUCKET_SEC,
                 self.use_imperial,
                 &mut frame.trace_spd,
                 &mut frame.trace_rpm,
@@ -388,11 +378,11 @@ fn paint_stroke_poly(window: &mut Window, pts: &[Point<Pixels>], width: f32, col
     if pts.len() < 2 {
         return;
     }
-    // Bevel line join + Round cap prevent miter spike explosions on sharp vertical RPM/throttle edges!
+    // Round join + Round cap keep smooth continuous curves without miter explosions or bevel notches.
     let mut b = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
         line_width: width,
         line_cap: LineCap::Round,
-        line_join: LineJoin::Bevel,
+        line_join: LineJoin::Round,
         miter_limit: 1.0,
     }));
     b.move_to(pts[0]);
@@ -476,16 +466,18 @@ impl ForzaStageEntity {
             self.state.shm_path = shm_path.map(|s| s.to_string());
             self.state.reader = None;
         }
+        let was_visible = self.visible;
+        let was_streaming = self.state.streaming;
         let theme_changed = self.state.theme.bg_l0_rgb != theme.bg_l0_rgb
             || self.state.theme.accent_rgb != theme.accent_rgb
             || self.state.theme.border_rgb != theme.border_rgb;
-        let mode_changed = self.state.dual_pk_mode != dual_pk_mode
+        let layout_changed = self.state.dual_pk_mode != dual_pk_mode
             || self.state.panel_mode != panel_mode
             || self.state.use_imperial != use_imperial
-            || self.state.streaming != streaming
             || self.state.udp_listening != udp_listening
-            || self.visible != visible
+            || was_visible != visible
             || theme_changed;
+        let stream_changed = was_streaming != streaming;
         self.state.streaming = streaming;
         self.state.udp_listening = udp_listening;
         self.state.dual_pk_mode = dual_pk_mode;
@@ -496,12 +488,14 @@ impl ForzaStageEntity {
         if !streaming || !visible {
             self.state.rate.reset();
         }
-        if mode_changed || path_changed {
+        if layout_changed || path_changed || stream_changed {
             if visible {
-                self.state.last_gen = 0;
-                self.state.last_draw_at = Instant::now() - Duration::from_secs(1);
-                let _ = self.state.on_vsync_frame();
-                self.state.rebuild_cached_frame();
+                if path_changed || !was_visible || (!was_streaming && streaming) {
+                    self.state.last_gen = 0;
+                    let _ = self.state.on_vsync_frame();
+                } else {
+                    self.state.rebuild_cached_frame();
+                }
             }
             cx.notify();
         }
@@ -1382,11 +1376,17 @@ fn paint_trace_panel(window: &mut Window, fs: &ForzaFrameData, ox: f32, oy: f32,
     }
     let max_spd = fs
         .speed_scale_max
-        .max(if fs.imperial { 200.0 } else { 320.0 });
+        .max(if fs.imperial { 240.0 } else { 380.0 });
     let tx = ox + 8.0;
     let tw_i = (w - 16.0).max(10.0);
     let ty = oy + 8.0;
     let th_i = (h - 16.0).max(10.0);
+
+    // Subtle horizontal reference grid lines (25% / 50% / 75%) using Pure Neutral ThemeToken
+    let grid_col = rgba((fs.theme.border_rgb << 8) | 0x55);
+    for frac in [0.25_f32, 0.50, 0.75] {
+        paint_rect(window, tx, ty + th_i * frac, tw_i, 1.0, grid_col);
+    }
 
     let to_pts = |src: &[(f32, f32)], scale: f32| -> Vec<Point<Pixels>> {
         let mut out = Vec::with_capacity(src.len());
@@ -1401,8 +1401,8 @@ fn paint_trace_panel(window: &mut Window, fs: &ForzaFrameData, ox: f32, oy: f32,
     let thr_pts = to_pts(&fs.trace_thr, 1.0);
     let rpm_pts = to_pts(&fs.trace_rpm, 1.0);
     let spd_pts = to_pts(&fs.trace_spd, max_spd);
-    paint_stroke_poly(window, &thr_pts, 1.3, rgba(0x23e68588));
-    paint_stroke_poly(window, &rpm_pts, 1.6, rgba(0xffb824b8));
+    paint_stroke_poly(window, &thr_pts, 1.4, rgba(0x23e68594));
+    paint_stroke_poly(window, &rpm_pts, 1.6, rgba(0xffb824bf));
     paint_stroke_poly(window, &spd_pts, 2.0, rgb(0x00d9f5));
 }
 

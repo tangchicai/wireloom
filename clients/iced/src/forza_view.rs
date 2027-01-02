@@ -1,5 +1,4 @@
 use std::f32::consts::PI;
-use std::time::{Duration, Instant};
 
 use iced::alignment;
 use iced::mouse;
@@ -9,12 +8,12 @@ use wireloom_ui_common::forza_shm::{
     DetectedGame, FORZA_G_TRAIL_POINTS, FORZA_MAX_DRIVERS, FORZA_TRACE_POINTS, FORZA_TRACK_POINTS,
     ForzaDriverSlot, ForzaGPoint, ForzaShmHeader, ForzaShmReader, ForzaTelemetryFrame,
     ForzaTracePoint, ForzaTrackBounds, ForzaTrackPoint, SpeedScaleDamper, car_class_to_str,
-    decimate_trace_minmax, format_lap_time, tire_temp_rgb,
+    decimate_trace_time_anchored, format_lap_time, tire_temp_rgb,
 };
 use wireloom_ui_common::{RefreshRateMeter, Strings, ThemeTokens};
 
-/// 30 Hz chart/dashboard repaint throttle (~33.3ms) decoupled from 60 Hz SHM ingestion.
-const FORZA_DRAW_INTERVAL: Duration = Duration::from_millis(33);
+const FORZA_TRACE_WINDOW_SEC: f32 = 60.0;
+const FORZA_TRACE_BUCKET_SEC: f32 = 0.25;
 
 #[inline]
 fn rgb_u32(c: u32) -> Color {
@@ -93,11 +92,13 @@ pub struct ForzaDashboardState {
     pub bounds_b: ForzaTrackBounds,
     pub trace: Vec<ForzaTracePoint>,
     pub trace_len: usize,
+    pub trace_spd: Vec<(f32, f32)>,
+    pub trace_rpm: Vec<(f32, f32)>,
+    pub trace_thr: Vec<(f32, f32)>,
     pub g_trail: Vec<ForzaGPoint>,
     pub g_trail_len: usize,
     pub speed_damper: SpeedScaleDamper,
     pub speed_scale_max: f32,
-    pub last_draw_at: Instant,
     pub rate: RefreshRateMeter,
     pub cache: Cache,
 }
@@ -133,11 +134,13 @@ impl Default for ForzaDashboardState {
             bounds_b: ForzaTrackBounds::empty(),
             trace: vec![ForzaTracePoint::default(); FORZA_TRACE_POINTS],
             trace_len: 0,
+            trace_spd: Vec::with_capacity(256),
+            trace_rpm: Vec::with_capacity(256),
+            trace_thr: Vec::with_capacity(256),
             g_trail: vec![ForzaGPoint::default(); FORZA_G_TRAIL_POINTS],
             g_trail_len: 0,
             speed_damper: SpeedScaleDamper::default(),
-            speed_scale_max: 320.0,
-            last_draw_at: Instant::now() - Duration::from_secs(1),
+            speed_scale_max: 380.0,
             rate: RefreshRateMeter::new(),
             cache: Cache::new(),
         }
@@ -145,6 +148,21 @@ impl Default for ForzaDashboardState {
 }
 
 impl ForzaDashboardState {
+    pub fn redecimate_trace(&mut self) {
+        self.speed_scale_max = self
+            .speed_damper
+            .update(&self.trace[..self.trace_len], self.use_imperial);
+        decimate_trace_time_anchored(
+            &self.trace[..self.trace_len],
+            FORZA_TRACE_WINDOW_SEC,
+            FORZA_TRACE_BUCKET_SEC,
+            self.use_imperial,
+            &mut self.trace_spd,
+            &mut self.trace_rpm,
+            &mut self.trace_thr,
+        );
+    }
+
     pub fn on_vsync_frame(&mut self) -> bool {
         if self.reader.is_none()
             && let Some(path) = self.shm_path.as_deref()
@@ -160,16 +178,7 @@ impl ForzaDashboardState {
             self.rate.tick(false);
             return false;
         }
-        // Decouple 60Hz SHM ring updates from 30Hz chart redraw so `canvas::Cache`
-        // never invalidates faster than 30Hz and never races with partial writes.
-        let now = Instant::now();
-        let force_first = self.last_gen == 0;
-        if !force_first && now.duration_since(self.last_draw_at) < FORZA_DRAW_INTERVAL {
-            self.rate.tick(false);
-            return false;
-        }
         self.last_gen = gen_now;
-        self.last_draw_at = now;
         self.hdr = reader.read_header();
         self.streaming = self.hdr.is_streaming();
         self.use_imperial = self.hdr.use_imperial;
@@ -187,12 +196,12 @@ impl ForzaDashboardState {
                 self.trace_len = next_trace_len;
             }
             self.g_trail_len = reader.read_g_trail_into(&mut self.g_trail);
-            self.speed_scale_max = self
-                .speed_damper
-                .update(&self.trace[..self.trace_len], self.use_imperial);
         } else {
             self.track_a_len = 0;
             self.trace_len = 0;
+            self.trace_spd.clear();
+            self.trace_rpm.clear();
+            self.trace_thr.clear();
             self.g_trail_len = 0;
         }
         if self.has_secondary {
@@ -202,6 +211,9 @@ impl ForzaDashboardState {
         } else {
             self.track_b_len = 0;
         }
+        if self.has_primary {
+            self.redecimate_trace();
+        }
         self.cache.clear();
         self.rate.tick(true);
         true
@@ -209,7 +221,6 @@ impl ForzaDashboardState {
 
     pub fn force_refresh(&mut self) {
         self.last_gen = 0;
-        self.last_draw_at = Instant::now() - Duration::from_secs(1);
         let _ = self.on_vsync_frame();
     }
 
@@ -540,14 +551,14 @@ fn draw_single_driver(
             let trace_w = w * 0.42;
             let att_w = w - map_w - trace_w - gap * 2.0;
             draw_track_map(frame, x, row2_y, map_w, row2_h, st, false, s, pal);
-            draw_trace_chart(frame, x + map_w + gap, row2_y, trace_w, row2_h, &st.trace[..st.trace_len], st.speed_scale_max, st.use_imperial, s, pal);
+            draw_trace_chart(frame, x + map_w + gap, row2_y, trace_w, row2_h, st, s, pal);
             draw_attitude_horizon(frame, x + map_w + trace_w + gap * 2.0, row2_y, att_w, row2_h, &st.primary.curr, s, pal);
         }
         ForzaPanelMode::Map => {
             draw_track_map(frame, x, row2_y, w, row2_h, st, false, s, pal);
         }
         ForzaPanelMode::Chart => {
-            draw_trace_chart(frame, x, row2_y, w, row2_h, &st.trace[..st.trace_len], st.speed_scale_max, st.use_imperial, s, pal);
+            draw_trace_chart(frame, x, row2_y, w, row2_h, st, s, pal);
         }
         ForzaPanelMode::Pro => {
             let left_w = w * 0.45;
@@ -620,7 +631,7 @@ fn draw_dual_pk(
     let y3 = y2 + card_h + gap;
     let bot_h = (h - banner_h - card_h - gap * 2.0).max(90.0);
     draw_track_map(frame, x, y3, w * 0.52, bot_h, st, true, s, pal);
-    draw_trace_chart(frame, x + w * 0.52 + gap, y3, w * 0.48 - gap, bot_h, &st.trace[..st.trace_len], st.speed_scale_max, st.use_imperial, s, pal);
+    draw_trace_chart(frame, x + w * 0.52 + gap, y3, w * 0.48 - gap, bot_h, st, s, pal);
 }
 
 fn draw_gauge_card(
@@ -915,15 +926,13 @@ fn draw_trace_chart(
     y: f32,
     w: f32,
     h: f32,
-    trace: &[ForzaTracePoint],
-    speed_scale_max: f32,
-    imperial: bool,
+    st: &ForzaDashboardState,
     s: &Strings,
     pal: ForzaPalette,
 ) {
     draw_card(frame, x, y, w, h, pal);
     draw_text_left(frame, x + 10.0, y + 6.0, 11.0, pal.text_dim, s.forza_speed_rpm_chart.to_string());
-    if trace.len() < 2 {
+    if st.trace_spd.len() < 2 {
         return;
     }
     let gx = x + 10.0;
@@ -931,14 +940,20 @@ fn draw_trace_chart(
     let gw = (w - 20.0).max(20.0);
     let gh = (h - 36.0).max(20.0);
 
-    // Peak-preserving Min-Max decimation into 240–360 time buckets based on chart pixel width
-    let buckets = ((gw * 0.65).round() as usize).clamp(240, 360);
-    let mut spd_pts = Vec::with_capacity(buckets * 2);
-    let mut rpm_pts = Vec::with_capacity(buckets * 2);
-    let mut thr_pts = Vec::with_capacity(buckets * 2);
-    decimate_trace_minmax(trace, buckets, imperial, &mut spd_pts, &mut rpm_pts, &mut thr_pts);
+    // Subtle horizontal grid guides matching Avalonia (25% / 50% / 75%)
+    let grid_col = Color {
+        a: 0.35,
+        ..pal.border_dim
+    };
+    let grid_stroke = Stroke::default().with_color(grid_col).with_width(1.0);
+    for frac in [0.25_f32, 0.50, 0.75] {
+        let ly = gy + gh * frac;
+        frame.stroke(&Path::line(Point::new(gx, ly), Point::new(gx + gw, ly)), grid_stroke);
+    }
 
-    let max_spd = speed_scale_max.max(if imperial { 200.0 } else { 320.0 });
+    let max_spd = st
+        .speed_scale_max
+        .max(if st.use_imperial { 240.0 } else { 380.0 });
     let build_line = |pts: &[(f32, f32)], scale_max: f32| -> Path {
         let mut b = canvas::path::Builder::new();
         for (i, &(xn, val)) in pts.iter().enumerate() {
@@ -953,17 +968,16 @@ fn draw_trace_chart(
         b.build()
     };
 
-    // Bevel line join + Round cap eliminate miter spike triangles on vertical RPM/throttle edges
-    let stroke_bevel = |col: Color, width: f32| {
+    let stroke_smooth = |col: Color, width: f32| {
         Stroke::default()
             .with_color(col)
             .with_width(width)
-            .with_line_join(LineJoin::Bevel)
+            .with_line_join(LineJoin::Round)
             .with_line_cap(LineCap::Round)
     };
-    frame.stroke(&build_line(&thr_pts, 1.0), stroke_bevel(Color::from_rgba(0.14, 0.90, 0.52, 0.55), 1.3));
-    frame.stroke(&build_line(&rpm_pts, 1.0), stroke_bevel(Color::from_rgba(1.0, 0.72, 0.14, 0.72), 1.6));
-    frame.stroke(&build_line(&spd_pts, max_spd), stroke_bevel(CYAN, 2.0));
+    frame.stroke(&build_line(&st.trace_thr, 1.0), stroke_smooth(Color::from_rgba(0.14, 0.90, 0.52, 0.58), 1.4));
+    frame.stroke(&build_line(&st.trace_rpm, 1.0), stroke_smooth(Color::from_rgba(1.0, 0.72, 0.14, 0.75), 1.6));
+    frame.stroke(&build_line(&st.trace_spd, max_spd), stroke_smooth(CYAN, 2.0));
 }
 
 fn draw_attitude_horizon(

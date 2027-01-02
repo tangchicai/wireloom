@@ -7,7 +7,7 @@ pub use wireloom_forza::{
     FORZA_FLAG_RACE_ON, FORZA_FLAG_WHEEL_SPIN, FORZA_G_TRAIL_POINTS, FORZA_MAX_DRIVERS,
     FORZA_TRACE_POINTS, FORZA_TRACK_POINTS, ForzaDriverSlot, ForzaGPoint, ForzaShmHeader,
     ForzaShmReader, ForzaTelemetryFrame, ForzaTracePoint, ForzaTrackBounds, ForzaTrackPoint,
-    GameProfile, SpeedScaleDamper, car_class_to_str, decimate_trace_minmax,
+    GameProfile, SpeedScaleDamper, car_class_to_str, decimate_trace_time_anchored,
     default_forza_shm_path, drivetrain_to_str, format_battle_report_markdown, gear_to_str,
 };
 

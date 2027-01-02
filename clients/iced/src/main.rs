@@ -88,6 +88,7 @@ fn main() -> iced::Result {
     )
     .title("WireLoom — iced 0.14")
     .theme(Theme::Dark)
+    .antialiasing(true)
     .subscription(App::subscription)
     .window(win_settings)
     .run()
@@ -3383,6 +3384,7 @@ impl App {
             Message::ForzaToggleUnit => {
                 let next = !self.forza.use_imperial;
                 self.forza.use_imperial = next;
+                self.forza.redecimate_trace();
                 self.forza.cache.clear();
                 self.send_cmd(DaemonCmd::ForzaAction {
                     action: "set_options".into(),

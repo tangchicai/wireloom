@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use memmap2::{Mmap, MmapMut};
 
@@ -161,15 +161,18 @@ const _: () = assert!(TRACE_RING_BYTES == 57_632);
 const _: () = assert!(OFFSET_G_TRAIL_PRIMARY == 124_128);
 const _: () = assert!(FORZA_SHM_TOTAL_BYTES == 124_656);
 
-/// Peak-preserving Min-Max bucket decimation for 60Hz telemetry line charts.
+/// Time-anchored fixed-step bucket decimation for 60Hz telemetry line charts.
 ///
-/// Reduces up to 3600 raw samples into `buckets` (typically 240–360) time buckets,
-/// emitting each bucket's local minimum and maximum in chronological order.
-/// Preserves every rev-limiter sawtooth and instant throttle spike while eliminating
-/// stride-sampling aliasing flicker and cutting stroke tessellation cost by ~85–90%.
-pub fn decimate_trace_minmax(
+/// Unlike index-based bucketing (`b * n / buckets`), every sample is assigned to an
+/// immutable world-time bucket `bid = floor(t_sec / bucket_sec)` (default `0.25s`,
+/// ~240 clean vertices across a 60s window). Once a bucket is sealed, its aggregated
+/// `(speed, rpm, throttle)` value NEVER changes on subsequent frames — historical points
+/// only translate smoothly leftward in X with zero phase-beating, zero min/max order
+/// swapping, and zero sub-pixel hairpin reversals.
+pub fn decimate_trace_time_anchored(
     trace: &[ForzaTracePoint],
-    buckets: usize,
+    window_sec: f32,
+    bucket_sec: f32,
     imperial: bool,
     spd_out: &mut Vec<(f32, f32)>,
     rpm_out: &mut Vec<(f32, f32)>,
@@ -178,113 +181,142 @@ pub fn decimate_trace_minmax(
     spd_out.clear();
     rpm_out.clear();
     thr_out.clear();
-    let n = trace.len();
-    if n == 0 {
+    if trace.len() < 2 {
         return;
     }
+
+    let window_sec = window_sec.max(5.0);
+    let bucket_sec = bucket_sec.clamp(0.05, 1.0);
     let scale = if imperial { 0.621_371_f32 } else { 1.0_f32 };
-    let denom = (n.saturating_sub(1)).max(1) as f32;
-    let buckets = buckets.clamp(64, 480);
 
-    if n <= buckets * 2 {
-        spd_out.reserve(n);
-        rpm_out.reserve(n);
-        thr_out.reserve(n);
-        for (i, p) in trace.iter().enumerate() {
-            let x = i as f32 / denom;
-            spd_out.push((x, (p.speed_kph * scale).max(0.0)));
-            rpm_out.push((x, p.rpm_norm.clamp(0.0, 1.0)));
-            thr_out.push((x, p.throttle.clamp(0.0, 1.0)));
-        }
+    let latest_t = trace[trace.len() - 1].t_sec;
+    if !latest_t.is_finite() {
         return;
     }
 
-    spd_out.reserve(buckets * 2);
-    rpm_out.reserve(buckets * 2);
-    thr_out.reserve(buckets * 2);
-
-    #[inline]
-    fn push_extrema(
-        out: &mut Vec<(f32, f32)>,
-        min_i: usize,
-        min_v: f32,
-        max_i: usize,
-        max_v: f32,
-        denom: f32,
-    ) {
-        if min_i == max_i || (max_v - min_v).abs() < 1e-4 {
-            out.push((min_i as f32 / denom, min_v));
-        } else if min_i < max_i {
-            out.push((min_i as f32 / denom, min_v));
-            out.push((max_i as f32 / denom, max_v));
-        } else {
-            out.push((max_i as f32 / denom, max_v));
-            out.push((min_i as f32 / denom, min_v));
+    // Scan backward from the newest sample to isolate the monotonic active time window
+    // (including 2 extra buckets on the left for smooth interpolated left-edge clipping).
+    let max_lookback = window_sec + bucket_sec * 2.0;
+    let mut start = trace.len() - 1;
+    let mut prev_t = latest_t;
+    while start > 0 {
+        let cand = trace[start - 1].t_sec;
+        if !cand.is_finite() || cand > prev_t + 0.05 || (latest_t - cand) > max_lookback {
+            break;
         }
+        prev_t = cand;
+        start -= 1;
+    }
+    let slice = &trace[start..];
+    if slice.len() < 2 {
+        return;
     }
 
-    for b in 0..buckets {
-        let start = b * n / buckets;
-        let end = ((b + 1) * n / buckets).max(start + 1).min(n);
-        if start >= end {
-            continue;
+    let oldest_t = slice[0].t_sec;
+    let elapsed = (latest_t - oldest_t).max(0.0);
+    let (window_start, span_t) = if elapsed >= window_sec {
+        (latest_t - window_sec, window_sec)
+    } else {
+        (oldest_t, elapsed.max(0.25))
+    };
+
+    let cap = ((window_sec / bucket_sec).ceil() as usize) + 4;
+    spd_out.reserve(cap);
+    rpm_out.reserve(cap);
+    thr_out.reserve(cap);
+
+    let latest_bid = (latest_t / bucket_sec).floor() as i64;
+    let mut cur_bid = (slice[0].t_sec / bucket_sec).floor() as i64;
+    let mut sum_s = 0.0_f32;
+    let mut sum_r = 0.0_f32;
+    let mut sum_th = 0.0_f32;
+    let mut cnt = 0u32;
+
+    // Previous bucket strictly left of `window_start` for exact linear interpolation at x = 0.0
+    let mut pre_left: Option<(f32, f32, f32, f32)> = None;
+
+    let mut emit_bucket = |bt: f32, s: f32, r: f32, th: f32| {
+        if bt < window_start {
+            pre_left = Some((bt, s, r, th));
+            return;
         }
-        let first = trace[start];
-        let mut s_min_v = (first.speed_kph * scale).max(0.0);
-        let mut s_max_v = s_min_v;
-        let mut s_min_i = start;
-        let mut s_max_i = start;
-
-        let mut r_min_v = first.rpm_norm.clamp(0.0, 1.0);
-        let mut r_max_v = r_min_v;
-        let mut r_min_i = start;
-        let mut r_max_i = start;
-
-        let mut t_min_v = first.throttle.clamp(0.0, 1.0);
-        let mut t_max_v = t_min_v;
-        let mut t_min_i = start;
-        let mut t_max_i = start;
-
-        for (i, p) in trace.iter().enumerate().take(end).skip(start + 1) {
-            let sv = (p.speed_kph * scale).max(0.0);
-            if sv < s_min_v {
-                s_min_v = sv;
-                s_min_i = i;
-            }
-            if sv > s_max_v {
-                s_max_v = sv;
-                s_max_i = i;
-            }
-
-            let rv = p.rpm_norm.clamp(0.0, 1.0);
-            if rv < r_min_v {
-                r_min_v = rv;
-                r_min_i = i;
-            }
-            if rv > r_max_v {
-                r_max_v = rv;
-                r_max_i = i;
-            }
-
-            let tv = p.throttle.clamp(0.0, 1.0);
-            if tv < t_min_v {
-                t_min_v = tv;
-                t_min_i = i;
-            }
-            if tv > t_max_v {
-                t_max_v = tv;
-                t_max_i = i;
-            }
+        if spd_out.is_empty()
+            && let Some((pt, ps, pr, pth)) = pre_left.take()
+        {
+            let dt = (bt - pt).max(1e-4);
+            let frac = ((window_start - pt) / dt).clamp(0.0, 1.0);
+            spd_out.push((0.0, ps + (s - ps) * frac));
+            rpm_out.push((0.0, pr + (r - pr) * frac));
+            thr_out.push((0.0, pth + (th - pth) * frac));
         }
+        let xn = ((bt - window_start) / span_t).clamp(0.0, 1.0);
+        // Guarantee strictly non-decreasing X so stroke tessellators never see zero-length hairpins
+        if let Some(&(last_x, _)) = spd_out.last()
+            && (xn - last_x).abs() < 1e-5
+        {
+            if let Some(last) = spd_out.last_mut() {
+                last.1 = s;
+            }
+            if let Some(last) = rpm_out.last_mut() {
+                last.1 = r;
+            }
+            if let Some(last) = thr_out.last_mut() {
+                last.1 = th;
+            }
+            return;
+        }
+        spd_out.push((xn, s));
+        rpm_out.push((xn, r));
+        thr_out.push((xn, th));
+    };
 
-        push_extrema(spd_out, s_min_i, s_min_v, s_max_i, s_max_v, denom);
-        push_extrema(rpm_out, r_min_i, r_min_v, r_max_i, r_max_v, denom);
-        push_extrema(thr_out, t_min_i, t_min_v, t_max_i, t_max_v, denom);
+    for p in slice {
+        let bid = (p.t_sec / bucket_sec).floor() as i64;
+        if bid != cur_bid && cnt > 0 {
+            let inv = 1.0 / cnt as f32;
+            let bt = (cur_bid as f32 + 0.5) * bucket_sec;
+            emit_bucket(bt, sum_s * inv, sum_r * inv, sum_th * inv);
+            cur_bid = bid;
+            sum_s = 0.0;
+            sum_r = 0.0;
+            sum_th = 0.0;
+            cnt = 0;
+        }
+        let sv = if p.speed_kph.is_finite() {
+            (p.speed_kph * scale).max(0.0)
+        } else {
+            0.0
+        };
+        let rv = if p.rpm_norm.is_finite() {
+            p.rpm_norm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let tv = if p.throttle.is_finite() {
+            p.throttle.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        sum_s += sv;
+        sum_r += rv;
+        sum_th += tv;
+        cnt += 1;
+    }
+
+    if cnt > 0 {
+        let inv = 1.0 / cnt as f32;
+        let bt = if cur_bid == latest_bid {
+            latest_t
+        } else {
+            (cur_bid as f32 + 0.5) * bucket_sec
+        };
+        emit_bucket(bt, sum_s * inv, sum_r * inv, sum_th * inv);
     }
 }
 
-/// Damped speed Y-axis ceiling that expands smoothly for fast cars without snapping
-/// when a momentary spike leaves the 1-minute sliding window.
+/// Stable tiered speed Y-axis ceiling locked to Avalonia's baseline (`380 km/h` / `240 mph`),
+/// expanding only in fixed steps with hysteresis for hypercars exceeding 380 km/h so normal
+/// driving never experiences vertical Y-axis drift or jitter.
 #[derive(Clone, Copy, Debug)]
 pub struct SpeedScaleDamper {
     current_max: f32,
@@ -294,7 +326,7 @@ pub struct SpeedScaleDamper {
 impl Default for SpeedScaleDamper {
     fn default() -> Self {
         Self {
-            current_max: 320.0,
+            current_max: 380.0,
             last_imperial: false,
         }
     }
@@ -302,8 +334,8 @@ impl Default for SpeedScaleDamper {
 
 impl SpeedScaleDamper {
     pub fn update(&mut self, trace: &[ForzaTracePoint], imperial: bool) -> f32 {
-        let floor = if imperial { 200.0_f32 } else { 320.0_f32 };
-        let step = if imperial { 20.0_f32 } else { 40.0_f32 };
+        let floor = if imperial { 240.0_f32 } else { 380.0_f32 };
+        let step = if imperial { 40.0_f32 } else { 60.0_f32 };
         if self.last_imperial != imperial {
             self.last_imperial = imperial;
             self.current_max = floor;
@@ -316,16 +348,15 @@ impl SpeedScaleDamper {
                 peak = v;
             }
         }
-        let target = (((peak * 1.08) / step).ceil() * step).max(floor);
+        let target = if peak <= floor {
+            floor
+        } else {
+            floor + (((peak - floor) / step).ceil() * step)
+        };
         if target > self.current_max {
-            // Expand quickly so peaks never clip off the top
-            self.current_max += (target - self.current_max) * 0.35;
-            if (target - self.current_max).abs() < 2.0 {
-                self.current_max = target;
-            }
-        } else if target < self.current_max - step {
-            // Decay very gently with hysteresis so exiting spikes never cause Y-axis flicker
-            self.current_max += (target - self.current_max) * 0.03;
+            self.current_max = target;
+        } else if target < self.current_max && peak < self.current_max - step * 1.15 {
+            self.current_max = target;
         }
         self.current_max.max(floor)
     }
@@ -610,8 +641,11 @@ impl ForzaShmWriter {
             self.mmap.as_mut_ptr().add(base + FORZA_TRACE_HEADER_SIZE + idx * 16) as *mut ForzaTracePoint
         };
         unsafe { std::ptr::write_unaligned(dst, pt); }
-        write_u32_le(&mut self.mmap, base, new_write_idx as u32);
-        write_u32_le(&mut self.mmap, base + 4, new_count.min(FORZA_TRACE_POINTS) as u32);
+        fence(Ordering::Release);
+        let write_idx_atomic = unsafe { &*(self.mmap.as_ptr().add(base) as *const AtomicU32) };
+        let count_atomic = unsafe { &*(self.mmap.as_ptr().add(base + 4) as *const AtomicU32) };
+        count_atomic.store(new_count.min(FORZA_TRACE_POINTS) as u32, Ordering::Release);
+        write_idx_atomic.store(new_write_idx as u32, Ordering::Release);
     }
 
     pub fn clear_trace_ring(&mut self) {
@@ -774,24 +808,34 @@ impl ForzaShmReader {
     /// Zero-allocation copy of chronological trace points (oldest -> newest) into `out`.
     pub fn read_trace_into(&self, out: &mut [ForzaTracePoint]) -> usize {
         let base = OFFSET_TRACE_PRIMARY;
-        let write_idx = read_u32_le(&self.mmap, base) as usize % FORZA_TRACE_POINTS;
-        let count = (read_u32_le(&self.mmap, base + 4) as usize).min(FORZA_TRACE_POINTS);
-        let to_copy = count.min(out.len());
-        if to_copy == 0 {
-            return 0;
+        let write_idx_atomic = unsafe { &*(self.mmap.as_ptr().add(base) as *const AtomicU32) };
+        let count_atomic = unsafe { &*(self.mmap.as_ptr().add(base + 4) as *const AtomicU32) };
+        for _ in 0..3 {
+            let write_idx = write_idx_atomic.load(Ordering::Acquire) as usize % FORZA_TRACE_POINTS;
+            let count = (count_atomic.load(Ordering::Acquire) as usize).min(FORZA_TRACE_POINTS);
+            let to_copy = count.min(out.len());
+            if to_copy == 0 {
+                return 0;
+            }
+            let start = if count < FORZA_TRACE_POINTS {
+                count - to_copy
+            } else {
+                (write_idx + FORZA_TRACE_POINTS - to_copy) % FORZA_TRACE_POINTS
+            };
+            let src_base = base + FORZA_TRACE_HEADER_SIZE;
+            for (i, dst) in out.iter_mut().take(to_copy).enumerate() {
+                let slot = (start + i) % FORZA_TRACE_POINTS;
+                let p = unsafe { self.mmap.as_ptr().add(src_base + slot * 16) as *const ForzaTracePoint };
+                *dst = unsafe { std::ptr::read_unaligned(p) };
+            }
+            fence(Ordering::Acquire);
+            let write_idx_after = write_idx_atomic.load(Ordering::Acquire) as usize % FORZA_TRACE_POINTS;
+            if write_idx == write_idx_after {
+                return to_copy;
+            }
         }
-        let start = if count < FORZA_TRACE_POINTS {
-            count - to_copy
-        } else {
-            (write_idx + FORZA_TRACE_POINTS - to_copy) % FORZA_TRACE_POINTS
-        };
-        let src_base = base + FORZA_TRACE_HEADER_SIZE;
-        for (i, dst) in out.iter_mut().take(to_copy).enumerate() {
-            let slot = (start + i) % FORZA_TRACE_POINTS;
-            let p = unsafe { self.mmap.as_ptr().add(src_base + slot * 16) as *const ForzaTracePoint };
-            *dst = unsafe { std::ptr::read_unaligned(p) };
-        }
-        to_copy
+        let count = (count_atomic.load(Ordering::Acquire) as usize).min(FORZA_TRACE_POINTS);
+        count.min(out.len())
     }
 
     /// Zero-allocation copy of chronological G-Force trail points (oldest -> newest) into `out`.
@@ -888,30 +932,55 @@ mod tests {
     }
 
     #[test]
-    fn decimate_trace_minmax_preserves_spikes_and_reduces_vertices() {
-        let mut trace = Vec::with_capacity(FORZA_TRACE_POINTS);
-        for i in 0..FORZA_TRACE_POINTS {
-            let saw = (i % 20) as f32 / 19.0;
-            let spike = if i == 1234 { 385.0 } else { 150.0 + saw * 40.0 };
-            let thr = if i == 2345 { 0.0 } else { 1.0 };
-            trace.push(ForzaTracePoint {
+    fn decimate_trace_time_anchored_is_phase_invariant_and_monotonic() {
+        // Generate 65s of 60Hz sawtooth telemetry and verify two consecutive sliding frames
+        // produce bit-identical Y values for every sealed historical bucket (zero phase flicker!).
+        let total = 3900usize;
+        let mut all = Vec::with_capacity(total);
+        for i in 0..total {
+            let saw = (i % 19) as f32 / 18.0;
+            all.push(ForzaTracePoint {
                 t_sec: i as f32 / 60.0,
-                speed_kph: spike,
-                rpm_norm: if i == 500 { 1.0 } else { 0.4 + saw * 0.5 },
-                throttle: thr,
+                speed_kph: 140.0 + ((i as f32 * 0.03).sin() * 80.0).abs(),
+                rpm_norm: 0.35 + saw * 0.65,
+                throttle: if (i / 17) % 3 == 0 { 0.0 } else { 1.0 },
             });
         }
-        let mut spd = Vec::new();
-        let mut rpm = Vec::new();
-        let mut thr = Vec::new();
-        decimate_trace_minmax(&trace, 300, false, &mut spd, &mut rpm, &mut thr);
-        assert!(spd.len() <= 600 && spd.len() >= 300);
-        assert!(spd.iter().any(|&(_, v)| (v - 385.0).abs() < 0.01), "speed spike lost");
-        assert!(rpm.iter().any(|&(_, v)| (v - 1.0).abs() < 0.01), "rpm peak lost");
-        assert!(thr.iter().any(|&(_, v)| v.abs() < 0.01), "throttle drop lost");
+        let f1 = &all[0..FORZA_TRACE_POINTS];
+        let f2 = &all[2..FORZA_TRACE_POINTS + 2];
 
+        let (mut s1, mut r1, mut t1) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut s2, mut r2, mut t2) = (Vec::new(), Vec::new(), Vec::new());
+        decimate_trace_time_anchored(f1, 60.0, 0.25, false, &mut s1, &mut r1, &mut t1);
+        decimate_trace_time_anchored(f2, 60.0, 0.25, false, &mut s2, &mut r2, &mut t2);
+
+        assert!(s1.len() >= 235 && s1.len() <= 245, "unexpected bucket count: {}", s1.len());
+        assert_eq!(s1.len(), r1.len());
+        assert_eq!(s1.len(), t1.len());
+
+        // Monotonic X coordinates (zero hairpin reversals)
+        for win in s1.windows(2) {
+            assert!(win[1].0 > win[0].0, "non-monotonic X: {:?}", win);
+        }
+
+        // Every interior sealed bucket must have identical Y across sliding frames (shifted left by 2/3600)
+        let dx = (2.0 / 60.0) / 60.0;
+        let mut matched = 0usize;
+        for &(x1, y1) in &r1[2..r1.len() - 2] {
+            let expected_x2 = x1 - dx;
+            if let Some(&(_, y2)) = r2.iter().find(|&&(x2, _)| (x2 - expected_x2).abs() < 1e-4) {
+                assert!(
+                    (y1 - y2).abs() < 1e-5,
+                    "phase-beat flicker detected: y1={y1} vs y2={y2} at x={x1}"
+                );
+                matched += 1;
+            }
+        }
+        assert!(matched > 220, "expected >220 invariant sealed buckets, got {matched}");
+
+        // SpeedScaleDamper stays strictly locked at 380 km/h for normal cars (<380 km/h)
         let mut damper = SpeedScaleDamper::default();
-        let s1 = damper.update(&trace, false);
-        assert!(s1 >= 320.0);
+        assert!((damper.update(f1, false) - 380.0).abs() < 1e-4);
+        assert!((damper.update(f2, false) - 380.0).abs() < 1e-4);
     }
 }
